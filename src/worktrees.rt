@@ -5,6 +5,7 @@ mod storage;
 mod git;
 mod rooms;
 pub use rooms::{personal, clear_personal, sweep_personal};
+pub(crate) use git::rebuildable;
 
 use crate::json::Json;
 use std::fs;

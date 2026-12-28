@@ -40,13 +40,16 @@ fn main() {
         "--turn" => lines(turn::request),
         "--flight" => lines(flight::request),
         "--disk" => lines(disk::request),
+        "--disk-git" => println!("{}", disk::git_fixture().stringify()),
         "--integrations" => lines(integrations::request),
         "--provider" => {
             let mut host = providers::Host::new();
             lines(|req| Json::List(providers::dispatch(&mut host, req)));
         }
         "--delivery" => delivery::command(args.into_iter().skip(1).collect()),
-        "--version" | "-V" => println!("tico-runner 0.5.4 (Rattle development)"),
+        "--version" | "-V" => println!("tico-runner 0.5.4"),
+        "--release" => println!("dev"),
+        "--build-id" => println!("{}", env!("TICO_BUILD_ID")),
         "--help" | "-h" => println!("tico-runner [--config runner.json] run|status|doctor|adopt|enroll|profile|worktree|screen|flight|git-credential\nSynthetic development fixtures only. Use supervisor.py."),
         _ => match cli::command(args) {
             Ok(Json::Text(text)) => print!("{}", text),

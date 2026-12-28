@@ -75,7 +75,10 @@ class Processes:
             args = req["args"]
             cwd = below(self.root, req["cwd"])
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
-            if job and args in (["init", "-q"], ["checkout", "-q", "--detach", "FETCH_HEAD"]):
+            if args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
+                if not cwd.is_relative_to(self.root / "disk-fixture"):
+                    raise ValueError("invalid disk fixture")
+            elif job and args in (["init", "-q"], ["checkout", "-q", "--detach", "FETCH_HEAD"]):
                 pass
             elif job and len(args) == 8 and args[:6] == ["fetch", "-q", "--depth", "1", "--no-tags", "--"]:
                 if not args[6].startswith("../../../") or not re.fullmatch("[a-fA-F0-9]{40}", args[7]):

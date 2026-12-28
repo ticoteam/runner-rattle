@@ -4,6 +4,7 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "$(uname -sm)" = "Linux x86_64"
 grep -qw avx2 /proc/cpuinfo
+python3 ci/stamp.py
 curl --fail --location --silent --show-error --retry 3 \
     https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64 \
     -o "$RUNNER_TEMP/bazel"

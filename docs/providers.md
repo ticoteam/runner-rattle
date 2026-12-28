@@ -6,7 +6,8 @@ The runner's `--provider` entry point owns one isolated host for the life of its
 | --- | --- |
 | open | `provider` (codex, claude, antigravity or pi), optional `session_id`, `cwd`, `model`, `effort`, `home`, `keep` for warm Claude reuse. Supply a fresh synthetic UUID in `thread_id` when starting a Pi session. |
 | turn | `prompt`, optional `uuid`, `effort` |
-| in | `frame` from stdout or `line` for non-JSON output |
+| in | `frame` from stdout or `line` for non-JSON output, optional monotonic `elapsed_ms` |
+| tick | monotonic `elapsed_ms` for a retry deadline |
 | exit | integer `code` and optional `stderr` |
 | steer | `prompt`, optional `uuid` |
 | interrupt | optional `uuid` |
@@ -15,6 +16,8 @@ The runner's `--provider` entry point owns one isolated host for the life of its
 | close | end the session |
 
 The supervisor sends `open` then `turn` before reading the child. It must use a separate host per process allocation and wait for the old child's exit before restarting. For a warm second turn send only `turn`. The test driver supplies predictable request identifiers. Production-grade UUID generation is outside this boundary.
+
+Use optional `turn_number` on `in`, `exit`, `timeout` and `tick` to reject callbacks belonging to a different turn. Numbering begins at 1. A negotiated Codex turn rejects mismatched root thread IDs, stale turn IDs and duplicate RPC replies. Claude checks a supplied session ID on warm turns. Antigravity checks its pending RPC ID. Pi's generic end-of-turn signal needs a supervisor-supplied generation for disambiguation. Supplying `redact_values` on open masks matching synthetic grants in outgoing event content. The filter works on individual frames and cannot join strings split across deltas.
 
 | Action op | Payload |
 | --- | --- |
@@ -41,6 +44,10 @@ Run `python3 tests/providers/replay.py BINARY reference/runner-rs/tests/fixtures
 
 [Diagnostic run 52285139962](https://github.com/ticoteam/runner-rattle/actions/runs/52285139962) exercised all 28 cases using the Rust syntax subset. A checked Rattle verdict remains outstanding. Each warm case sends two turns on one process, interrupts the second, fires the fallback timer twice, and checks for a single termination request. The driver does not test OS-level signal delivery or scheduling. It prints only case names and mismatch locations. The pinned fixtures and licenses remain in the separate read-only checkout.
 
+At 11:41 UTC I added stale response and event masking checks to the existing warm cases. [Diagnostic run 52287855678](https://github.com/ticoteam/runner-rattle/actions/runs/52287855678) passed the first eight supervised jobs. Run `python3 tests/providers/children.py BINARY` from the project root in the designated CI job. The test writes four disposable Python CLI doubles in an isolated root. Each fake validates startup arguments, ordered JSON input and saved session identity on cold restart. The loopback hub checks emitted text, ordered journal sequence numbers, token totals and completion. All provider IO uses real process pipes.
+
+From 11:44 to 11:49 UTC I added four replay cases for Codex capacity, quota, the ten-minute retry budget and recovery. A subsequent notice can update the failure details without extending a retry run. Model output ends that run. The clock is synthetic in the replay driver. Seven supervisor jobs exercise input delivery on all four providers, including duplicate input rows, a 404 acknowledgement, one retry after 503, and Codex receipt, interruption, refusal and carry. See [input delivery](turn.md#input-delivery). These new checks await diagnostic results.
+
 ### Remaining gaps
 
-The host only models synthetic settings. Unverified areas include version-dependent switches, live identity and credential handling, staged company skills, MCP grant rotation, dynamic model catalogs and gateway configuration, process isolation and transcript fingerprint checks, full crash cleanup, resource limits, recovery classification for complex shell syntax, failure capture redaction, compaction race ordering and stale RPCs. Request usage covers replayed cache reporting. Cost deltas across resumed processes and unsplit interrupted requests still need coverage. Auth and quota handling cover selected structured errors, with incomplete retry, reset and capacity heuristics. The protocol uses simulated timeout requests and does not measure deadlines. The supervisor must prevent stale children from feeding a newer allocation. The guard contracts alone do not establish overall protocol safety or liveness.
+The host only models synthetic settings. Unverified areas include version-dependent switches, live identity and credential handling, staged company skills, MCP grant rotation, dynamic model catalogs and gateway configuration, process isolation and transcript fingerprint checks, full crash cleanup, resource limits, recovery classification for complex shell syntax, compaction race ordering and stale RPCs lacking IDs. Request usage covers replayed cache reporting. Cost deltas across resumed processes and unsplit interrupted requests still need coverage. Auth and quota handling cover selected structured errors, with incomplete retry, reset and capacity heuristics. The retry timer covers the root Codex turn. Independent child deadlines remain open. The supervisor must prevent stale children from feeding a newer allocation. The guard contracts alone do not establish overall protocol safety or liveness.

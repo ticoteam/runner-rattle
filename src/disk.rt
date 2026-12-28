@@ -1,6 +1,7 @@
 // Disk pressure and cleanup of disposable fixtures. Snapshots of the volume,
 // process holds and assignments are supplied by the synthetic machine.
 mod sweep;
+mod git;
 use crate::json::Json;
 
 const GB: u64 = 1_073_741_824;
@@ -131,7 +132,18 @@ fn counters(mut rows: Vec<Counter>, blocked: bool) -> Json {
     Json::List(values)
 }
 
+// The line protocol owns a buffered stdin reader. Git has a separate,
+// single-request entry point because supervisor replies also use stdin.
+pub fn git_fixture() -> Json {
+    let Some(req) = sweep::fixture_request() else { return Json::op("refused") };
+    handle(&req, true)
+}
+
 pub fn request(req: &Json) -> Json {
+    handle(req, false)
+}
+
+fn handle(req: &Json, git_enabled: bool) -> Json {
     match req.get("op").text() {
         "folder" => Json::string(folder_state(req, req.get("folder").text())),
         "compact" => compact(req.get("report")),
@@ -149,7 +161,7 @@ pub fn request(req: &Json) -> Json {
             if policy.get("mode").text() == "idle" {
                 return policy;
             }
-            sweep::run(req, &policy).unwrap_or_else(|| Json::op("refused"))
+            sweep::run(req, &policy, git_enabled).unwrap_or_else(|| Json::op("refused"))
         }
         _ => Json::op("unsupported"),
     }

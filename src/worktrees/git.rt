@@ -185,7 +185,7 @@ pub fn setup(path: &str, mode: &str) -> Answer<()> {
     Ok(())
 }
 
-fn rebuildable(name: &str) -> bool {
+pub(crate) fn rebuildable(name: &str) -> bool {
     let mut parent = "";
     for segment in name.split('/') {
         if segment == ".git" {

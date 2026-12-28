@@ -2,7 +2,7 @@ name: Rattle graph (proofs require compiler cache)
 on:
   push:
     branches: [mchusma/runner-rattle]
-    paths: ['src/**', 'proofs/**', 'specs/**', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/bazel.sh', 'ci/checked.sh', 'ci/compatibility.py', 'ci/source_tokens.py']
+    paths: ['src/**', 'proofs/**', 'specs/**', 'tests/**', 'supervisor.py', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/**']
   workflow_dispatch:
 permissions:
   contents: read

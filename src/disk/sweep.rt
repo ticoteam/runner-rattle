@@ -1,4 +1,4 @@
-use super::{Counter, DAY, Json, add, counters, folder_state, listed};
+use super::{Counter, DAY, Json, add, counters, folder_state, git, listed};
 use std::fs::{self, File, Metadata};
 use std::os::unix::fs::MetadataExt;
 
@@ -37,12 +37,23 @@ fn owned() -> Option<File> {
     Some(guard)
 }
 
+pub fn fixture_request() -> Option<Json> {
+    let guard = owned()?;
+    let path = "disk-fixture/request.json";
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 65536 || info.uid() != guard.metadata().ok()?.uid() {
+        return None;
+    }
+    Json::parse(&fs::read_to_string(path).ok()?)
+}
+
 struct Scope {
     owner: u32,
     device: u64,
     now: u64,
     low: bool,
     migrated: bool,
+    git_enabled: bool,
 }
 
 impl Scope {
@@ -87,7 +98,7 @@ impl Scope {
 
     fn generated(&self, path: &str, snapshot: &Json) -> bool {
         let Some((project, cache)) = path.rsplit_once('/') else { return false };
-        if !listed(snapshot.get("checked_projects"), project)
+        if (!self.git_enabled && !listed(snapshot.get("checked_projects"), project))
             || !matches!(snapshot.get("shared"), Json::List(_))
             || overlaps(snapshot.get("shared"), path)
             || self.safe(&format!("{}/.git", project)).is_none()
@@ -118,6 +129,28 @@ impl Scope {
             Ok(data) => data.starts_with("Signature: 8a477f597d28d172789f06886806bc55"),
             Err(_) => false,
         }
+    }
+
+    fn check_parent(&self, path: &str) -> Result<(), &'static str> {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            let dot = format!("{}/.git", parent);
+            match fs::symlink_metadata(full(&dot)) {
+                Ok(info) => {
+                    if !self.git_enabled || !info.is_dir() {
+                        return Err("git_checkout");
+                    }
+                    return git::clear(&full(parent), &full(path));
+                }
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err("git_unreadable");
+                    }
+                }
+            }
+            cursor = parent;
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +219,9 @@ impl Item {
             return Err("unsaved_work");
         }
         let identity = scope.safe(&self.path).ok_or("unreadable")?;
+        if self.class == "finished_task_cache" || (self.class == "migrated_cache" && scope.git_enabled) {
+            scope.check_parent(&self.path)?;
+        }
         if self.inode != 0 && self.inode != identity.ino() {
             return Err("changed");
         }
@@ -218,6 +254,10 @@ impl Item {
                 let mut bare = 0;
                 for name in names {
                     if name == ".git" {
+                        if scope.git_enabled && matches!(self.class, "orphaned_bot_data" | "tmp") {
+                            git::clear(&full(&path), "")?;
+                            continue;
+                        }
                         return Err("git_checkout");
                     }
                     if matches!(name.as_str(), "HEAD" | "objects" | "refs") {
@@ -269,12 +309,13 @@ fn task_caches(scope: &Scope, req: &Json) -> Vec<Item> {
         let mut queue = vec![(format!("workspace/tasks/{}", folder), 0)];
         while let Some((parent, depth)) = queue.pop() {
             let Some(children) = scope.children(&parent) else { continue };
-            // No remote Git activity is allowed in the experiment. A checkout
-            // which would need a publication check is conservatively retained.
-            if children.iter().any(|s| s.as_str() == ".git") {
+            if !scope.git_enabled && children.iter().any(|s| s.as_str() == ".git") {
                 continue;
             }
             for name in children {
+                if name == ".git" {
+                    continue;
+                }
                 let path = format!("{}/{}", parent, name);
                 if protected(&name) || !scope.safe(&path).is_some_and(|m| m.is_dir()) {
                     continue;
@@ -382,13 +423,14 @@ fn plan(scope: &Scope, req: &Json, blocked: &mut Vec<Counter>) -> Vec<Item> {
     result
 }
 
-pub fn run(req: &Json, policy: &Json) -> Option<Json> {
+pub fn run(req: &Json, policy: &Json, git_enabled: bool) -> Option<Json> {
     let _guard = owned()?;
     let metadata = fs::metadata(ROOT).ok()?;
     let scope = Scope {
         owner: metadata.uid(), device: metadata.dev(), now: req.get("now").number(),
         low: policy.get("mode").text() == "low",
         migrated: policy.get("mode").text() == "migrated",
+        git_enabled,
     };
     let mut blocked = Vec::new();
     let mut classes = Vec::new();

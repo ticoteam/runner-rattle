@@ -183,3 +183,104 @@ def migrated(root):
 for scenario in [decide, ordinary, recheck, daily, migrated]:
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp:
         scenario(Path(temp))
+
+
+def git_cases(root):
+    prep(root)
+    fixture = root / "disk-fixture"
+    env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_ALLOW_PROTOCOL="file",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="Synthetic", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+               GIT_COMMITTER_NAME="Synthetic", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+    def git(where, *args):
+        command = subprocess.run(["git", *args], cwd=where, env=env,
+                                 capture_output=True, timeout=10)
+        if command.returncode:
+            raise AssertionError(f"local Git fixture {args[0]} failed")
+
+    def apply(op):
+        request = dict(BASE, op=op, shared=[])
+        request["recheck"] = dict(request)
+        (fixture / "request.json").write_text(json.dumps(request))
+        host = Path(__file__).resolve().parents[2] / "supervisor.py"
+        proc = subprocess.run(
+            [sys.executable, str(host), "--root", str(root), "--binary", BINARY, "--disk-git"],
+            capture_output=True, timeout=40, text=True,
+        )
+        assert not proc.returncode and str(root) not in proc.stdout
+        return json.loads(proc.stdout)
+
+    for name in ("source", "tracked"):
+        origin = fixture / "origins" / name
+        origin.mkdir(parents=True)
+        git(origin, "init", "-q", "-b", "main")
+        for file in ("tracked", "package.json", "package-lock.json"):
+            (origin / file).write_text("{}")
+        if name == "tracked":
+            (origin / "node_modules").mkdir()
+            (origin / "node_modules" / "source").write_text("owned")
+            git(origin, "add", "node_modules/source")
+        (origin / ".gitignore").write_text("node_modules/\n.next/\nprivate-output\n")
+        git(origin, "add", ".")
+        git(origin, "commit", "-qm", "seed")
+
+    def checkout(path, source="source"):
+        dest = fixture / "workspace" / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        git(root, "clone", "-q", "--no-local", str(fixture / "origins" / source), str(dest))
+        return dest
+
+    kept = []
+    for name in ("changed", "stash", "unpushed", "ignored", "other", "hidden", "lock", "borrowed"):
+        checkout_path = checkout(f"bot-{name}.data/repo")
+        kept.append(checkout_path)
+        if name in ("changed", "stash", "unpushed"):
+            (checkout_path / "tracked").write_text("new")
+        if name == "stash":
+            git(checkout_path, "stash", "push", "-q")
+        elif name == "unpushed":
+            git(checkout_path, "switch", "-qc", "different")
+            git(checkout_path, "commit", "-qam", "private history")
+            git(checkout_path, "switch", "-q", "main")
+        elif name == "ignored":
+            (checkout_path / "private-output").write_text("kept")
+        elif name == "other":
+            git(checkout_path, "remote", "set-url", "origin", "../unverified")
+        elif name == "hidden":
+            git(checkout_path, "update-index", "--assume-unchanged", "tracked")
+            (checkout_path / "tracked").write_text("hidden")
+        elif name == "lock":
+            (checkout_path / ".git" / "index.lock").touch()
+        elif name == "borrowed":
+            (checkout_path / ".git" / "objects" / "info" / "alternates").touch()
+    clean = checkout("bot-published.data/repo")
+    assigned = checkout("bot-here.data/repo")
+    task = checkout("tasks/x/clean")
+    dirty = checkout("tasks/x/dirty")
+    tracked = checkout("tasks/x/tracked", "tracked")
+    for repo in (task, dirty, tracked):
+        (repo / "node_modules").mkdir(exist_ok=True)
+        (repo / "node_modules" / "artifact").write_text("derived")
+    (dirty / "tracked").write_text("uncommitted")
+    generated = checkout("bot-migrated.data/project")
+    (generated / ".next").mkdir()
+    for name in ("BUILD_ID", "build-manifest.json"):
+        (generated / ".next" / name).write_text("generated")
+    stamp = NOW - 3 * DAY
+    for entry in (fixture / "workspace").rglob("*"):
+        if ".git" not in entry.parts:
+            os.utime(entry, (stamp, stamp))
+    migrated_report = apply("migrated")
+    assert migrated_report["freed_bytes"] > 0 and not (generated / ".next").exists()
+    report = apply("apply")
+    assert report["freed_bytes"] > 0 and not clean.exists()
+    assert (task / "tracked").is_file() and not (task / "node_modules").exists()
+    assert (dirty / "node_modules" / "artifact").is_file()
+    assert (tracked / "node_modules" / "source").read_text() == "owned"
+    assert assigned.is_dir() and all(repo.is_dir() for repo in kept)
+    print("disk cleanup verifies local history, index, locks, ignored data, assignment and generated caches")
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+    git_cases(Path(directory))
