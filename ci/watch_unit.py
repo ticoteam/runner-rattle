@@ -8,8 +8,13 @@ import time
 
 assert __debug__ and os.getenv("GITHUB_ACTIONS") == "true"
 stage = sys.argv[1] if len(sys.argv) > 1 else "unit"
-assert stage in {"unit", "debug", "tests", "edit", "proof", "optimized", "validation", "combined"}
+paired = stage.startswith("pair-")
+assert paired or stage in {"unit", "debug", "tests", "edit", "proof", "optimized", "validation", "combined"}
 command = [sys.executable, "ci/study.py", stage] if len(sys.argv) > 1 else ["bash", "ci/checked.sh", "unit"]
+if paired:
+    part = stage.removeprefix("pair-")
+    assert part in {"debug", "unit", "tests", "edit", "proof", "optimized", "validation", "opt-edit", "transfer"}
+    command = [sys.executable, str(Path(__file__).with_name("pair.py")), part]
 if stage == "combined":
     command = [sys.executable, "ci/resources.py", "combined", "bazel", "--batch", "test",
                "--jobs=1", "--sandbox_default_allow_network=false",
