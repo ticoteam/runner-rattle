@@ -1,4 +1,12 @@
 {
+  "src/gittests.rs:5086": ["tests/worktrees/kept.py","displaced folder with module directories and binary files"],
+  "src/gittests.rs:5139": ["tests/worktrees/kept.py","missing local Git pointer only, external pointers refused"],
+  "src/gittests.rs:5182": ["tests/worktrees/kept.py","obstructed holder preserves files"],
+  "src/gittests.rs:5220": ["tests/worktrees/kept.py","symlink and file refusals"],
+  "src/gittests.rs:5263": ["tests/worktrees/kept.py","working clone left in place"],
+  "src/gittests.rs:5301": ["tests/worktrees/kept.py","repeat restore keeps the checkout and note"],
+  "src/gittests.rs:5341": ["tests/worktrees/kept.py","Git add loses a branch race after the move, retry retains the location"],
+  "src/gittests.rs:5393": ["tests/disk/run.py","closed task preserves .left-behind caches during ordinary disk sweep"],
   "src/gittests.rs:3493": ["tests/worktrees/remote.py", "initial and setup progress PATCH refusals and dropped connection each retain the operation ID over four requests"],
   "src/gittests.rs:3566": ["tests/worktrees/remote.py", "missing local task context, read-only repository, no slot with wait object and bare route miss"],
   "src/gittests.rs:3646": ["tests/worktrees/remote.py", "structured task POST and link PATCH not-found errors keep distinct server messages and HTTP status"],

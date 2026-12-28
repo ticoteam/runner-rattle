@@ -1,4 +1,7 @@
 {
+  "src/follow.rs:2444": ["tests/lifecycle/loopback.py","asynchronous synthetic checkout status during claims, heartbeat and upgrade"],
+  "src/follow.rs:2594": ["tests/lifecycle/cases.py","recovery explanations from current generated marks"],
+  "src/follow.rs:3004": ["tests/lifecycle/loopback.py","feature-gated entry reporting uses generated boot records"],
   "src/accounts.rs:455": ["src/services/runtime.rt","timely_signed_out_result_survives_slow_exit"],
   "src/accounts.rs:486": ["tests/accounts/windows.py","account_read ignores a stale signed-out result"],
   "src/accounts.rs:508": ["tests/accounts/cases.py","stale_reads"],

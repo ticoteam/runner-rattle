@@ -10,6 +10,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REFUSED: &str = "Cannot verify displaced fixture files";
 
+// Name the obstruction for the local command. The heartbeat keeps its own
+// fixed descriptions.
+fn occupied(reason: &str) -> String {
+    format!("Restore path already exists and is not a worktree: {reason}. Left as it is")
+}
+
+// A leftover pointer is movable only when its target is certainly gone from
+// this generated root. Validate every name before reading any of them, then
+// walk without following links. Only NotFound proves absence. A target below
+// an existing Git directory could come back to life when Git reuses its name.
+fn severed(path: &str) -> Answer<()> {
+    let refused = || occupied("it holds Git metadata");
+    let raw = regular::text(&format!("{path}/.git"), regular::SMALL).map_err(|_| refused())?;
+    let line = raw.strip_suffix('\n').unwrap_or(raw.as_str());
+    let sandbox = storage::canonical(".")?;
+    let pointer = line.strip_prefix("gitdir: ").unwrap_or("");
+    let Some(target) = pointer.strip_prefix(&format!("{sandbox}/")) else { return Err(refused()) };
+    if target.len() > 1000 || target.trim() != target ||
+        !target.split('/').all(|part| part == ".git" || storage::component(part)) {
+        return Err(refused());
+    }
+    let mut prefix = String::new();
+    for part in target.split('/') {
+        if !prefix.is_empty() { prefix.push('/'); }
+        prefix.push_str(part);
+        match fs::symlink_metadata(&prefix) {
+            Ok(info) if info.is_dir() && part != ".git" => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            _ => return Err(refused()),
+        }
+    }
+    Err(refused())
+}
+
+// Read-only checks before any reservation, so each refusal leaves both the
+// original path and the holder as they were.
+fn movable(path: &str, holder: &str) -> Answer<()> {
+    let source = fs::symlink_metadata(path).map_err(|_| occupied("it could not be read"))?;
+    if !source.is_dir() { return Err(occupied("it is not a folder")); }
+    if storage::exists(&format!("{path}/.git"))? { severed(path)?; }
+    if storage::exists(holder)? &&
+        !fs::symlink_metadata(holder).map(|info| info.is_dir()).unwrap_or(false) {
+        return Err(occupied(".left-behind is not a folder"));
+    }
+    Ok(())
+}
+
 fn stem(name: &str) -> String {
     let mut shortened = String::new();
     let mut encode = name.len() > 40;
@@ -78,8 +125,13 @@ fn checked(path: &str, link: &str, root: &fs::Metadata) -> Answer<String> {
             let name = leaf.to_str().ok_or_else(|| REFUSED.to_string())?;
             let item = format!("{parent}/{name}");
             let data = fs::symlink_metadata(&item).map_err(|_| REFUSED.to_string())?;
-            if !storage::component(name) || git::rebuildable(name) || data.dev() != root.dev() ||
-                data.uid() != root.uid() || (!data.is_dir() && !(data.is_file() && data.nlink() == 1)) {
+            // Installed modules move with the rest of the folder, never on
+            // their own. Every other generated name is still refused.
+            let modules = name == "node_modules" && data.is_dir();
+            let pointer = name == ".git" && parent == path && data.is_file();
+            if pointer { severed(path)?; }
+            if (!pointer && !storage::component(name)) || (!modules && git::rebuildable(name)) ||
+                data.dev() != root.dev() || data.uid() != root.uid() || (!data.is_dir() && !(data.is_file() && data.nlink() == 1)) {
                 return Err(REFUSED.to_string());
             }
             if data.is_dir() { todo.push(item); }
@@ -129,6 +181,7 @@ pub(super) fn preserve(config: &Json, root: &str, base: &str, marker: &str,
     let holder = storage::place(root, base, &folder)?;
     storage::exclusive(root, marker, &folder)?;
     if present {
+        movable(path, &holder)?;
         if row.has("retention_slot") {
             let prior = row.get("retention_slot").text();
             if !valid(prior, name) || storage::exists(&format!("{holder}/{prior}/files"))? {

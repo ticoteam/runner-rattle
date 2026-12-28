@@ -1,6 +1,7 @@
 """Recover marked local files through real loopback maintenance actions."""
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -31,8 +32,14 @@ class Restore(Hub):
             dict(link_id=key, action="restore") for key in hub.links]))
 
 
-def interrupt(root, binary):
-    """Stop immediately after the move, before Git receives its add request."""
+OCCUPIED = "Restore path already exists and is not a worktree: "
+
+
+def interrupt(root, binary, compete=None):
+    """Pause after the move, before Git receives its add request.
+
+    Stop the runner there, or let a competing change make the real add fail.
+    """
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from supervisor import Processes
     host = Processes(root)
@@ -46,6 +53,14 @@ def interrupt(root, binary):
             assert line.startswith("@"), "missing Git operation before interrupted restore"
             request = json.loads(line[1:])
             if request["op"] == "git" and request["args"][:2] == ["worktree", "add"]:
+                if compete:
+                    compete()
+                    reply = host.action(request)
+                    assert "error" in reply
+                    runner.stdin.write(json.dumps(reply) + "\n")
+                    runner.stdin.flush()
+                    assert runner.wait(timeout=5) == 1
+                    return
                 runner.kill()
                 runner.wait(timeout=5)
                 return
@@ -71,20 +86,30 @@ def exercise(root, binary, supervisor, git):
     repo = root / cfg["repos"]["pi"]
     parent = root / "projects/tasks/restore"
     holder = parent / ".left-behind"
-    inodes = {}
+    inodes, tips = {}, {}
+
+    def configure(key):
+        settings.write_text(json.dumps(dict(cfg, task=key, worktrees=dict(pi=links[key]))))
 
     def invoke(key, op, ok=True):
-        settings.write_text(json.dumps(dict(cfg, task=key, worktrees=dict(pi=links[key]))))
+        configure(key)
         result = subprocess.run(command + ["worktree", op, "pi"], text=True, capture_output=True, timeout=10)
         assert result.returncode == (0 if ok else 1), (key, op, result.returncode)
         if ok:
             return json.loads(result.stdout.splitlines()[-1])
+        return result.stderr
+
+    def slots():
+        return sorted(p.name for p in holder.iterdir())
 
     def occupied(key, name):
         links[key] = dict(task_id=key, bot="pi", repo="pi", path=f"tasks/restore/{name}",
                           link_id=key, branch=f"task/restore/{key}", keep_obstruction=True)
         assert invoke(key, "add")["checkout_state"] == "ready"
         assert invoke(key, "remove")["state"] == "removed"
+        # A restore must return to the task's own commit, not the base head.
+        tips[key] = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", key)
+        git(repo, "update-ref", "refs/heads/" + links[key]["branch"], tips[key])
         folder = parent / name
         folder.mkdir(parents=True)
         (folder / "file").write_bytes(key.encode() + b"\0\xff")
@@ -102,13 +127,19 @@ def exercise(root, binary, supervisor, git):
     invoke("first", "restore", False)
     (first / ".rattle-preserve").write_text("first")
     (first / ".git").write_text("unrelated")
-    invoke("first", "restore", False)
+    assert OCCUPIED + "it holds Git metadata" in invoke("first", "restore", False)
+    assert (first / ".git").read_text() == "unrelated"
     (first / ".git").unlink()
     (first / "link").symlink_to(repo)
     invoke("first", "restore", False)
     (first / "link").unlink()
     holder.symlink_to(repo)
     invoke("first", "restore", False)
+    holder.unlink()
+    holder.write_text("not a folder")
+    assert OCCUPIED + ".left-behind is not a folder" in invoke("first", "restore", False)
+    assert holder.read_text() == "not a folder"
+    assert (first / "file").read_bytes() == b"first\0\xff" and not (first / ".git").exists()
     holder.unlink()
     assert first.stat().st_ino == inodes["first"]
 
@@ -145,6 +176,126 @@ def exercise(root, binary, supervisor, git):
     assert cached.stat().st_ino == inodes["cache"]
     del links["cache"]
 
+    # Neither a link, a file nor somebody's own clone is ever moved.
+    elsewhere = parent / "elsewhere"
+    linked = occupied("linked", "linked")
+    before = slots()
+    linked.rename(elsewhere)
+    linked.symlink_to(elsewhere)
+    invoke("linked", "restore", False)
+    assert linked.is_symlink() and linked.readlink() == elsewhere
+    assert elsewhere.stat().st_ino == inodes["linked"]
+    assert (elsewhere / "file").read_bytes() == b"linked\0\xff"
+    linked.unlink()
+    linked.write_text("a file\n")
+    assert OCCUPIED + "it is not a folder" in invoke("linked", "restore", False)
+    assert linked.read_text() == "a file\n" and slots() == before
+    linked.unlink()
+    elsewhere.rename(linked)
+
+    cloned = occupied("cloned", "cloned")
+    cloned.rename(elsewhere)
+    git(parent, "clone", "-q", "--no-local", "--", str(repo), str(cloned))
+    (cloned / "unsaved.txt").write_text("work\n")
+    (cloned / ".rattle-preserve").write_text("cloned")
+    inode, head = cloned.stat().st_ino, git(cloned, "rev-parse", "HEAD")
+    assert OCCUPIED + "it holds Git metadata" in invoke("cloned", "restore", False)
+    assert cloned.stat().st_ino == inode and git(cloned, "rev-parse", "HEAD") == head
+    assert (cloned / "unsaved.txt").read_text() == "work\n" and slots() == before
+    cloned.rename(parent / "own-clone")
+    elsewhere.rename(cloned)
+
+    # Installed modules move with the folder. Other generated names, links and
+    # Git data below them are still refused.
+    modules = occupied("modules", "modules")
+    contents = {"run.log": b"turn 1\n\0binary\1tail", "node_modules/left/index.js": b"x",
+                "web/node_modules/pad/index.js": b"y"}
+    for name, data in contents.items():
+        (modules / name).parent.mkdir(parents=True, exist_ok=True)
+        (modules / name).write_bytes(data)
+    extra = modules / "node_modules/left/dist"
+    extra.mkdir()
+    invoke("modules", "restore", False)
+    extra.rmdir()
+    extra = modules / "node_modules/left/link"
+    extra.symlink_to(repo)
+    invoke("modules", "restore", False)
+    extra.unlink()
+    extra = modules / "web/node_modules/pad/.git"
+    extra.write_text(f"gitdir: {root}/projects/gone/worktree\n")
+    invoke("modules", "restore", False)
+    extra.unlink()
+    extra = modules / "docs"
+    extra.mkdir()
+    (extra / "node_modules").write_text("not a folder")
+    invoke("modules", "restore", False)
+    (extra / "node_modules").unlink()
+    extra.rmdir()
+    assert modules.stat().st_ino == inodes["modules"] and slots() == before
+
+    # A broken pointer moves only if its target is provably gone from this
+    # root. Every other pointer leaves the folder exactly as it was.
+    severed = occupied("severed", "severed")
+    (severed / "src").mkdir()
+    (severed / "src/edited.rs").write_text("fn unsaved() {}\n")
+    pointer = severed / ".git"
+    broken = f"gitdir: {root}/projects/gone/worktree\n"
+    alias = root / "projects/alias"
+    alias.symlink_to(root / "projects/missing")
+    plain = root / "projects/plain"
+    plain.write_text("a file")
+    closed = root / "projects/closed"
+    closed.mkdir(mode=0o000)
+    unsafe = ["", "gitdir: \n", "gitdir: /nonexistent/worktree\n", "gitdir: ../gone/worktree\n",
+              f"gitdir: {root}-other/gone\n", f"gitdir: {root}/projects/../gone\n",
+              f"gitdir: {root}/projects//gone\n", f"gitdir: {root}/projects/gone/\n",
+              f"gitdir:  {root}/projects/gone\n", f"gitdir: {root}/projects/gone \n",
+              f"gitdir: {root}/projects/gone\r\n", broken + "\n", broken + "more\n",
+              f"gitdir: {root}/projects/tasks\n", f"gitdir: {alias}/worktree\n", f"gitdir: {alias}\n",
+              f"gitdir: {plain}/worktree\n", f"gitdir: {repo}/.git/worktrees/severed\n"]
+    # Root ignores directory modes, so only an ordinary user sees this denial.
+    if os.geteuid():
+        unsafe.append(f"gitdir: {closed}/worktree\n")
+    for text in unsafe:
+        pointer.write_bytes(text.encode())
+        assert OCCUPIED + "it holds Git metadata" in invoke("severed", "restore", False), text
+        assert pointer.read_bytes() == text.encode() and severed.stat().st_ino == inodes["severed"]
+        assert slots() == before
+    pointer.unlink()
+    target = root / "projects/pointer"
+    target.write_text(broken)
+    for link in (pointer.symlink_to, pointer.hardlink_to):
+        link(target)
+        invoke("severed", "restore", False)
+        pointer.unlink()
+    assert target.read_text() == broken and slots() == before
+    for item in (alias, plain, target):
+        item.unlink()
+    closed.rmdir()
+    pointer.write_text(broken)
+
+    # The branch becomes checked out elsewhere after the move, so Git's real
+    # add fails. Later tries must name the same folder and never move again.
+    delayed = occupied("delayed", "delayed")
+    configure("delayed")
+    interrupt(root, binary, lambda: git(repo, "worktree", "add", "-q", str(registered),
+                                        links["delayed"]["branch"]))
+    added = set(slots()) - set(before)
+    assert len(added) == 1 and not delayed.exists()
+    moved = holder / added.pop() / "files"
+    assert moved.stat().st_ino == inodes["delayed"]
+    invoke("delayed", "restore", False)
+    assert not delayed.exists() and moved.stat().st_ino == inodes["delayed"]
+    git(repo, "worktree", "remove", "--", str(registered))
+    after = slots()
+    made = invoke("delayed", "restore")
+    assert made["restore_source"] == f"Kept earlier files in {moved.relative_to(parent)}"
+    # The hub may not have recorded that success and can send it again.
+    inode = delayed.stat().st_ino
+    again = invoke("delayed", "restore")
+    assert again["restore_source"] == made["restore_source"] and again["head"] == tips["delayed"]
+    assert delayed.stat().st_ino == inode and slots() == after
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Restore) as hub:
         hub.links, hub.latest, hub.ready = links, [], threading.Event()
         cfg.update(url=f"http://127.0.0.1:{hub.server_port}", task_closed=False)
@@ -158,17 +309,25 @@ def exercise(root, binary, supervisor, git):
             runner.terminate()
             assert runner.wait(timeout=10) == 0
             hub.shutdown()
-    labels = set()
+    labels, places = set(), {}
     for key, spec in links.items():
         result = invoke(key, "inspect")
         assert result["state"] == "present" and result["branch"] == spec["branch"]
         assert result["dirty_files"] == 0
+        tree = root / "projects" / spec["path"]
+        assert result["head"] == git(tree, "rev-parse", "HEAD") == tips[key]
+        assert git(tree, "symbolic-ref", "--short", "HEAD") == spec["branch"]
         source = result["restore_source"]
         assert source.startswith("Kept earlier files in .left-behind/") and len(source) <= 100 and ";" not in source
         files = parent / source.removeprefix("Kept earlier files in ")
         assert files.stat().st_ino == inodes[key] and (files / "file").read_bytes() == key.encode() + b"\0\xff"
+        places[key] = files
         labels.add(files.parent.name.rsplit("-", 1)[0])
         if key == "first":
             assert source == note
+    for name, data in contents.items():
+        assert (places["modules"] / name).read_bytes() == data
+    assert (places["severed"] / ".git").read_text() == broken
+    assert (places["severed"] / "src/edited.rs").read_text() == "fn unsaved() {}\n"
     assert len(labels) == len(links) and (prior / "file").read_text() == "keep"
-    print("worktree preflight, marked preservation, interrupted restore and loopback recovery passed")
+    print("worktree preflight, marked preservation, refused paths, failed and interrupted restores and loopback recovery passed")

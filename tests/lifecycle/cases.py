@@ -144,6 +144,9 @@ def release_cases():
 
 
 def updates():
+    pending = run([op("heartbeat", restart=True, main_busy=True), op("check"),
+                   op("heartbeat", restart=True, main_busy=False), op("check")], runner_drain=True)
+    assert not pending[1]["restart_ready"] and pending[-1]["restart_ready"]
     for modern in [False, True]:
         old = run([op("check", processes=1), op("heartbeat", restart=True, at_ms=1000),
                    op("check", processes=1, at_ms=1_200_999),
@@ -217,6 +220,81 @@ def updates():
                     dict(failed, lock="index.lock", lock_cleared=True)]:
         assert run([op("heartbeat")], endpoint=fixture, **update)[0]["pending"]
     print("Lifecycle version, updates, claims, deferrals and hold recovery passed")
+
+
+def reports():
+    want = update["desired"]
+
+    def said(endpoint, **config):
+        state = run([op("heartbeat")], **{**update, **config}, endpoint=endpoint)[0]
+        return state["state"], state["update_error"]
+
+    # A saved branch refusal follows the current recovery marks. It neither
+    # starts an update nor turns missing evidence into a safe answer.
+    saved = "the checkout is on branch demo/fix; switch it to main to follow releases"
+    refused = dict(state="blocked", target=want, error=saved)
+    clean = dict(branch="demo/fix", changed=[], operation="")
+    marks = [clean, dict(clean, changed=["app.py", "b.py"]), dict(clean, operation="merge"),
+             dict(clean, changed=["app.py"], operation="unknown"), dict(branch="demo/fix"),
+             dict(clean, changed=None), {}, clean]
+    events = []
+    for mark in marks:
+        events += [op("endpoint", **refused, recovery=mark), op("heartbeat"), op("check", processes=1)]
+    states = run(events, **update, capacity=3)
+    notes = [state["update_error"] for state in states[1::3]]
+    assert all(s["state"] == "blocked" and not s["posts"] and not s["blocked"] for s in states[1::3])
+    assert "demo/fix" in notes[0] and "automatically" in notes[0] and notes[-1] == notes[0]
+    assert "cannot recover" in notes[1] and "app.py, b.py" in notes[1]
+    assert "cannot recover" in notes[2] and "merge in progress" in notes[2]
+    assert "cannot recover" in notes[3] and "operation in progress" in notes[3]
+    assert notes[4:7] == [saved] * 3
+    # Only a branch refusal is replaced.
+    other = dict(refused, error="cannot inspect the checkout commit", recovery=clean)
+    assert said(other) == ("blocked", "cannot inspect the checkout commit")
+    changed = dict(refused, error="the checkout has 1 changed file: no space left.txt")
+    assert said(changed) == ("blocked", changed["error"])
+    links = dict(flattened=["AGENTS.md"])
+    note = said(dict(changed, links=links))[1]
+    assert note.startswith(changed["error"]) and note.endswith("flattened links: AGENTS.md")
+    note = said(dict(changed, links=dict(links, only_flattened=True)))[1]
+    assert note.startswith("only flattened") and "changed file" not in note
+
+    assert said({}, pinned=True) == ("pinned", f"pinned to this release; the server runs {want}")
+    assert said({}, unavailable=True)[1].startswith("no supervisor")
+    assert said({}, unavailable=True, kind="docker")[1].startswith("no updater")
+    assert said({}, desired=update["release"]) == ("idle", "")
+    away = dict(state="unreachable")
+    assert said(away, kind="docker") == ("failed", "the updater did not answer")
+    wrong = said(dict(state="healthy", to=want), kind="docker")
+    assert wrong == ("failed", f"updated to {want}, but this runner still reports {update['release']}")
+    full = said(dict(state="failed", target=want, error="ENOSPC: write"))
+    assert full[0] == "failed" and full[1].startswith("Not enough disk space")
+    assert said(dict(state="rolled_back", target=want, error="x" * 400)) == ("rolled_back", "x" * 300)
+
+    states = run([op("heartbeat"), op("check"), op("heartbeat", at_ms=120_000), op("check"),
+                  op("heartbeat", at_ms=420_000), op("check")], **update, endpoint=dict(start_code=500))
+    why = "the updater answered 500; retrying in"
+    assert [states[i]["update_error"] for i in (0, 1, 2, 3, 5)] == [
+        "", f"update paused: {why} 2 minutes", "", f"update paused: {why} 5 minutes",
+        f"update blocked after 3 tries: {why} 15 minutes"]
+    waiting = run([op("heartbeat"), op("check", processes=1, at_ms=1_000)], **update, drain_timeout_seconds=1)
+    assert waiting[1]["update_error"] == "update paused: this computer still has work running; retrying in 2 minutes"
+    failed = run([op("heartbeat"), op("check")], kind="docker", **update, endpoint=dict(start_code=503))
+    assert failed[1]["update_error"] == "could not start the update: the updater answered 503"
+
+    # A held container change names its target and the missing outcome.
+    states = run([
+        op("heartbeat"), op("endpoint", **away), op("heartbeat"),
+        op("endpoint", state="healthy", to="y"), op("heartbeat"),
+        op("endpoint", state="uncertain", to="x", message="still stopping", unsaved=True), op("heartbeat"),
+        op("endpoint", state="failed", to="x"), op("heartbeat"),
+    ], kind="docker", endpoint=dict(state="restarting", to="x", message="replacing"))
+    notes = [state["update_error"] for state in states[::2]]
+    assert notes[0] == "replacing" and "for x and did not answer" in notes[1]
+    assert "it says healthy" in notes[2] and notes[4] == ""
+    assert notes[3].startswith("still stopping") and "a restart would lose it" in notes[3]
+    assert all(state["blocked"] for state in states[:-1]) and not states[-1]["blocked"]
+    print("Lifecycle update reports, branch recovery notes and hold explanations passed")
 
 
 def attempts():
@@ -323,6 +401,7 @@ def sessions():
 drain_cases()
 release_cases()
 updates()
+reports()
 attempts()
 boundaries()
 sessions()

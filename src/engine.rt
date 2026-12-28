@@ -715,7 +715,7 @@ impl Engine {
             } else { i += 1; }
         }
         if !self.stopping {
-            self.lifecycle.poll_update(&self.hub, now);
+            if self.lifecycle.poll_update(&self.hub, now) { self.beat = now; }
             self.events.poll(now);
             // Invalidate the local sweep before it can act, even when an
             // assignment wake is queued behind another maintenance request.

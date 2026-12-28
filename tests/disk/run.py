@@ -99,6 +99,8 @@ def ordinary(root):
         make(root, "tmp/held/child"), make(root, "tmp/checkout/.git/config"),
         make(root, "workspace/bot-here.data/tmp"), make(root, "workspace/other.data/tmp"),
         make(root, "workspace/tasks/y/node_modules/file"),
+        make(root, "workspace/tasks/x/.left-behind/slot/files/node_modules/left/index.js"),
+        make(root, "workspace/tasks/x/checkout/.left-behind/slot/files/node_modules/package.json"),
         make(root, "workspace/tasks/x/checkout/source.js"),
         make(root, "workspace/tasks/x/checkout/untagged/data"),
         make(root, "home/.cache/not-allowed/file"), make(root, "home/.codex/file"),

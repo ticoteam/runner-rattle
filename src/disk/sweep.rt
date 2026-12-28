@@ -221,7 +221,8 @@ fn protected(leaf: &str) -> bool {
         | "hosts.yml" | ".ssh" | ".netrc" | ".npmrc" | ".git-credentials" | ".gitconfig"
         | ".codex" | ".claude" | ".claude.json" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
         | ".azure" | ".kube" | ".pypirc" | ".mozilla" | ".password-store" | "runner.json"
-        | "keyrings" | "google-chrome" | "chromium" | "ms-playwright" | ".rattle-worktrees" | ".rattle-personal")
+        | "keyrings" | "google-chrome" | "chromium" | "ms-playwright" | ".rattle-worktrees" | ".rattle-personal"
+        | ".left-behind")
         || n.starts_with(".env") || n.starts_with("credentials") || n.starts_with("id_")
         || n.starts_with(".antigravity") || n.starts_with(".yarnrc") || n.starts_with("state-") {
         return true;

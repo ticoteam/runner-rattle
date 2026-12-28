@@ -144,10 +144,8 @@ impl Lifecycle {
         self.keeper.record_history(false);
     }
 
-    pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) {
-        if !self.drain.stopping() {
-            self.remote.poll(&mut self.follower, hub, now_ms);
-        }
+    pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) -> bool {
+        !self.drain.stopping() && self.remote.poll(&mut self.follower, hub, now_ms)
     }
 
     pub fn update_fields(&self, body: &mut Json) {
@@ -276,7 +274,8 @@ impl Lifecycle {
         // Only the modern protocol can return pre-start claims immediately.
         let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);
         out.set("draining", Json::Flag(self.drain.active(self.now) || update));
-        out.set("restart_ready", Json::Flag(restarting && !self.busy() && !self.job_hold));
+        let free = self.drain.stopping() || !self.follower.main_busy();
+        out.set("restart_ready", Json::Flag(restarting && free && !self.busy() && !self.job_hold));
         self.follower.observe(out);
         self.keeper.observe(out);
     }
