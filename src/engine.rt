@@ -111,9 +111,7 @@ impl Engine {
         body.set("capacity", self.config.get("capacity").clone());
         body.set("capabilities", negotiation::capabilities(&self.config));
         let report = self.config.get("fixture_reports");
-        for name in ["worktrees", "profiles", "repositories"] {
-            if matches!(report.get(name), Json::List(_)) { body.set(name, report.get(name).clone()); }
-        }
+        services::fixture_reports(&mut body, report);
         let device = if report.has("device_id") { report.get("device_id") } else { self.config.get("device_id") };
         if device.text().len() == 64 && device.text().bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
             body.set("device_id", device.clone());
@@ -198,13 +196,15 @@ impl Engine {
                 attempt.set("_selected_profile", Json::string(name));
             }
         }
+        let billing = crate::providers::meter::selected_billing(&self.config, &attempt);
+        attempt.set("_billing", billing);
         if replay { attempt.remove("start_reserved"); }
         if !attempt.get("continue_thread").text().is_empty() {
             attempt.set("continuing", Json::Flag(true));
         }
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
         for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
-            "usage_cache_write_1h", "run_timings", "run_timings_turn"] {
+            "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         let aid = attempt.get("id").text();
@@ -266,7 +266,10 @@ impl Engine {
         w.claimed = now;
         if w.attempt.get("start_reserved").flag() { w.admission.grant = Some(sent); }
         w.mark("claimed", now);
-        if let Err(reason) = profile { w.fail(&reason); }
+        if let Err(reason) = profile {
+            w.fail(&reason);
+            crate::providers::failure::unavailable(&w.attempt, &reason, &mut w.completion);
+        }
         else if let Err(reason) = workspace { w.fail(&reason); }
         self.workers.push(w);
         Ok(())
@@ -579,7 +582,8 @@ impl Engine {
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
             w.upload(&self.hub, &mut self.load, now * 1000);
             if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
-            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
+            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") &&
+                !crate::services::pending_under(&self.config, &w.cwd) {
                 worktrees::clear_personal(&self.config, &w.bot,
                     worktrees::room(&w.attempt), &w.aid)?;
             }

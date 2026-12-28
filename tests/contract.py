@@ -50,7 +50,7 @@ class Schema:
         if isinstance(s, bool):
             require(s, path, "closed object")
             return
-        supported = {"$ref", "const", "enum", "anyOf", "type", "additionalProperties", "properties",
+        supported = {"$ref", "const", "enum", "anyOf", "oneOf", "type", "additionalProperties", "properties",
                      "maxProperties", "patternProperties", "propertyNames", "required", "maxItems",
                      "minItems", "items", "prefixItems", "maxLength", "minLength", "minimum", "maximum",
                      "pattern", "title", "description", "default", "x-note", "x-open-enum"}
@@ -68,16 +68,21 @@ class Schema:
             require(same(s["const"], v), path, "const")
         if "enum" in s:
             require(any(same(option, v) for option in s["enum"]), path, "enum")
-        if "anyOf" in s:
+        for keyword in ("anyOf", "oneOf"):
+            if keyword not in s:
+                continue
             problems = []
-            for branch in s["anyOf"]:
+            matches = 0
+            for branch in s[keyword]:
                 try:
                     self.visit(branch, v, path)
-                    break
+                    matches += 1
                 except Invalid as e:
                     problems.append(str(e))
-            else:
+            if matches == 0:
                 raise Invalid(" or ".join(problems))
+            if keyword == "oneOf":
+                require(matches == 1, path, keyword)
         if isinstance(v, dict):
             require(len(v) <= s.get("maxProperties", len(v)), path, "maxProperties")
             for key in s.get("required", []):

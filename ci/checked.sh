@@ -16,4 +16,4 @@ python3 ci/resources.py unit bazel --batch test "${flags[@]}" --test_output=erro
 python3 ci/resources.py suite bash ci/test.sh bazel-bin/runner "$PWD/reference"
 export MEASURE_FLAVOR=optimized
 python3 ci/resources.py optimized bazel --batch build "${flags[@]}" //:optimized
-python3 ci/resources.py suite bash ci/test.sh bazel-bin/optimized "$PWD/reference"
+python3 ci/resources.py suite bash ci/test.sh bazel-bin/runner.optimized "$PWD/reference"

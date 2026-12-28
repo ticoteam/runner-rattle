@@ -255,6 +255,22 @@ fn compatibility() {
     assert!(log.reply(6, &mut load, 200, &ack(1)));
 }
 
+fn oversized() {
+    let mut log = Outbox::fresh("single");
+    let mut load = Load::new();
+    assert!(log.append("message", &text(&"x".repeat(super::BODY_LIMIT)), 0));
+    assert!(log.append("status", &Json::new(), 1));
+    let mut done = Json::new();
+    done.set("outcome", Json::string("completed"));
+    assert!(log.finish(&done));
+    let request = log.next(2, &load, true).unwrap();
+    assert_eq!(request.key.as_str(), "events:single:1:1");
+    assert!(request.body.len() > super::BODY_LIMIT);
+    assert!(!log.reply(3, &mut load, 413, &Json::Null));
+    assert!(log.historical && log.ack == 0);
+    assert!(log.next(4, &load, true).is_none());
+}
+
 fn event_shape(directory: &str) {
     let mut log = Outbox::open(directory, "legacy").unwrap();
     for kind in ["turn_completed", "turn_failed", "_internal"] {
@@ -408,6 +424,7 @@ pub fn run(directory: &str) {
     durability(directory);
     sizing(500_000, 6, 2_000_000, false);
     sizing(150_000, 8, 400_000, true);
+    oversized();
     compatibility();
     event_shape(directory);
     interrupted_prefix(directory);

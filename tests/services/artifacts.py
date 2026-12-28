@@ -49,6 +49,8 @@ class Hub(BaseHTTPRequestHandler):
             path = query["path"]
             assert self.headers["Content-Type"] == "application/octet-stream"
             assert query["bot"] == "test" and query["name"] == Path(path).name
+            if path == report:
+                assert query["modified"] == "1757000000.000"
             hub.uploads.append((path, key, incoming, query.get("sync")))
             if path == refused and "sync" not in query:
                 self.reply({}, 400)
@@ -63,6 +65,7 @@ class Hub(BaseHTTPRequestHandler):
             assert key.startswith("file-dates:test:")
             assert all(set(row) == {"path", "modified", "digest"} for row in body["files"])
             hub.dates.append({row["path"]: row["digest"] for row in body["files"]})
+            hub.modified.update({row["path"]: row["modified"] for row in body["files"]})
             if len(hub.dates) == 1:
                 (hub.repo / changed).write_text("new edition")
             self.reply({"known": [held]})
@@ -72,6 +75,9 @@ class Hub(BaseHTTPRequestHandler):
                                          lease_seconds=60, prompt="report")))
         elif address.path.endswith("/events"):
             self.reply(dict(ack_seq=body["events"][-1]["seq"]))
+        elif address.path.endswith("/complete"):
+            hub.finished = body.get("outcome") == "completed"
+            self.reply({})
         else:
             self.reply({})
 
@@ -79,13 +85,14 @@ class Hub(BaseHTTPRequestHandler):
 def run(root, hub, aid, expected):
     hub.aid = aid
     hub.claimed = False
+    hub.finished = False
     ledger = root / "state-sim" / "artifacts.json"
     command = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
     worker = subprocess.Popen(command, stdout=subprocess.DEVNULL)
     try:
-        end = time.monotonic() + 15
+        end = time.monotonic() + 30
         while time.monotonic() < end and worker.poll() is None:
-            if ledger.exists():
+            if hub.finished and ledger.exists():
                 rows = json.loads(ledger.read_text())
                 if {r["path"]: r["phase"] for r in rows} == expected:
                     assert ledger.stat().st_mode & 0o777 == 0o600
@@ -106,6 +113,13 @@ def exercise(root, hub):
     (repo / held).write_text("already present")
     (repo / refused).write_text("reject")
     (repo / changed).write_text("first edition")
+    git_env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_DATE="1757000000 +0000", GIT_COMMITTER_DATE="1757000000 +0000")
+    for args in [["init", "-q"], ["add", "--", report, changed],
+                 ["-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                  "commit", "-q", "-m", "tracked files"]]:
+        subprocess.run(["git", *args], cwd=repo, env=git_env, check=True)
+    os.utime(repo / report, (1760000000, 1760000000))
     for name in ["secret.txt", "bad.exe", "empty.txt", "program.txt"]:
         data = b"" if name == "empty.txt" else b"\x7fELFstuff" if name == "program.txt" else b"skip"
         (repo / "reports" / name).write_bytes(data)
@@ -126,19 +140,36 @@ for line in sys.stdin:
     hub.repo = repo
     hub.retried = False
     hub.dates = []
+    hub.modified = {}
     hub.uploads = []
     expected = {held: "done", report: "done", refused: "failed", changed: "stale"}
     run(root, hub, "first", expected)
     assert list(hub.dates[0].keys()) and set(hub.dates[0]) == set(expected)
+    assert hub.modified[report] == hub.modified[changed] == 1757000000
     key = f"file:test:{digest(report.encode())[:16]}:{digest(payload)[:32]}:t"
     assert [r for r in hub.uploads if r[0] == report] == [(report, key, payload, None)] * 2
     declines = [r for r in hub.uploads if r[0] == refused]
     assert len(declines) == 2 and declines[1] == (refused, declines[0][1] + ":not-synced", b"", "failed")
     assert len(hub.uploads) == 4
+    marker = repo / ".tico-make-page-attempt"
+    marker.write_text("fixture")
+    run(root, hub, "page", expected)
+    assert len(hub.dates) == 1 and len(hub.uploads) == 4
+    marker.unlink()
     expected[changed] = "done"
     run(root, hub, "second", expected)
     assert hub.dates[1:] == [{changed: digest(b"new edition")}]
+    assert hub.modified[changed] == int((repo / changed).stat().st_mtime)
     assert len(hub.uploads) == 5 and hub.uploads[-1][2] == b"new edition"
+    # Two metadata batches share one turn's allowance. Newer files go first.
+    for i in range(501):
+        name = f"reports/batch-{i}.txt"
+        (repo / name).write_text(f"test {i}")
+        os.utime(repo / name, (1700000000 + i, 1700000000 + i))
+        expected[name] = "done" if i >= 461 else "stale"
+    run(root, hub, "third", expected)
+    assert [len(batch) for batch in hub.dates[2:]] == [500, 1]
+    assert [r[0] for r in hub.uploads[5:]] == [f"reports/batch-{i}.txt" for i in range(500, 460, -1)]
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-publication-", dir="/tmp") as scratch:
@@ -150,4 +181,4 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-publication-", dir="/tmp"
         finally:
             hub.shutdown()
             thread.join(timeout=5)
-print("Synthetic file metadata, duplicate filtering, stale bytes, binary retry and refusal reporting passed")
+print("Synthetic file dates, batching, stale bytes, binary retry and refusal reporting passed")

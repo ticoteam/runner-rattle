@@ -25,7 +25,7 @@ fn inode(path: &str) -> Answer<String> {
     Ok(format!("{}-{}", stat.dev(), stat.ino()))
 }
 
-fn clear(root: &str, runner: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
+fn clear(config: &Json, root: &str, runner: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
     let (path, ledger) = paths(root, runner, bot, room)?;
     let Some(row) = storage::read(&ledger)? else {
         if storage::exists(&path)? {
@@ -40,6 +40,9 @@ fn clear(root: &str, runner: &str, bot: &str, room: &str, attempt: &str) -> Answ
     if storage::exists(&path)? {
         if inode(&path)?.as_str() != row.get("inode").text() {
             return Err("Kept replaced personal directory".to_string());
+        }
+        if crate::services::pending_under(config, &path) {
+            return Err("Kept room pending file publication".to_string());
         }
         fs::remove_dir_all(path.as_str()).map_err(|_| "Cannot discard personal checkout".to_string())?;
     }
@@ -80,7 +83,7 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
     }
     if !base.is_empty() {
         if let Err(problem) = git::clone_room(base, &path) {
-            let _ = clear(&root, runner, bot, room, attempt);
+            let _ = clear(config, &root, runner, bot, room, attempt);
             return Err(problem);
         }
     }
@@ -90,7 +93,7 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
 pub fn clear_personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<()> {
     let root = storage::workspace(config)?;
     let _held = storage::lock(&root)?;
-    clear(&root, config.get("runner_id").text(), bot, room, attempt)
+    clear(config, &root, config.get("runner_id").text(), bot, room, attempt)
 }
 
 // Only at startup after taking the runner lease. Never sweep live sessions.
@@ -113,7 +116,7 @@ pub fn sweep_personal(config: &Json) -> Answer<usize> {
         let bot = owner.get("bot").text();
         let room = owner.get("room").text();
         let Ok((_, expected)) = paths(&root, runner, bot, room) else { continue };
-        if ledger == expected && clear(&root, runner, bot, room, owner.get("attempt").text()).is_ok() {
+        if ledger == expected && clear(config, &root, runner, bot, room, owner.get("attempt").text()).is_ok() {
             count += 1;
         }
     }

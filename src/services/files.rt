@@ -3,7 +3,7 @@
 use crate::{json::Json, manifest};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub fn relative(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') &&
@@ -75,8 +75,27 @@ pub fn job_dir(id: &str) -> Option<String> {
 
 pub fn forget_dir(id: &str) {
     let folder = format!("jobs/{}", id);
-    if safe(&folder, false) {
+    if safe(&folder, false) && fs::remove_dir_all(&folder).is_err() && safe(&folder, false) {
+        // An exited fixture may have left its own checkout read-only.
+        // Change only directory descriptors inside that checkout and
+        // never change a regular file that might have another hard link.
+        let mut left = 8192;
+        writable(&folder, 0, &mut left);
         let _ = fs::remove_dir_all(folder.as_str());
+    }
+}
+
+fn writable(folder: &str, depth: usize, left: &mut usize) {
+    if depth > 32 || *left == 0 { return; }
+    let Ok(dir) = OpenOptions::new().read(true).custom_flags(0x30000).open(folder) else { return };
+    if dir.set_permissions(fs::Permissions::from_mode(0o700)).is_err() { return; }
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for item in entries {
+        if *left == 0 { break; }
+        *left -= 1;
+        let Ok(entry) = item else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        if let Some(path) = entry.path().to_str() { writable(path, depth + 1, left); }
     }
 }
 

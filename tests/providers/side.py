@@ -11,7 +11,13 @@ from threading import Event, Thread
 from wire import validate_completion, validate_events, validate_start
 
 ROOT = Path(__file__).resolve().parents[2]
-CASES = ("initial", "first", "again", "other", "back", "compact", "current", "primary", "final")
+UNAVAILABLE = {
+    "missing": ("absent", "codex", "Subscription profile is missing"),
+    "unsupported": ("demo", "pi", "Subscription does not cover this runtime"),
+    "signedout": ("other", "codex", "Subscription is signed out"),
+}
+CASES = ("initial", "first", "again", "other", "back", "compact", "current", "primary", "final",
+         "failed", "legacy", *UNAVAILABLE)
 DOUBLES = r'''
 import os, sys, json
 from pathlib import Path
@@ -104,6 +110,11 @@ class Handler(BaseHTTPRequestHandler):
                 job["profile"] = "demo"
             if case == "final":
                 job.update(profile="other", computer_logins_v1=True)
+            if case in ("failed", "legacy"):
+                # This explicit profile cannot accompany a Pi fallback.
+                job.update(profile="demo", run_failure=case == "failed")
+            if case in UNAVAILABLE:
+                job["profile"], config["runtime"], _ = UNAVAILABLE[case]
             self.reply(dict(attempt=job))
         elif self.path.endswith("/started"):
             hub.starts.append((self.path.split("/")[-2], data))
@@ -126,8 +137,10 @@ def run(root, binary, hub):
     (root / "fake").mkdir()
     for provider in ("codex", "pi"):
         (root / "fake" / (provider + ".py")).write_text(DOUBLES)
+    account = dict(verified=True, synthetic=True, authenticated="ready", account=dict(type="chatgpt"))
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="side", projects_dir="projects",
                   token="synthetic", keep_warm=False, capacity=1, synthetic_accounts=True, default_profile="demo",
+                  runtimes=dict(codex=dict(installed=True, profiles=dict(demo=account, other=dict(authenticated="missing")))),
                   profiles=dict(demo=dict(dir="profiles/demo"), other=dict(dir="profiles/other")))
     (root / "runner.json").write_text(json.dumps(config))
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
@@ -146,7 +159,7 @@ def run(root, binary, hub):
                 child.wait()
     saved = {}
     state = root / "state-side"
-    assert [aid for aid, _ in hub.starts] == list(CASES)
+    assert [aid for aid, _ in hub.starts] == [case for case in CASES if case not in UNAVAILABLE]
     for _, start in hub.starts:
         validate_start(start)
     for _, batch in hub.batches:
@@ -154,11 +167,19 @@ def run(root, binary, hub):
     for case in CASES:
         row = hub.done[case]
         validate_completion(row)
-        assert row["outcome"] == "completed", case
+        if case in UNAVAILABLE:
+            profile, runtime, problem = UNAVAILABLE[case]
+            assert row["outcome"] == "failed" and row["last_seq"] == 0
+            assert row["subscription_unavailable"] == dict(profile=profile, runtime=runtime, problem=problem)
+            assert "profile_used" not in row and "usage" not in row
+            print("PASS profile unavailable", case)
+            continue
+        assert row["outcome"] == ("failed" if case in ("failed", "legacy") else "completed"), case
         assert row["profile_used"] == "demo"
         usage = row["usage"]
         parts = usage["segments"]
         assert all(p["profile_used"] == "demo" for p in parts)
+        assert parts[0]["billing"] == "subscription"
         assert parts[0]["runtime"] == parts[0]["harness"] == "codex"
         assert parts[0]["model"] == "base" and parts[0]["input_tokens"] == 3 and parts[0]["cached_tokens"] == 1
         events = [e for aid, batch in hub.batches if aid == case for e in batch["events"]]
@@ -166,13 +187,21 @@ def run(root, binary, hub):
         local, = [r["data"] for r in map(json.loads, (state / (case + ".outbox")).read_text().splitlines())
                   if r["op"] == "completion"]
         saved[case] = local["thread_id"]
-        if case in ("initial", "primary", "final"):
+        if case in ("failed", "legacy"):
+            assert row["limited"] and not row.get("fallback") and len(parts) == 1
+            assert [e["kind"] for e in events] == ["status", "tokens", "error"]
+            if case == "failed":
+                assert row["failure"] == dict(kind="usage_limit", code="api_error_429", retryable=None, capacity=False)
+            else:
+                assert "failure" not in row
+        elif case in ("initial", "primary", "final"):
             assert saved[case] == "original" and "fallback" not in row
             assert len(parts) == 1 and not row.get("primary_limited")
         else:
             assert row["fallback"] == "pi" and row["text"] == case, case
             assert row["primary_limited"] and not row.get("limited")
             assert len(parts) == 2 and parts[1]["harness"] == parts[1]["runtime"] == "pi"
+            assert usage["billing"] == parts[1]["billing"] == "api"
             assert parts[1]["model"] == ("model-b" if case == "other" else "model-a")
             assert usage["input_tokens"] == 13 and usage["cached_tokens"] == 1 and usage["output_tokens"] == 2
             assert [e["kind"] for e in events] == ["status", "tokens", "error", "status",

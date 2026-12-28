@@ -47,6 +47,32 @@ def validate_completion(row):
         assert type(failure.get("capacity", False)) is bool
         assert failure.get("retryable") is None or type(failure["retryable"]) is bool
         assert failure.get("code") is None or (type(failure["code"]) is str and len(failure["code"]) <= 80)
+    if row.get("auth_rejected") is not None:
+        failure = row["auth_rejected"]
+        assert set(failure) <= {"runtime", "reason"}
+        assert type(failure["runtime"]) is str and len(failure["runtime"]) <= 100
+        assert type(failure.get("reason", "")) is str and len(failure.get("reason", "")) <= 300
+    if row.get("subscription_unavailable") is not None:
+        failure = row["subscription_unavailable"]
+        assert set(failure) == {"profile", "runtime", "problem"}
+        assert type(failure["profile"]) is str and 1 <= len(failure["profile"]) <= 80
+        assert type(failure["runtime"]) is str and len(failure["runtime"]) <= 80
+        assert type(failure["problem"]) is str and 1 <= len(failure["problem"]) <= 500
+    if row.get("source_continuation") is not None:
+        source = row["source_continuation"]
+        assert set(source) <= {"runtime", "harness", "thread_id", "epoch", "model", "profile", "reasoning_effort"}
+        for name, cap in [("runtime", 80), ("harness", 80), ("thread_id", 1000)]:
+            assert type(source[name]) is str and 1 <= len(source[name]) <= cap
+        for name, cap in [("model", 200), ("profile", 80), ("reasoning_effort", 80)]:
+            assert type(source.get(name, "")) is str and len(source.get(name, "")) <= cap
+        if source.get("epoch") is not None:
+            epoch = source["epoch"]
+            assert type(epoch) is list and len(epoch) == 2 and type(epoch[0]) is str and type(epoch[1]) is int
+    if row.get("rotated") is not None:
+        rotation = row["rotated"]
+        assert set(rotation) == {"reason", "tokens", "turns", "limit"}
+        assert rotation["reason"] in ("turns", "tokens")
+        assert all(type(rotation[k]) is int and rotation[k] >= 0 for k in ("tokens", "turns", "limit"))
     for key in ("tokens_in", "tokens_out"):
         if row.get(key) is not None:
             assert type(row[key]) is int and row[key] >= 0

@@ -191,6 +191,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+    if parent.is_empty() && error == "authentication_failed" { h.first("sign_in_failed".to_string()); }
     if parent.is_empty() && h.config.get("voice").flag() && !msg.get("model").text().is_empty() {
         emit(out, obj(vec![("kind", s("voice_model")), ("model", msg.get("model").clone())]));
     }
@@ -213,6 +214,7 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error:
 }
 
 fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
+    if info.get("status").text() == "rejected" { h.first("quota_refused".to_string()); }
     let main = info.get("rateLimitType").text();
     let windows = info.get("unifiedWindows");
     for (name, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
@@ -234,7 +236,11 @@ fn background_running(h: &Host) -> bool {
 fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     if f.get("is_error").flag() {
         h.error = f.get("result").text().to_string();
-        if h.error.is_empty() { h.error = f.get("subtype").text().to_string(); }
+        if h.error.trim().is_empty() {
+            if let Some(detail) = f.get("errors").list().first() { h.error = detail.text().to_string(); }
+        }
+        if h.error.trim().is_empty() { h.error = f.get("subtype").text().to_string(); }
+        if h.error.trim().is_empty() { h.error = "Claude stopped without a result".to_string(); }
     } else { h.answer = f.get("result").text().to_string(); }
     let mut marker = f.clone();
     marker.set("meter_boundary", n(h.requests.len() as u64));
@@ -252,16 +258,7 @@ pub fn exited(h: &mut Host, out: &mut Vec<Json>) {
     if !h.error.is_empty() {
         let mut event = failure(&h.error);
         event.set("auth_retry", Json::Flag(false));
-        if limit(&h.error) {
-            event.set("class", s("usage_limit"));
-            event.set("code", s("api_error_429"));
-            event.set("retryable", Json::Flag(true));
-        } else if h.error.to_lowercase().contains("authenticat") || h.error.contains("OAuth") {
-            event.set("class", s("permission_error"));
-            event.set("code", s("authentication_failed"));
-            event.set("auth_rejected", Json::Flag(true));
-            event.set("retryable", Json::Flag(false));
-        }
+        failure::claude(h, &mut event);
         finish(h, out, event);
     } else if let Some(last) = h.pending.last() {
         if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }

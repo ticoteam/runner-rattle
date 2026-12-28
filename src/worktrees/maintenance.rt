@@ -28,7 +28,7 @@ impl Maintenance {
         let links = config.get("synthetic_worktree_links");
         for action in body.get("worktree_actions").list() {
             let link = action.get("link_id").text();
-            if !links.has(link) || self.actions.len() >= 256 { continue; }
+            if link.len() > 100 || !links.has(link) || self.actions.len() >= 256 { continue; }
             self.actions.retain(|a| a.get("link_id").text() != link);
             self.actions.push(action.clone());
             self.next = 0;
@@ -47,7 +47,7 @@ impl Maintenance {
         let task = listed.get("task_id").text();
         let bot = listed.get("owner").text().strip_prefix("bot:")?;
         let repo = spec.get("repo").text();
-        if !storage::component(id) || !storage::component(task) || !storage::component(bot)
+        if id.len() > 100 || !storage::component(id) || !storage::component(task) || !storage::component(bot)
             || bot != spec.get("bot").text() || task != spec.get("task_id").text()
             || !config.get("repos").has(repo) || spec.get("path").text().is_empty()
             || spec.get("branch").text().is_empty()
@@ -110,11 +110,21 @@ impl Maintenance {
                 result.set("last_commit", row.get("head").clone());
                 result.set("ahead", row.get("unpushed").clone());
             }
+            let copy = row.get("backup_head").text();
+            if matches!(copy.len(), 40 | 64) &&
+                copy.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                result.set("backed_up", Json::string(copy));
+            }
             if config.get("synthetic_backup").flag() && !closed && row.get("state").text() == "present"
                 && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
                 && now >= self.backups.get(id).number() {
-                let success = invoke("backup").is_ok();
-                let delay = if success { 300_000 } else { 3_600_000 };
+                let delay = if let Ok(backup) = invoke("backup") {
+                    result.set("backed_up", backup.get("backup_head").clone());
+                    300_000
+                } else {
+                    result.set("backup_error", Json::string("Cannot update the synthetic local backup"));
+                    3_600_000
+                };
                 self.backups.set(id, Json::uint(now.saturating_add(delay)));
             }
         }

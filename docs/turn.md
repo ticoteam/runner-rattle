@@ -15,7 +15,7 @@ Supply `names`, `after`, `resumed` and optional `seen_notes` on the synthetic cl
 
 Static prompt paragraphs and example inputs are adapted from [the pinned public prompt contract](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src) under Apache-2.0. The source comments identify the changes. The snapshots stay in the separate checkout. Separating immutable wire strings from the renderer made it possible to test byte-for-byte output without translating the reference implementation.
 
-Remaining gaps include full prefix digest comparison and recovery after compaction, cursor recovery after unconfirmed turns, live profile and subscription readiness, reply link scrubbing, automatic repair and retry of interrupted sessions, checkout-specific and cloud-machine instructions, old persistence formats and cross-process races beyond the store's file lock. The public runner never contacts a real provider.
+Remaining gaps include full prefix digest comparison and recovery after compaction, cursor recovery after unconfirmed turns, live profile and subscription readiness, automatic repair and retry of interrupted sessions, checkout-specific and cloud-machine instructions, old persistence formats and cross-process races beyond the store's file lock. The public runner never contacts a real provider.
 
 ## Input delivery
 
@@ -54,5 +54,7 @@ If `run_notes` is enabled, the completion reports each note list as given, held 
 Codex 0.171 and later receive selected fixed instructions via `additionalContext`. The task, finance data, message, and run header stay in the editable prompt. Missing and older version strings keep all instructions inline. The supervised tests check the representation received by the child. `tests/turn/check.py` also checks the headroom boundary, page references, bounded meeting and page lists, task checkpoints and dynamic prompt sections.
 
 ## Task fallback sessions
+
+An explicitly requested profile restricts fallback to providers with profile support. An inferred default profile permits a Pi handoff. `tests/turn/check.py` exercises both routes. The same test covers `scrub_reply` on a final reply with a Unicode label, a bare local URL and an ordinary web link. The replacement text retains the pinned wording about the runner's Mac even on Linux.
 
 At 12:50 UTC I added `tests/providers/side.py` and extended the existing task-model session key to named provider fallback on a task. A fallback can resume its own model's thread. A second model receives a separate key, while a subsequent primary turn gets the original thread and a note about work done elsewhere. The checkpoint is repeated on resumed fallback turns. Matching notes may be withheld. The synthetic `config.compact_first` claim compacts the primary first and creates a fresh fallback thread if the primary still reaches its limit. Ordinary chat fallback remains disposable. The supervised case uses nine jobs and examines the local journal, SQLite rows and loopback completions. Remaining gaps include source continuation adoption, old model subscription binding names, and transactionality across the fallback and primary side markers.

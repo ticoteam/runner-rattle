@@ -274,6 +274,7 @@ impl Worker {
                                     rows.push(("retry_notice".to_string(), self.busy_note()));
                                     continue;
                                 }
+                                providers::failure::project(&self.attempt, &payload, &mut self.completion);
                                 rows.push((kind, payload));
                                 continue;
                             }
@@ -284,6 +285,7 @@ impl Worker {
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
                             self.completion.set("error", payload.get("error").clone());
                             self.completion.set("limited", payload.get("limit").clone());
+                            providers::failure::project(&self.attempt, &payload, &mut self.completion);
                         }
                         "message" => {
                             self.capacity.message = true;
@@ -438,7 +440,8 @@ impl Worker {
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
-        if !self.completion.has("text") { self.completion.set("text", Json::string("")); }
+        let clean = turn::scrub_reply(self.completion.get("text").text());
+        self.completion.set("text", Json::Text(clean));
         self.timings.project(&self.attempt, &mut self.completion);
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;

@@ -17,8 +17,9 @@ mod watch;
 use crate::hub::{Call, Hub};
 use crate::json::Json;
 use crate::process;
-pub use ready::{instructions, publish, readiness};
+pub use ready::{fixture_reports, instructions, publish, readiness};
 pub use access::mcp_for_run;
+pub use artifacts::pending_under;
 
 fn tail(text: &str, limit: usize) -> String {
     let skip = text.chars().count().saturating_sub(limit);

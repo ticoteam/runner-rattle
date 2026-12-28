@@ -8,6 +8,35 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const MAX: u64 = 25 * 1024 * 1024;
 
+fn checkout(config: &Json, item: &Json) -> String {
+    if item.has("root") { return item.get("root").text().to_string(); }
+    files::repo(config, item.get("bot").text())
+}
+
+fn contains(root: &str, location: &str) -> bool {
+    let mut parts = location.split('/').filter(|s| *s != ".");
+    root.split('/').filter(|s| *s != ".").all(|part| parts.next() == Some(part))
+}
+
+// Cleanup cannot assume an unreadable outbox is empty. Only the private
+// synthetic ledger is consulted, and relative names are compared by path
+// components so "bot-a" and "bot-abc" cannot block one another.
+pub fn pending_under(config: &Json, root: &str) -> bool {
+    if !config.get("synthetic_files").flag() { return false; }
+    let id = config.get("runner_id").text();
+    if !safe(id) || !files::relative(root) { return true; }
+    if let Err(error) = fs::symlink_metadata(format!("state-{id}")) {
+        return error.kind() != std::io::ErrorKind::NotFound;
+    }
+    let mut outbox = Outbox::default();
+    if !outbox.load(config) { return true; }
+    outbox.records.iter().any(|row| {
+        if !matches!(row.get("phase").text(), "date" | "upload" | "report") { return false; }
+        let saved = checkout(config, row);
+        !files::relative(&saved) || contains(root, &format!("{saved}/{}", row.get("path").text()))
+    })
+}
+
 fn digest(data: &[u8]) -> Option<String> {
     let mut request = Json::op("sha256");
     request.set("base64", Json::Text(archive::encode(data)));
@@ -87,6 +116,53 @@ fn candidates(root: &str, attempt: &Json) -> Vec<String> {
     found
 }
 
+fn ordered(root: &str, attempt: &Json, records: &[Json]) -> Vec<String> {
+    let mut ranked = Vec::new();
+    let bot = attempt.get("bot").text();
+    for path in candidates(root, attempt) {
+        if !document(&path) { continue; }
+        let Ok(meta) = fs::symlink_metadata(format!("{root}/{path}")) else { continue };
+        if !meta.is_file() || meta.nlink() != 1 { continue; }
+        let seen = records.iter().any(|r| r.get("bot").text() == bot &&
+            r.get("path").text() == path && matches!(r.get("phase").text(), "done" | "failed"));
+        ranked.push((seen, meta.mtime().saturating_neg(), meta.mtime_nsec().saturating_neg(), path));
+    }
+    ranked.sort();
+    ranked.dedup();
+    let fresh = ranked.iter().filter(|r| !r.0).count();
+    ranked.into_iter().take(fresh + 200).map(|r| r.3).collect()
+}
+
+fn git(root: &str, args: &[&str]) -> Option<String> {
+    process::git(root, args.iter().map(|arg| arg.to_string()).collect()).ok()
+}
+
+// The commit date applies only to unchanged tracked files. A missing or
+// uninspectable Git checkout always falls back to filesystem times.
+struct History {
+    _guard: File,
+    tracked: String,
+    changed: String,
+}
+
+impl History {
+    fn open(root: &str) -> Option<Self> {
+        if !files::safe(&format!("{root}/.git"), false) { return None; }
+        let guard = crate::repositories::guard(root).ok()?;
+        let tracked = git(root, &["ls-files", "-z"])?;
+        let changed = git(root, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no"])?;
+        Some(Self { _guard: guard, tracked, changed })
+    }
+
+    fn date(&self, root: &str, path: &str) -> Option<u64> {
+        if !self.tracked.split('\0').any(|s| s == path) ||
+            self.changed.split('\0').any(|s| s.get(3..) == Some(path)) { return None; }
+        let literal = format!(":(literal){path}");
+        let info = git(root, &["rev-list", "-1", "--timestamp", "HEAD", "--", &literal])?;
+        info.split_whitespace().next()?.parse::<u64>().ok()
+    }
+}
+
 fn escape(text: &str) -> String {
     let mut quoted = String::new();
     for b in text.bytes() {
@@ -100,9 +176,11 @@ fn escape(text: &str) -> String {
 fn endpoint(row: &Json) -> String {
     let path = row.get("path").text();
     let base = path.rsplit('/').next().unwrap_or("");
-    format!("files/uploads?bot={}&attempt={}&path={}&name={}&modified={}.000",
-        escape(row.get("bot").text()), escape(row.get("attempt").text()), escape(path),
-        escape(base), row.get("modified").number())
+    let mut route = format!("files/uploads?bot={}&attempt={}&path={}&name={}",
+        escape(row.get("bot").text()), escape(row.get("attempt").text()), escape(path), escape(base));
+    let time = row.get("modified").number();
+    if time > 0 { route.push_str(&format!("&modified={time}.000")); }
+    route
 }
 
 #[derive(Default)]
@@ -166,33 +244,42 @@ impl Outbox {
         if root == "." || !files::safe(&root, false) ||
             fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_ok() { return; }
         let mut changes = 0;
-        for path in candidates(&root, attempt) {
+        let history = History::open(&root);
+        for path in ordered(&root, attempt, &self.records) {
             if attempt.get("skip_files").list().iter().any(|p| p.text() == path) { continue; }
             let Some((data, modified)) = read(&root, &path) else { continue };
             let Some(hash) = digest(&data) else { continue };
             if self.records.iter().any(|r| r.get("bot").text() == bot && r.get("path").text() == path &&
                 r.get("digest").text() == hash && r.get("phase").text() != "stale") { continue; }
             let Some(name) = digest(path.as_bytes()) else { continue };
+            let time = history.as_ref().and_then(|git| git.date(&root, &path)).unwrap_or(modified);
             let mut row = Json::new();
             row.set("bot", Json::string(bot));
+            row.set("root", Json::string(&root));
             row.set("attempt", Json::string(aid));
             row.set("key", Json::Text(format!("file:{bot}:{}:{}:t", &name[..16], &hash[..32])));
             row.set("digest", Json::Text(hash));
-            row.set("modified", Json::uint(modified));
+            row.set("modified", if time > 0 { Json::uint(time) } else { Json::Null });
             row.set("phase", Json::string("date"));
             self.records.retain(|r| r.get("bot").text() != bot || r.get("path").text() != path);
             row.set("path", Json::Text(path));
             self.records.push(row);
             changes += 1;
-            if changes == 500 { break; }
         }
         if changes > 0 { self.save(); }
     }
 
     fn answer(&mut self, reply: Reply, now: u64) {
-        let mut left = 40;
+        let group = self.records.iter().find(|r| r.get("phase").text() == "date" &&
+            self.active.iter().any(|key| key == r.get("key").text()))
+            .map(|r| (r.get("bot").clone(), r.get("attempt").clone()));
+        let same = |r: &Json| group.as_ref().is_some_and(|(bot, aid)|
+            r.get("bot").text() == bot.text() && r.get("attempt").text() == aid.text());
+        let prior = self.records.iter().filter(|r| same(r) && r.get("phase").text() == "upload").count();
+        let mut left = 40usize.saturating_sub(prior);
         for row in &mut self.records {
-            if !self.active.iter().any(|k| k == row.get("key").text()) { continue; }
+            if !self.active.iter().any(|k| k == row.get("key").text()) &&
+                (reply.ok() || row.get("phase").text() != "date" || !same(row)) { continue; }
             let phase = match row.get("phase").text() {
                 "date" => {
                     if reply.ok() && reply.body.get("known").list().iter()
@@ -223,8 +310,12 @@ impl Outbox {
             self.answer(reply, now);
             return;
         }
-        let Some(row) = self.records.iter_mut().find(|r| matches!(r.get("phase").text(), "date" | "upload" | "report"))
+        // Finish every date batch before transferring bytes. This keeps
+        // the per-turn cap independent of the number of requests.
+        let Some(index) = self.records.iter().position(|r| r.get("phase").text() == "date")
+            .or_else(|| self.records.iter().position(|r| matches!(r.get("phase").text(), "upload" | "report")))
             else { return };
+        let row = &mut self.records[index];
         let phase = row.get("phase").text();
         let key = row.get("key").text();
         if phase == "date" {
@@ -251,7 +342,7 @@ impl Outbox {
             self.active.push(key.to_string());
             self.call = Some(hub.raw(&format!("{}&sync=failed", endpoint(row)), &format!("{key}:not-synced"), &[]));
         } else {
-            let root = files::repo(config, row.get("bot").text());
+            let root = checkout(config, row);
             if root != "." && files::safe(&root, false) &&
                 fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_err() {
                 if let Some((bytes, _)) = read(&root, row.get("path").text()) {
@@ -270,6 +361,9 @@ impl Outbox {
 
 #[test]
 fn artifact_names() {
+    assert!(contains("./bot-a", "bot-a/reports"));
+    assert!(contains("bot-a", "./bot-a"));
+    assert!(!contains("bot-a", "bot-abc"));
     for invalid in ["../demo.txt", ".env", "sample.exe", "key.pem", "secret.txt", "a/id_rsa.md"] {
         assert!(!document(invalid));
     }

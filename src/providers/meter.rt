@@ -11,7 +11,38 @@ pub struct Meter {
     hourly: u64,
     known: bool,
     unknown: bool,
+    listed: bool,
     requests: Vec<Json>,
+}
+
+fn plan(runtime: &str, detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    if !lower.starts_with("signed in") { return false; }
+    for spelling in ["apikey", "api key", "api_key", "api-key"] {
+        if lower.contains(spelling) { return false; }
+    }
+    runtime == "claude" || (runtime == "codex" && lower.contains("chatgpt"))
+}
+
+// Resolve the synthetic account at admission. A later profile change cannot
+// reclassify earlier usage, and no account metadata enters the journal.
+pub fn selected_billing(config: &Json, a: &Json) -> Json {
+    let mut classes = Json::new();
+    if !config.get("synthetic_accounts").flag() { return classes; }
+    let profile = a.get("_selected_profile").text();
+    for runtime in ["codex", "claude"] {
+        let global = config.get("runtimes").get(runtime);
+        let spec = if profile.is_empty() { global } else { global.get("profiles").get(profile) };
+        if matches!(spec.get("authenticated").text(), "missing" | "rejected") ||
+            matches!(spec.get("signed_in"), Json::Flag(false)) { continue; }
+        let account = spec.get("account");
+        if account.get("kind").text() == "api_key" || account.get("type").text() == "apiKey" { continue; }
+        let subscribed = if !spec.get("detail").text().is_empty() { plan(runtime, spec.get("detail").text()) }
+            else { account.get("kind").text() == "subscription" || account.get("type").text() == "chatgpt" ||
+                (runtime == "claude" && spec.get("signed_in").flag()) };
+        if subscribed { classes.set(runtime, s("subscription")); }
+    }
+    classes
 }
 
 fn served(a: &Json, k: &str) -> bool {
@@ -61,15 +92,15 @@ impl Meter {
             self.hourly = self.hourly.saturating_add(amount(data.get("cache_write_1h")).min(writes));
         } else if writes > 0 { self.unknown = true; }
         if served(a, "usage_requests") {
+            if matches!(data.get("requests"), Json::List(_)) { self.listed = true; }
             for entry in data.get("requests").list() {
                 let values = entry.list();
                 if self.requests.len() >= 2000 { break; }
                 if !matches!(values.len(), 3 | 4) { continue; }
                 let mut tuple: Vec<Json> = values.iter().take(3)
                     .map(|v| n(amount(v).min(1000000000))).collect();
-                if values.len() == 4 && served(a, "usage_request_main") &&
-                    matches!(values[3], Json::Num(_)) && values[3].number() <= 1 {
-                    tuple.push(n(values[3].number()));
+                if values.len() == 4 && served(a, "usage_request_main") {
+                    tuple.push(n(amount(&values[3]).min(1)));
                 }
                 self.requests.push(Json::List(tuple));
             }
@@ -77,8 +108,10 @@ impl Meter {
         let cfg = a.get("config");
         let runtime = cfg.get("runtime").text();
         let sub = a.get("synthetic_subscription");
-        let billing = if !crate::accounts::binding(a).is_empty() && sub.get("runtime").text() == runtime &&
-            !sub.get("kind").text().ends_with("_key") { "subscription" } else { "api" };
+        let explicit = !crate::accounts::binding(a).is_empty() && sub.get("runtime").text() == runtime;
+        let subscribed = if explicit { !sub.get("kind").text().ends_with("_key") }
+            else { a.get("_billing").get(runtime).text() == "subscription" };
+        let billing = if subscribed { "subscription" } else { "api" };
         let mut row = tag("billing", billing);
         let profile = a.get("_selected_profile").text();
         row.set("profile_used", if profile.is_empty() { Json::Null }
@@ -102,9 +135,38 @@ impl Meter {
         row.set("input_tokens", n(input.min(LIMIT)));
         row.set("cached_tokens", n(cached.min(LIMIT)));
         row.set("output_tokens", n(self.output.min(LIMIT)));
-        if !self.requests.is_empty() { row.set("requests", Json::List(self.requests.clone())); }
+        if self.listed { row.set("requests", Json::List(self.requests.clone())); }
         Some(row)
     }
+}
+
+#[test]
+fn synthetic_plan_selection_is_runtime_specific() {
+    for (runtime, detail, expected) in [
+        ("codex", "Signed in with ChatGPT", true),
+        ("codex", "Signed in with an API key", false),
+        ("codex", "Signed out of ChatGPT", false),
+        ("claude", "Signed in with claude.ai", true),
+        ("claude", "Signed in with ANTHROPIC_API_KEY", false),
+        ("pi", "Signed in", false),
+    ] {
+        assert_eq!(plan(runtime, detail), expected);
+    }
+    let accounts = obj(vec![("demo", tag("detail", "Signed in with ChatGPT"))]);
+    let runtimes = obj(vec![("codex", obj(vec![("profiles", accounts)]))]);
+    let settings = obj(vec![("synthetic_accounts", Json::Flag(true)), ("runtimes", runtimes)]);
+    let mut selected = obj(vec![("_selected_profile", s("demo")), ("config", tag("runtime", "codex"))]);
+    let billing = selected_billing(&settings, &selected);
+    assert_eq!(billing.get("codex").text(), "subscription");
+    selected.set("_billing", billing);
+    let data = usage::increment(10, 4, 1);
+    let report = Meter::default().add(&data, &selected).unwrap();
+    assert_eq!(report.get("billing").text(), "subscription");
+    let key = obj(vec![("synthetic", Json::Flag(true)), ("id", s("fixture")),
+        ("runtime", s("codex")), ("kind", s("codex_key"))]);
+    selected.set("synthetic_subscription", key);
+    let report = Meter::default().add(&data, &selected).unwrap();
+    assert_eq!(report.get("billing").text(), "api");
 }
 
 #[test]

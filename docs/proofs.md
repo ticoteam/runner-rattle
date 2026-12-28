@@ -1,0 +1,25 @@
+# Checked build and proof boundary
+
+**Pending compiler bootstrap.** No proved property is claimed here. The graph job runs a source spelling audit and resolves rules. The diagnostic job erases clauses and compiles a temporary projection with rustc. Neither executes a proof. A missed cache, missing verdict or interrupted proof is an unknown result.
+
+## Reviewable obligations
+
+The crate root uses Rattle's Rust dialect. Six plain Rattle modules define thirteen total functions. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
+
+| Source and operation | Claim to check for all inputs | Independent exercise |
+| --- | --- | --- |
+| [Delivery](../src/delivery/bounds.rt) window | Clamp the requested window to 50,000 through 1,000,000 µs, exactly as in [specs](../specs/Lib.antt). | Boundary values include zero and the largest u64. |
+| Delivery retry floor | Return the latest of now, retry deadline and pacing deadline. | All 729 triples drawn from nine representative values. |
+| Delivery acknowledgement | Accept exactly the strictly advancing acknowledgements within the sent prefix. | Same triples, delayed ACK and crash-replay tests. The upper bound is a defensive restriction relative to the pinned reader. |
+| [Lifecycle](../src/lifecycle/guards.rt) generation and lease extension | Accept only equal generations and never shorten a confirmed run window. | Stale updater, keeper and burst cases. |
+| Lifecycle control | Allow control exactly when none of lost lease, stop, closing or draining is set. | All 16 combinations. |
+| [Providers](../src/providers/guards.rt) permission and stop | A selected option belongs to the current noninteractive request and is single use. A requested stop targets a running child that is not closing. | ACP and child-control fixtures. The Boolean guard alone cannot establish the origin of a request. |
+| [Isolation](../src/isolation/limits.rt) restart, pool and elapsed time | Preserve codes through 125, otherwise return zero. Validate ordered endpoints within 10100–10163. Sleep requires a positive delay reached by the interval. | Synthetic policy, lease and idle cases. |
+| [Admission](../src/engine/admission/rules.rt) grant | Grant age must be strictly less than both 30 seconds and the server reservation. | The unit case checks both sides of each limit. A loopback test waits behind active work. |
+| [HTTP](../src/hub/wire/policy.rt) retry | Retry network status zero, HTTP 429 and 500 through 599 only. | Every integer status from 0 through 601. |
+
+## What remains outside the claims
+
+The build has no application opt-out for proofs or added foreign axioms. Toolchain bootstrap, the trust assumptions of the prover and library, Rust-dialect panic paths, the semantic fidelity of the translation, scheduler fairness, lossless file persistence and network progress require separate evidence. These obligations cover small decision functions. They cannot establish that every caller supplies correct inputs. The Python supervisor, Linux subreaper and SQLite bridge are external. See [processes](processes.md) and [storage](state.md). EveryState checks the reference schedules and compares observations with the implementation. The broken schedules remain negative controls.
+
+The [checked script](../ci/checked.sh) measures the proof build, debug build, unit and functional runs, optimized build and repeated functional run on a standard hosted Ubuntu x64 worker. Verify the actual job and revision before interpreting any measurements. To reproduce, push a reviewed change to a watched path on the trusted branch after the fixed-point cache has been published. The [comparison study](performance.md) additionally isolates caches between measurement phases.

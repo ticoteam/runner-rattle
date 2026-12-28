@@ -150,6 +150,43 @@ pub fn parent(a: &Json) -> String {
     present(text(a.get("message"), "parent_message_id"), text(a.get("conversation"), "parent_message_id")).to_string()
 }
 
+// Keep a Markdown label when a reply's link target can only be opened on
+// the worker. The second pass covers bare URLs, including URLs in labels.
+pub fn scrub_reply(text: &str) -> String {
+    if !text.contains("file://") { return text.to_string(); }
+    let mut labels = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        labels.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(close) = rest.find(']') else { break };
+        if let Some(target) = rest[close + 1..].strip_prefix("(file://") {
+            let end = target.find(|c: char| c.is_whitespace() || c == ')').unwrap_or(target.len());
+            if target[end..].starts_with(')') {
+                labels.push_str(&rest[1..close]);
+                rest = &target[end + 1..];
+                continue;
+            }
+        }
+        labels.push_str(&rest[..close + 1]);
+        rest = &rest[close + 1..];
+    }
+    labels.push_str(rest);
+    let mut rest = labels.as_str();
+    let mut out = String::new();
+    while let Some(start) = rest.find("file://") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 7..];
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '`' | '\'' | '"'))
+            .unwrap_or(rest.len());
+        if end > 0 { out.push_str("(a file on the runner's Mac)"); }
+        else { out.push_str("file://"); }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn request(req: &Json) -> Json {
     let a = req.get("attempt");
     let dir = text(req, "directory");
@@ -170,6 +207,7 @@ pub fn request(req: &Json) -> Json {
             None => Json::Null,
         },
         "prompt" => Json::string(&prompt(a)),
+        "scrub_reply" => Json::Text(scrub_reply(text(a, "reply"))),
         "fallback" => fallback(a, req.get("failure")).unwrap_or(Json::Null),
         "input" => Json::string(&input(a.get("message"), req.get("late").flag())),
         "parent" => Json::string(&parent(a)),

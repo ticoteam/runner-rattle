@@ -138,14 +138,14 @@ fn counters(mut rows: Vec<Counter>, blocked: bool) -> Json {
 // single-request entry point because supervisor replies also use stdin.
 pub fn git_fixture() -> Json {
     let Some(req) = sweep::fixture_request() else { return Json::op("refused") };
-    handle(&req, true)
+    handle(&req, true, &Json::Null)
 }
 
 pub fn request(req: &Json) -> Json {
-    handle(req, false)
+    handle(req, false, &Json::Null)
 }
 
-fn handle(req: &Json, git_enabled: bool) -> Json {
+fn handle(req: &Json, git_enabled: bool, config: &Json) -> Json {
     match req.get("op").text() {
         "folder" => Json::string(folder_state(req, req.get("folder").text())),
         "compact" => compact(req.get("report")),
@@ -163,7 +163,7 @@ fn handle(req: &Json, git_enabled: bool) -> Json {
             if policy.get("mode").text() == "idle" {
                 return policy;
             }
-            sweep::run(req, &policy, git_enabled).unwrap_or_else(|| Json::op("refused"))
+            sweep::run(req, &policy, git_enabled, config).unwrap_or_else(|| Json::op("refused"))
         }
         _ => Json::op("unsupported"),
     }

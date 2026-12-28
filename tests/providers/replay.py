@@ -707,6 +707,65 @@ def pi_protocol(program, case):
         compare(event.get("limit"), category == "429", "gateway limit")
 
 
+def claude_failure(program, case):
+    with fake(program, "claude", now=1798761600) as host:
+        host.send("turn", prompt="synthetic")
+        result = dict(type="result", is_error=True, result="Request rejected", terminal_reason="api_error")
+        code = "api_error_429"
+        expected = "usage_limit"
+        reset = None
+        if case == "credit":
+            result.update(api_error_status=402)
+            code = "api_error_402"
+        elif case == "balance":
+            result.update(api_error_status=400, result="Credit balance is too low")
+            code = "api_error_400"
+        elif case == "wrapped":
+            result.update(api_error_status=503, result='[429] {"type":"rate_limit_error"} (reset after 45s)')
+            reset = "00:00:45"
+        elif case == "busy":
+            result.update(api_error_status=529)
+            code = "api_error_529"
+        elif case in ("size", "size_words"):
+            result.update(result="HTTP 413 Payload Too Large (rate limited)")
+            if case == "size":
+                result.update(api_error_status=413)
+            expected, code = "validation_error", "request_too_large"
+        elif case == "version":
+            result.update(api_error_status=400,
+                          result="API Error: 400 Claude Code 1.2.3 does not support this model; version 2.0.3 or newer is required.")
+            expected, code = "validation_error", "unsupported_version"
+        elif case == "auth":
+            host.incoming(dict(type="assistant", error="authentication_failed", message=dict(content=[])))
+            expected, code = "permission_error", "authentication_failed"
+        elif case == "wording":
+            result.update(result="You have hit your usage limit")
+        elif case == "rejected":
+            host.incoming(dict(type="rate_limit_event", rate_limit_info=dict(status="rejected")))
+        else:
+            result.update(api_error_status=429)
+            if case in ("empty", "errors"):
+                result.update(errors=["Retry later (reset after 2m5s)"])
+                if case == "empty":
+                    result["result"] = ""
+                reset = "00:02:05"
+            elif case != "status":
+                delay = {"valid": "1h 30m", "past": "0s", "distant": "300h", "unordered": "20s4m"}[case]
+                result["result"] = f"Rejected (reset after {delay})"
+                if case == "valid":
+                    reset = "01:30:00"
+        host.incoming(result)
+        host.send("exit", code=1)
+        error, = [e for e in host.events if e["kind"] == "turn_failed"]
+        compare(error["class"], expected, "class")
+        compare(error["code"], code, "code")
+        compare(error["limit"], expected == "usage_limit", "quota")
+        compare(error["retryable"], expected == "usage_limit", "retry")
+        compare(error.get("capacity", False), case == "busy", "capacity")
+        compare(error.get("auth_rejected", False), case == "auth", "auth")
+        compare(error.get("resets_at"), "2027-01-01T" + reset + "+00:00" if reset else None, "reset")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -721,6 +780,9 @@ def main(program, fixtures=None):
               ("", "0.170.2", "0.171.0", "1.0.0")]
     cases += [("claude/meter/" + k, claude_meter, k) for k in
               ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
+    cases += [("claude/failure/" + k, claude_failure, k) for k in
+              ("credit", "balance", "wrapped", "busy", "size", "size_words", "version", "auth", "wording",
+               "rejected", "empty", "errors", "status", "valid", "past", "distant", "unordered")]
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]

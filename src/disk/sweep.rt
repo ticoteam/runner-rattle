@@ -481,7 +481,7 @@ fn plan(scope: &Scope, req: &Json, blocked: &mut Vec<Counter>) -> Vec<Item> {
     result
 }
 
-pub fn run(req: &Json, policy: &Json, git_enabled: bool) -> Option<Json> {
+pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Option<Json> {
     let _guard = owned()?;
     let metadata = fs::metadata(ROOT).ok()?;
     let scope = Scope {
@@ -517,6 +517,8 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool) -> Option<Json> {
             let modified = item.newest;
             if let Err(reason) = item.check(&scope, live) {
                 add(&mut blocked, item.class, reason, was);
+            } else if crate::services::pending_under(config, &full(&item.path)) {
+                add(&mut blocked, item.class, "in_use", was);
             } else if was != item.bytes || modified != item.newest || !item.remove() {
                 add(&mut blocked, item.class, "changed", was);
             } else {

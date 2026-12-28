@@ -6,6 +6,7 @@ mod acp;
 mod claude;
 mod codex;
 mod context;
+pub mod failure;
 mod guards;
 mod mcp;
 pub mod meter;
@@ -265,6 +266,8 @@ fn message(text: &str, last: bool) -> Json {
 }
 
 fn limit(text: &str) -> bool {
+    if failure::too_large(text) { return false; }
+    if failure::credit(text) { return true; }
     let lower = text.to_lowercase();
     lower.contains("usage limit") || lower.contains("session limit") ||
     lower.contains("rate limit") || lower.contains("quota exceeded") ||
@@ -273,7 +276,9 @@ fn limit(text: &str) -> bool {
 }
 
 fn failure(error: &str) -> Json {
-    obj(vec![("kind", s("turn_failed")), ("error", s(error)), ("limit", Json::Flag(limit(error)))])
+    let mut row = obj(vec![("kind", s("turn_failed")), ("error", s(error)), ("limit", Json::Flag(limit(error)))]);
+    if failure::too_large(error) { failure::rejected(&mut row, "request_too_large"); }
+    row
 }
 
 fn finish(h: &mut Host, out: &mut Vec<Json>, event: Json) {

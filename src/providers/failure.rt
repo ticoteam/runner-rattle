@@ -1,0 +1,174 @@
+//! Convert provider failures into the small negotiated completion schema.
+//! Keep raw provider errors and diagnostic output out of these fields.
+use super::{Json, s, tag};
+
+fn active(a: &Json, key: &str) -> bool {
+    a.get(key).flag() || a.get("features").get(key).flag()
+}
+
+pub fn unavailable(a: &Json, reason: &str, completion: &mut Json) {
+    let requested = a.get("_requested_profile").text();
+    if requested.is_empty() || !matches!(reason, "Subscription is signed out" |
+        "Subscription profile is missing" | "Subscription does not cover this runtime") { return; }
+    let runtime = a.get("config").get("runtime").text();
+    let mut row = tag("problem", reason);
+    row.set("profile", Json::Text(requested.chars().take(80).collect()));
+    row.set("runtime", Json::Text(runtime.chars().take(80).collect()));
+    completion.set("subscription_unavailable", row);
+}
+
+pub fn project(a: &Json, event: &Json, completion: &mut Json) {
+    if completion.get("outcome").text() != "failed" { return; }
+    let limited = completion.get("limited").flag();
+    if limited && active(a, "limit_resets_at") {
+        let reset = event.get("resets_at").text();
+        if !reset.is_empty() && reset.len() <= 40 { completion.set("limit_resets_at", s(reset)); }
+    }
+    let class = event.get("class").text();
+    if !active(a, "run_failure") || !matches!(class, "usage_limit" | "provider_error" |
+        "transport_error" | "permission_error" | "validation_error" | "turn_memory_limit") { return; }
+    let mut row = tag("kind", class);
+    let code = event.get("code").text();
+    row.set("code", if code.is_empty() { Json::Null } else { Json::Text(code.chars().take(80).collect()) });
+    row.set("retryable", match event.get("retryable") {
+        Json::Flag(value) => Json::Flag(*value), _ => Json::Null,
+    });
+    row.set("capacity", Json::Flag(event.get("capacity").flag() && event.get("limit").flag()));
+    completion.set("failure", row);
+}
+
+#[test]
+fn terminal_features_are_independent() {
+    use super::{null, obj};
+    let mut a = Json::new();
+    let event = obj(vec![("limit", Json::Flag(true)), ("class", s("usage_limit")),
+        ("resets_at", s("2027-01-01T00:00:45+00:00")), ("error", s("fixture"))]);
+    let mut row = obj(vec![("outcome", s("failed")), ("limited", Json::Flag(true))]);
+    project(&a, &event, &mut row);
+    assert!(!row.has("failure") && !row.has("limit_resets_at"));
+    a.set("run_failure", Json::Flag(true));
+    project(&a, &event, &mut row);
+    assert!(null(row.get("failure").get("retryable")));
+    assert!(!row.has("limit_resets_at") && !row.get("failure").has("error"));
+    a.set("limit_resets_at", Json::Flag(true));
+    project(&a, &event, &mut row);
+    assert_eq!(row.get("limit_resets_at").text(), event.get("resets_at").text());
+}
+
+pub(super) fn too_large(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("payload too large") || lower.contains("request entity too large") ||
+        lower.contains("content too large") { return true; }
+    let trimmed = lower.trim_start();
+    for prefix in ["", "api error", "error", "http", "status"] {
+        if let Some(body) = trimmed.strip_prefix(prefix) {
+            if let Some(rest) = body.trim_start().trim_start_matches(':').trim_start().strip_prefix("413") {
+                return !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn credit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["insufficient credits", "credit balance is too low", "api_error_402", "402 payment required",
+        "status 402", "http 402", "api error: 402", "code 402"].iter().any(|word| lower.contains(*word))
+}
+
+pub(super) fn rejected(event: &mut Json, code: &str) {
+    event.set("class", s("validation_error"));
+    event.set("limit", Json::Flag(false));
+    event.set("retryable", Json::Flag(false));
+    event.set("code", s(code));
+}
+
+// Only accept ordered h, m, s units once each. The hub never receives a
+// reset farther away than eight days or earlier than the current instant.
+fn cooldown(text: &str, now: u64) -> Option<Json> {
+    if now == 0 { return None; }
+    let (_, rest) = text.split_once("(reset after ")?;
+    let (value, _) = rest.split_once(')')?;
+    let mut seconds = 0u64;
+    let mut tail = value;
+    for (unit, factor) in [('h', 3600u64), ('m', 60), ('s', 1)] {
+        if let Some((count, remaining)) = tail.split_once(unit) {
+            if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let number = count.parse::<u64>().ok()?;
+            seconds = seconds.saturating_add(number.saturating_mul(factor));
+            tail = remaining.trim_start();
+        }
+    }
+    if seconds == 0 || seconds > 691200 || !tail.is_empty() { return None; }
+    let stamp = super::usage::date(&Json::uint(now.saturating_add(seconds)));
+    if super::null(&stamp) { None } else { Some(stamp) }
+}
+
+fn version(text: &str) -> bool {
+    let mut pieces = text.split('.');
+    for _ in 0..3 {
+        let Some(piece) = pieces.next() else { return false };
+        if piece.is_empty() || !piece.bytes().all(|b| b.is_ascii_digit()) { return false; }
+    }
+    pieces.next().is_none()
+}
+
+fn obsolete(text: &str) -> bool {
+    let Some(after) = text.strip_prefix("API Error: 400 Claude Code ") else { return false };
+    let Some((current, rest)) = after.split_once(" does not support this model; version ") else { return false };
+    let Some((needed, _)) = rest.split_once(" or newer is required.") else { return false };
+    version(current) && version(needed)
+}
+
+pub(super) fn claude(h: &super::Host, event: &mut Json) {
+    let last = h.pending.last().unwrap_or(&Json::Null);
+    let status = last.get("api_error_status").number();
+    let text = h.error.as_str();
+    let fallback = last.get("errors").list().first().map(|v| v.text()).unwrap_or("");
+    let auth = h.seen.iter().any(|k| k == "sign_in_failed");
+    let blocked = h.seen.iter().any(|k| k == "quota_refused");
+    let gateway = status == 503 && last.get("terminal_reason").text() == "api_error" &&
+        text.contains("[429]") && text.contains("\"rate_limit_error\"");
+    if status == 413 || too_large(text) || too_large(fallback) {
+        rejected(event, "request_too_large");
+    } else if auth {
+        event.set("class", s("permission_error"));
+        event.set("limit", Json::Flag(false));
+        event.set("code", s("authentication_failed"));
+        event.set("auth_rejected", Json::Flag(true));
+        event.set("retryable", Json::Flag(false));
+    } else if status == 400 && obsolete(text) {
+        rejected(event, "unsupported_version");
+    } else if gateway || status == 429 || status == 529 || (blocked && status == 0) ||
+        status == 402 || credit(text) || credit(fallback) || super::limit(text) {
+        event.set("class", s("usage_limit"));
+        event.set("limit", Json::Flag(true));
+        event.set("retryable", Json::Flag(true));
+        if status == 529 {
+            event.set("capacity", Json::Flag(true));
+            event.set("code", s("api_error_529"));
+        } else if status == 402 || credit(text) || credit(fallback) {
+            if status != 0 { event.set("code", s(&format!("api_error_{}", status))); }
+        } else {
+            event.set("code", s("api_error_429"));
+            let now = h.config.get("now").number();
+            if let Some(reset) = cooldown(text, now).or_else(|| cooldown(fallback, now)) {
+                event.set("resets_at", reset);
+            }
+        }
+    } else if text.to_lowercase().contains("authenticat") || text.contains("OAuth") {
+        event.set("class", s("permission_error"));
+        event.set("code", s("authentication_failed"));
+        event.set("auth_rejected", Json::Flag(true));
+        event.set("retryable", Json::Flag(false));
+    } else {
+        event.set("class", s("provider_error"));
+        if status > 0 { event.set("code", s(&format!("api_error_{}", status))); }
+        else if !last.get("terminal_reason").text().is_empty() {
+            let code = last.get("terminal_reason").text();
+            if code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && code.len() <= 80 {
+                event.set("code", s(code));
+            }
+        }
+    }
+}

@@ -79,15 +79,15 @@ def profile():
     build("proofs", "proofs", "//:runner.tests")
     clean("optimized")
     build("clean-optimized", "optimized", "//:optimized")
-    opt = inspect("bazel-bin/optimized", "optimized")
+    opt = inspect("bazel-bin/runner.optimized", "optimized")
     assert debug["build_id"] == opt["build_id"]
-    phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/optimized", "reference")
+    phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/runner.optimized", "reference")
     return [debug, opt]
 
 
 def runtime():
     build("runtime-build", "runtime", "//:optimized")
-    path = "bazel-bin/optimized"
+    path = "bazel-bin/runner.optimized"
     phase("runtime-suite", "bash", "ci/test.sh", path, "reference")
     data = inspect(path, "optimized")
     with (dest / "pacer.jsonl").open("w") as out:

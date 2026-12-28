@@ -1,0 +1,7 @@
+{
+  "src/wire.rs:187": ["tests/wire.py", "replay all current and kept release responses through the runner reader"],
+  "src/wire.rs:231": ["tests/wire.py", "replay recorded heartbeat, claim, pause, stop, ready and work fields"],
+  "src/wire.rs:266": ["tests/wire.py", "controls check absent and enabled model_exit"],
+  "src/wire.rs:274": ["tests/wire.py", "controls require reserved, reject invalid ack and allow unknown renew keys"],
+  "src/execute/tests.rs:554": ["tests/wire.py", "fresh claim kept, elapsed grant expiry behind an active turn and released warm start"]
+}

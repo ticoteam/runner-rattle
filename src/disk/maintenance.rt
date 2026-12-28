@@ -19,7 +19,7 @@ impl Maintenance {
         if !matches!(input.get("op").text(), "apply" | "plan") { return false; }
         if self.low > input.get("last_low").number() { input.set("last_low", Json::uint(self.low)); }
         if self.daily > input.get("last_daily").number() { input.set("last_daily", Json::uint(self.daily)); }
-        let mut report = handle(&input, true);
+        let mut report = handle(&input, true, config);
         let stamp = input.get("now").number();
         match report.get("mode").text() {
             "low" => self.low = stamp,

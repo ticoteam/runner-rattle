@@ -148,6 +148,9 @@ def goals(call):
 
 
 def fallback(call):
+    reply = "See [résumé](file:///fixture/a) and `file:///fixture/b` [web](https://example.test/)."
+    check(call("scrub_reply", dict(reply=reply)) ==
+          "See résumé and `(a file on the runner's Mac)` [web](https://example.test/).", "local links")
     fail = dict(limit=True)
     history = [dict(id="m0", body="private-marker", audience_limited=True),
                dict(id="m1", from_actor="bot:ops", body="one\ntwo"),

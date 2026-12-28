@@ -111,6 +111,18 @@ def run(root):
     config["task_busy"] = True
     call("remove", "bot", ok=False)
     config["task_busy"] = False
+    # A claim can finish before its files are acknowledged. A malformed
+    # publication ledger cannot be used as proof that everything is saved.
+    config["synthetic_files"] = True
+    ledger = root / "state-synthetic" / "artifacts.json"
+    ledger.parent.mkdir(exist_ok=True, mode=0o700)
+    pending = dict(bot="bot", attempt="event-1", key="file:bot:fixture", phase="upload",
+                   root=ready["workspace_path"], path="reports/out.md")
+    for contents in ("{", json.dumps([pending])):
+        ledger.write_text(contents)
+        call("remove", "bot", ok=False)
+        assert tree.is_dir()
+    ledger.write_text(json.dumps([dict(pending, root=pending["root"] + "-other")]))
     git(tree, "update-index", "--assume-unchanged", "--", "tracked")
     (tree / "tracked").write_text("hidden edit")
     call("remove", "bot", ok=False)
@@ -190,6 +202,10 @@ def run(root):
     call("personal", "roomA", "a3", ok=False)
     call("discard", "roomA", "a3", ok=False)
     call("personal", "../outside", "a3", ok=False)
+    ledger.write_text(json.dumps([dict(pending, root=str(first.relative_to(root)), phase="report")]))
+    call("discard", "roomA", "a1", ok=False)
+    assert first.is_dir()
+    ledger.write_text(json.dumps([dict(pending, root=str(first.relative_to(root)), phase="done")]))
     call("discard", "roomA", "a1")
     assert not first.exists() and (repo / "tracked").read_text() == "unstaged synthetic"
     again = root / call("personal", "roomA", "a3")["workspace_path"]

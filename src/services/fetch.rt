@@ -136,6 +136,10 @@ impl Fetches {
             row.get("config").get("shared_from").text().is_empty()) { return false; }
         let folder = files::repo(config, &bot);
         let folder = folder.strip_prefix("./").unwrap_or(&folder);
+        if files::relative(folder) && super::pending_under(config, folder) {
+            self.pending.push((bot, now.saturating_add(5_000)));
+            return false;
+        }
         let source = config.get("bot_sources").get(&bot).text();
         let mut errors = match config.get("sync_problems") {
             Json::Object(_) => config.get("sync_problems").clone(),

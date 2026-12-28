@@ -9,6 +9,64 @@ fn bounded(value: &str, max: usize) -> Json {
     Json::Text(value.chars().take(max).collect())
 }
 
+// Negotiation fixtures can stand in for the repository and worktree
+// services. Project only the statuses and optional rollback fields here.
+pub fn fixture_reports(body: &mut Json, fixture: &Json) {
+    if let Json::List(profiles) = fixture.get("profiles") {
+        body.set("profiles", Json::List(profiles.clone()));
+    }
+    if let Json::List(entries) = fixture.get("worktrees") {
+        let mut rows = Vec::new();
+        for item in entries {
+            let link = item.get("link_id").text();
+            if link.is_empty() || link.chars().count() > 100 ||
+                !matches!(item.get("state").text(), "pending" | "present" | "missing" | "removed" |
+                    "unknown") { continue; }
+            let mut row = Json::new();
+            row.set("link_id", Json::string(link));
+            row.set("state", item.get("state").clone());
+            let revision = item.get("backed_up").text();
+            if matches!(revision.len(), 40 | 64) &&
+                revision.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
+                row.set("backed_up", Json::string(revision));
+            }
+            for (field, max) in [("record_updated", 40), ("backup_error", 300)] {
+                if let Json::Text(text) = item.get(field) { row.set(field, bounded(text, max)); }
+            }
+            rows.push(row);
+            if rows.len() == 1000 { break; }
+        }
+        body.set("worktrees", Json::List(rows));
+    }
+    if let Json::List(entries) = fixture.get("repositories") {
+        let mut rows = Vec::new();
+        for item in entries {
+            let name = item.get("full_name").text();
+            if name.is_empty() || !matches!(item.get("state").text(), "cloned" | "cloning" | "failed" |
+                "disk_low" | "removed") { continue; }
+            let mut row = Json::new();
+            row.set("full_name", Json::string(name));
+            row.set("state", item.get("state").clone());
+            for field in ["last_fetch", "error"] {
+                if let Json::Text(text) = item.get(field) { row.set(field, Json::string(text)); }
+            }
+            rows.push(row);
+        }
+        body.set("repositories", Json::List(rows));
+    }
+}
+
+#[test]
+fn projected_fixture_reports() {
+    let mut beat = Json::new();
+    let input = Json::parse(r#"{"worktrees":[{"state":"ready"},{"link_id":"id","state":"present","path":"omit","backed_up":"bad"}],"repositories":[{"state":"ready","full_name":"a/b"},{"state":"cloned","full_name":"a/b","last_fetch":12}]}"#).unwrap();
+    fixture_reports(&mut beat, &input);
+    assert_eq!(beat.get("worktrees").list().len(), 1);
+    assert_eq!(beat.get("worktrees").list()[0].fields().len(), 2);
+    assert_eq!(beat.get("repositories").list().len(), 1);
+    assert_eq!(beat.get("repositories").list()[0].fields().len(), 2);
+}
+
 fn auth_name(value: &str) -> &str {
     match value {
         "ready" | "missing" | "failed" | "rejected" => value,
