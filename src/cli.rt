@@ -160,6 +160,7 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
         return Err("expected a test registration".to_string());
     }
     match cmd {
+        "flight" => crate::flight::summary(&config, &args[1..]).map(Json::Text),
         "git-credential" => {
             let mut query = String::new();
             loop {

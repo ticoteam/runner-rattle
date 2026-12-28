@@ -125,6 +125,10 @@ pub fn read(path: &str) -> Answer<Option<Json>> {
     if !exists(path)? {
         return Ok(None);
     }
+    let meta = fs::metadata(path).map_err(|_| "Cannot inspect worktree marker".to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 65536 {
+        return Err("Unexpected worktree marker type or size".to_string());
+    }
     let line = fs::read_to_string(path).map_err(|_| "Cannot read worktree marker".to_string())?;
     let Some(data) = Json::parse(&line) else {
         return Err("Cannot parse worktree marker".to_string());
@@ -159,7 +163,10 @@ pub fn store(root: &str, path: &str, row: &Json) -> Answer<()> {
     let state = directory(root);
     let stage = format!("{}/pending", state);
     let err = "Cannot commit worktree marker";
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true)
+    if exists(&stage)? {
+        fs::remove_file(stage.as_str()).map_err(|_| err.to_string())?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true)
         .mode(0o600).custom_flags(0x20000)
         .open(stage.as_str()).map_err(|_| err.to_string())?;
     file.write_all(row.stringify().as_bytes()).map_err(|_| err.to_string())?;

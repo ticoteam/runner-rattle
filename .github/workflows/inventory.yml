@@ -1,0 +1,30 @@
+name: Pinned reference inventory
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['ci/inventory.py', '.github/workflows/inventory.yml', 'docs/coverage.md']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            runner-rs
+          persist-credentials: false
+      - run: python3 ci/inventory.py reference/runner-rs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: reference-inventory
+          path: inventory/
+          if-no-files-found: error

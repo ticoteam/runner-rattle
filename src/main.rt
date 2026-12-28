@@ -13,6 +13,7 @@ mod services;
 mod turn;
 mod worktrees;
 mod cli;
+mod flight;
 
 use json::Json;
 use std::io::{self, BufRead, Write};
@@ -35,13 +36,14 @@ fn main() {
         "--lifecycle" => lines(lifecycle::request),
         "--services" => lines(services::request),
         "--turn" => lines(turn::request),
+        "--flight" => lines(flight::request),
         "--provider" => {
             let mut host = providers::Host::new();
             lines(|req| Json::List(providers::dispatch(&mut host, req)));
         }
         "--delivery" => delivery::command(args.into_iter().skip(1).collect()),
         "--version" | "-V" => println!("tico-runner 0.5.4 (Rattle development)"),
-        "--help" | "-h" => println!("tico-runner [--config runner.json] run|status|doctor|adopt|enroll|profile|worktree|screen\nSynthetic development fixtures only. Use supervisor.py."),
+        "--help" | "-h" => println!("tico-runner [--config runner.json] run|status|doctor|adopt|enroll|profile|worktree|screen|flight|git-credential\nSynthetic development fixtures only. Use supervisor.py."),
         _ => match cli::command(args) {
             Ok(Json::Text(text)) => print!("{}", text),
             Ok(output) => {

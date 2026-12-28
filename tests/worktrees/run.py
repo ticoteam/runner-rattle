@@ -36,6 +36,26 @@ def run(root):
         if ok:
             return json.loads(child.stdout.splitlines()[-1])
 
+    def credential(query, *args):
+        (root / "runner.json").write_text(json.dumps(config))
+        child = subprocess.run(
+            [sys.executable, HOST, "--root", str(root), "--binary", BINARY, "git-credential", *args],
+            input=query + "\n\n", capture_output=True, text=True, timeout=10, check=True,
+        )
+        return child.stdout
+
+    query = "protocol=https\nhost=git.runner.invalid\npath=fixtures/demo.git"
+    assert credential(query, "get") == ""
+    config["fixture_git"] = True
+    assert credential(query, "--bot", "bot", "get") == "username=fixture\npassword=synthetic-only\n\n"
+    for operation in ("store", "erase"):
+        assert credential(query, operation) == ""
+    assert credential(query, "--bot", "different", "get") == ""
+    assert credential(query, "--socket", "other", "get") == ""
+    assert credential(query.replace("demo", "unlisted"), "get") == ""
+    assert credential(query.replace("git.runner.invalid", "elsewhere.invalid"), "get") == ""
+    print("offline credential fixture passed")
+
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.invalid")
@@ -103,6 +123,9 @@ def run(root):
     git(tree, "switch", "-q", setup["branch"])
     (tree / "target").mkdir()
     (tree / "target" / "artifact").write_text("derived")
+    (tree / "target" / ".git").mkdir()
+    call("remove", "bot", ok=False)
+    (tree / "target" / ".git").rmdir()
     assert call("remove", "bot")["state"] == "removed"
     assert not tree.exists()
     assert call("inspect", "bot")["state"] == "removed"

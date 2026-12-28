@@ -143,6 +143,8 @@ impl Engine {
         reg.set("inputs", Json::Text(attempt.get("config").stringify()));
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        w.claimed = now;
+        w.mark("claimed", now);
         if let Err(reason) = workspace { w.fail(&reason); }
         self.workers.push(w);
         Ok(())
@@ -153,6 +155,7 @@ impl Engine {
         let body = &reply.body;
         match r.purpose {
             "heartbeat" if reply.ok() => {
+                crate::flight::record(&self.directory, "", "heartbeat", now - r.sent);
                 let mut tick = body.clone();
                 tick.set("op", Json::string("heartbeat"));
                 tick.set("sent_ms", Json::uint(r.sent));
@@ -275,6 +278,9 @@ impl Engine {
             }
         }
         let before = self.workers.len();
+        for w in &self.workers {
+            if w.exited && w.outbox.closed() { w.mark("complete", now); }
+        }
         self.workers.retain(|w| !w.exited || !w.outbox.closed());
         self.finished += (before - self.workers.len()) as u64;
         self.claim(now, state.get("blocked").flag())?;
@@ -332,6 +338,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         .map_err(|_| "cannot open runner lock".to_string())?;
     lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
     worktrees::sweep_personal(&config)?;
+    crate::flight::record(&directory, "", "start", 0);
     if config.get("capacity").number() == 0 { config.set("capacity", Json::uint(1)); }
     let hub = Hub::new(config.get("url").text())?;
     let assignments = hub.request("runners/assignments", "")?;

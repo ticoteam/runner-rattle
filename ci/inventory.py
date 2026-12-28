@@ -1,0 +1,258 @@
+"""Inventory public names and locations only. No checkout contents are executed."""
+import bisect
+import collections
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+OUT = Path("inventory")
+ROOT = Path(sys.argv[1]).resolve()
+LINK = f"https://github.com/ticoteam/tico/blob/{PIN}/runner-rs/"
+if ROOT.name != "runner-rs":
+    raise SystemExit("expected the public runner-rs directory")
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(ROOT.parent), *args], text=True)
+
+
+paths = [p.removeprefix("runner-rs/") for p in
+         git("ls-tree", "-r", "--name-only", PIN, "runner-rs").splitlines()]
+if "src/main.rs" not in paths or any(not re.fullmatch(r"[A-Za-z0-9_./+-]+", p) for p in paths):
+    raise SystemExit("unexpected reference tree")
+OUT.mkdir(exist_ok=True)
+
+
+def read(path):
+    return git("show", f"{PIN}:runner-rs/{path}")
+
+
+def save(name, rows):
+    with (OUT / (name + ".jsonl")).open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+# Only assign a candidate area where a corresponding use or test exists.
+# A per-feature match still needs review and a checked result.
+AREAS = {
+    "pacing": ("src/delivery.rt", "tests/delivery/test.sh"),
+    "storage": ("src/delivery/journal.rt", "tests/delivery/test.sh"),
+    "bench": ("src/delivery/workload.rt", "tests/delivery/run.sh"),
+    "worktrees": ("src/worktrees.rt", "tests/worktrees/run.py"),
+    "rooms": ("src/worktrees/rooms.rt", "tests/worktrees/run.py"),
+    "providers": ("src/providers.rt", "tests/providers/replay.py"),
+    "models": ("src/lifecycle.rt", "tests/lifecycle/run.sh"),
+    "cli": ("src/cli.rt", "tests/turn/check.py"),
+    "manifest": ("src/manifest.rt", "tests/turn/check.py"),
+    "turn": ("src/turn.rt", "tests/turn/check.py"),
+    "engine": ("src/engine.rt", "tests/turn/check.py"),
+    "wire": ("src/hub.rt", "tests/turn/check.py"),
+    "services": ("src/services.rt", "tests/services"),
+}
+NAMES = {
+    "worktrees": "worktrees gitcred gittests",
+    "providers": "hosts agy_usage codex_plans model_exit",
+    "models": "drain fv_trace",
+    "cli": "cli_contract cli_compat main commands profiles config",
+    "manifest": "manifest harness_tools",
+    "turn": "prompt instructions sessions continuity turn_limits",
+    "storage": "state",
+    "wire": "wire client events",
+    "engine": "runner execute lease drive lanes",
+    "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access",
+}
+INDEX = {name: area for area, names in NAMES.items() for name in names.split()}
+
+
+def area(path, name=""):
+    module = path.removeprefix("src/").split("/")[0].removesuffix(".rs")
+    if module == "mail_retire":
+        return "mail"
+    if name == "upload_bench":
+        return "bench"
+    if module == "upload_pace" or (module == "runner" and name in {"flush", "post_events", "fitting"}):
+        return "pacing"
+    if "fv_trace" in path:
+        return "models"
+    if module == "sessions" and any(token in name for token in ("personal", "chat_copy", "copy_of", "room")):
+        return "rooms"
+    if path.startswith("harnesses/") and path.endswith(".toml"):
+        return "manifest"
+    if path.startswith("tests/fixtures/") and path.split("/")[2] in ("antigravity", "codex", "claude", "pi"):
+        return "providers"
+    return INDEX.get(module, "unknown")
+
+
+def location(path, line=1, name=""):
+    group = area(path, name)
+    source, test = AREAS.get(group, ("", ""))
+    return dict(reference=path, line=line, link=LINK + path + "#L" + str(line), area=group,
+                candidate=source or None, test_candidate=test or None, checked_result="unknown",
+                status=("omitted-fresh-install" if group == "mail" else
+                        "candidate-only" if source else "unmapped"))
+
+
+# Replace comments and literal contents with spaces without changing offsets.
+# This prevents a fixture string containing example Rust from becoming a test.
+TOKEN = re.compile(
+    r"""//|/\*|(?:br|cr|r)(#{0,255})"|"(?:\\.|[^"\\])*"|'(?:\\(?:x..|u\{[^}]+\}|.)|[^'\\\n])'""",
+    re.S,
+)
+NEST = re.compile(r"/\*|\*/")
+
+
+def code(text):
+    parts = []
+    cursor = 0
+    while hit := TOKEN.search(text, cursor):
+        parts.append(text[cursor:hit.start()])
+        end = hit.end()
+        if hit[0] == "//":
+            end = text.find("\n", end)
+            if end < 0:
+                end = len(text)
+        elif hit[0] == "/*":
+            depth = 1
+            for item in NEST.finditer(text, end):
+                depth += 1 if item[0] == "/*" else -1
+                if depth == 0:
+                    end = item.end()
+                    break
+            else:
+                raise ValueError("unterminated comment")
+        elif hit[1] is not None:
+            suffix = '"' + hit[1]
+            index = text.find(suffix, end)
+            if index < 0:
+                raise ValueError("unterminated raw string")
+            end = index + len(suffix)
+        parts.append(re.sub(r"[^\n]", " ", text[hit.start():end]))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+TEST = re.compile(r"#\s*\[\s*(?:[a-zA-Z_]\w*::)*test\b[^\]]*\]")
+HEADER = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\$?\w+)")
+DECL = re.compile(r"\b(fn|enum|struct|trait|mod|const|static|type)\s+(\w+)")
+CALL = re.compile(r"\b([a-zA-Z_]\w*)\s*(?:::\s*<[^;{}()]*>)?\s*\(")
+GUARD = re.compile(r"\bcfg(?:_attr)?\s*!?\s*\(")
+FLAG = re.compile(r'\b(target_(?:os|arch|env|family|vendor)|windows|unix)\b(?:\s*=\s*"([a-zA-Z0-9_-]+)")?')
+files, tests, features, guards, gaps, manifests, cli = [], [], [], [], [], [], []
+uses = collections.defaultdict(list)
+special = collections.defaultdict(list)
+ignored = 0
+
+
+def keys(data, prefix=""):
+    for key, value in data.items():
+        full = prefix + key
+        yield full
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, dict):
+                yield from keys(item, full + ".")
+
+
+for path in paths:
+    entry = location(path)
+    entry["kind"] = ("fixture" if path.startswith("tests/fixtures/") else
+                     "build" if path in {"build.rs", "Cargo.toml", "Cargo.lock"} else
+                     "harness" if path.startswith("harnesses/") else
+                     "source" if path.startswith("src/") else "metadata")
+    files.append(entry)
+    if path.endswith(".toml"):
+        for key in sorted(set(keys(tomllib.loads(read(path))))):
+            manifests.append(dict(location(path), key=key))
+    if not path.endswith(".rs"):
+        continue
+    original = read(path)
+    source = code(original)
+    starts = [match.start() for match in re.finditer(r"\n", source)]
+
+    def number(offset):
+        return bisect.bisect_left(starts, offset) + 1
+
+    entry["test_attributes"] = 0
+    entry["test_names"] = 0
+    test_offsets = set()
+    for match in TEST.finditer(source):
+        entry["test_attributes"] += 1
+        header = HEADER.match(source, match.end())
+        if not header:
+            gaps.append(dict(location(path, number(match.start())), reason="unresolved-test-attribute"))
+            continue
+        name = header[1]
+        test_offsets.add(header.start(1))
+        row = location(path, number(header.start(1)), name)
+        attributes = source[match.start():header.start(1)]
+        before = source[max(0, match.start() - 500):match.start()]
+        preceding = re.search(r"(?:#\s*\[[^\]]*\]\s*)+$", before)
+        ignored_here = bool(re.search(r"#\s*\[\s*ignore\b", attributes + (preceding[0] if preceding else "")))
+        ignored += int(ignored_here)
+        row.update(name=name, ignored=ignored_here, asynchronous=bool(re.search(r"\basync\b", attributes)))
+        if name.startswith("$"):
+            gaps.append(dict(row, reason="macro-test-template"))
+        tests.append(row)
+        entry["test_names"] += 1
+    for decl in DECL.finditer(source):
+        kind, name = decl.groups()
+        if decl.start(2) in test_offsets or name in {"fn", "mut", "as", "where"}:
+            continue
+        features.append(dict(location(path, number(decl.start()), name), symbol=name, kind=kind))
+    for call in CALL.finditer(source):
+        if not re.search(r"\bfn\s+$", source[max(0, call.start() - 20):call.start()]):
+            uses[call[1]].append((path, number(call.start())))
+    for match in GUARD.finditer(source):
+        depth = 1
+        end = match.end()
+        while depth and end < len(source):
+            depth += (source[end] == "(") - (source[end] == ")")
+            end += 1
+        for flag in FLAG.finditer(original, match.end(), end):
+            condition, target = flag.groups()
+            guards.append(dict(location(path, number(flag.start())), condition=condition,
+                               target=target or condition, supported="unknown"))
+    for match in re.finditer(r"\bFIXED\b|\bmail_retire\s*::\s*once\b", source):
+        special["mail" if match[0].startswith("mail") else "fixed"].append(
+            dict(reference=path, line=number(match.start())))
+    if path == "src/main.rs":
+        for match in re.finditer(r"^enum (Command|\w+Action) \{\n(.*?)^\}", source, re.M | re.S):
+            parent = match[1].removesuffix("Action").lower()
+            for action in re.finditer(r"^    ([A-Z]\w*)\b", match[2], re.M):
+                name = re.sub(r"(?<!^)([A-Z])", r"-\1", action[1]).lower()
+                full = name if parent == "command" else parent + " " + name
+                cli.append(dict(location(path, number(match.start(2) + action.start()), full), command=full))
+
+for feature in features:
+    if feature["kind"] == "fn":
+        callers = uses[feature["symbol"]]
+        feature["lexical_call_count"] = len(callers)
+        feature["sample_call_sites"] = [dict(reference=p, line=n) for p, n in callers[:3]]
+
+for flag in ["--config", "--version", "--help", "--release", "--build-id", "gh"]:
+    cli.append(dict(location("src/main.rs"), command=flag))
+omissions = [
+    dict(feature="legacy fixed 50 ms pacer", disposition="benchmark only",
+         references=special["fixed"], candidate="src/delivery/workload.rt",
+         test_candidate="tests/delivery/run.sh", checked_result="unknown"),
+    dict(feature="obsolete one-time mail retirement", disposition="fresh-install omission",
+         references=special["mail"], candidate=None, test_candidate=None, checked_result="skipped",
+         upgrade_gap="Existing installations retain retired local mail data and connector artifacts."),
+]
+tables = dict(files=files, tests=tests, features=features, platforms=guards, manifests=manifests,
+              cli=cli, omissions=omissions, extraction_gaps=gaps)
+for name, rows in tables.items():
+    save(name, rows)
+summary = dict(reference=PIN, counts={k: len(v) for k, v in tables.items()},
+               test_attributes=sum(row.get("test_attributes", 0) for row in files),
+               ignored_tests=ignored, test_status=dict(collections.Counter(t["status"] for t in tests)),
+               checked_passes=None)
+(OUT / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+print(json.dumps(summary, sort_keys=True))
+if not tests or not cli or not special["mail"] or not special["fixed"]:
+    raise SystemExit("reference inventory incomplete")

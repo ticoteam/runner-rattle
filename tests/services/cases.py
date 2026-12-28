@@ -1,0 +1,248 @@
+"""Synthetic service scheduling and a supervised loopback exercise."""
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+binary = Path(sys.argv[1]).resolve()
+supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
+assert __debug__
+jid = "fd2da375-627a-4ef7-a7bc-b990ac3f4141"
+stamp = "2026-08-12T05:00:00Z"
+job = dict(id=jid, assigned_at=stamp, command="test-only", memory_gb=1, hours=2)
+listed = dict(id=jid, assigned_at=stamp, stop=False)
+config = dict(runner_id="sim", projects_dir="bots", watcher_redactions=["SYNTHETIC_MARK"],
+              grants={"demo": ["DEMO_VAR"]},
+              runtimes={"codex": dict(installed=True, authenticated="missing",
+                                       profiles={"named": {"authenticated": "ready"}}),
+                        "antigravity": dict(installed=True, authenticated="missing")})
+assignment = dict(state="active", runner_id="sim", bot="demo", profile="named",
+                  config=dict(runtime="codex", model="fixture"))
+manifest = """
+name: demo
+forward_to: ["Test@example.test", "TEST@example.test"]
+watchers:
+  - name: queue
+    run: software/demo.py --kind 'a b'
+    every: 2m
+    timeout: 3s
+access:
+  - service: board
+    env: DEMO_VAR
+    can: read
+    ad_token: ignored
+    channels: [one, two]
+    mcp: {url: https://example.test/mcp, transport: sse}
+  - service: invalid
+    mcp: {url: http://example.test/mcp}
+"""
+
+
+def fixture(root):
+    repo = root / "bots" / "bot-demo"
+    (repo / "software").mkdir(parents=True)
+    (repo / "software" / "demo.py").touch()
+    (repo / "AGENT.md").write_text("synthetic agent")
+    (repo / "employee.yaml").write_text(manifest)
+    return repo
+
+
+def event(op, id="", **values):
+    return dict(op=op, id=id, **values)
+
+
+def tick(ms=0):
+    return event("tick", at_ms=ms)
+
+
+def answer(tag, body, status=200, child="svc-job-1"):
+    return event("answer", child, tag=tag, status=status, body=body)
+
+
+def run(root, events, settings=config, bots=()):
+    req = dict(events=events, config=settings, assignments=bots)
+    process = subprocess.run(
+        [binary, "--services"], cwd=root, env={"TICO_SYNTHETIC": "1", "HOME": str(root)},
+        input=json.dumps(req) + "\n", text=True, capture_output=True, timeout=20, check=True,
+    )
+    result = json.loads(process.stdout)
+    assert len(result["states"]) == len(events)
+    return result
+
+
+def readiness(root):
+    second = dict(assignment, bot="bot2", profile="", config=dict(runtime="antigravity", model="gemini-4-hydrogen"),
+                  subscriptions=dict(antigravity="synthetic-plan"))
+    other = root / "bots" / "emp-bot2"
+    other.mkdir()
+    (other / "AGENTS.md").touch()
+    (other / "bot.yaml").write_text("runtime: gemini\nharness: antigravity\nmodel: gemini-3.8-flash")
+    view = run(root, [], bots=[assignment, second])["readiness"]
+    assert view["bots"]["demo"]["ready"] and view["bots"]["bot2"]["ready"]
+    assert "profiles" not in view["runtimes"]["codex"]
+    demo = view["bots"]["demo"]
+    assert demo["mail_request"]["forward_to"] == ["test@example.test"]
+    board, invalid = demo["tools"]
+    assert board["scope"] == {"channels": ["one", "two"]} and board["held"]
+    assert board["can"] == ["read"] and "problem" in invalid
+    assert demo["warnings"] and "ignored" not in json.dumps(view)
+    (other / "bot.yaml").write_text("runtime: codex")
+    second["subscriptions"] = {}
+    row = run(root, [], bots=[second])["readiness"]["bots"]["bot2"]
+    assert not row["configuration_valid"] and not row["ready"] and row["sign_in"] == "missing"
+    print("Services readiness, access, mail and legacy manifest cases passed")
+
+
+def watchers(root):
+    key = "svc-watch-1"
+    rows = run(root, [
+        tick(), event("in", key, line="log SYNTHETIC_MARK"),
+        event("in", key, line='tico-event {"key":"1","op":"task","incident":true,"extra":42}'),
+        event("in", key, line="tico-event {}"), tick(3_000), event("exit", key, code=-9),
+        tick(3_100), tick(120_000), answer("watcher", {}, 500, key), tick(150_000),
+    ], bots=[assignment])["states"]
+    assert rows[0]["actions"][0]["args"] == ["software/demo.py", "--kind", "a b"]
+    assert rows[4]["actions"][0]["signal"] == "KILL"
+    body = rows[6]["actions"][0]["body"]
+    assert body["timed_out"] and body["exit"] == -9
+    assert body["events"] == [dict(key="1", op="task", incident=True)]
+    assert body["output"] == "log [redacted]\ntico-event {}"
+    assert not rows[7]["actions"] and rows[9]["actions"][0]["id"] == "svc-watch-2"
+    skip = dict(assignment, onboarding_state="needs_setup")
+    assert not run(root, [tick()], bots=[skip])["states"][0]["actions"]
+    print("Services watcher schedule, timeout, event validation and redaction passed")
+
+
+def jobs(root):
+    begin = [event("beat", compute_jobs=[listed]), tick(), answer("fetch", job), tick(),
+             answer("start", dict(stop=False)), tick()]
+    rows = run(root, begin)["states"]
+    assert rows[1]["actions"][0]["path"] == f"runners/compute/{jid}"
+    assert rows[3]["actions"][0]["body"]["starting"] and rows[3]["holds_restart"]
+    assert rows[5]["actions"][0]["provider"] == "job"
+    # Reopen the on-disk start record in a new runner process.
+    rows = run(root, begin[:4])["states"]
+    receipt = rows[-1]["actions"][0]
+    assert receipt["body"]["failure_kind"] == "runner_restart"
+    rows = run(root, [*begin[:4], answer("end", {}, 503), tick(59_999), tick(60_000),
+                      answer("end", {}, 200), tick(60_001)])["states"]
+    assert rows[3]["actions"][0] == receipt and rows[6]["actions"][0] == receipt
+    assert not rows[5]["actions"] and not rows[-1]["busy"]
+    assert not (root / "jobs" / jid).exists()
+    assert not (root / "job-records" / f"{jid}.json").exists()
+    rows = run(root, [*begin, event("in", "svc-job-1", line="sample"),
+                      tick(60_000), event("exit", "svc-job-1", code=0), tick(61_000),
+                      answer("end", {}), tick(61_001)])["states"]
+    assert rows[7]["actions"][0]["body"]["log"] == "sample"
+    assert rows[9]["actions"][0]["body"]["state"] == "done"
+    assert not rows[9]["holds_restart"]
+    limited = dict(config, job_usage={jid: {"memory": 2**31}})
+    rows = run(root, [*begin, tick(1_000), event("exit", "svc-job-1", code=-9), tick(1_001),
+                      answer("end", {})], settings=limited)["states"]
+    assert rows[6]["actions"][0]["signal"] == "KILL"
+    assert rows[8]["actions"][0]["body"]["reason"] == "Memory limit exceeded"
+    print("Services durable job assignment, interrupted run, log, limit and receipt retry passed")
+
+
+def side(root):
+    rows = run(root, [
+        event("beat", relay_hints_v1=True), tick(),
+        answer("sources", {"importers": [dict(source="zoom"), dict(source="not-a-source")]},
+               child="svc-importers"),
+        tick(), event("exit", "svc-side-2", code=1), tick(), tick(9_999), tick(10_000),
+        tick(60_000), event("beat", importers_hint=True), tick(60_001),
+        answer("sources", {}, status=403, child="svc-importers"), tick(60_002), tick(90_002),
+    ], settings=dict(config, side_jobs=True, close_assigned=True))["states"]
+    assert rows[1]["actions"][1]["args"] == ["close-calls"]
+    assert rows[3]["actions"][0]["args"] == ["importers"]
+    assert [a["path"] for a in rows[5]["actions"]] == ["imports/sources/zoom/status"]
+    assert not rows[6]["actions"] and rows[7]["resident"] == 2
+    assert not rows[8]["actions"] and rows[10]["actions"][0]["path"] == "runners/importers"
+    assert rows[12]["actions"][0]["signal"] == "TERM" and rows[13]["actions"][0]["signal"] == "KILL"
+    print("Services side job crash, backoff, hints and stop escalation passed")
+
+
+def loopback(root, repo):
+    # Run the actual event loop, sidecar, HTTP client and two fake children.
+    watched = threading.Event()
+    finished = threading.Event()
+    frames = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status=200, value=None):
+            payload = json.dumps({} if value is None else value).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if self.path.endswith("/runners/assignments"):
+                self.reply(value=[assignment])
+            elif self.path.endswith("/compute/" + jid):
+                self.reply(value=job)
+            else:
+                self.reply(404)
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path.endswith("/runners/heartbeat"):
+                self.reply(value={"compute_jobs": [listed]})
+            elif self.path.endswith("/runners/watchers"):
+                frames.append(data)
+                self.reply(503)
+                watched.set()
+            elif self.path.endswith("/compute/" + jid):
+                frames.append(data)
+                self.reply(value={"stop": False})
+                if data.get("state") == "done":
+                    finished.set()
+            elif self.path.endswith("/jobs/claim"):
+                self.reply(value={"attempt": None})
+            else:
+                self.reply(404)
+
+    (root / "fake").mkdir()
+    (root / "fake" / "job.py").write_text("import sys\nassert sys.argv[1:] == ['test-only']\nprint('job-log')")
+    (root / "fake" / "watcher.py").write_text(
+        "from pathlib import Path\nPath('.state/queue/cursor').write_text('after')\nprint('watch-log')")
+    cursor = repo / ".state" / "queue" / "cursor"
+    cursor.write_text("before")
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        (root / "runner.json").write_text(json.dumps(dict(config, url=f"http://127.0.0.1:{server.server_port}")))
+        child = subprocess.Popen([sys.executable, str(supervisor), "--root", root,
+                                  "--binary", binary, "run"], stdout=subprocess.DEVNULL)
+        try:
+            assert watched.wait(12) and finished.wait(12)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and (not cursor.exists() or cursor.read_text() != "before"):
+                time.sleep(0.05)
+            assert cursor.read_text() == "before"
+            assert any(f.get("log") == "job-log" and f.get("state") == "done" for f in frames)
+            assert any(f.get("output") == "watch-log" for f in frames)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+            server.shutdown()
+            server_thread.join(timeout=5)
+        assert child.returncode == 0
+    print("Services loopback, supervisor, fake job and watcher rollback passed")
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") as directory:
+    root = Path(directory)
+    repository = fixture(root)
+    readiness(root)
+    watchers(root)
+    jobs(root)
+    side(root)
+    loopback(root, repository)

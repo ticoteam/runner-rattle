@@ -144,6 +144,32 @@ pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bo
 }
 
 pub fn remove(base: &str, path: &str) -> Answer<()> {
+    // Git ignores whole generated directories. An unrelated checkout inside
+    // one must survive. A scan failure is enough reason to defer removal.
+    let mut todo = vec![path.to_string()];
+    let mut inspected = 0;
+    let err = "Could not verify checkout contents for removal";
+    while let Some(folder) = todo.pop() {
+        let entries = fs::read_dir(folder.as_str()).map_err(|_| err.to_string())?;
+        for entry in entries {
+            inspected += 1;
+            if inspected > 100_000 {
+                return Err(err.to_string());
+            }
+            let entry = entry.map_err(|_| err.to_string())?;
+            let file = entry.file_name();
+            let name = file.to_str().ok_or_else(|| err.to_string())?;
+            if name.eq_ignore_ascii_case(".git") {
+                if folder.as_str() != path {
+                    return Err("Kept a nested Git checkout".to_string());
+                }
+                continue;
+            }
+            if entry.file_type().map_err(|_| err.to_string())?.is_dir() {
+                todo.push(format!("{}/{}", folder, name));
+            }
+        }
+    }
     let destination = from_base(base, path);
     git(base, &["worktree", "remove", "--", &destination])?;
     Ok(())

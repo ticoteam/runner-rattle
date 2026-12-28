@@ -1,0 +1,151 @@
+//! Exact text scrubbing for synthetic grants. Match before clipping so
+//! truncation cannot leave an otherwise recognizable fragment in a report.
+use crate::json::Json;
+
+const MASK: &str = "••••";
+
+fn eligible(value: &str) -> bool {
+    if value.chars().count() < 8 { return false; }
+    if matches!(value.to_lowercase().as_str(), "localhost" | "127.0.0.1" | "production" |
+        "development" | "password" | "username" | "enabled" | "disabled" | "undefined" |
+        "identity" | "anonymous" | "internal" | "external" | "default" | "standard") {
+        return false;
+    }
+    let mut distinct = Vec::new();
+    for c in value.chars() {
+        if !distinct.contains(&c) { distinct.push(c); }
+        if distinct.len() >= 3 { return true; }
+    }
+    false
+}
+
+fn base64(value: &str) -> String {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut encoded = String::new();
+    for b in value.bytes() {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            encoded.push(table[((acc >> bits) & 63) as usize] as char);
+        }
+    }
+    if bits > 0 { encoded.push(table[((acc << (6 - bits)) & 63) as usize] as char); }
+    while encoded.len() % 4 != 0 { encoded.push('='); }
+    encoded
+}
+
+fn hex(value: u32, width: usize, upper: bool) -> String {
+    let table = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut out = String::new();
+    for pos in (0..width).rev() {
+        out.push(table[((value >> (4 * pos)) & 15) as usize] as char);
+    }
+    out
+}
+
+fn escape(c: char, upper: bool) -> String {
+    let scalar = c as u32;
+    if scalar < 65536 { return format!("\\u{}", hex(scalar, 4, upper)); }
+    let n = scalar - 65536;
+    format!("\\u{}\\u{}", hex(0xd800 + (n >> 10), 4, upper), hex(0xdc00 + (n & 1023), 4, upper))
+}
+
+fn add(forms: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !forms.contains(&value) { forms.push(value); }
+}
+
+fn variants(forms: &mut Vec<String>, value: &str) {
+    if !eligible(value) { return; }
+    add(forms, value.to_string());
+    let mut url = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'~' | b'-' | b'_') { url.push(b as char); }
+        else { url.push('%'); url.push_str(&hex(b as u32, 2, true)); }
+    }
+    add(forms, url.replace("%20", "+"));
+    add(forms, url);
+    let plain = base64(value);
+    let safe = plain.replace('+', "-").replace('/', "_");
+    for encoded in [plain, safe] {
+        add(forms, encoded.trim_end_matches('=').to_string());
+        add(forms, encoded);
+    }
+    let quoted = Json::string(value).stringify();
+    let inside = &quoted[1..quoted.len() - 1];
+    add(forms, inside.to_string());
+    add(forms, inside.replace('/', "\\/"));
+    for upper in [true, false] {
+        let mut ascii = String::new();
+        let mut full = String::new();
+        for c in value.chars() {
+            full.push_str(&escape(c, upper));
+        }
+        for c in inside.chars() {
+            if c.is_ascii() { ascii.push(c); } else { ascii.push_str(&escape(c, upper)); }
+        }
+        add(forms, full);
+        add(forms, ascii.replace('/', "\\/"));
+        add(forms, ascii);
+    }
+}
+
+pub fn redact(text: &str, values: &[String]) -> String {
+    let mut forms = Vec::new();
+    for value in values {
+        let raw = value.trim();
+        if !eligible(raw) { continue; }
+        variants(&mut forms, raw);
+        if !raw.contains('\n') {
+            if let Some((_, tail)) = raw.split_once(':') { variants(&mut forms, tail); }
+        }
+    }
+    if forms.is_empty() { return text.to_string(); }
+    let mut output = String::new();
+    let mut rest = text;
+    // Select the earliest match. At equal offsets prefer the longest form.
+    while !rest.is_empty() {
+        let mut start = rest.len();
+        let mut length = 0;
+        for pattern in &forms {
+            if let Some(i) = rest.find(pattern.as_str()) {
+                if i < start || (i == start && pattern.len() > length) {
+                    start = i;
+                    length = pattern.len();
+                }
+            }
+        }
+        output.push_str(&rest[..start]);
+        if length == 0 { break; }
+        output.push_str(MASK);
+        rest = &rest[start + length..];
+    }
+    output
+}
+
+pub fn tail(text: &str, values: &[String]) -> String {
+    let clean = redact(text, values);
+    let mut rows = Vec::new();
+    let mut remaining = 65536usize;
+    for line in clean.lines().rev().take(200) {
+        let line = line.trim_end();
+        if line.is_empty() { continue; }
+        let budget = remaining.saturating_sub(1).min(8192);
+        let mut begin = line.len().saturating_sub(budget);
+        while !line.is_char_boundary(begin) { begin += 1; }
+        let kept = &line[begin..];
+        if kept.is_empty() { break; }
+        remaining -= kept.len() + 1;
+        rows.push(kept.to_string());
+    }
+    rows.reverse();
+    rows.join("\n")
+}
+
+#[test]
+fn preserves_unicode_on_either_side() {
+    let grants = vec!["synthetic-abc".to_string(), "synthetic-abc-long".to_string()];
+    assert_eq!(redact("αsynthetic-abc-longβ", &grants), "α••••β");
+}

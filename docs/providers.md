@@ -33,13 +33,13 @@ Run `python3 tests/providers/replay.py BINARY reference/runner-rs/tests/fixtures
 
 | Reference | Implementation | Checks | Status |
 | --- | --- | --- | --- |
-| hosts/codex.rs, codex_limits | codex.rt, usage.rt | auth-rejected, limit-notice, turn, quota, tools, warm interrupt | Awaiting CI |
-| hosts/claude.rs, claude/process | claude.rt, usage.rt | turn, auth-expired, compaction, fallback-replay, interrupt-mid-tool, both steers, subagent and five older cases | Awaiting CI |
-| hosts/antigravity.rs, acp.rs | acp.rt | junk, quota, question, turn, warm interrupt | Awaiting CI |
-| hosts/pi.rs | pi.rt | turn, error, warm effort change and interrupt | Awaiting CI |
+| hosts/codex.rs, codex_limits | codex.rt, usage.rt | auth-rejected, limit-notice, turn, quota, tools, warm interrupt | 6 diagnostic passes |
+| hosts/claude.rs, claude/process | claude.rt, usage.rt | turn, auth-expired, compaction, fallback-replay, interrupt-mid-tool, both steers, subagent, five older cases and warm interrupt | 14 diagnostic passes |
+| hosts/antigravity.rs, acp.rs | acp.rt | junk, quota, question, turn, warm interrupt | 5 diagnostic passes |
+| hosts/pi.rs | pi.rt | turn, error, warm effort change and interrupt | 3 diagnostic passes |
 | process close and permission guards | guards.rt | `can_stop` and `selectable` postconditions | Proofs pending |
 
-Each warm case sends two turns on one process, interrupts the second, fires the fallback timer twice, and checks for a single termination request. The driver does not test OS-level signal delivery or scheduling. It prints only case names and mismatch locations. The pinned fixtures and licenses remain in the separate read-only checkout.
+[Diagnostic run 52285139962](https://github.com/ticoteam/runner-rattle/actions/runs/52285139962) exercised all 28 cases using the Rust syntax subset. A checked Rattle verdict remains outstanding. Each warm case sends two turns on one process, interrupts the second, fires the fallback timer twice, and checks for a single termination request. The driver does not test OS-level signal delivery or scheduling. It prints only case names and mismatch locations. The pinned fixtures and licenses remain in the separate read-only checkout.
 
 ### Remaining gaps
 

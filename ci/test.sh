@@ -10,4 +10,6 @@ python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail
 python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 python3 tests/worktrees/run.py "$bin" || fail=1
 python3 tests/integration.py "$bin" || fail=1
+bash tests/services/run.sh "$bin" || fail=1
+python3 tests/flight/check.py "$bin" || fail=1
 exit "$fail"

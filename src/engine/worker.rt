@@ -6,6 +6,7 @@ use super::{event, id, safe, schedule, Pending};
 
 pub struct Worker {
     pub aid: String,
+    pub claimed: u64,
     pub bot: String,
     pub lane: String,
     pub attempt: Json,
@@ -41,11 +42,15 @@ impl Worker {
         }
         let child = format!("turn-{aid}");
         Ok(Worker {
-            aid, bot, lane, attempt, host: providers::Host::new(), child, cwd,
+            aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
             directory: directory.to_string(), interrupted: false, seen: Vec::new(),
         })
+    }
+
+    pub fn mark(&self, phase: &str, now: u64) {
+        crate::flight::record(&self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
     }
 
     pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {
@@ -60,6 +65,7 @@ impl Worker {
     }
 
     pub fn start(&mut self, now: u64) -> Result<(), String> {
+        self.mark("started", now);
         self.started = true;
         let mut open = self.attempt.get("config").clone();
         if !matches!(open, Json::Object(_)) { open = Json::new(); }
@@ -95,6 +101,7 @@ impl Worker {
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
                     match kind.as_str() {
+                        "delta" if payload.get("delta_kind").text() == "text" => self.mark("first_text", now),
                         "turn_completed" => {
                             let status = if self.interrupted || payload.get("status").text() == "interrupted" {
                                 "interrupted"
@@ -172,6 +179,7 @@ impl Worker {
     }
 
     pub fn finish(&mut self, now: u64) -> Result<Json, String> {
+        self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
         if !self.completion.has("text") { self.completion.set("text", Json::string("")); }

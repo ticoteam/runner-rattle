@@ -81,7 +81,8 @@ pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
         yes(attempt.get("paid_by")) || yes(attempt.get("voice_reply")) ||
         yes(attempt.get("continuing")) || yes(attempt.get("native_control")) ||
         yes(attempt.get("message").get("refs").get("command")) { return None; }
-    let limited = failure.get("limit").flag() || text(failure, "class") == "usage_limit";
+    let limited = failure.get("limit").flag() || failure.get("limited").flag() ||
+        text(failure, "class") == "usage_limit";
     let rejected = failure.get("auth_rejected").flag() || text(failure, "code") == "api_error_401";
     if (!limited && !rejected) || attempt.get("fallback_named").flag() { return None; }
     let c = attempt.get("config");

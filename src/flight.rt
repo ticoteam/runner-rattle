@@ -1,0 +1,183 @@
+//! Flight telemetry. Phase names are a closed vocabulary. No command lines,
+//! model output, grant values or local paths are in a flight row.
+mod redaction;
+mod report;
+
+pub use redaction::{redact, tail};
+use crate::json::Json;
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PHASES: &[&str] = &[
+    "claimed", "prepared", "refreshed", "placed", "harness_started", "skills_ready",
+    "acknowledged", "claude_spawned", "harness_spawned", "claude_init", "first_output",
+    "first_text", "first_delta_posted", "claude_result", "model_done", "scrubbed",
+    "finished", "saved", "flushed", "complete_posted", "done",
+];
+
+struct Timeline {
+    dir: String,
+    aid: String,
+    marks: Json,
+}
+
+// The scheduler issues every phase for a given attempt on its owning thread.
+std::thread_local! {
+    static ACTIVE: RefCell<Vec<Timeline>> = RefCell::new(Vec::new());
+}
+
+fn now_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+
+fn path(dir: &str, index: usize) -> String {
+    if index == 0 { format!("{}/flight.ndjson", dir) }
+    else { format!("{}/flight.ndjson.{}", dir, index) }
+}
+
+fn append(dir: &str, kind: &str, mut fields: Json) -> Option<()> {
+    fs::create_dir_all(dir).ok()?;
+    let lock = format!("{}/flight.lock", dir);
+    let guard = OpenOptions::new().write(true).create(true).mode(0o600)
+        .custom_flags(0x20000).open(lock.as_str()).ok()?;
+    guard.try_lock().ok()?;
+    let file = path(dir, 0);
+    if let Ok(info) = fs::symlink_metadata(file.as_str()) {
+        if !info.is_file() { return None; }
+        if info.len() >= 10 * 1024 * 1024 {
+            for i in (0..4).rev() {
+                let from = path(dir, i);
+                let to = path(dir, i + 1);
+                if let Ok(meta) = fs::symlink_metadata(from.as_str()) {
+                    if !meta.is_file() { return None; }
+                    fs::rename(from.as_str(), to.as_str()).ok()?;
+                }
+            }
+        }
+    }
+    let t = now_ms();
+    fields.set("v", Json::uint(1));
+    fields.set("ts", Json::Num(format!("{}.{}{}{}", t / 1000, t / 100 % 10, t / 10 % 10, t % 10)));
+    fields.set("kind", Json::string(kind));
+    let row = format!("{}\n", fields.stringify());
+    let mut writer = OpenOptions::new().append(true).create(true).mode(0o600)
+        .custom_flags(0x20000).open(file.as_str()).ok()?;
+    writer.write_all(row.as_bytes()).ok()
+}
+
+fn simple(dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
+    let mut row = Json::new();
+    if kind == "heartbeat" {
+        if ms < 1000 && ok { return; }
+        row.set("tries", Json::uint(tries));
+        row.set("ok", Json::Flag(ok));
+    } else {
+        if ms < 2000 && ok { return; }
+        row.set("verb", Json::string(match verb {
+            "fetch" | "pull" | "push" | "worktree" | "checkout" | "status" | "rebase" |
+            "clone" | "add" | "commit" | "diff" | "merge" | "log" | "show" => verb,
+            _ => "other",
+        }));
+        if !ok { row.set("fault", Json::string("io")); }
+    }
+    row.set("ms", Json::uint(ms));
+    let _ = append(dir, if kind == "heartbeat" { "runner.heartbeat" } else { "runner.git" }, row);
+}
+
+pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
+    if dir.is_empty() || std::env::var("TICO_FLIGHT_RECORDER").ok().as_deref() == Some("0") { return; }
+    if phase == "heartbeat" || phase == "git" {
+        simple(dir, phase, elapsed_ms, true, 1, aid);
+        return;
+    }
+    if phase == "start" {
+        let _ = append(dir, "runner.start", Json::new());
+        return;
+    }
+    if aid.is_empty() || aid.len() > 200 || !aid.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) { return; }
+    let name = match phase {
+        "started" => "acknowledged",
+        "completed" => "model_done",
+        "complete" => "done",
+        _ => phase,
+    };
+    if !PHASES.contains(&name) && !matches!(name, "start_asked" | "fetch_skipped" | "fetched_first") {
+        return;
+    }
+    let row = ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let index = match active.iter().position(|t| t.aid == aid && t.dir == dir) {
+            Some(i) => i,
+            None if name == "claimed" && active.len() < 4096 => {
+                active.push(Timeline { dir: dir.to_string(), aid: aid.to_string(), marks: Json::new() });
+                active.len() - 1
+            }
+            None => return None,
+        };
+        let timeline = &mut active[index];
+        if name == "claude_result" || !timeline.marks.has(name) {
+            timeline.marks.set(name, Json::uint(elapsed_ms));
+        }
+        if name != "done" { return None; }
+        let done = active.swap_remove(index);
+        let mut row = Json::new();
+        row.set("attempt", Json::Text(done.aid));
+        row.set("phases", done.marks);
+        row.set("total_ms", Json::uint(elapsed_ms));
+        Some(row)
+    });
+    if let Some(row) = row { let _ = append(dir, "runner.turn", row); }
+}
+
+pub fn summary(config: &Json, args: &[String]) -> Result<String, String> {
+    let dir = config.get("state_dir").text();
+    let mut directory = if dir.is_empty() { format!("state-{}", config.get("runner_id").text()) }
+        else { dir.to_string() };
+    let mut duration = 3600000;
+    if args.first().map(|s| s.as_str()) != Some("summary") { return Err("expected flight summary".to_string()); }
+    let mut i = 1;
+    while i < args.len() {
+        let option = args[i].as_str();
+        let Some(value) = args.get(i + 1) else { return Err("missing flight option value".to_string()) };
+        match option {
+            "--dir" => directory = value.clone(),
+            "--since" => duration = report::duration_ms(value).ok_or("invalid --since duration".to_string())?,
+            _ => return Err("unknown flight option".to_string()),
+        }
+        i += 2;
+    }
+    Ok(report::render(&directory, now_ms().saturating_sub(duration)))
+}
+
+pub fn request(req: &Json) -> Json {
+    let dir = req.get("state_dir").text();
+    match req.get("op").text() {
+        "record" => {
+            record(dir, req.get("attempt").text(), req.get("phase").text(), req.get("elapsed_ms").number());
+            Json::Flag(true)
+        }
+        "heartbeat" | "git" => {
+            simple(dir, req.get("op").text(), req.get("elapsed_ms").number(), req.get("ok").flag(),
+                req.get("tries").number(), req.get("verb").text());
+            Json::Flag(true)
+        }
+        "summary" => {
+            let args: Vec<String> = req.get("args").list().iter().map(|v| v.text().to_string()).collect();
+            match summary(req, &args) { Ok(text) => Json::Text(text), Err(_) => Json::Null }
+        }
+        "tail" | "redact" => {
+            let values: Vec<String> = req.get("values").list().iter().map(|v| v.text().to_string()).collect();
+            let text = req.get("text").text();
+            if req.get("op").text() == "tail" { Json::Text(tail(text, &values)) }
+            else { Json::Text(redact(text, &values)) }
+        }
+        _ => Json::Null,
+    }
+}
