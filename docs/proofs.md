@@ -4,7 +4,7 @@
 
 ## Reviewable obligations
 
-The crate root uses Rattle's Rust dialect. Six plain Rattle modules define thirteen total functions. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
+The crate root uses Rattle's Rust dialect. Six plain Rattle modules define fifteen total functions. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
 
 | Source and operation | Claim to check for all inputs | Independent exercise |
 | --- | --- | --- |
@@ -16,6 +16,8 @@ The crate root uses Rattle's Rust dialect. Six plain Rattle modules define thirt
 | [Providers](../src/providers/guards.rt) permission and stop | A selected option belongs to the current noninteractive request and is single use. A requested stop targets a running child that is not closing. | ACP and child-control fixtures. The Boolean guard alone cannot establish the origin of a request. |
 | [Isolation](../src/isolation/limits.rt) restart, pool and elapsed time | Preserve codes through 125, otherwise return zero. Validate ordered endpoints within 10100–10163. Sleep requires a positive delay reached by the interval. | Synthetic policy, lease and idle cases. |
 | [Admission](../src/engine/admission/rules.rt) grant | Grant age must be strictly less than both 30 seconds and the server reservation. | The unit case checks both sides of each limit. A loopback test waits behind active work. |
+| Admission serialization | A cold start requires an expired synthetic login, no plan and no existing allocation. | All eight flag combinations and the 45-second ownership boundary. |
+| Parked provider | Reuse requires no outstanding pause and no shutdown. | Parked Codex fixtures hold and release a goal confirmation. |
 | [HTTP](../src/hub/wire/policy.rt) retry | Retry network status zero, HTTP 429 and 500 through 599 only. | Every integer status from 0 through 601. |
 
 ## What remains outside the claims

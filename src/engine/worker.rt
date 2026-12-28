@@ -68,6 +68,7 @@ pub struct Worker {
     pub capacity: super::capacity::Capacity,
     pub fallback: Option<Json>,
     pub auth_refused: bool,
+    pub windows: Vec<crate::accounts::Window>,
     pub tools_ran: bool,
     pub keep: bool,
     pub watch: bool,
@@ -106,6 +107,7 @@ impl Worker {
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
             recovery: super::resume::Recovery::default(),
             capacity: super::capacity::Capacity::default(),
+            windows: Vec::new(),
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -315,6 +317,11 @@ impl Worker {
                         }
                     }
                     match kind.as_str() {
+                        "rate_limits" => {
+                            if let Some(value) = crate::accounts::window(&self.attempt, &payload) {
+                                self.windows.push(value);
+                            }
+                        }
                         "tool" => self.tools_ran = true,
                         "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
                         "turn_completed" => {

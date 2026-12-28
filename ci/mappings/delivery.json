@@ -1,4 +1,8 @@
 {
+  "src/execute/tests.rs:6556": ["tests/repositories/burst.py", "exercise publishes a completed clean commit into a paired bare local copy, blocks dirty and wrong-repository turns"],
+  "src/execute/tests.rs:6592": ["tests/repositories/burst.py", "exercise blocks a new turn on an uncommitted edit or a commit absent from the synthetic published branch"],
+  "src/execute/tests.rs:6614": ["tests/repositories/burst.py", "exercise classifies running and claimed receipts across restarts without publishing unreviewed commits"],
+  "src/readiness.rs:1566": ["tests/repositories/burst.py", "exercise verifies the preparation ticket in a real loopback heartbeat only for a clean matching checkout"],
   "src/bot_files.rs:109": ["tests/repositories/files.py", "exercise skips symlink reads, replaces a leaf link with a private file, unlinks a second link and preserves its target"],
   "src/bot_files.rs:131": ["tests/repositories/files.py", "exercise recognizes an ordinary .git directory and a linked-worktree pointer file, refusing symlink markers and absent metadata"],
   "src/regular_file.rs:103": ["tests/repositories/files.py", "exercise rejects a held-open FIFO, hard links, oversized and nontext inputs under deadlines, then tests private creation and atomic replacement"],

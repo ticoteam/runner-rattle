@@ -129,7 +129,8 @@ pub fn read(path: &str) -> Answer<Option<Json>> {
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > 65536 {
         return Err("Unexpected worktree marker type or size".to_string());
     }
-    let line = fs::read_to_string(path).map_err(|_| "Cannot read worktree marker".to_string())?;
+    let line = crate::bot_files::regular::text(path, 65536)
+        .map_err(|_| "Cannot read worktree marker".to_string())?;
     let Some(data) = Json::parse(&line) else {
         return Err("Cannot parse worktree marker".to_string());
     };

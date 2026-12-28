@@ -67,3 +67,16 @@ Capacity and turns_at_once equal the requested load. Distinct human-origin turns
 | 30 | 331,916 / 126,514 | 50,004 / 3,238 | 6,340 / 4,525 | 26,884 / 16,477 | 358,356 | 22,388 |
 
 At 30 simultaneous providers, runner plus supervisor and reapers fell from 147,677 to 24,240 KiB PSS (83.6% lower). CPU time in the outer process tree fell from 1.578 to 1.349 seconds. Outer wall time rose from 1.347 to 1.433 seconds. These are single observations on separate workers. Timing variation between D6 and D7 alone exceeds that wall difference. This comparison provides preliminary memory evidence only. Both helpers and the synthetic CLIs are outside the Rattle proof boundary.
+
+## D13 elapsed loopback regression, 2026-12-28
+
+**One diagnostic round, no Rattle timing claim.** [b827924](https://github.com/ticoteam/runner-rattle/actions/runs/52308040698/job/161771277675) repeated the synthetic HTTP and idle checks after the storage and lifecycle changes. Every active round matched exactly at rest and at the hub. The synthetic producer goes directly to the durable outbox. It bypasses the new provider text gathering interval. The [recorded summaries](results/d13-paced.jsonl) include the resource counters from both the three participating roles and the enclosing test process tree. Raw event observations are in the run artifact. The last column is the largest single-process RSS in the tree, including the measuring harness.
+
+| Turns | Rows | Rows/s | Uploads/turn | First p95 ms emitted / committed | Control p95 ms emitted / committed | CPU seconds runner / adapter / hub | Outer CPU s | Peak KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,012 | 100.1 | 386 | 1.781 / 0.633 | 1.961 / 0.776 | 0.531 / 0.779 / 0.351 | 1.683 | 23,564 |
+| 10 | 20,120 | 998.1 | 51 | 1.595 / 0.563 | 4.324 / 3.663 | 2.314 / 4.360 / 0.462 | 7.180 | 36,852 |
+| 30 | 60,360 | 2,967.9 | 47.77 | 18.938 / 0.624 | 19.381 / 8.678 | 4.156 / 8.749 / 1.267 | 14.278 | 66,688 |
+| Idle | 0 | — | — | — | — | 0.094 / 0.151 / 0.087 | 0.349 | 21,016 |
+
+At 30 turns the adapter used 8.75 CPU seconds in the 21.60-second measurement. It is a substantial implementation cost. The two latency origins measure different intervals and the percentiles cannot be subtracted to derive a storage percentile. The 60.08-second idle run saw six heartbeats and 31 claims.

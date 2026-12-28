@@ -2,6 +2,7 @@
 // The only Git inputs for mutation are owned relative fixture paths.
 mod names;
 mod markers;
+pub mod burst;
 mod groups;
 mod safety;
 mod sync;

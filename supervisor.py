@@ -91,7 +91,7 @@ def fixture_git(root, cwd, args):
     if role not in ("sources", "mirrors", "bases") or not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
         return False
     if args == ["remote", "get-url", "origin"]:
-        return role in ("mirrors", "bases")
+        return role in ("sources", "mirrors", "bases")
     if args == ["for-each-ref", "--format=%(refname)"]:
         return role == "bases"
     if args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]:

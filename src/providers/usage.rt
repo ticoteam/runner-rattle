@@ -29,23 +29,15 @@ pub fn date(timestamp: &Json) -> Json {
         two(t / 3600 % 24), two(t / 60 % 60), two(t % 60)))
 }
 
-// Shift the decimal point without a binary floating point round trip.
+// Round to two decimal places. Only a fully spent window may reach 100.
 pub fn percent(v: &Json) -> Json {
-    let raw = v.stringify();
-    let mut digits = String::new();
-    let mut past_point = false;
-    let mut shift = 2u64;
-    for b in raw.bytes() {
-        if b == b'.' && !past_point { past_point = true; continue; }
-        if !b.is_ascii_digit() { return Json::Null; }
-        if past_point && shift == 0 { digits.push('.'); past_point = false; }
-        if past_point { shift -= 1; }
-        if !digits.is_empty() || b != b'0' { digits.push(b as char); }
-    }
-    if digits.is_empty() { return n(0); }
-    if digits.starts_with('.') { digits = format!("0{}", digits); }
-    while shift > 0 { digits.push('0'); shift -= 1; }
-    Json::Num(digits)
+    let Json::Num(raw) = v else { return Json::Null };
+    let Ok(fraction) = raw.parse::<f64>() else { return Json::Null };
+    if !(0.0..=1.0).contains(&fraction) { return Json::Null; }
+    if fraction == 1.0 { return n(100); }
+    let scaled = ((fraction * 10_000.0 + 0.5) as u64).min(9999);
+    if scaled % 100 == 0 { return n(scaled / 100); }
+    Json::Num(format!("{}.{:02}", scaled / 100, scaled % 100))
 }
 
 pub fn count(v: &Json, names: &[&str]) -> u64 {

@@ -1,6 +1,6 @@
 //! Synthetic runtime probes use a fake tool with a fixture label. Only
 //! typed status fields and normalized model rows reach readiness.
-mod models;
+pub(super) mod models;
 use crate::json::Json;
 use super::{signal, spawn};
 

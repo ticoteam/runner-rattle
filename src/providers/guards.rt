@@ -19,3 +19,13 @@ pub fn can_stop(running: bool, closing: bool) -> bool
 {
     running && !closing
 }
+
+// A pause from an unattended turn must land or expire before a new
+// attempt sets the thread's goal again.
+#[total]
+pub fn reusable(pausing: bool, closing: bool) -> bool
+    ensures ordered { result ≡ true → pausing ≡ false }
+    ensures available { result ≡ true → closing ≡ false }
+{
+    !pausing && !closing
+}

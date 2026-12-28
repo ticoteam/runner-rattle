@@ -16,6 +16,9 @@ pub struct Work {
     account: Json,
     verified: bool,
     committed: bool,
+    models: bool,
+    names: bool,
+    scope: bool,
 }
 
 impl Work {
@@ -23,7 +26,7 @@ impl Work {
     pub fn live(&self) -> bool { matches!(self.stage, "running" | "cancel" | "kill") }
     pub fn finished(&self) -> bool { self.stage == "done" }
 
-    fn answer(&mut self, event: &Json, now: u64, epoch: u64) {
+    fn answer(&mut self, event: &Json, now: u64, epoch: u64, catalog: &mut super::catalog::Catalog) {
         match event.get("op").text() {
             "in" if self.stage == "running" => {
                 let line = event.get("line").text();
@@ -33,6 +36,9 @@ impl Work {
                 self.verified = frame.get("verified").flag();
                 self.account = report::account(&self.runtime, &frame);
                 self.result = report::windows(&frame, epoch.saturating_add(now / 1000));
+                if self.kind == "usage" && self.verified && self.models {
+                    catalog.attach(&mut self.result, &frame, &self.runtime, &self.subscription, self.names, now);
+                }
             }
             "exit" if self.live() => {
                 let ok = self.stage == "running" && now < self.until && event.get("code").stringify() == "0";
@@ -88,6 +94,18 @@ impl Work {
                     body.set("seven_day", body.get("weekly").clone());
                     body.remove("weekly");
                 }
+                if self.kind == "usage" {
+                    if !self.scope { body.remove("scoped_model"); }
+                    if body.get("state").text() == "unavailable" { body.set("state", Json::string("failed")); }
+                    if body.get("state").text() == "succeeded" {
+                        for key in ["seven_day", "five_hour"] {
+                            let mut window = body.get(key).clone();
+                            window.remove("reported_at");
+                            window.remove("status");
+                            body.set(key, window);
+                        }
+                    }
+                }
                 let verb = if self.kind == "usage" { "usage" } else { "refreshed" };
                 body.set(if self.kind == "usage" { "id" } else { "lease" }, Json::string(&self.request));
                 path = format!("runner-claude-logins/{}/{}", self.subscription, verb);
@@ -124,6 +142,8 @@ impl Accounts {
             owner, generation, stage: if denied { "report" } else { "new" },
             until: 0, retry: 0, result: Json::Null, account: Json::Null,
             verified: false, committed: false,
+            models: row.get("models").flag(), names: row.get("display_names").flag(),
+            scope: row.get("scoped_model").flag(),
         });
     }
 
@@ -166,7 +186,7 @@ impl Accounts {
                 for item in body.get("refreshes").list().iter().take(8) { self.offer(item, "recheck"); }
             }
         } else if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-            job.answer(event, now, self.epoch);
+            job.answer(event, now, self.epoch, &mut self.catalog);
         }
     }
 

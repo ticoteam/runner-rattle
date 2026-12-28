@@ -123,7 +123,7 @@ fn update(source: &str, folder: &str, stage: bool, expected: &str) -> Option<Str
     let _source_gate = crate::repositories::guard(source).ok()?;
     let old = git(folder, &["rev-parse", "--verify", "HEAD"])?;
     let base = old.trim();
-    if fs::read_to_string(marker.as_str()).ok()? != format!("{}\n{}\n", source, base) ||
+    if crate::bot_files::regular::text(&marker, 1200).ok()? != format!("{}\n{}\n", source, base) ||
         !matches!(git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim(), "main" | "master") ||
         !clean(folder) { return None; }
     if expected.is_empty() {

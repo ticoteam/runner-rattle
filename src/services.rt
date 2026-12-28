@@ -23,6 +23,7 @@ use crate::process;
 pub use ready::{fixture_reports, instructions, publish, readiness};
 pub use access::mcp_for_run;
 pub use artifacts::pending_under;
+pub(crate) use runtime::models::claude as claude_models;
 
 fn tail(text: &str, limit: usize) -> String {
     let skip = text.chars().count().saturating_sub(limit);
@@ -94,6 +95,7 @@ impl Services {
     }
 
     pub fn listed(&mut self, beat: &Json) {
+        self.accounts.gates(beat);
         if let Json::List(_) = beat.get("compute_jobs") { self.jobs.listed(beat.get("compute_jobs")); }
         if beat.has("relay_hints_v1") { self.side.pushed = beat.get("relay_hints_v1").flag(); }
         self.side.hinted |= beat.get("importers_hint").flag();
@@ -119,6 +121,9 @@ impl Services {
         self.accounts.hint(key);
     }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
+    pub fn usage(&mut self, reading: crate::accounts::Window, now: u64) {
+        self.accounts.remember(reading, now);
+    }
     pub fn refused(&mut self, attempt: &Json, now: u64) -> Option<Json> {
         self.accounts.refused(attempt, now)
     }

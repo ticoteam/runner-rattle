@@ -23,12 +23,37 @@ pub struct Admission {
     pub lost_continuation: bool,
     pub returned: bool,
     pub yielding: bool,
+    cold: bool,
+    plan: bool,
+    sharing: bool,
+    holding: bool,
+    warm_by: Option<u64>,
     gate: Gate,
     permit: bool,
     refusals: u64,
 }
 
 impl Admission {
+    pub fn configure(&mut self, config: &Json, job: &Json) {
+        let profile = job.get("profile").text();
+        let owner = if profile.is_empty() { config } else { config.get("profiles").get(profile) };
+        let expiry = owner.get("runtimes").get("claude").get("synthetic_expiry_ms");
+        let expired = matches!(expiry, Json::Num(_)) && config.has("fixture_epoch_s") &&
+            expiry.number() <= config.get("fixture_epoch_s").number().saturating_mul(1000);
+        let plan = !crate::accounts::binding(job).is_empty() &&
+            job.get("synthetic_subscription").get("runtime").text() == "claude";
+        self.cold = expired;
+        self.plan = plan;
+    }
+
+    pub fn owns_login(&mut self, now: u64, started: bool, exited: bool, done: bool) -> bool {
+        if !self.holding { return false; }
+        if done || (started && (exited || now >= *self.warm_by.get_or_insert(now.saturating_add(45_000)))) {
+            self.holding = false;
+        }
+        self.holding
+    }
+
     pub fn unconfirmed(&self) -> bool { self.gate == Gate::Sent }
 
     pub fn send(&self, aid: &str, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
@@ -48,6 +73,8 @@ impl Admission {
     }
 
     pub fn release(&mut self) {
+        self.holding = false;
+        self.warm_by = None;
         self.local = false;
         self.permit = false;
         self.grant = None;
@@ -95,7 +122,7 @@ fn operation(w: &mut Worker, op: &str, now: u64) -> Result<(), String> {
 // even with a retained grant, except for Claude's deferred launch. No
 // model prompt is issued here, including after a failed resume.
 pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
-    parked: Option<&Parked>, snapshot: &Option<Json>) -> Result<(), String> {
+    parked: Option<&Parked>, snapshot: &Option<Json>, login_busy: &mut bool) -> Result<(), String> {
     let late = matches!(w.attempt.get("config").get("runtime").text(),
         "claude" | "claude-code" | "claude_code");
     w.admission.local = true;
@@ -105,7 +132,13 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
         if w.prepared_handle.is_some_and(|picked| !parked.is_some_and(|p| p.handle == picked)) {
             return Err("Prepared provider exited during admission. Held for review".to_string());
         }
-        let force = !late && matches!(gate, Gate::Host | Gate::Thread);
+        let cold = gate == Gate::Ack && late && !w.voice.enabled() &&
+            rules::serial(w.admission.cold, w.admission.plan, actual);
+        if cold && w.admission.sharing && *login_busy {
+            w.admission.local = false;
+            return Ok(());
+        }
+        let force = cold || !late && matches!(gate, Gate::Host | Gate::Thread);
         let reserve = w.attempt.get("start_reservation_seconds").number();
         if w.attempt.has("start_reservation_seconds") && !matches!(gate, Gate::Preparing | Gate::Sent)
             && !w.admission.permit && (force || !w.admission.valid(now, reserve)) {
@@ -140,6 +173,21 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
                 w.admission.gate = Gate::Ack;
             }
             Gate::Ack => {
+                if cold {
+                    if *login_busy {
+                        w.admission.sharing = true;
+                        w.admission.release();
+                        if w.attempt.has("start_reservation_seconds") {
+                            let call = hub.send(&format!("attempts/{}/start-place", w.aid), "",
+                                r#"{"waiting":"shared login"}"#);
+                            schedule(queue, "waiting", &w.aid, call, now);
+                        }
+                        return Ok(());
+                    }
+                    w.admission.sharing = false;
+                    w.admission.holding = true;
+                    *login_busy = true;
+                }
                 let thread = if w.admission.lost_continuation { w.attempt.get("continue_thread").text() }
                     else if w.voice.enabled() { w.attempt.get("thread_id").text() }
                     else if let Some(p) = parked { p.host.session_id() }
@@ -162,6 +210,25 @@ pub fn person(message: &Json) -> bool {
     message.get("from_actor").text().starts_with("human:") ||
         (message.get("sender_id").text() == "keeper" && !matches!(refs.get("carries"), Json::Null)
             && refs.get("from").text().starts_with("human:"))
+}
+
+#[test]
+fn shared_login_rule_and_hold_limit() {
+    for old in [false, true] {
+        for plan in [false, true] {
+            for allocated in [false, true] {
+                assert_eq!(rules::serial(old, plan, allocated), old && !(plan || allocated));
+            }
+        }
+    }
+    let mut a = Admission::default();
+    a.holding = true;
+    assert!(a.owns_login(1, false, true, false));
+    assert!(a.owns_login(30, true, false, false));
+    assert!(a.owns_login(45029, true, false, false));
+    assert!(!a.owns_login(45030, true, false, false));
+    a.holding = true;
+    assert!(!a.owns_login(45031, true, true, false));
 }
 
 #[test]

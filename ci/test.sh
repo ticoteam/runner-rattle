@@ -33,6 +33,7 @@ phase core handback python3 tests/handback.py "$bin" || fail=1
 phase core afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
 phase admission isolation python3 tests/isolation/run.py "$bin" || fail=1
 phase admission health python3 tests/health.py "$bin" || fail=1
+phase admission cold python3 tests/cold.py "$bin" || fail=1
 phase admission capacity python3 tests/providers/capacity.py "$bin" || fail=1
 phase core turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 phase storage worktrees python3 tests/worktrees/run.py "$bin" || fail=1

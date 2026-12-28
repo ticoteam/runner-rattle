@@ -86,6 +86,43 @@ def claude_usage():
     assert grouped["reset_credits"]["available"] == len(grouped["reset_credits"]["options"]) == 21
 
 
+def usage_catalog():
+    def read(job, frame):
+        request = dict(id="read", subscription="plan", synthetic=True, **job)
+        child = "svc-auth-1"
+        rows = run(tick, answer("claude", dict(usage=[request])), tick,
+                   dict(op="in", id=child, line=json.dumps(frame)),
+                   dict(op="exit", id=child, code=0), tick)
+        action = rows[-1]["actions"][0]
+        assert action["path"] == "runner-claude-logins/plan/usage"
+        return action["body"]
+
+    job = dict(provider="codex", models=True)
+    model = dict(model="demo", displayName="Demo", defaultReasoningEffort="low",
+                 supportedReasoningEfforts=[dict(reasoningEffort="low")])
+    data = dict(usage, model_pages=[dict(data=[dict(id="old")])],
+                refreshed_pages=[dict(nextCursor="next", data=[model]),
+                                 dict(data=[model, dict(id="other"), dict(id="hidden", hidden=True)])])
+    shown = read(job, data)
+    assert [m["slug"] for m in shown["codex_models"]] == ["demo", "other"]
+    assert "display_name" not in shown["codex_models"][0]
+    assert set(shown["seven_day"]) == {"used_percent", "resets_at"}
+    assert read(dict(job, display_names=True), data)["codex_models"][0]["display_name"] == "Demo"
+    assert "codex_models" not in read(dict(job, models=False), data)
+    assert "codex_models" not in read(job, dict(data, refreshed_pages=[dict(error="failed")]))
+    assert read(job, dict(data, refreshed_pages=[dict(data=[])]))["codex_models"] == []
+    week = dict(percent=25, resets_at="2024-01-05T00:00:00Z")
+    model = dict(resolvedModel="claude-demo", displayName="Demo")
+    init = dict(response=dict(subtype="success", request_id="tico-models", response=dict(models=[model])))
+    data = dict(synthetic=True, verified=True, seven_day=week, initialize=init,
+                limits=[dict(week, scope=dict(model=dict(display_name="Demo")))])
+    job = dict(provider="claude", models=True)
+    assert "scoped_model" not in read(job, data)
+    shown = read(dict(job, scoped_model=True), data)
+    assert shown["scoped_model"] == "Demo" and shown["claude_models"][0]["slug"] == "claude-demo"
+    assert "claude_models" not in read(job, dict(data, initialize=None))
+
+
 def session():
     child = "svc-auth-1"
     opening = [tick, answer("logins", dict(logins=[login])), tick]
@@ -436,6 +473,7 @@ for line in sys.stdin:
 
 identity()
 claude_usage()
+usage_catalog()
 session()
 plans()
 selections()

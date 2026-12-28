@@ -56,15 +56,16 @@ pub fn running(directory: &str, aid: &str) -> Result<(), String> {
     Ok(())
 }
 
-// A started burst may have local changes. This offline harness cannot publish
-// a checkout during recovery, so report the outstanding work to the test hub.
+// Recovery checks the saved Burst copy without advancing it. A claimed-only
+// attempt cannot have left any tool work in its checkout.
 pub fn validate(directory: &str, aid: &str) -> Result<bool, String> {
     let rows = query(directory, "attempt", vec![Json::string(aid)])?;
     if let Some(row) = rows.first() {
         if !matches!(row.get("phase").text(), "synced" | "historical" | "") {
             if row.get("phase").text() == "running" {
                 let receipt = Json::parse(row.get("payload").text()).ok_or("invalid receipt".to_string())?;
-                return Ok(matches!(receipt.get("burst_repository"), Json::Text(_)));
+                return Ok(matches!(receipt.get("burst_repository"), Json::Text(_)) &&
+                    !crate::repositories::burst::recovered(directory, &receipt));
             }
             return Ok(false);
         }

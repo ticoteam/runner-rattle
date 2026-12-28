@@ -127,9 +127,11 @@ fn login_summary(config: &Json, assignments: &Json, kind: &str, probe: &Json, ro
         // The machine's usage remains visible when a second login is out.
         // Other named windows travel in the separate profile summary.
         let source = if shared { worst } else { probe };
-        if (own || shared) && source.get("authenticated").text() == "ready" {
-            for key in ["weekly", "five_hour"] {
-                if source.has(key) { row.set(key, source.get(key).clone()); }
+        for key in ["weekly", "five_hour", "model_weekly"] {
+            if probe.get(key).get("origin").text() == "subscription" {
+                row.set(key, probe.get(key).clone());
+            } else if (own || shared) && source.get("authenticated").text() == "ready" && source.has(key) {
+                row.set(key, source.get(key).clone());
             }
         }
     }
@@ -312,6 +314,12 @@ fn report(config: &Json, assignment: &Json) -> Json {
     row.set("repository", bounded(&repo, 2000));
     row.set("repository_present", Json::Flag(present));
     row.set("configuration_valid", Json::Flag(valid));
+    if let Json::Text(ticket) = assignment.get("burst_preparation") {
+        if present && valid && ticket.len() <= 64 &&
+            crate::repositories::burst::ready(config, bot, assignment.get("repository").text(), &repo) {
+            row.set("burst_preparation", Json::string(ticket));
+        }
+    }
     row.set("repository_revision", bounded(config.get("revisions").get(bot).text(), 100));
     if config.get("published").has(bot) {
         row.set("published", Json::Flag(config.get("published").get(bot).flag()));

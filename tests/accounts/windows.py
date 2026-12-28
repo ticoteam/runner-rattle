@@ -1,0 +1,138 @@
+"""Negotiated usage provenance and scoped plan windows from a supervised turn."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+assert __debug__
+binary = Path(sys.argv[1]).resolve()
+supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
+plan = dict(synthetic=True, id="demo", runtime="claude", kind="claude_login", revision=1)
+job = dict(id="hold", bot="fixture", prompt="hello", lease_seconds=60,
+           config=dict(runtime="claude"), synthetic_subscription=plan)
+accepted = dict(subscription_usage_sources=True, subscription_usage_attempts=True,
+                subscription_usage_models=True)
+config = dict(runner_id="sim", synthetic_accounts=True, fixture_epoch_s=1760000000,
+              runtimes=dict(claude=dict(installed=True, authenticated="missing"),
+                            codex=dict(installed=True, authenticated="ready")))
+
+
+def replay():
+    own = dict(id="login-turn", config=dict(runtime="codex"))
+    full = dict(op="window", attempt=job, window_minutes=10080, used_percent=77)
+    events = [
+        dict(op="window", attempt=own, window_minutes=300, used_percent=12.5, plan_type="pro"),
+        dict(op="window", attempt=own, window_minutes=300, used_percent=101),
+        full, dict(op="readiness"),
+        dict(op="beat", subscription_usage_sources=True),
+        dict(op="window", attempt=job, scope="model", used_percent=99),
+        dict(op="readiness"), dict(op="beat", **accepted), dict(op="readiness"),
+        dict(op="forget", runtime="codex"), dict(op="readiness"),
+    ]
+    body = json.dumps(dict(config=config, events=events))
+    result = subprocess.run([binary, "--accounts"], text=True, input=body + "\n", capture_output=True,
+                            check=True, timeout=10)
+    initial, partial, complete, last = [state["readiness"]["runtimes"] for state in
+                                      json.loads(result.stdout)["states"] if "readiness" in state]
+    assert initial["codex"]["account"]["plan"] == "pro"
+    assert initial["codex"]["five_hour"]["used_percent"] == 12.5
+    assert "origin" not in initial["codex"]["five_hour"] and "weekly" not in initial["claude"]
+    assert partial["codex"]["five_hour"]["origin"] == "login"
+    assert partial["claude"]["weekly"]["subscription_id"] == "demo"
+    assert "attempt_id" not in partial["claude"]["weekly"] and "model_weekly" not in partial["claude"]
+    assert complete["claude"]["model_weekly"]["used_percent"] == 99
+    assert complete["claude"]["weekly"]["attempt_id"] == "hold"
+    assert "account" not in last["codex"] and "five_hour" not in last["codex"]
+
+
+class Hub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, obj, status=200):
+        raw = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.reply([])
+
+    def do_POST(self):
+        hub = self.server
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/runners/heartbeat"):
+            row = data["readiness"]["runtimes"]["claude"]
+            if "model_weekly" in row:
+                hub.earlier = row
+                self.reply(dict(error=dict(detail="body.readiness.runtimes.claude.model_weekly: Extra input")), 422)
+                return
+            if hub.earlier and "weekly" in row:
+                hub.retried = row
+            self.reply(accepted)
+            return
+        if self.path.endswith("/jobs/claim") and not hub.sent:
+            hub.sent = True
+            self.reply(dict(attempt=job))
+            return
+        if self.path.endswith("/events"):
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+            return
+        if self.path.endswith("/complete"):
+            hub.done = data["outcome"]
+        self.reply({})
+
+
+def exercise(root, hub):
+    hub.sent, hub.earlier, hub.retried, hub.done = False, None, None, None
+    (root / "runner.json").write_text(json.dumps(dict(config, url=f"http://127.0.0.1:{hub.server_port}")))
+    (root / "fake").mkdir()
+    (root / "fake/claude.py").write_text("""
+import json, sys
+for line in sys.stdin:
+    info = dict(rateLimitType="seven_day_overage_included", utilization=.99999, status="allowed_warning",
+                resetsAt=1760030000, unifiedWindows=dict(seven_day=dict(utilization=.17, resetsAt=1760030000),
+                    five_hour=dict(status="allowed", resetsAt=1760010000)))
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=info)), flush=True)
+    print(json.dumps(dict(type="result",result="finished",is_error=False)), flush=True)
+    break
+""")
+    worker = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
+                              stdout=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 15
+        while not hub.done or not hub.retried:
+            assert worker.poll() is None and time.monotonic() < end, "missing negotiated usage"
+            time.sleep(.03)
+        assert hub.done == "completed"
+        assert hub.earlier["authenticated"] == "missing"
+        assert hub.earlier["model_weekly"]["used_percent"] == 99.99
+        assert hub.earlier["model_weekly"]["status"] == "allowed_warning"
+        assert hub.earlier["weekly"]["used_percent"] == 17
+        assert hub.earlier["five_hour"]["used_percent"] is None
+        for field in ["weekly", "five_hour", "model_weekly"]:
+            row = hub.earlier[field]
+            assert (row["origin"], row["subscription_id"], row["attempt_id"]) == ("subscription", "demo", "hold")
+        assert hub.retried == {k: v for k, v in hub.earlier.items() if k != "model_weekly"}
+    finally:
+        worker.terminate()
+        worker.wait(timeout=10)
+    assert worker.returncode == 0
+
+
+replay()
+with tempfile.TemporaryDirectory(prefix="runner-rattle-usage-", dir="/tmp") as temp:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            exercise(Path(temp), server)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+print("Negotiated operator and plan windows preserved distinct usage and model scopes")

@@ -55,6 +55,9 @@ fn remove(row: &mut Json, key: &str) -> bool {
 
 fn strip(body: &mut Json, key: &str) -> bool {
     let mut changed = false;
+    if key == "usage.model_weekly" {
+        return strip(body, "readiness.model_weekly") | strip(body, "profiles.model_weekly");
+    }
     if OPTIONAL.contains(&key) { return remove(body, key); }
     if let Json::Object(fields) = body {
         for (name, value) in fields {
@@ -75,9 +78,9 @@ fn strip(body: &mut Json, key: &str) -> bool {
                                 if field == "goals" {
                                     changed |= remove(row, "goals") | remove(row, "commands");
                                 } else if group == "runtimes" && field == "runtime_usage" {
-                                    changed |= remove(row, "weekly") | remove(row, "five_hour");
-                                } else if group == "runtimes" && field == "key" {
-                                    changed |= remove(row, "key");
+                                    changed |= remove(row, "weekly") | remove(row, "five_hour") | remove(row, "model_weekly");
+                                } else if group == "runtimes" && matches!(field, "key" | "model_weekly") {
+                                    changed |= remove(row, field);
                                 }
                             }
                         }
@@ -152,6 +155,7 @@ impl Negotiation {
         self.posts += 1;
         if status == 413 { return split(&mut self.body, page); }
         if status != 422 { return false; }
+        if detail.contains("model_weekly") && self.hold("usage.model_weekly", now) { return true; }
         let extra = detail.to_lowercase().contains("extra");
         let mut refused = Vec::new();
         let mut any_cap = false;
@@ -215,6 +219,17 @@ impl Negotiation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_hub_rejects_only_model_week() {
+        let mut negotiation = Negotiation::new();
+        let mut page = Json::new();
+        let body = Json::parse(r#"{"readiness":{"runtimes":{"claude":{"model_weekly":{},"weekly":{}}}},"profiles":[{"runtimes":{"claude":{"model_weekly":{},"five_hour":{}}}}]}"#).unwrap();
+        negotiation.begin(body, 0);
+        assert!(negotiation.retry(422, "body.readiness.runtimes.claude.model_weekly: Extra input", 1, &mut page));
+        let data = negotiation.body.stringify();
+        assert!(!data.contains("model_weekly") && data.contains("weekly") && data.contains("five_hour"));
+    }
 
     #[test]
     fn expires_without_losing_other_fields() {

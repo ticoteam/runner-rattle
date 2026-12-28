@@ -178,7 +178,8 @@ fn remove(config: &Json, base: &str, path: &str, row: &Json) -> Answer<()> {
     }
     // Recheck the local task state immediately before the Git operation. Never
     // use a forced removal, reset, clean, arbitrary shell or remote command.
-    let fresh = fs::read_to_string("runner.json").map_err(|_| "Missing task state".to_string())?;
+    let fresh = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
+        .map_err(|_| "Missing task state".to_string())?;
     let current = Json::parse(&fresh).ok_or_else(|| "Invalid task state".to_string())?;
     if !removing(&current, task) || current.get("repos").get(row.get("repo").text()).text() != base
         || current.get("projects_dir").text() != config.get("projects_dir").text() {

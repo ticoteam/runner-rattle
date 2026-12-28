@@ -30,6 +30,9 @@ providers-guards-selectable = grind_qf
 pub providers-guards-can_stop {𝓁} : needs.providers-guards-can_stop-needs {𝓁}
 providers-guards-can_stop = grind_qf
 
+pub providers-guards-reusable {𝓁} : needs.providers-guards-reusable-needs {𝓁}
+providers-guards-reusable = grind_qf
+
 pub isolation-limits-restart {𝓁} : needs.isolation-limits-restart-needs {𝓁}
 isolation-limits-restart = grind_qf
 
@@ -41,6 +44,9 @@ isolation-limits-elapsed = grind_qf
 
 pub engine-admission-rules-fresh {𝓁} : needs.engine-admission-rules-fresh-needs {𝓁}
 engine-admission-rules-fresh = grind_qf
+
+pub engine-admission-rules-serial {𝓁} : needs.engine-admission-rules-serial-needs {𝓁}
+engine-admission-rules-serial = grind_qf
 
 pub hub-wire-policy-retry {𝓁} : needs.hub-wire-policy-retry-needs {𝓁}
 hub-wire-policy-retry = grind_qf

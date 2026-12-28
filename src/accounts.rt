@@ -2,6 +2,9 @@
 // successful child exit still requires an explicit verified status frame.
 mod report;
 mod marks;
+mod windows;
+mod catalog;
+pub use windows::{window, Window};
 mod credits;
 pub(crate) use report::stamp;
 mod plans;
@@ -118,7 +121,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn project(&self, now: u64) -> Json {
+    fn project(&self, now: u64, gates: &windows::Gates) -> Json {
         let mut status = Json::new();
         let signed = self.signed && now >= self.rejected_until;
         status.set("signed_in", Json::Flag(signed));
@@ -126,16 +129,16 @@ impl Entry {
         status.set("authenticated", Json::string(state));
         if signed {
             if !matches!(self.account, Json::Null) { status.set("account", self.account.clone()); }
-            for field in ["weekly", "five_hour"] {
-                if self.usage.has(field) { status.set(field, self.usage.get(field).clone()); }
-            }
         }
+        gates.attach(&mut status, &self.usage, signed);
         status
     }
 }
 
 #[derive(Default)]
 pub struct Accounts {
+    catalog: catalog::Catalog,
+    gates: windows::Gates,
     marks: marks::Marks,
     enabled: bool,
     now: u64,
@@ -332,11 +335,11 @@ impl Accounts {
                 runtimes.set(&row.runtime, global);
                 continue;
             }
-            let mut values = row.project(now);
+            let mut values = row.project(now, &self.gates);
             if row.profile.is_empty() {
                 global.set("signed_out", Json::Flag(self.marks.has(&row.runtime)));
                 if global.has("probe") { global.set("_login_generation", Json::uint(row.generation)); }
-                for field in ["account", "weekly", "five_hour", "authenticated"] { global.remove(field); }
+                for field in ["account", "weekly", "five_hour", "model_weekly", "authenticated"] { global.remove(field); }
                 for (key, value) in values.fields() { global.set(key, value.clone()); }
             } else {
                 let mut group = object(global.get("profiles"));
@@ -382,6 +385,10 @@ pub fn request(input: &Json) -> Json {
             "shutdown" => accounts.shutdown(&mut actions),
             "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
             "account" => actions.push(report::account(event.get("runtime").text(), event)),
+            "beat" => accounts.gates(event),
+            "window" => {
+                if let Some(value) = window(event.get("attempt"), event) { accounts.remember(value, now); }
+            }
             "select" => {
                 let outcome = match select(&config, event, event.get("turn").flag()) {
                     Ok(name) => Json::Text(name),
@@ -403,6 +410,9 @@ pub fn request(input: &Json) -> Json {
         accounts.project(&mut config, now);
         let mut row = Json::new();
         row.set("profiles", config.get("account_profiles").clone());
+        if event.get("op").text() == "readiness" {
+            row.set("readiness", crate::services::readiness(&config, input.get("assignments")));
+        }
         row.set("actions", Json::List(actions));
         row.set("live", accounts.plans.report());
         row.set("busy", Json::Flag(accounts.busy()));

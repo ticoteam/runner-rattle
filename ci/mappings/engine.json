@@ -1,4 +1,6 @@
 {
+  "src/execute/tests.rs:98": ["tests/cold.py", "a matching synthetic plan can start while another lazy Claude is renewing the shared sign-in"],
+  "src/execute/tests.rs:617": ["tests/cold.py", "shared cold start returns the pre-start place. Synthetic memory samples hold allocation after the owner has exited"],
   "src/execute/tests.rs:701": ["tests/handback.py", "shutdown while started awaits acceptance, start_wait, and disconnect followed by replay with stable bytes"],
   "src/execute/tests.rs:1873": ["tests/handback.py", "reserved Claude starts before process creation and without an additional place"],
   "src/execute/tests.rs:1878": ["tests/handback.py", "payer_wait becomes historical without a completion. Repair after interrupted SQL phase change"],

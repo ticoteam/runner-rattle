@@ -204,6 +204,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             if session.trim().is_empty() || (h.confirmed && session != h.session.as_str()) { return; }
             h.session = session.to_string();
             h.confirmed = true;
+            h.accepted_turn = true;
             emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
         }
         "task_started" => {
@@ -234,6 +235,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+    if parent.is_empty() { h.accepted_turn = true; }
     if parent.is_empty() && error == "authentication_failed" { h.first("sign_in_failed".to_string()); }
     if parent.is_empty() && h.config.get("voice").flag() && !msg.get("model").text().is_empty() {
         emit(out, obj(vec![("kind", s("voice_model")), ("model", msg.get("model").clone())]));
@@ -260,14 +262,29 @@ fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
     if info.get("status").text() == "rejected" { h.first("quota_refused".to_string()); }
     let main = info.get("rateLimitType").text();
     let windows = info.get("unifiedWindows");
-    for (name, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
-        let window = windows.get(name);
-        if null(window) && main != name { continue; }
-        let w = if null(window) { info } else { window };
-        let state = if main == name { info.get("status").clone() } else { Json::Null };
+    let mut covered = false;
+    for (name, window) in windows.fields() {
+        if !matches!(window, Json::Object(_)) { continue; }
+        let minutes = match name.as_str() { "five_hour" => 300, "seven_day" => 10080, _ => continue };
+        let own = name == main;
+        covered |= own;
+        let mut percent = usage::percent(window.get("utilization"));
+        if own && null(&percent) { percent = usage::percent(info.get("utilization")); }
+        let reset = if own && null(window.get("resetsAt")) { info } else { window };
+        let state = if matches!(window.get("status"), Json::Text(_)) { window.get("status").clone() }
+            else if own { info.get("status").clone() } else { Json::Null };
         let event = obj(vec![("kind", s("rate_limits")), ("window_minutes", n(minutes)),
-            ("used_percent", usage::percent(w.get("utilization"))), ("resets_at", usage::date(w.get("resetsAt"))),
-            ("status", state)]);
+            ("used_percent", percent), ("resets_at", usage::date(reset.get("resetsAt"))), ("status", state)]);
+        if h.first(event.stringify()) { emit(out, event); }
+    }
+    if !covered {
+        let minutes = match main { "five_hour" => n(300), "seven_day" => n(10080), _ => Json::Null };
+        let model = main == "seven_day_overage_included";
+        let percent = if model || !null(&minutes) { usage::percent(info.get("utilization")) } else { Json::Null };
+        let mut event = obj(vec![("kind", s("rate_limits")), ("window_minutes", minutes),
+            ("used_percent", percent), ("resets_at", usage::date(info.get("resetsAt"))),
+            ("status", info.get("status").clone())]);
+        if model { event.set("scope", s("model")); }
         if h.first(event.stringify()) { emit(out, event); }
     }
 }
@@ -286,6 +303,7 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         if h.error.trim().is_empty() { h.error = f.get("subtype").text().to_string(); }
         if h.error.trim().is_empty() { h.error = "Claude stopped without a result".to_string(); }
     } else { h.answer = f.get("result").text().to_string(); }
+    if !h.error.starts_with("No conversation found with session ID") { h.accepted_turn = true; }
     let mut marker = f.clone();
     marker.set("meter_boundary", n(h.requests.len() as u64));
     h.pending.push(marker);

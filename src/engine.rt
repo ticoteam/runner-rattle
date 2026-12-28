@@ -240,7 +240,7 @@ impl Engine {
             worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
             worktrees::assigned(&self.config, bot, task)
-        };
+        }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path));
         let mut reg = event("claim", aid, now);
         if attempt.has("lease_seconds") { reg.set("lease_seconds", attempt.get("lease_seconds").clone()); }
         let extra = crate::integrations::prepare(&self.config, &attempt);
@@ -279,6 +279,7 @@ impl Engine {
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         self.services.account_start(&w.attempt);
+        w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
         w.watch = self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
@@ -544,6 +545,8 @@ impl Engine {
         if !self.stopping { self.health.tick(&self.config, &self.hub, now, active); }
         let snapshot = self.health.snapshot(self.config.get("features").get("load_snapshot").flag(), active);
         let mut places = self.workers.iter().filter(|w| !w.sealed && (w.started || w.admission.local)).count() as u64;
+        let mut login_busy = self.workers.iter_mut().any(|w|
+            w.admission.owns_login(now, w.started, w.exited, w.sealed || w.interrupted || w.fallback.is_some()));
         for w in &mut self.workers {
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
@@ -617,6 +620,8 @@ impl Engine {
                             w.completion.set("auth_rejected", summary);
                         }
                     }
+                    crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
+                        permitted && !w.interrupted, &mut w.completion);
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
@@ -644,7 +649,7 @@ impl Engine {
                         else { state.get("routine_limit").number() };
                     let occupied = w.started || w.admission.local;
                     if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || places < limit {
-                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot);
+                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot, &mut login_busy);
                         if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
                             self.lifecycle.apply(&event("start_sent", &w.aid, now));
                         }
@@ -655,6 +660,7 @@ impl Engine {
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
             let pending = w.sealed && !w.outbox.closed();
+            for window in w.windows.drain(..) { self.services.usage(window, now); }
             w.upload(&self.hub, &mut self.load, now * 1000);
             if pending && w.outbox.closed() {
                 self.lifecycle.apply(&event("delivered", &w.aid, now));
@@ -740,7 +746,7 @@ impl Engine {
 }
 
 fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64,
-    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>) {
+    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>, login_busy: &mut bool) {
     let aid = w.aid.as_str();
     let pending = queue.iter().any(|r| r.aid == aid &&
         matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
@@ -758,7 +764,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if !w.goal.ready() || !w.material.ready() { return; }
     if !w.started && now >= w.next_start &&
         !pending {
-        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot) {
+        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot, login_busy) {
             w.fail(&reason);
         }
     } else if w.started && !w.voice.enabled() && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&

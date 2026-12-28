@@ -1,6 +1,18 @@
 #![dialect(Rattle)]
 
 #[total]
+pub fn serial(expired: bool, plan: bool, allocated: bool) -> bool
+    ensures needs_renewal { result ≡ true → expired ≡ true }
+    ensures local_only { result ≡ true → plan ≡ false }
+    ensures before_spawn { result ≡ true → allocated ≡ false }
+    ensures required { expired ≡ true → plan ≡ false → allocated ≡ false → result ≡ true }
+{
+    if plan { return false; }
+    if allocated { return false; }
+    expired
+}
+
+#[total]
 pub fn fresh(age: u64, reservation: u64) -> bool
     ensures local { result ≡ true → age < 30000 }
     ensures remote { result ≡ true → age < reservation }

@@ -19,7 +19,7 @@ impl Host {
     pub fn pausing(&self) -> bool { !self.parking.sent.is_empty() }
 
     pub fn take_parked(&mut self) -> bool {
-        if self.pausing() || self.closing { return false; }
+        if !super::guards::reusable(self.pausing(), self.closing) { return false; }
         self.parking.active = false;
         true
     }
