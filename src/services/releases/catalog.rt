@@ -1,0 +1,268 @@
+//! Bounded reader for the declaration syntax used by the four runner harnesses.
+//! No filenames are opened. No program, login argument, URL or environment
+//! setting is returned or acted on. Version comparisons use the readiness rules.
+use crate::json::Json;
+
+fn strings(value: &Json) -> bool {
+    matches!(value, Json::List(_)) && value.list().len() <= 128 &&
+        value.list().iter().all(|item| matches!(item, Json::Text(_)))
+}
+
+fn value(raw: &str) -> Option<Json> {
+    if raw.len() > 8192 { return None; }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let literal = rest.strip_suffix('\'')?;
+        if literal.contains('\'') { return None; }
+        return Some(Json::string(literal));
+    }
+    // The only multiline values in the declarations are lists of strings.
+    let parsed = if let Some(body) = raw.strip_suffix(']') {
+        let body = body.trim_end();
+        Json::parse(&format!("{}]", body.strip_suffix(',').unwrap_or(body)))?
+    } else {
+        Json::parse(raw)?
+    };
+    if matches!(parsed, Json::Flag(_) | Json::Text(_)) || strings(&parsed) ||
+        matches!(&parsed, Json::Num(n) if n.parse::<u64>().is_ok()) {
+        Some(parsed)
+    } else { None }
+}
+
+fn fields(source: &str) -> Option<Json> {
+    if source.len() > 65536 { return None; }
+    let mut data = Json::new();
+    let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
+    let mut section = "";
+    let mut seen = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.strip_suffix(']')?.trim();
+            if !matches!(section, "version" | "install" | "update" | "auth" | "login" |
+                "env" | "capabilities" | "capabilities.sign_in_status") || seen.contains(&section) {
+                return None;
+            }
+            seen.push(section);
+            continue;
+        }
+        let (raw_key, raw) = line.split_once('=')?;
+        let key = raw_key.trim();
+        if data.fields().len() >= 192 || key.is_empty() || key.len() > 100 ||
+            !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') { return None; }
+        let name = if section.is_empty() {
+            if !matches!(key, "name" | "id" | "host" | "runtime" | "executable" | "catch_all" | "providers") {
+                return None;
+            }
+            key.to_string()
+        } else { format!("{section}.{key}") };
+        if data.has(&name) { return None; }
+        let mut raw = raw.trim().to_string();
+        if raw.starts_with('[') {
+            while !raw.ends_with(']') {
+                if raw.len() > 8192 { return None; }
+                raw.push(' ');
+                raw.push_str(lines.next()?);
+            }
+        }
+        data.set(&name, value(&raw)?);
+    }
+    Some(data)
+}
+
+fn id(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.len() <= 100 &&
+        s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn variable(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase()) &&
+        s.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn relative(s: &str) -> bool {
+    !s.contains('\\') && s.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+fn login(data: &Json) -> bool {
+    let methods = data.get("auth.methods");
+    let has = |k: &str| methods.list().iter().any(|v| v.text() == k);
+    if data.has("auth.methods") && !strings(methods) ||
+        methods.list().iter().any(|m| !matches!(m.text(), "api-key" | "device-code" | "subscription")) {
+        return false;
+    }
+    let names = data.get("auth.api_key_env");
+    if has("api-key") && names.list().is_empty() || names.list().iter().any(|n| !variable(n.text())) {
+        return false;
+    }
+    for (k, v) in data.fields() {
+        if let Some(name) = k.strip_prefix("env.") {
+            if !variable(name) || !matches!(v, Json::Text(_)) { return false; }
+        }
+    }
+    if !data.fields().iter().any(|(k, _)| k.starts_with("login.")) { return !has("device-code"); }
+    if !(has("device-code") || has("subscription")) || data.get("login.command").list().is_empty() {
+        return false;
+    }
+    for key in ["login.logout", "login.files", "login.seed", "login.connect", "login.unified", "login.keychain"] {
+        if data.has(key) && !strings(data.get(key)) { return false; }
+    }
+    let files = data.get("login.files").list();
+    let includes = |path: &str| files.iter().any(|f| f.text() == path);
+    let file = data.get("login.connect_file").text();
+    let token = data.get("login.connect_token").text();
+    files.iter().all(|f| relative(f.text())) &&
+        data.get("login.seed").list().iter().all(|f| includes(f.text())) &&
+        (data.get("login.logout").list().is_empty() || !files.is_empty()) &&
+        (data.get("login.connect").list().is_empty() || file.is_empty() != token.is_empty()) &&
+        (file.is_empty() || includes(file))
+}
+
+fn capabilities(data: &Json) -> Option<Json> {
+    let mut out = Json::new();
+    out.set("readiness", Json::Flag(true));
+    out.set("resume_after_interrupt", Json::Flag(true));
+    out.set("sign_in", Json::string("none"));
+    for (full, v) in data.fields() {
+        let Some(key) = full.strip_prefix("capabilities.") else { continue };
+        let s = v.text();
+        let valid = match key {
+            "api_keys" => matches!(s, "" | "bot" | "computer"),
+            "weekly_usage" => matches!(s, "" | "refresh" | "manual" | "turns"),
+            "account" => matches!(s, "" | "app-server" | "status-json"),
+            "model_list" => matches!(s, "" | "command" | "host"),
+            "model_report" => matches!(s, "" | "initialize"),
+            "sign_in_status.check" => matches!(s, "none" | "command" | "json" | "bot-key"),
+            "sign_in_status.timeout_s" => {
+                if v.number() == 0 { return None; }
+                out.set("timeout_s", v.clone());
+                continue;
+            }
+            "sign_in_status.args" | "terminal_login" | "api_key_login" | "api_key_check" |
+            "model_list_args" | "profile_dirs" | "profile_home_overrides" => {
+                if !strings(v) { return None; }
+                continue;
+            }
+            "mcp_transports" => {
+                if !strings(v) || v.list().iter().any(|t| !matches!(t.text(), "http" | "sse")) {
+                    return None;
+                }
+                out.set(key, v.clone());
+                continue;
+            }
+            "sign_in_status.field" | "sign_in_status.method_field" | "sign_in_status.ready" |
+            "sign_in_status.not_ready" | "sign_in_status.ready_detail" | "sign_in_status.missing_detail" |
+            "voice_session_runner" | "resume_command" | "mcp_unsupported" | "subscription_marker" |
+            "profile_home" => {
+                if !matches!(v, Json::Text(_)) { return None; }
+                continue;
+            }
+            "api_key_in_turn" | "subscription_profiles" | "tool_events" | "skill_events" |
+            "resume_after_interrupt" | "steer" | "persistent_session" | "voice_session" |
+            "goal_runs_across_turns" | "serial_cold_start" | "one_turn_per_login" | "isolated_user" |
+            "compaction" | "own_compaction" | "compaction_events" | "readiness" |
+            "repo_permission_lint" | "repo_commands" => {
+                if !matches!(v, Json::Flag(_)) { return None; }
+                if key != "one_turn_per_login" { out.set(key, v.clone()); }
+                continue;
+            }
+            _ => return None,
+        };
+        if !valid || !matches!(v, Json::Text(_)) { return None; }
+        out.set(if key == "sign_in_status.check" { "sign_in" } else { key }, v.clone());
+    }
+    Some(out)
+}
+
+fn declaration(file: &str, data: &Json, probes: &Json) -> Result<Json, &'static str> {
+    let label = data.get("id").text();
+    let host = data.get("host").text();
+    let runtime = if data.has("runtime") { data.get("runtime").text() } else { host };
+    let exe = data.get("executable").text();
+    if file.strip_suffix(".toml") != Some(label) || !id(label) ||
+        data.get("name").text().trim().is_empty() || !id(runtime) ||
+        !exe.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric()) ||
+        !exe.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+        return Err("identity");
+    }
+    if !matches!(host, "antigravity" | "claude" | "codex" | "pi" | "fake") { return Err("host"); }
+    let providers = data.get("providers").list();
+    if providers.is_empty() { return Err("providers"); }
+    for (i, provider) in providers.iter().enumerate() {
+        let name = provider.text();
+        if !id(name) || !name.as_bytes()[0].is_ascii_lowercase() ||
+            providers[..i].iter().any(|prior| prior.text() == name) { return Err("providers"); }
+    }
+    let method = data.get("install.method").text();
+    match method {
+        "" if !data.fields().iter().any(|(k, _)| k.starts_with("install.")) => {}
+        "pip" | "npm" if relative(data.get("install.package").text()) => {}
+        "script" if relative(data.get("install.bin").text()) &&
+            data.get("install.url").text().starts_with("https://") &&
+            variable(data.get("install.prefix_env").text()) => {}
+        _ => return Err("install.method"),
+    }
+    if data.has("install.read_only") && !matches!(data.get("install.read_only"), Json::Flag(_)) {
+        return Err("install.read_only");
+    }
+    let policy = if data.has("update.policy") { data.get("update.policy").text() } else { "latest" };
+    let pin = data.get("update.pin").text();
+    if !matches!(policy, "latest" | "pinned") || policy == "pinned" &&
+        (!pin.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) ||
+         !pin.bytes().all(|c| c.is_ascii_alphanumeric() || b".+_-".contains(&c))) {
+        return Err("update");
+    }
+    if !login(data) { return Err("login"); }
+    let mut row = Json::new();
+    row.set("host", Json::string(host));
+    row.set("runtime", Json::string(runtime));
+    row.set("providers", data.get("providers").clone());
+    row.set("catch_all", Json::Flag(data.get("catch_all").flag()));
+    row.set("terminal", Json::Flag(data.get("login.terminal").flag()));
+    row.set("method", Json::string(method));
+    row.set("read_only", Json::Flag(data.get("install.read_only").flag()));
+    row.set("auto_update_disabled", Json::Flag(data.get("env.AGY_CLI_DISABLE_AUTO_UPDATE").text() == "true"));
+    row.set("capabilities", capabilities(data).ok_or("capabilities")?);
+    let minimum = data.get("version.minimum").text();
+    if data.has("version.minimum") && !matches!(data.get("version.minimum"), Json::Text(_)) ||
+        !minimum.is_empty() && super::release(minimum).is_none() ||
+        super::excludes(data.get("version.broken"), &[]).is_none() { return Err("version"); }
+    row.set("minimum", Json::string(minimum));
+    row.set("policy", Json::string(policy));
+    let probe = probes.get(runtime);
+    if !super::defaults(host).0.is_empty() && probe.has("version") {
+        let mut limits = row.clone();
+        limits.set("broken", data.get("version.broken").clone());
+        limits.set("latest", probe.get("latest").clone());
+        row.set("compatibility", super::evaluation(host, probe, &limits).ok_or("version")?);
+    }
+    Ok(row)
+}
+
+fn load(input: &Json) -> Result<Json, &'static str> {
+    let files = input.get("manifests").fields();
+    if files.is_empty() || files.len() > 16 { return Err("count"); }
+    let mut rows = Json::new();
+    let mut executables = Vec::new();
+    for (name, source) in files {
+        let data = fields(source.text()).ok_or("syntax")?;
+        let row = declaration(name, &data, input.get("probes"))?;
+        let exe = data.get("executable").text().to_string();
+        if executables.contains(&exe) || rows.fields().iter().any(|(_, previous)|
+            previous.get("runtime").text() == row.get("runtime").text() ||
+            previous.get("host").text() == row.get("host").text() ||
+            previous.get("catch_all").flag() && row.get("catch_all").flag()) {
+            return Err("already_claimed");
+        }
+        executables.push(exe);
+        rows.set(data.get("id").text(), row);
+    }
+    Ok(rows)
+}
+
+pub(super) fn inspect(input: &Json) -> Json {
+    let mut out = Json::new();
+    match load(input) {
+        Ok(rows) => out.set("harnesses", rows),
+        Err(reason) => out.set("error", Json::string(reason)),
+    }
+    out
+}

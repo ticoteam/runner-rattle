@@ -233,9 +233,19 @@ pub(super) fn relocate(base: &str, marker: &str, source: &str, destination: &str
 // Check tracked bytes directly. Git status can trust cached size and time.
 // Refuse special modes, unmerged entries or oversized synthetic checkouts.
 pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
+    tracked(path, marker, false).map(|_| ())
+}
+
+pub(super) fn verified_size(path: &str, marker: &str) -> Answer<u64> {
+    removable(path)?;
+    tracked(path, marker, true)
+}
+
+fn tracked(path: &str, marker: &str, measure: bool) -> Answer<u64> {
     let err = "Cannot confirm all tracked worktree contents";
     let listing = git(path, &["ls-files", "--stage", "-z"])?;
     let mut expected = String::new();
+    let mut bytes = 0u64;
     let mut args = vec![Json::string("hash-object"), Json::string("--no-filters"), Json::string("--")];
     for entry in listing.split('\0') {
         if entry.is_empty() { continue; }
@@ -258,6 +268,13 @@ pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
             continue;
         }
         if !matches!(fields[0], "100644" | "100755") { return Err(err.to_string()); }
+        if measure {
+            let live = format!("{path}/{file}");
+            if !storage::exists(&live)? { return Err(err.to_string()); }
+            let info = fs::symlink_metadata(&live).map_err(|_| err.to_string())?;
+            if !info.is_file() { return Err(err.to_string()); }
+            bytes = bytes.saturating_add(info.len());
+        }
         expected.push_str(fields[1]);
         expected.push('\n');
         args.push(Json::string(file));
@@ -265,7 +282,7 @@ pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
     if args.len() > 3 && registered_command(path, marker, args)? != expected {
         return Err("Worktree has modified tracked files".to_string());
     }
-    Ok(())
+    Ok(bytes)
 }
 
 pub(super) fn verify_files(path: &str, marker: &str) -> Answer<()> {

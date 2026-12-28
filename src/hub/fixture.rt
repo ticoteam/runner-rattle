@@ -1,0 +1,61 @@
+//! Shared decoder for generated loopback requests.
+pub(crate) const MAX_REQUEST: usize = 8192;
+
+// None asks for a further fragment. The fixture accepts exactly {} and
+// reconstructs it locally. No chunked uploads or pipelining are accepted.
+pub(crate) fn request(bytes: &[u8], label: &str, tool: bool, path: &str, authority: Option<&str>) -> Option<u64> {
+    if bytes.len() > MAX_REQUEST { return Some(413); }
+    let Some(end) = bytes.windows(4).position(|slice| slice == b"\r\n\r\n") else {
+        return if bytes.len() == MAX_REQUEST { Some(413) } else { None };
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..end]) else { return Some(400) };
+    let mut lines = head.split("\r\n");
+    let mut line = lines.next().unwrap_or("").split(' ');
+    if line.next() != Some("POST") { return Some(405); }
+    if line.next() != Some(path) { return Some(404); }
+    if line.next() != Some("HTTP/1.1") || line.next().is_some() { return Some(400); }
+    let mut auth = false;
+    let mut host = false;
+    let mut sized = false;
+    let header = if tool { "X-Fixture" } else { "Authorization" };
+    let expected = if tool { label.to_string() } else { format!("Bearer {label}") };
+    for row in lines {
+        let Some((key, value)) = row.split_once(':') else { return Some(400) };
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+            !value.bytes().all(|b| (32..=126).contains(&b)) { return Some(400); }
+        if key.eq_ignore_ascii_case("Content-Encoding") { return Some(400); }
+        if key.eq_ignore_ascii_case("Host") {
+            if host || authority.is_some_and(|name| name != value.trim()) { return Some(400); }
+            host = true;
+        } else if key.eq_ignore_ascii_case(header) {
+            if auth || label.is_empty() || value.trim() != expected.as_str() { return Some(401); }
+            auth = true;
+        } else if key.eq_ignore_ascii_case("Content-Length") {
+            if sized || value.trim() != "2" { return Some(400); }
+            sized = true;
+        } else if key.eq_ignore_ascii_case("Transfer-Encoding") { return Some(400); }
+    }
+    if !auth { return Some(401); }
+    if !sized || (authority.is_some() && !host) { return Some(400); }
+    let body = &bytes[end+4..];
+    if body.len() < 2 { return None; }
+    Some(if body == b"{}" { 200 } else { 400 })
+}
+
+#[test]
+fn one_synthetic_request_on_the_bound_listener() {
+    let target = "127.0.0.1:12345";
+    let path = "/v1/messages";
+    let wire = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer one\r\nContent-Length: 2\r\n\r\n{}";
+    for n in 0..wire.len() {
+        assert_eq!(request(&wire.as_bytes()[..n], "one", false, path, Some(target)), None);
+    }
+    assert_eq!(request(wire.as_bytes(), "one", false, path, Some(target)), Some(200));
+    for bad in [wire.replace("POST", "PUT"), wire.replace("Host", "Wrong"), wire.replace("12345", "23456"),
+                wire.replace("one", "two"), wire.replace("{}", "[]"), wire.replace("messages", "messages/"),
+                wire.replace("Length: 2", "Length: 2\r\nCoNtEnT-EnCoDiNg: gzip"),
+                wire.replace("Host:", "Host: 127.0.0.1:12345\r\nHost:"),
+                wire.replace("Length: 2", "Length: 2\r\nTransfer-Encoding: chunked")] {
+        assert!(request(bad.as_bytes(), "one", false, path, Some(target)).is_some_and(|v| v >= 400));
+    }
+}

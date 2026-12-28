@@ -7,7 +7,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-const MAX_REQUEST: usize = 8192;
+#[cfg(test)]
+use crate::hub::fixture::MAX_REQUEST;
 const CAPACITY: usize = 8;
 const TOOL_PATH: &str = "/api/v2/tool-proxy/fixture/probe";
 
@@ -169,41 +170,9 @@ fn response(code: u64) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
 }
 
-// None asks for a further fragment. The fixture accepts exactly {} and
-// reconstructs it locally. No chunked uploads or pipelining are accepted.
 fn request(bytes: &[u8], label: &str, tool: bool) -> Option<u64> {
-    if bytes.len() > MAX_REQUEST { return Some(413); }
-    let Some(end) = bytes.windows(4).position(|slice| slice == b"\r\n\r\n") else {
-        return if bytes.len() == MAX_REQUEST { Some(413) } else { None };
-    };
-    let Ok(head) = std::str::from_utf8(&bytes[..end]) else { return Some(400) };
-    let mut lines = head.split("\r\n");
-    let mut line = lines.next().unwrap_or("").split(' ');
-    if line.next() != Some("POST") { return Some(405); }
     let path = if tool { TOOL_PATH } else { "/gateway/chat/completions" };
-    if line.next() != Some(path) { return Some(404); }
-    if line.next() != Some("HTTP/1.1") || line.next().is_some() { return Some(400); }
-    let mut auth = false;
-    let mut sized = false;
-    let header = if tool { "X-Fixture" } else { "Authorization" };
-    let expected = if tool { label.to_string() } else { format!("Bearer {label}") };
-    for row in lines {
-        let Some((key, value)) = row.split_once(':') else { return Some(400) };
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
-            !value.bytes().all(|b| (32..=126).contains(&b)) { return Some(400); }
-        if key.eq_ignore_ascii_case(header) {
-            if auth || label.is_empty() || value.trim() != expected.as_str() { return Some(401); }
-            auth = true;
-        } else if key.eq_ignore_ascii_case("Content-Length") {
-            if sized || value.trim() != "2" { return Some(400); }
-            sized = true;
-        } else if key.eq_ignore_ascii_case("Transfer-Encoding") { return Some(400); }
-    }
-    if !auth { return Some(401); }
-    if !sized { return Some(400); }
-    let body = &bytes[end+4..];
-    if body.len() < 2 { return None; }
-    Some(if body == b"{}" { 200 } else { 400 })
+    crate::hub::fixture::request(bytes, label, tool, path, None)
 }
 
 #[test]

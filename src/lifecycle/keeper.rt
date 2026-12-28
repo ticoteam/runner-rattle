@@ -17,6 +17,7 @@ struct Session {
 #[derive(Default)]
 pub struct Keeper {
     limit: usize,
+    idle_ms: u64,
     next_handle: u64,
     generation: u64,
     parked: Vec<Session>,
@@ -25,8 +26,11 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    pub fn new(limit: u64) -> Self {
-        Self { limit: limit as usize, history: true, ..Self::default() }
+    pub fn new(limit: u64, fixture_ms: u64) -> Self {
+        // Only explicit runner settings can shorten idle time for a
+        // generated child. A claim never supplies this duration.
+        let idle_ms = if (100..=120_000).contains(&fixture_ms) { fixture_ms } else { 120_000 };
+        Self { limit: limit as usize, idle_ms, history: true, ..Self::default() }
     }
 
     pub fn record_history(&mut self, enabled: bool) { self.history = enabled; }
@@ -50,7 +54,7 @@ impl Keeper {
         let mut i = 0;
         while i < self.parked.len() {
             let s = &mut self.parked[i];
-            if !close && now.saturating_sub(s.used) < 120_000 {
+            if !close && now.saturating_sub(s.used) < self.idle_ms {
                 i += 1;
                 continue;
             }

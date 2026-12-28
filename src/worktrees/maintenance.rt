@@ -43,6 +43,12 @@ impl Maintenance {
 
     pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() || self.review.pending() }
 
+    pub fn disk_budget(&mut self, budget: Option<&crate::disk::SessionBudget>) {
+        self.review.disk_budget(budget);
+    }
+
+    pub fn take_idle_tally(&mut self) -> Option<(usize, u64)> { self.review.take_idle_tally() }
+
     pub fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
         self.departures.assigned(config, rows, now);
         self.review.assignments(rows);

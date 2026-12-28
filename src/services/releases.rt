@@ -2,6 +2,7 @@
 //! The service never retrieves, installs or updates a program.
 use crate::json::Json;
 mod actions;
+mod catalog;
 
 #[derive(Default)]
 pub struct Harness {
@@ -260,6 +261,7 @@ fn evaluation(kind: &str, probe: &Json, policy: &Json) -> Option<Json> {
 }
 
 pub fn inspect(input: &Json) -> Json {
+    if input.has("manifests") { return catalog::inspect(input); }
     evaluation(input.get("runtime").text(), input, input).unwrap_or(Json::Null)
 }
 

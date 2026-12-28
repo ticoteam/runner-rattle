@@ -1,6 +1,7 @@
 //! Loopback-only synthetic HTTP/1.1 transport. A pending upload never owns
 //! the execution loop. A complete framed reply can precede peer shutdown.
 mod framing;
+pub(crate) mod fixture;
 pub mod wire;
 use crate::json::Json;
 use std::io::{ErrorKind, Read, Write};

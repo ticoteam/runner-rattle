@@ -1,4 +1,5 @@
 {
+  "src/disk_clean.rs:3750": ["tests/disk/traffic.py", "two generated open session checkouts, idle release stops at synthetic target, already sufficient and changed snapshot controls plus disk heartbeat"],
   "src/disk_clean.rs:5309": ["tests/disk/traffic.py", "actual heartbeat uses distinct synthetic names and device IDs, omits interrupted observations and validates compact projection"],
   "src/repositories.rs:3441": ["tests/repositories/mirrors.py", "opt-in generated bare mirror with missing refs and a single published packed main is retained before cloning, with repeat refusal"],
   "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],

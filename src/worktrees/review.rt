@@ -17,6 +17,8 @@ pub(super) struct Review {
     results: Vec<Json>,
     pending: Option<Call>,
     assigned: Vec<String>,
+    pressure: Option<crate::disk::SessionBudget>,
+    tally: Option<(usize, u64)>,
 }
 
 pub(super) fn valid(s: &str) -> bool {
@@ -96,6 +98,12 @@ pub(super) fn remove(config: &Json, bot: &str, task: &str, policy: &str) -> bool
 }
 
 impl Review {
+    pub(super) fn disk_budget(&mut self, budget: Option<&crate::disk::SessionBudget>) {
+        if !self.done && self.pending.is_none() { self.pressure = budget.cloned(); }
+    }
+
+    pub(super) fn take_idle_tally(&mut self) -> Option<(usize, u64)> { self.tally.take() }
+
     pub(super) fn assignments(&mut self, rows: &Json) {
         self.assigned.clear();
         if rows.list().len() > 256 { return; }
@@ -110,7 +118,8 @@ impl Review {
     }
 
     pub(super) fn due(&self, config: &Json) -> bool {
-        !self.done && config.get("synthetic_session_checkouts").flag() &&
+        !self.done && !self.pressure.as_ref().is_some_and(|b| b.limit() == 0) &&
+            config.get("synthetic_session_checkouts").flag() &&
             config.get("projects_dir").text() == "projects" &&
             config.get("synthetic_session_review").get("low_disk").flag()
     }
@@ -187,12 +196,14 @@ impl Review {
             let mut planned = Vec::new();
             let mut removed = Vec::new();
             let mut budget = 10;
+            let mut bytes = 0u64;
             for ((class, _), row) in eligible {
+                if self.pressure.as_ref().is_some_and(|b| removed.len() >= b.limit()) { break; }
                 let bot = row.get("bot").text();
                 let task = row.get("task").text();
                 let name = format!("{bot}/{task}");
                 planned.push(Json::string(&name));
-                if class == 0 && budget > 0 && policy.get("apply").flag() &&
+                if class == 0 && self.pressure.is_none() && budget > 0 && policy.get("apply").flag() &&
                     config.get("closed_tasks").get(task).flag() {
                     budget -= 1;
                     if remove(config, bot, task, "synthetic_session_review") { removed.push(Json::Text(name)); }
@@ -200,9 +211,13 @@ impl Review {
                     policy.get("apply").flag() && policy.get("open_heads").has(&name) &&
                     self.assigned.iter().any(|b| b == bot) {
                     budget -= 1;
-                    if idle::release(config, bot, task).is_some() { removed.push(Json::Text(name)); }
+                    if let Some(size) = idle::release(config, bot, task, self.pressure.as_ref()) {
+                        bytes = bytes.saturating_add(size);
+                        removed.push(Json::Text(name));
+                    }
                 }
             }
+            if self.pressure.is_some() && !removed.is_empty() { self.tally = Some((removed.len(), bytes)); }
             report.set("eligible", Json::List(planned));
             report.set("removed", Json::List(removed));
         }
@@ -210,6 +225,7 @@ impl Review {
         let path = format!("state-{runner}/session-review.json");
         let _ = crate::bot_files::regular::write(&path, report.stringify().as_bytes(), 1048576, false);
         self.done = true;
+        self.pressure = None;
         self.results.clear();
         self.keys.clear();
     }

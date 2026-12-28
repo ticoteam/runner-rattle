@@ -2,7 +2,7 @@
 // the first observed label on each device and a pair of byte counts.
 use super::Json;
 
-fn bytes(value: &Json) -> Option<u64> {
+pub(super) fn bytes(value: &Json) -> Option<u64> {
     if let Json::Num(number) = value { number.parse::<u64>().ok() } else { None }
 }
 

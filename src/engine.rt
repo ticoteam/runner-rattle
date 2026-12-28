@@ -739,12 +739,16 @@ impl Engine {
             }
             self.services.pushed(self.events.pushed());
             if self.parked.is_empty() && self.claim.is_none() {
+                self.worktree_maintenance.disk_budget(self.disk_maintenance.session_budget(&self.config));
                 if !self.workers.iter().any(|w| w.checkout.pending()) &&
                     self.worktree_maintenance.due(&self.config, now, self.workers.is_empty()) {
                     let active: Vec<(&Json, &str)> = self.workers.iter()
                         .map(|w| (&w.attempt, w.cwd.as_str())).collect();
                     if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
                         self.beat = now;
+                    }
+                    if let Some((count, bytes)) = self.worktree_maintenance.take_idle_tally() {
+                        if self.disk_maintenance.sessions(count, bytes) { self.beat = now; }
                     }
                 }
                 if self.workers.is_empty() && self.disk_maintenance.tick(&self.config, now) {

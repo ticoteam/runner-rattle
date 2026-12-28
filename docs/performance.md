@@ -131,8 +131,10 @@ The drain phase includes preparing the saved session and waiting for two input p
 | Wall s | User s | System s | Average cores | Peak process RSS KiB | Exit |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 18,227.29 | 42,604.32 | 5,838.76 | 2.658 | 7,650,432 | 0 |
+| [2,040.60](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220/job/161866858014) | 3,706.70 | 29.55 | 1.831 | 6,305,892 | 0 |
+| [327.22](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220/job/161888017078) | 638.51 | 26.83 | 2.033 | 429,560 | 0 |
 
-The first job predates the extended resource recorder. Its GNU time output omits I/O and context switches. Peak RSS is the largest process observation across the command tree. The compiler uses the pinned bootstrap's own trust assumptions. It provides no checked result for the runner.
+Rows are reference compiler, compiler with prover and development compiler. The second job ended at 16:57:36 UTC. The third restored the 118,321,652 byte prover cache and ran from 16:57:39 to 17:03:26. The bootstrap workflow predates the extended resource recorder. Its GNU time output omits I/O and context switches. Peak RSS is the largest process observation across the command tree. The compiler uses the pinned bootstrap's own trust assumptions. It provides no checked result for the runner.
 
 ## First stage 1 runner object
 

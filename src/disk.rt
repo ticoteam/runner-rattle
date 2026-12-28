@@ -4,7 +4,7 @@ mod sweep;
 mod git;
 mod maintenance;
 mod volumes;
-pub use maintenance::Maintenance;
+pub use maintenance::{Maintenance, SessionBudget};
 use crate::json::Json;
 
 const GB: u64 = 1_073_741_824;

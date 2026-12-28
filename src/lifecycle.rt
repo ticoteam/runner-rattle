@@ -116,7 +116,8 @@ impl Lifecycle {
         Self {
             now: 0, capacity: number_or(config, "capacity", 1),
             start_places: config.get("start_places").flag(), attempts: Vec::new(),
-            keeper: Keeper::new(number_or(config, "keep_limit", 8)),
+            keeper: Keeper::new(number_or(config, "keep_limit", 8),
+                number_or(config, "synthetic_keeper_idle_ms", 120_000)),
             drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
             renewer: renew::Renewer::default(),
             preparing: None,

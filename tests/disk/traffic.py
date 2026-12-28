@@ -1,6 +1,7 @@
 """Exercise synthetic volume snapshots through the normal loopback runner."""
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,25 +22,39 @@ GB = 1024**3
 
 
 class Hub(Endpoint):
+    def do_GET(self):
+        if self.server.session and self.path.endswith("/runners/assignments"):
+            return self.answer([dict(bot="cap", config=dict(runtime="pi"))])
+        self.answer([])
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        hub = self.server
+        if self.path.endswith("/runners/me/session-tasks"):
+            hub.reviews += 1
+            if hub.session == "revised":
+                hub.snapshot.write_text("{}")
+            return self.answer(dict(sessions=[dict(row, owner="bot:cap", status="open",
+                last_turn_at="2023-08-01T00:00:00Z") for row in body["sessions"]]))
         if self.path.endswith("/runners/heartbeat"):
-            self.server.beats.append(body)
+            hub.beats.append(body)
             self.answer(dict(turns_at_once=1))
-            if "disk_cleanup" in body["readiness"]:
-                self.server.ready.set()
+            report = body["readiness"].get("disk_cleanup")
+            if report and (hub.session != "low" or report["freed_bytes"]):
+                hub.ready.set()
         else:
             self.answer({})
 
 
-def run(root, request, config, handler=Hub):
+def run(root, request, config, session=""):
     disk = root / "disk-fixture"
     disk.mkdir(exist_ok=True)
     (disk / ".synthetic").write_text("disposable-disk-fixture-v1")
     (disk / "request.json").write_text(json.dumps(dict(request, recheck=request)))
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as hub:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
+        hub.session, hub.reviews, hub.snapshot = session, 0, disk / "request.json"
         hub.beats, hub.ready = [], threading.Event()
-        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", token="synthetic", runner_id="runner",
+        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", token="synthetic", runner_id=session or "runner",
                    projects_dir="projects", synthetic_disk=True, **config)
         (root / "runner.json").write_text(json.dumps(cfg))
         threading.Thread(target=hub.serve_forever, daemon=True).start()
@@ -47,12 +62,22 @@ def run(root, request, config, handler=Hub):
                                  "--binary", BINARY, "run"], stdout=subprocess.DEVNULL)
         try:
             assert hub.ready.wait(15), (proc.poll(), len(hub.beats))
+            if session == "revised":
+                deadline = time.monotonic() + 10
+                result = root / "state-revised/session-review.json"
+                while not result.exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(.02)
+                assert json.loads(result.read_text())["removed"] == []
+            if session == "enough":
+                time.sleep(.3)
         finally:
             proc.terminate()
             assert proc.wait(timeout=10) == 0
             hub.shutdown()
         for beat in hub.beats:
             REQUEST.check(HEARTBEAT, beat)
+        assert hub.reviews == int(session in ("low", "revised"))
         return hub.beats[-1]["readiness"]["disk_cleanup"]
 
 
@@ -87,5 +112,59 @@ def exercise():
     print("disk heartbeat contract, shared devices, missing observations and compact projection passed")
 
 
+def sessions():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worktrees"))
+    from capacity import PI, run as start
+    from lanes import git
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+        root = Path(directory)
+        repo = root / "projects/bot-cap"
+        repo.mkdir(parents=True)
+        git(root, repo.name, "init", "-q", "-b", "main")
+        (repo / "tracked").write_bytes(b"fixture\n")
+        git(root, repo.name, "add", "--", "tracked")
+        git(root, repo.name, "commit", "-qm", "seed")
+        head = git(root, repo.name, "rev-parse", "HEAD").strip()
+        (root / "fake").mkdir()
+        (root / "fake/pi.py").write_text(PI)
+        keys = ("first", "second")
+        cfg = dict(synthetic_session_checkouts=True, repos=dict(cap="projects/bot-cap"),
+                   closed_tasks=dict.fromkeys(keys, False))
+        seed = dict(cfg, runner_id="create", projects_dir="projects", token="synthetic", free_bytes=5*GB)
+        start(BINARY, "supervisor.py", root, seed, [("seed-" + name, name, True) for name in keys])
+        sessions = root / "projects/sessions/bot-cap"
+        for key in keys:
+            path = sessions / key
+            admin = Path((path / ".git").read_text().strip().removeprefix("gitdir: "))
+            for entry in (path, admin / "index", admin / "logs/HEAD"):
+                os.utime(entry, (1000, 1000))
+        cfg["synthetic_session_review"] = dict(low_disk=True, apply=True, now_s=1_800_000_000,
+            disk_budget=True, held=[], open_heads={"cap/" + key: head for key in keys})
+        low = 100*GB // 100 * 15
+        target = low + 5*GB
+        for mode in ("enough", "revised", "low"):
+            after = target if mode == "enough" else target-4096
+            volume = dict(op="apply", total_bytes=100*GB, free_bytes=GB, now=int(time.time()),
+                          held=[], mounts=[], keep=[], assigned=[], worktrees=[],
+                          volume_samples=[dict(sample("workspace", 1), free_after_bytes=after)],
+                          idle_free_samples=[target, target+4096])
+            report = run(root, volume, cfg, session=mode)
+            assert report["volumes"][0]["free_after_bytes"] == report["free_after_bytes"]
+            assert report["low_bytes"] == low and not report["still_low"]
+            if mode == "low":
+                assert report["classes"] == [dict(kind="idle_session_worktree", bytes=8,
+                                                  count=1, reclaimed_bytes=4096)]
+                assert report["freed_bytes"] == 8 and report["free_after_bytes"] == target
+                assert not (sessions / "first").exists()
+            else:
+                assert report["freed_bytes"] == 0 and report["free_after_bytes"] == after
+                assert (sessions / "first/tracked").read_bytes() == b"fixture\n"
+            assert (sessions / "second/tracked").read_bytes() == b"fixture\n"
+            for key in keys:
+                assert git(root, repo.name, "rev-parse", "refs/heads/rattle-session/cap/" + key).strip() == head
+    print("disk heartbeat stopped at first sufficient sample and retained checkouts on revised evidence")
+
+
 if __name__ == "__main__":
     exercise()
+    sessions()

@@ -1,4 +1,7 @@
 {
+  "src/model_exit/tests.rs:373": ["src/services/model_exits.rt", "exact_claude_beta_query exercises fixed Claude targets through the synthetic HTTP decoder"],
+  "src/model_exit/tests.rs:416": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener rejects a mixed-case content encoding"],
+  "src/model_exit/tests.rs:534": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener checks bound loopback host, path, method, label and request framing"],
   "src/instructions.rs:334": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes replaces an old section and preserves surrounding content"],
   "src/instructions.rs:362": ["src/bot_files/standing.rt", "template_spans_preserve_unrelated_lines tests wrapped steps, CRLF numbering, notes and archived addresses"],
   "src/instructions.rs:430": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes checks both memory variants and selected standing lines"],

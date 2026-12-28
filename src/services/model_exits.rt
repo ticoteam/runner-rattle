@@ -25,11 +25,15 @@ impl Drop for Reservation {
     fn drop(&mut self) { RESERVED.fetch_sub(self.0, Ordering::SeqCst); }
 }
 
-fn eligible(runtime: &str, operation: &str) -> bool {
-    match runtime {
-        "claude" => matches!(operation, "messages" | "messages_beta" | "count_tokens" | "count_tokens_beta"),
-        "codex" => matches!(operation, "responses" | "compact"),
-        _ => false,
+fn target(runtime: &str, operation: &str) -> Option<&'static str> {
+    match (runtime, operation) {
+        ("claude", "messages") => Some("/v1/messages"),
+        ("claude", "messages_beta") => Some("/v1/messages?beta=true"),
+        ("claude", "count_tokens") => Some("/v1/messages/count_tokens"),
+        ("claude", "count_tokens_beta") => Some("/v1/messages/count_tokens?beta=true"),
+        ("codex", "responses") => Some("/backend-api/codex/responses"),
+        ("codex", "compact") => Some("/backend-api/codex/responses/compact"),
+        _ => None,
     }
 }
 
@@ -54,7 +58,7 @@ pub(crate) fn route(config: &Json, entry: &Json, runtime: &str) -> Option<Json> 
     if ops.is_empty() || ops.len() > 8 { return None; }
     for (index, op) in ops.iter().enumerate() {
         let name = op.get("request").text();
-        if !eligible(runtime, name) || op.fields().len() != 2 ||
+        if target(runtime, name).is_none() || op.fields().len() != 2 ||
             !matches!(op.get("bytes"), Json::Num(n) if n.parse::<u64>().is_ok_and(|v| v <= CAP)) {
             return None;
         }
@@ -187,4 +191,20 @@ fn metadata_reservations_are_bounded_and_released() {
     assert!(Reservation::obtain(CAP).is_some());
     drop(holders);
     assert_eq!(RESERVED.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn exact_claude_beta_query() {
+    let host = "127.0.0.1:12345";
+    for (op, path) in [("messages", "/v1/messages"), ("count_tokens", "/v1/messages/count_tokens")] {
+        for query in ["", "?beta=true", "?beta=false", "?beta=true&extra=1", "?beta=%74rue", "?"] {
+            let frame = format!("POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer a\r\nContent-Length: 2\r\n\r\n{{}}");
+            let accepted = [op.to_string(), format!("{op}_beta")].iter().any(|name| {
+                let path = target("claude", name).unwrap();
+                crate::hub::fixture::request(frame.as_bytes(), "a", false, path, Some(host)) == Some(200)
+            });
+            assert_eq!(accepted, query.is_empty() || query == "?beta=true");
+        }
+    }
+    assert!(target("codex", "responses_beta").is_none());
 }
