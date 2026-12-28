@@ -9,7 +9,7 @@ pub(super) fn mismatch(config: &Json) -> bool {
     !harness.is_empty() && harness != config.get("runtime").text()
 }
 
-pub(super) fn reject_pair(attempt: Json, directory: &str, now: u64) -> Result<Worker, String> {
+pub(super) fn reject_pair(flight: std::rc::Rc<crate::flight::Flight>, attempt: Json, directory: &str, now: u64) -> Result<Worker, String> {
     let config = attempt.get("config");
     let harness = config.get("harness").text();
     let runtime = config.get("runtime").text();
@@ -22,7 +22,7 @@ pub(super) fn reject_pair(attempt: Json, directory: &str, now: u64) -> Result<Wo
     detail.set("error_type", Json::string("runtime"));
     let mut note = Json::new();
     note.set("text", Json::Text(format!("runtime: execution interrupted ({reason}); inspect local runner")));
-    let mut worker = Worker::new(attempt, directory, String::new(), false)?;
+    let mut worker = Worker::new(flight, attempt, directory, String::new(), false)?;
     worker.claimed = now;
     worker.mark("claimed", now);
     worker.interrupted = true;

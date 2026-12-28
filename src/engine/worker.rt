@@ -63,6 +63,7 @@ impl Parked {
 }
 
 pub struct Worker {
+    flight: std::rc::Rc<crate::flight::Flight>,
     pub scope: crate::isolation::scope::Scope,
     pub aid: String,
     pub claimed: u64,
@@ -108,7 +109,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new(attempt: Json, directory: &str, cwd: String, recovering: bool) -> Result<Worker, String> {
+    pub fn new(flight: std::rc::Rc<crate::flight::Flight>, attempt: Json, directory: &str, cwd: String, recovering: bool) -> Result<Worker, String> {
         let aid = attempt.get("id").text().to_string();
         let mut outbox = Outbox::open(directory, &aid).ok_or("cannot acquire journal".to_string())?;
         outbox.attach_state()?;
@@ -124,6 +125,7 @@ impl Worker {
         let material = super::material::Material::new(&attempt);
         let diagnostic = super::diagnostics::Capture::new();
         Ok(Worker {
+            flight,
             scope: crate::isolation::scope::Scope::default(),
             stream: super::capture::Stream::new(&attempt, directory, recovering),
             timings: super::timings::Timings::new(),
@@ -149,11 +151,11 @@ impl Worker {
             self.timings.mark(phase, now.saturating_sub(self.claimed));
         }
         if phase == "complete" {
-            crate::flight::describe(&self.directory, &self.aid, &self.bot,
+            crate::flight::describe(&self.flight, &self.directory, &self.aid, &self.bot,
                 self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text(),
                 &self.timings.facts);
         }
-        crate::flight::record(&self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
+        crate::flight::record(&self.flight, &self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
     }
 
     pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {

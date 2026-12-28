@@ -74,6 +74,7 @@ struct Claim {
 }
 
 struct Engine {
+    flight: std::rc::Rc<crate::flight::Flight>,
     config_path: String,
     hub: Hub,
     directory: String,
@@ -237,7 +238,7 @@ impl Engine {
             // during shutdown, without preparing a checkout or a provider.
             if replay { attempt.remove("start_reserved"); }
             crate::state::claim(&self.directory, &attempt)?;
-            let mut w = Worker::new(attempt, &self.directory, String::new(), false)?;
+            let mut w = Worker::new(self.flight.clone(), attempt, &self.directory, String::new(), false)?;
             w.claimed = now;
             w.mark("claimed", now);
             w.hand_back(now, true)?;
@@ -249,7 +250,7 @@ impl Engine {
             // Keep the lease and deliver a durable runner failure without
             // preparing a checkout, account, place, or provider process.
             crate::state::claim(&self.directory, &attempt)?;
-            let rejected = admission::reject_pair(attempt, &self.directory, now)?;
+            let rejected = admission::reject_pair(self.flight.clone(), attempt, &self.directory, now)?;
             self.workers.push(rejected);
             return Ok(());
         }
@@ -426,7 +427,7 @@ impl Engine {
             }
         }
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
-        let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        let mut w = Worker::new(self.flight.clone(), attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         w.checkout = checkout;
         if plans_ok && w.material.plans.ready() { self.services.account_start(&w.attempt); }
         w.admission.configure(&self.config, &w.attempt);
@@ -507,7 +508,7 @@ impl Engine {
                 if self.page.get("more").flag() && !self.page.get("agent_instructions").fields().is_empty() {
                     self.beat = now;
                 }
-                crate::flight::record(&self.directory, "", "heartbeat", now - r.sent);
+                crate::flight::record(&self.flight, &self.directory, "", "heartbeat", now - r.sent);
                 let mut tick = body.clone();
                 tick.set("op", Json::string("heartbeat"));
                 // Restart is a one-way request. Only a fixture with a
@@ -1299,7 +1300,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     crate::accounts::slot::sweep(&directory);
     worktrees::sweep_personal(&config)?;
     worktrees::relationship::sweep(&directory);
-    let _flight = crate::flight::begin(&directory);
+    let (flight, _recorder) = crate::flight::begin(&directory);
     let sized = crate::cli::sizing::machine(&config);
     config.set("capacity", Json::uint(sized));
     let hub = Hub::new(config.get("url").text())?;
@@ -1322,9 +1323,10 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         if !crate::state::refresh(&directory, &aid)? { continue; }
         let mut job = Json::new();
         job.set("id", Json::string(&aid));
-        workers.push(Worker::new(job, &directory, String::new(), true)?);
+        workers.push(Worker::new(flight.clone(), job, &directory, String::new(), true)?);
     }
     let mut runner = Engine {
+        flight,
         config_path: path.to_string(),
         idle: crate::isolation::Idle::new(config.get("synthetic_idle_exit_secs")),
         empty_claim: false, slept: false,

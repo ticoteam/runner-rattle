@@ -76,14 +76,16 @@ class Hub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, **body):
-        raw = json.dumps(body).encode()
+    def reply(self, rows=None, **body):
+        raw = json.dumps(body if rows is None else rows).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.path.endswith("/assignments"):
+            return self.reply([])
         if self.path.endswith("/skills"):
             key = CASES[self.path.split("/")[-2]]
             return self.reply(skills=[dict(name="demo", sha256=DIGEST[key])])

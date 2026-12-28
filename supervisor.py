@@ -827,7 +827,8 @@ class Processes:
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    # The runner owns -h and --help, including help for nested commands.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     args, command = parser.parse_known_args()

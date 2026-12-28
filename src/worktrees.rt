@@ -14,6 +14,8 @@ pub mod memory;
 pub mod notes;
 pub mod relationship;
 mod maintenance;
+mod remote;
+pub use remote::cli_command;
 mod departures;
 mod fallback;
 pub(crate) use fallback::plain_stamp;
@@ -265,6 +267,10 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
 }
 
 fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json> {
+    recorded(config, args, releasing, None)
+}
+
+fn recorded(config: &Json, args: &[String], releasing: bool, mut progress: Option<&mut remote::Progress>) -> Answer<Json> {
     if args.len() < 2 {
         return Err("Expected worktree operation and repository or path".to_string());
     }
@@ -428,6 +434,7 @@ fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json>
         if row.get("checkout_state").text() != "initializing" {
             return Err("Missing worktree is not resumable. Use restore".to_string());
         }
+        if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
         storage::store(&root, &marker, &row)?;
         let branch_exists = git::head(&base, &format!("refs/heads/{}", branch)).is_ok();
         git::add(&base, &path, &branch, row.get("checkout_target").text(), branch_exists)?;
@@ -444,12 +451,14 @@ fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json>
     if phase != "ready" || op == "setup" {
         state(&mut row, "checkout_ready");
         storage::store(&root, &marker, &row)?;
+        if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
         let mode = if op == "attach" { "" } else { config.get("worktrees").get(&key).get("setup_command").text() };
         git::setup(&path, mode)?;
         row.remove("idle_target");
         state(&mut row, "ready");
         storage::store(&root, &marker, &row)?;
     }
+    if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
     Ok(report(row, &path, &info))
 }
 

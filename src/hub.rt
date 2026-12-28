@@ -60,6 +60,17 @@ impl Hub {
     }
 
     fn begin(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool) -> Call {
+        self.transfer(path, key, body, prefix, raw, false)
+    }
+
+    pub(crate) fn patch_link(&self, task: &str, link: &str, key: &str, body: &str) -> Call {
+        let path = if crate::engine::safe(task) && crate::engine::safe(link) && !key.is_empty() && !body.is_empty() {
+            format!("tasks/{task}/links/{link}")
+        } else { String::new() };
+        self.transfer(&path, key, body.as_bytes(), "/api/v2/", false, true)
+    }
+
+    fn transfer(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool, patch: bool) -> Call {
         let mut call = Call {
             socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
             timeout: Duration::from_secs(if path == "runner-browser-commands?wait=25" && body.is_empty() {
@@ -71,7 +82,7 @@ impl Hub {
             return call;
         }
         let post = raw || !body.is_empty();
-        let method = if post { "POST" } else { "GET" };
+        let method = if patch { "PATCH" } else if post { "POST" } else { "GET" };
         let path = path.replace('#', "%23");
         let mut api = String::new();
         if prefix == "/v1/gateway/" {

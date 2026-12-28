@@ -1,4 +1,7 @@
 {
+  "src/gittests.rs:3493": ["tests/worktrees/remote.py", "initial and setup progress PATCH refusals and dropped connection each retain the operation ID over four requests"],
+  "src/gittests.rs:3566": ["tests/worktrees/remote.py", "missing local task context, read-only repository, no slot with wait object and bare route miss"],
+  "src/gittests.rs:3646": ["tests/worktrees/remote.py", "structured task POST and link PATCH not-found errors keep distinct server messages and HTTP status"],
   "src/disk_clean.rs:3679": ["tests/disk/run.py", "managed_base holds sibling repository gate and index.lock separately and verifies that the linked task cache remains until both gates and marker are current"],
   "src/disk_clean.rs:3363": ["tests/disk/run.py", "task_locks uses a concrete subtask in its parent lane and the linked sibling task"],
   "src/disk_clean.rs:3614": ["tests/disk/run.py", "task_locks changes the active parent lane or adds another bot reviewing a task in a live recheck snapshot"],

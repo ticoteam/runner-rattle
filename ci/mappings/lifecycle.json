@@ -46,6 +46,7 @@
   "src/cli_compat.rs:164": ["tests/services/cases.py","versions"],
   "src/cli_compat.rs:186": ["tests/services/cases.py","versions"],
   "src/cli_compat.rs:211": ["tests/services/cases.py","versions"],
+  "src/cli_contract.rs:702": ["tests/accounts/progress.py","callback classifies inert reserved-domain samples and rejects duplicate and disguised redirects"],
   "src/client.rs:454": ["tests/services/artifacts.py","exercise retries a 503 upload with the same key"],
   "src/client.rs:478": ["src/hub/wire/error.rt","refusal_preserves_wait_and_uses_transport_retry_policy"],
   "src/client.rs:489": ["tests/accounts/cases.py","registration: 422 fallback limited to an extra device ID"],

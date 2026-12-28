@@ -1,6 +1,7 @@
 //! The scheduler owns the sender. Only the recorder thread reads process stats.
 use super::{append, now_ms, Json};
-use std::cell::RefCell;
+use std::rc::Rc;
+use super::Flight;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -11,22 +12,18 @@ struct Counter {
     dropped: AtomicU64,
     active: AtomicU64,
 }
-struct Pipe {
+pub(super) struct Pipe {
     sender: SyncSender<Json>,
     count: Arc<Counter>,
 }
-std::thread_local! {
-    static WRITER: RefCell<Option<Pipe>> = RefCell::new(None);
-}
 
-pub struct Recorder(Option<JoinHandle<()>>);
+pub struct Recorder(Rc<Flight>, Option<JoinHandle<()>>);
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
-            WRITER.with(|slot| { slot.borrow_mut().take(); });
+        if let Some(thread) = self.1.take() {
+            self.0.sink.borrow_mut().take();
             let _ = thread.join();
-            super::ACTIVE.with(|turns| turns.borrow_mut().clear());
         }
     }
 }
@@ -83,19 +80,20 @@ fn listen(dir: String, receiver: Receiver<Json>, count: Arc<Counter>) {
     }
 }
 
-pub fn begin(directory: &str) -> Recorder {
-    if !super::enabled(directory) || WRITER.with(|slot| slot.borrow().is_some()) {
-        return Recorder(None);
-    }
+pub fn begin(directory: &str) -> (Rc<Flight>, Recorder) {
+    let flight = Rc::new(Flight::default());
+    let mut recorder = Recorder(flight.clone(), None);
+    if !super::enabled(directory) { return (flight, recorder); }
     let (sender, receiver) = sync_channel(4096);
     let count = Arc::new(Counter { dropped: AtomicU64::new(0), active: AtomicU64::new(0) });
     let view = count.clone();
     let dir = directory.to_string();
     let Ok(thread) = Builder::new().name("flight".to_string())
-        .spawn(move || listen(dir, receiver, view)) else { return Recorder(None) };
-    WRITER.with(|slot| *slot.borrow_mut() = Some(Pipe { sender, count }));
-    emit(directory, "runner.start", Json::new());
-    Recorder(Some(thread))
+        .spawn(move || listen(dir, receiver, view)) else { return (flight, recorder) };
+    *flight.sink.borrow_mut() = Some(Pipe { sender, count });
+    recorder.1 = Some(thread);
+    emit(&flight, directory, "runner.start", Json::new());
+    (flight, recorder)
 }
 
 fn envelope(kind: &str, mut fields: Json) -> Json {
@@ -106,22 +104,18 @@ fn envelope(kind: &str, mut fields: Json) -> Json {
     fields
 }
 
-pub fn emit(dir: &str, kind: &str, fields: Json) {
+pub fn emit(flight: &Flight, dir: &str, kind: &str, fields: Json) {
     let row = envelope(kind, fields);
-    WRITER.with(|slot| {
-        if let Some(pipe) = slot.borrow().as_ref() {
-            if pipe.sender.try_send(row).is_err() { pipe.count.dropped.fetch_add(1, Ordering::Relaxed); }
-        } else {
-            // Synchronous direct --flight replay can read each record immediately.
-            let _ = append(dir, row);
-        }
-    });
+    if let Some(pipe) = flight.sink.borrow().as_ref() {
+        if pipe.sender.try_send(row).is_err() { pipe.count.dropped.fetch_add(1, Ordering::Relaxed); }
+    } else {
+        // Synchronous direct --flight replay can read each record immediately.
+        let _ = append(dir, row);
+    }
 }
 
-pub fn active(turns: usize) {
-    WRITER.with(|slot| {
-        if let Some(pipe) = slot.borrow().as_ref() {
-            pipe.count.active.store(turns as u64, Ordering::Relaxed);
-        }
-    });
+pub fn active(flight: &Flight, turns: usize) {
+    if let Some(pipe) = flight.sink.borrow().as_ref() {
+        pipe.count.active.store(turns as u64, Ordering::Relaxed);
+    }
 }

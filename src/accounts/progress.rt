@@ -1,6 +1,7 @@
 //! Login children describe their stage with fixed synthetic labels.
 //! Never forward a line, address, user input or diagnostic text.
 use super::Json;
+mod callback;
 
 #[derive(Default)]
 pub(super) struct Progress {
@@ -17,6 +18,8 @@ impl Progress {
     pub fn observe(&mut self, frame: &Json, elapsed: u64) -> bool {
         let phase = match frame.get("phase").text() {
             "starting" => "starting",
+            "waiting" if frame.has("fixture_link") && !callback::manual(frame.get("fixture_link").text()) =>
+                "blocked",
             "waiting" => "waiting",
             "checking" => "checking",
             "blocked" => "blocked",

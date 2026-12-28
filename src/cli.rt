@@ -431,7 +431,7 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
         }
         "profile" => profile(&path, &mut config, &args),
         "browser" | "search" => crate::integrations::command(&config, &args),
-        "worktree" => worktrees::command(&config, &args[1..]),
+        "worktree" => worktrees::cli_command(&config, &args[1..]),
         "screen" => {
             let action = arg(&args, 1);
             match action {

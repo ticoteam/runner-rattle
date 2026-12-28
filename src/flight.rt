@@ -29,8 +29,10 @@ struct Timeline {
 }
 
 // The scheduler issues every phase for a given attempt on its owning thread.
-std::thread_local! {
-    static ACTIVE: RefCell<Vec<Timeline>> = RefCell::new(Vec::new());
+#[derive(Default)]
+pub struct Flight {
+    active: RefCell<Vec<Timeline>>,
+    sink: RefCell<Option<writer::Pipe>>,
 }
 
 fn now_ms() -> u64 {
@@ -71,7 +73,7 @@ fn append(dir: &str, fields: Json) -> Option<()> {
     writer.write_all(row.as_bytes()).ok()
 }
 
-fn simple(dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
+fn simple(flight: &Flight, dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
     if !enabled(dir) { return; }
     let mut row = Json::new();
     if kind == "heartbeat" {
@@ -88,7 +90,7 @@ fn simple(dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
         if !ok { row.set("fault", Json::string("io")); }
     }
     row.set("ms", Json::uint(ms));
-    writer::emit(dir, if kind == "heartbeat" { "runner.heartbeat" } else { "runner.git" }, row);
+    writer::emit(flight, dir, if kind == "heartbeat" { "runner.heartbeat" } else { "runner.git" }, row);
 }
 
 fn enabled(dir: &str) -> bool {
@@ -112,32 +114,30 @@ impl Facts {
     }
 }
 
-pub fn describe(dir: &str, aid: &str, bot: &str, runtime: &str, outcome: &str, facts: &Facts) {
-    ACTIVE.with(|cell| {
-        let mut active = cell.borrow_mut();
-        let Some(t) = active.iter_mut().find(|t| t.aid == aid && t.dir == dir) else { return };
-        facts.write(&mut t.metadata, true);
-        if !bot.is_empty() && bot.len() <= 100 && bot.bytes().all(|b|
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
-            t.metadata.set("bot", Json::string(bot));
-        }
-        if matches!(runtime, "claude" | "claude-code" | "codex" | "antigravity" | "pi") {
-            t.metadata.set("runtime", Json::string(runtime));
-        }
-        if matches!(outcome, "completed" | "interrupted" | "failed") {
-            t.metadata.set("outcome", Json::string(outcome));
-        }
-    });
+pub fn describe(flight: &Flight, dir: &str, aid: &str, bot: &str, runtime: &str, outcome: &str, facts: &Facts) {
+    let mut active = flight.active.borrow_mut();
+    let Some(t) = active.iter_mut().find(|t| t.aid == aid && t.dir == dir) else { return };
+    facts.write(&mut t.metadata, true);
+    if !bot.is_empty() && bot.len() <= 100 && bot.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        t.metadata.set("bot", Json::string(bot));
+    }
+    if matches!(runtime, "claude" | "claude-code" | "codex" | "antigravity" | "pi") {
+        t.metadata.set("runtime", Json::string(runtime));
+    }
+    if matches!(outcome, "completed" | "interrupted" | "failed") {
+        t.metadata.set("outcome", Json::string(outcome));
+    }
 }
 
-pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
+pub fn record(flight: &Flight, dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
     if !enabled(dir) { return; }
     if phase == "heartbeat" || phase == "git" {
-        simple(dir, phase, elapsed_ms, true, 1, aid);
+        simple(flight, dir, phase, elapsed_ms, true, 1, aid);
         return;
     }
     if phase == "start" {
-        writer::emit(dir, "runner.start", Json::new());
+        writer::emit(flight, dir, "runner.start", Json::new());
         return;
     }
     if aid.is_empty() || aid.len() > 200 || !aid.bytes().all(|b|
@@ -151,32 +151,30 @@ pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
     if !PHASES.contains(&name) && !matches!(name, "start_asked" | "fetch_skipped" | "fetched_first") {
         return;
     }
-    let row = ACTIVE.with(|cell| {
-        let mut active = cell.borrow_mut();
-        let index = match active.iter().position(|t| t.aid == aid && t.dir == dir) {
-            Some(i) => i,
-            None if name == "claimed" && active.len() < 4096 => {
-                active.push(Timeline { dir: dir.to_string(), aid: aid.to_string(), marks: Json::new(),
-                    metadata: Json::new() });
-                writer::active(active.len());
-                active.len() - 1
-            }
-            None => return None,
-        };
-        let timeline = &mut active[index];
-        if name == "claude_result" || !timeline.marks.has(name) {
-            timeline.marks.set(name, Json::uint(elapsed_ms));
+    let mut active = flight.active.borrow_mut();
+    let index = match active.iter().position(|t| t.aid == aid && t.dir == dir) {
+        Some(i) => i,
+        None if name == "claimed" && active.len() < 4096 => {
+            active.push(Timeline { dir: dir.to_string(), aid: aid.to_string(), marks: Json::new(),
+                metadata: Json::new() });
+            writer::active(flight, active.len());
+            active.len() - 1
         }
-        if name != "done" { return None; }
-        let done = active.swap_remove(index);
-        writer::active(active.len());
-        let mut row = done.metadata;
-        row.set("attempt", Json::Text(done.aid));
-        row.set("phases", done.marks);
-        row.set("total_ms", Json::uint(elapsed_ms));
-        Some(row)
-    });
-    if let Some(row) = row { writer::emit(dir, "runner.turn", row); }
+        None => return,
+    };
+    let timeline = &mut active[index];
+    if name == "claude_result" || !timeline.marks.has(name) {
+        timeline.marks.set(name, Json::uint(elapsed_ms));
+    }
+    if name != "done" { return; }
+    let done = active.swap_remove(index);
+    writer::active(flight, active.len());
+    let mut row = done.metadata;
+    row.set("attempt", Json::Text(done.aid));
+    row.set("phases", done.marks);
+    row.set("total_ms", Json::uint(elapsed_ms));
+    drop(active);
+    writer::emit(flight, dir, "runner.turn", row);
 }
 
 pub fn summary(config: &Json, args: &[String]) -> Result<String, String> {
@@ -199,15 +197,15 @@ pub fn summary(config: &Json, args: &[String]) -> Result<String, String> {
     Ok(report::render(&directory, now_ms().saturating_sub(duration)))
 }
 
-pub fn request(req: &Json) -> Json {
+pub fn request(flight: &Flight, req: &Json) -> Json {
     let dir = req.get("state_dir").text();
     match req.get("op").text() {
         "record" => {
-            record(dir, req.get("attempt").text(), req.get("phase").text(), req.get("elapsed_ms").number());
+            record(flight, dir, req.get("attempt").text(), req.get("phase").text(), req.get("elapsed_ms").number());
             Json::Flag(true)
         }
         "heartbeat" | "git" => {
-            simple(dir, req.get("op").text(), req.get("elapsed_ms").number(), req.get("ok").flag(),
+            simple(flight, dir, req.get("op").text(), req.get("elapsed_ms").number(), req.get("ok").flag(),
                 req.get("tries").number(), req.get("verb").text());
             Json::Flag(true)
         }

@@ -1,0 +1,173 @@
+//! The development CLI accepts one explicitly permitted loopback task
+//! link. It never discovers credentials, fetches a base or runs hub code.
+use super::{Answer, Json, storage};
+use crate::engine::{id, safe};
+use crate::hub::{Hub, Reply, wire};
+use std::time::Duration;
+
+fn message(detail: &str) -> Json {
+    let mut error = Json::new();
+    error.set("detail", Json::string(detail));
+    error
+}
+
+fn refusal(reply: Reply, key: &str) -> Json {
+    let mut input = Json::new();
+    input.set("status", Json::uint(reply.status));
+    input.set("answer", reply.body);
+    input.set("operation_id", Json::string(key));
+    let response = wire::check(&input);
+    if matches!(reply.status, 404 | 405) && response.get("code").text() == "http_error" {
+        return message("This server needs an update to support task worktrees");
+    }
+    let mut error = response.get("extra").clone();
+    if !matches!(error, Json::Object(_)) { return message("Invalid task worktree response"); }
+    for field in ["code", "detail", "status", "retryable", "operation_id"] {
+        if response.has(field) { error.set(field, response.get(field).clone()); }
+    }
+    error
+}
+
+pub(super) struct Progress {
+    hub: Hub,
+    task: String,
+    link: String,
+    fast: bool,
+    failure: Option<Json>,
+}
+
+impl Progress {
+    fn call(&self, operation: &str, body: &str) -> Result<Json, Json> {
+        let key = if body.is_empty() { String::new() } else { id().map_err(|e| message(&e))? };
+        let mut pause = if self.fast { 1u64 } else { 1000 };
+        for attempt in 0..4 {
+            let mut call = match operation {
+                "access" => self.hub.send("runners/me/repositories", "", ""),
+                "add" => self.hub.send(&format!("tasks/{}/worktrees", self.task), &key, body),
+                "progress" => self.hub.patch_link(&self.task, &self.link, &key, body),
+                _ => return Err(message("Unknown worktree request")),
+            };
+            let reply = loop {
+                if let Some(answer) = call.poll() { break answer; }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            if reply.ok() { return Ok(reply.body); }
+            if !reply.retry() || attempt == 3 { return Err(refusal(reply, &key)); }
+            std::thread::sleep(Duration::from_millis(pause));
+            pause *= 2;
+        }
+        Err(message("Unable to reach the fixture hub"))
+    }
+
+    pub(super) fn record(&mut self, row: &Json) -> Answer<()> {
+        let mut proof = Json::new();
+        for field in ["state", "setup_pending", "checkout_state", "expected_head", "checkout_target", "expected_base"] {
+            proof.set(field, row.get(field).clone());
+        }
+        match self.call("progress", &proof.stringify()) {
+            Ok(_) => Ok(()),
+            Err(failure) => {
+                self.failure = Some(failure);
+                Err("Task link record was refused".to_string())
+            }
+        }
+    }
+}
+
+fn named(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(owner, repo)| safe(owner) && safe(repo))
+}
+
+fn access(listing: &Json, repo: &str) -> Result<String, Json> {
+    let rows = listing.get("repositories").list();
+    if !listing.get("configured").flag() || rows.len() > 256 {
+        return Err(message("Expected an explicit repository grant for this bot run"));
+    }
+    let mut writable = Vec::new();
+    let mut present = false;
+    let mut canonical = String::new();
+    for row in rows {
+        let name = row.get("full_name").text();
+        if !named(name) { return Err(message("Invalid repository grant")); }
+        let write = row.get("access").text() == "write";
+        if write { writable.push(name.to_string()); }
+        if repo.eq_ignore_ascii_case(name) {
+            if present { return Err(message("Conflicting repository grants")); }
+            present = true;
+            if write { canonical = name.to_string(); }
+        }
+    }
+    if !canonical.is_empty() { return Ok(canonical); }
+    writable.sort();
+    let extra = writable.len().saturating_sub(10);
+    writable.truncate(10);
+    let mut choices = if writable.is_empty() { "none".to_string() } else { writable.join(", ") };
+    if extra > 0 { choices.push_str(&format!(" and {extra} more")); }
+    let state = if present { "read-only" } else { "unlisted" };
+    Err(message(&format!("This bot needs write access. {repo} is {state} for this run. Writable repositories are {choices}.")))
+}
+
+fn add(config: &Json, args: &[String]) -> Result<Json, Json> {
+    let policy = config.get("synthetic_worktree_cli");
+    let task = if args.len() == 4 && args[2] == "--task" {
+        args[3].as_str()
+    } else { config.get("task").text() };
+    if !safe(task) || !safe(config.get("bot").text()) || config.get("projects_dir").text() != "projects" {
+        return Err(message("Task worktrees need a bot run and a task. Supply --task when needed."));
+    }
+    let name = args[1].as_str();
+    let link = policy.get("link_id").text();
+    let path = policy.get("path").text();
+    let branch = policy.get("branch").text();
+    if !safe(link) || !named(name) || policy.get("repo").text() != name ||
+        policy.get("bot").text() != config.get("bot").text() || policy.get("task_id").text() != task ||
+        !path.starts_with("tasks/") || storage::relative(path).is_err() || branch.is_empty() ||
+        !config.get("repos").get(name).text().starts_with("projects/repos/") ||
+        config.get("token").text() != "synthetic" {
+        return Err(message("The requested task and checkout need local fixture approval"));
+    }
+    if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
+        return Err(message("Insufficient disk for worktree"));
+    }
+    let mut reporter = Progress {
+        hub: Hub::new(config.get("url").text()).map_err(|e| message(&e))?,
+        task: task.to_string(), link: link.to_string(), fast: policy.get("fast_retries").flag(), failure: None,
+    };
+    let repo = access(&reporter.call("access", "")?, name)?;
+    let mut request = Json::new();
+    request.set("repo", Json::string(&repo));
+    let accepted = reporter.call("add", &request.stringify())?;
+    if accepted.get("repo").text() != repo || accepted.get("link_id").text() != link ||
+        accepted.get("path").text() != path || accepted.get("branch").text() != branch ||
+        !matches!(accepted.get("state").text(), "pending" | "present") {
+        return Err(message("The hub returned a different checkout. Local files were kept."));
+    }
+    let mut spec = Json::new();
+    for field in ["link_id", "path", "branch"] { spec.set(field, policy.get(field).clone()); }
+    spec.set("setup_command", Json::string("verify-index"));
+    let mut local = config.clone();
+    let mut approved = Json::new();
+    approved.set(name, spec);
+    local.set("worktrees", approved);
+    let row = super::recorded(&local, args, false, Some(&mut reporter))
+        .map_err(|e| reporter.failure.take().unwrap_or_else(|| message(&e)))?;
+    let mut result = Json::new();
+    for field in ["link_id", "repo", "path", "branch", "state", "setup_pending", "checkout_state", "workspace_path"] {
+        result.set(field, row.get(field).clone());
+    }
+    Ok(result)
+}
+
+pub fn cli_command(config: &Json, args: &[String]) -> Answer<Json> {
+    if !config.has("synthetic_worktree_cli") || args.len() < 2 || args[0] != "add" {
+        return super::command(config, args);
+    }
+    match add(config, args) {
+        Ok(answer) => Ok(answer),
+        Err(failure) => {
+            let mut answer = Json::new();
+            answer.set("error", failure);
+            Ok(answer)
+        }
+    }
+}

@@ -604,7 +604,7 @@ def commands(root, cmd):
                  ["flight", "summary", "--dir=timings", "--since=-1m"],
                  ["enroll", "--label", "demo", "--projects", "bots"], []]:
         proc = subprocess.run([*cmd, *args], input="", text=True, capture_output=True, timeout=10)
-        assert proc.returncode == 2 and "usage:" in proc.stderr and not proc.stdout
+        assert proc.returncode == 2 and "usage:" in proc.stderr and not proc.stdout, (args, proc.returncode)
     for args, expected in [(["--help"], "--config"), (["help", "profile"], "login"),
                            (["flight", "summary", "-h"], "--since"),
                            (["profile", "add", "--help"], "--share-operator"),

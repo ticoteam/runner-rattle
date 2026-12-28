@@ -39,6 +39,15 @@ impl Host {
     }
 
     pub fn parkable(&self) -> bool {
+        if self.provider == "codex" {
+            // A slash command is acknowledged as soon as Codex accepts it.
+            // Automatic compaction waits for the actual end and then runs
+            // another turn. That normal turn may still return the worker.
+            if self.command && self.prompt.split_whitespace().next() == Some("/compact") {
+                return false;
+            }
+            return !mcp::turn_scoped(self);
+        }
         self.provider != "claude" ||
             (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted)
     }

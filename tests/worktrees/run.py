@@ -310,6 +310,8 @@ import session_sizes
 session_sizes.exercise(BINARY, HOST)
 import lanes
 lanes.exercise(BINARY, HOST)
+import remote
+remote.exercise(BINARY, HOST)
 import review
 review.exercise(BINARY, HOST)
 import open_idle

@@ -25,13 +25,13 @@ def answer(status, state="", tag="progress"):
     return dict(op="answer", id=child, status=status, tag=tag, body=dict(state=state))
 
 
-def run(*events):
+def run(*events, request=login):
     opening = [tick, dict(op="answer", id="svc-auth-poll", tag="logins", status=200,
-                          body=dict(logins=[login])), tick]
+                          body=dict(logins=[request])), tick]
     data = json.dumps(dict(config=settings, events=[*opening, *events])) + "\n"
     proc = subprocess.run([binary, "--accounts"], text=True, input=data, timeout=10,
                           capture_output=True, check=True)
-    assert "discard-this" not in proc.stdout
+    assert "discard-this" not in proc.stdout and "claude.invalid" not in proc.stdout
     states = json.loads(proc.stdout)["states"][3:]
     for state in states:
         if "readiness" in state:
@@ -68,6 +68,28 @@ def blocked():
         assert [a["phase"] for a in trace["phases"]] == ["checking", "blocked"]
 
 
+def callback():
+    request = dict(login, runtime="claude")
+    full = "https://claude.invalid/cai/oauth/authorize?"
+    page = "https%3A%2F%2Fplatform.claude.invalid%2Foauth%2Fcode%2Fcallback"
+    other = "https%3A%2F%2Fother.invalid%2Foauth%2Fcode%2Fcallback"
+    short = "https://claude.invalid/oauth/authorize?z-" + "a" * 43
+    for allowed in (full + "state=demo&redirect_uri=" + page, short, short + "&state=fixture"):
+        rows = run(message(phase="waiting", fixture_link=allowed), tick, answer(200),
+                   message(verified=True), end, tick, request=request)
+        assert [r["body"]["state"] for r in rows] == ["waiting", "done"]
+        assert all(not r["body"]["url"] and not r["body"]["lines"] for r in rows)
+    for invalid in (full + "state=" + page + "&redirect_uri=" + other,
+                    full + "redirect_uri=" + page + "&redirect_uri=" + page,
+                    full + "redirect_uri=" + page.replace(".invalid", ".invalid:443"),
+                    full + "redirect_uri=" + page + "%2Fextra", short + "&redirect_uri=" + other,
+                    short + "&redirect%5Furi=" + other, short + "#ignored", None):
+        rows = run(message(phase="waiting", fixture_link=invalid), tick, end, tick, request=request)
+        assert rows[0]["signal"] == "KILL"
+        assert rows[1]["body"]["state"] == "failed" and rows[1]["body"]["trace"]["screen"] == ""
+
+
 connect()
+callback()
 blocked()
 print("Synthetic login updates, rejection summaries and retry preserved the original login")
