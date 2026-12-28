@@ -9,6 +9,7 @@ use std::os::unix::io::AsRawFd;
 #[derive(Default)]
 pub(super) struct Work {
     tasks: Vec<(String, bool)>,
+    left: Vec<String>,
     launches: Vec<String>,
     children: bool,
     pub holding: bool,
@@ -68,9 +69,9 @@ fn worker_active(member: &Json) -> bool {
         !matches!(member.get("wake_mode").text(), "mentions" | "anything")
 }
 
-fn children(h: &Host) -> bool {
+fn children(h: &Host, all: bool) -> bool {
     let launched = &h.acp_history.work.launches;
-    if launched.is_empty() { return false; }
+    if !all && launched.is_empty() { return false; }
     let Some(view) = snapshot(h) else { return false };
     let kids = view.get("children").fields();
     if kids.len() > 64 { return false; }
@@ -89,7 +90,7 @@ fn children(h: &Host) -> bool {
             })
         };
         if !active { continue; }
-        if launched.contains(&format!("swarm:{id}")) { return true; }
+        if all || launched.contains(&format!("swarm:{id}")) { return true; }
         let messages = child.get("messages").list();
         if messages.len() <= 256 && messages.iter().any(|msg| {
             let call = msg.get("sourceMetadata").get("tool").get("toolCall");
@@ -105,6 +106,21 @@ impl Work {
     pub fn launched(&self) -> bool { !self.launches.is_empty() }
     fn pending(&self) -> bool { self.children || !self.tasks.is_empty() }
 
+    pub fn next_turn(&mut self) {
+        let mut left = std::mem::take(&mut self.left);
+        for (id, _) in std::mem::take(&mut self.tasks) {
+            if !left.contains(&id) { left.push(id); }
+        }
+        *self = Work::default();
+        self.left = left;
+    }
+
+    pub fn parked(&mut self, update: &Json) {
+        if matches!(update.get("sessionUpdate").text(), "tool_call" | "tool_call_update") {
+            self.tool(update);
+        }
+    }
+
     fn tool(&mut self, update: &Json) -> bool {
         let id = update.get("toolCallId").text();
         if id.is_empty() { return false; }
@@ -116,6 +132,7 @@ impl Work {
         }
         if matches!(status, "completed" | "failed" | "cancelled") {
             let count = self.tasks.len();
+            self.left.retain(|key| key.as_str() != id);
             self.tasks.retain(|(key, _)| key.as_str() != id);
             return count != self.tasks.len();
         }
@@ -146,7 +163,7 @@ impl Work {
 }
 
 pub fn hold(h: &mut Host) -> bool {
-    let active = children(h);
+    let active = children(h, false);
     let work = &mut h.acp_history.work;
     work.children = active;
     work.holding = work.pending();
@@ -158,7 +175,7 @@ pub fn hold(h: &mut Host) -> bool {
 pub fn expired(h: &mut Host) -> bool {
     let now = h.elapsed_ms;
     if h.acp_history.work.children && now >= h.acp_history.work.poll {
-        let active = children(h);
+        let active = children(h, false);
         let work = &mut h.acp_history.work;
         work.children = active;
         work.poll = now.saturating_add(5000);
@@ -167,4 +184,17 @@ pub fn expired(h: &mut Host) -> bool {
     if work.children || work.tasks.iter().any(|(_, scheduled)| *scheduled) { return false; }
     let deadline = if !work.tasks.is_empty() { 1800000 } else if work.replying { 120000 } else { 10000 };
     now.saturating_sub(work.heard) >= deadline
+}
+
+impl Host {
+    pub fn background(&mut self, now: u64) -> bool {
+        if self.provider != "antigravity" || !self.parked() { return false; }
+        if now >= self.acp_history.work.poll && self.config.get("synthetic_acp_children").flag() {
+            let active = children(self, true);
+            self.acp_history.work.children = active;
+            self.acp_history.work.poll = now.saturating_add(5000);
+        }
+        let work = &self.acp_history.work;
+        self.acp_history.late.busy(now) || work.pending() || !work.left.is_empty()
+    }
 }

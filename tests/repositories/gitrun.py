@@ -12,6 +12,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from supervisor import Processes, git_capture
 
 
+def observed(root, binary, request, before_reply):
+    """Run the fixture once, interleaving a local editor at known I/O boundaries."""
+    host = Processes(root)
+    (root / "repository-fixture.json").write_text(json.dumps(request))
+    runner = subprocess.Popen([binary, "--repositories-git"], cwd=root, env=host.env,
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    host.caller = runner
+    try:
+        for _ in range(64):
+            assert select.select([runner.stdout], [], [], 8)[0]
+            line = runner.stdout.readline()
+            if not line.startswith("@"):
+                row = json.loads(line)["rows"][0]
+                assert runner.wait(timeout=5) == 0
+                return row
+            op = json.loads(line[1:])
+            assert op["op"] in ("sha256", "git")
+            reply = host.action(op)
+            before_reply(op, host.env)
+            runner.stdin.write(json.dumps(reply) + "\n")
+            runner.stdin.flush()
+        raise AssertionError("too many fixture requests")
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait(timeout=5)
+        runner.stdin.close()
+        runner.stdout.close()
+        host.writer.close()
+
+
 def start(root, program):
     return subprocess.Popen([sys.executable, "-I", "-c", program], cwd=root,
                             env=dict(PATH="/usr/bin:/bin", HOME=str(root)),

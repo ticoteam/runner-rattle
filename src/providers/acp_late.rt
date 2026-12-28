@@ -109,3 +109,47 @@ pub fn carry(h: &mut Host, out: &mut Vec<Json>) {
     h.acp_history.paragraph = true;
     delta(out, "text", &h.answer);
 }
+
+#[test]
+fn wake_hold_starts_with_first_word_and_ends_on_refusal() {
+    let mut h = Host::new();
+    h.provider = "antigravity".to_string();
+    h.session = "active".to_string();
+    h.running = true;
+    let mut out = Vec::new();
+    h.allow_late(&Json::Null);
+    super::park::start(&mut h, &mut out);
+    assert!(!h.background(100));
+    let frame = Json::parse(r#"{"method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"working"}}}}"#).unwrap();
+    h.elapsed_ms = 100;
+    receive(&mut h, &mut out, &frame);
+    h.elapsed_ms = 200;
+    receive(&mut h, &mut out, &frame);
+    assert!(h.background(1800099));
+    assert!(!h.background(1800100));
+    h.allow_late(&Json::Null);
+    receive(&mut h, &mut out, &frame);
+    assert!(h.background(201));
+    refused(&mut h, &mut out);
+    assert!(!h.background(202));
+}
+
+#[test]
+fn parked_command_ends_only_in_its_own_session() {
+    let mut h = Host::new();
+    h.provider = "antigravity".to_string();
+    h.session = "active".to_string();
+    h.running = true;
+    let mut out = Vec::new();
+    super::park::start(&mut h, &mut out);
+    let start = Json::parse(r#"{"method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"job"}}}"#).unwrap();
+    receive(&mut h, &mut out, &start);
+    assert!(h.background(0));
+    h.acp_history.work.next_turn();
+    let other = Json::parse(r#"{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"job"}}}"#).unwrap();
+    receive(&mut h, &mut out, &other);
+    assert!(h.background(120000));
+    let done = Json::parse(r#"{"method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"job"}}}"#).unwrap();
+    receive(&mut h, &mut out, &done);
+    assert!(!h.background(120001));
+}

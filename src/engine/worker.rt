@@ -31,6 +31,7 @@ pub struct Parked {
     pub child: String,
     pub handle: u64,
     pub owner: String,
+    pub busy: bool,
     pub host: providers::Host,
 }
 

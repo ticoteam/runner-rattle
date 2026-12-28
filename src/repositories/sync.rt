@@ -1,5 +1,6 @@
 use super::{Json, R, names, safety, git, fs};
 mod mirror;
+mod configure;
 
 const ROOT: &str = "repository-fixture";
 const INDEX: &str = "repository-fixture/index.json";
@@ -134,6 +135,10 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
         git(&base, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
     }
     if head(&base)? != expected { return Err("local commits retained".to_string()); }
+    if spec.get("configure_mirror").flag() {
+        if adopted { return Err("adopted configuration retained".to_string()); }
+        configure::apply(&base, &leaf, fresh, row)?;
+    }
     let mut mark = Json::new();
     mark.set("name", Json::string(key));
     mark.set("revision", Json::Text(expected));

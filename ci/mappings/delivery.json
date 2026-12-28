@@ -1,9 +1,13 @@
 {
   "src/repositories.rs:3441": ["tests/repositories/mirrors.py", "opt-in generated bare mirror with missing refs and a single published packed main is retained before cloning, with repeat refusal"],
   "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],
+  "src/repositories.rs:3592": ["tests/repositories/formats.py", "conditional real Git reftable case preserves branches, stash, index and linked worktree on config refusal if the hosted Git supports it"],
   "src/repositories.rs:3670": ["tests/repositories/formats.py", "rejects unknown version, include and unknown hash or ref storage without staging a replacement config"],
+  "src/repositories.rs:3707": ["tests/repositories/configuration.py", "Git local editor blocked by exclusive config.lock during managed local mirror install, then succeeds after atomic replacement"],
+  "src/repositories.rs:3779": ["tests/repositories/configuration.py", "late completed Git edit, pending writer and replaced lock are preserved and block install"],
   "src/repositories.rs:3886": ["tests/repositories/run.py", "adopt preserves original local origin and index under malformed configuration"],
   "src/repositories.rs:3959": ["tests/repositories/instructions.py", "managed fixture restores a flattened root link and preserves an edited or deliberately staged regular file"],
+  "src/repositories.rs:4073": ["tests/repositories/mirrors.py", "late registration during second local source read preserves the new linked checkout and mirror in place"],
   "src/repositories.rs:4128": ["tests/repositories/mirrors.py", "registered detached worktree prevents mirror preservation and leaves draft in place"],
   "src/repositories.rs:4167": ["tests/repositories/mirrors.py", "absolute and relative alternate object stores block relocation, conservatively including unrelated alternates"],
   "src/repositories.rs:4211": ["tests/repositories/mirrors.py", "an extra packed branch or an advanced local source leaves the unusable original mirror untouched"],

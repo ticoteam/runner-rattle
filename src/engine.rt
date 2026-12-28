@@ -777,6 +777,8 @@ impl Engine {
                         w.host.allow_late(self.config.get("synthetic_watch_grants"));
                     }
                     let mut finished = w.finish(now, park)?;
+                    let busy = park && w.host.background(now);
+                    if busy { finished.set("background", Json::Flag(true)); }
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
                     if w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
@@ -787,7 +789,7 @@ impl Engine {
                     self.lifecycle.apply(&finished);
                     if park {
                         self.parked.push(Parked {
-                            handle: s.get("handle").number(), owner: w.aid.clone(),
+                            handle: s.get("handle").number(), owner: w.aid.clone(), busy,
                             child: std::mem::take(&mut w.child),
                             host: std::mem::replace(&mut w.host, crate::providers::Host::new()),
                         });
@@ -887,6 +889,13 @@ impl Engine {
         for item in &mut self.parked {
             if item.host.pausing() || (!self.stopping && item.host.wake_due(now)) {
                 item.parked_frame("tick", None, now, &mut self.watches)?;
+            }
+            let busy = item.host.background(now);
+            if busy != item.busy {
+                item.busy = busy;
+                let mut status = event("background", &item.owner, now);
+                status.set("busy", Json::Flag(busy));
+                self.lifecycle.apply(&status);
             }
         }
         // Only paced, later text may cross a poll boundary. Check every owner

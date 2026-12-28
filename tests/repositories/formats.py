@@ -1,7 +1,50 @@
 """A failed local format check must leave a generated checkout recoverable."""
+import subprocess
+
+
+def reftable(root, work, git, fixture):
+    base = work / "table"
+    base.mkdir()
+    try:
+        git(base, "init", "-q", "-b", "main", "--ref-format=reftable")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 129:
+            raise
+        print("SKIP real reftable fixture, Git init lacks --ref-format", flush=True)
+        return
+    (base / "draft").write_text("first")
+    git(base, "add", "--", "draft")
+    git(base, "commit", "-qm", "local")
+    git(base, "branch", "extra")
+    (base / "draft").write_text("stashed")
+    git(base, "stash", "push", "-q")
+    linked = work / "table-draft"
+    git(base, "worktree", "add", "-q", "-b", "still-writing", str(linked))
+    (linked / "draft").write_text("later")
+    refs = git(base, "show-ref")
+    admin = base / ".git"
+    config = admin / "config"
+    index = (admin / "index").read_bytes()
+    original = config.read_bytes()
+    assert (admin / "reftable").is_dir()
+    malformed = original + b"\n[broken\n"
+    config.write_bytes(malformed)
+    try:
+        reply = fixture(root, op="probe", candidate="table")
+        assert "configuration" in reply["error"]
+        assert config.read_bytes() == malformed and (admin / "index").read_bytes() == index
+        assert (admin / "reftable").is_dir() and not (admin / "config.lock").exists()
+    finally:
+        config.write_bytes(original)
+    assert git(base, "show-ref") == refs
+    assert git(base, "show", "stash:draft") == "stashed"
+    assert (linked / "draft").read_text() == "later"
+    assert git(linked, "branch", "--show-current") == "still-writing"
+    print("real Git reftable refusal and preservation passed", flush=True)
 
 
 def exercise(root, work, create, git, fixture):
+    reftable(root, work, git, fixture)
     source = work / "sources/format"
     create(source)
     spec = dict(full_name="demo/format", source="format")

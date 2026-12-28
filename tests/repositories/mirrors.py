@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import tempfile
+from gitrun import observed
 
 
 def remove_empty_refs(mirror, git):
@@ -14,8 +15,8 @@ def remove_empty_refs(mirror, git):
     refs.rmdir()
 
 
-def exercise(create, git, fixture):
-    for case in ("repair", "worktree", "dependent", "unpublished", "changed", "unknown", "unmarked"):
+def exercise(binary, create, git, fixture):
+    for case in ("repair", "worktree", "late", "dependent", "unpublished", "changed", "unknown", "unmarked"):
         with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
             root = Path(tmp)
             work = root / "repository-fixture"
@@ -54,7 +55,26 @@ def exercise(create, git, fixture):
                 (mirror / "config").write_text("[core]\nrepositoryformatversion=3\n")
             config = (mirror / "config").read_bytes()
             packed = (mirror / "packed-refs").read_bytes()
-            reply = refresh()
+            if case == "late":
+                # Register a real worktree after the initial check, while
+                # the manager awaits the final local source read.
+                seen = []
+                linked = work / "new-worktree"
+
+                def attach(op, env):
+                    if (op["op"] == "git" and op["cwd"] == "repository-fixture/sources/local" and
+                            op["args"] == ["rev-parse", "--verify", "HEAD"]):
+                        seen.append("read")
+                        if len(seen) == 2:
+                            (mirror / "refs").mkdir()
+                            git(mirror, "worktree", "add", "--detach", "-q", str(linked), "HEAD")
+                            (linked / "draft").write_text("unfinished")
+
+                req = dict(op="sync", now=1, repositories=[spec], force=True)
+                reply = observed(root, binary, req, attach)
+                assert len(seen) == 2
+            else:
+                reply = refresh()
             if case == "repair":
                 assert reply["state"] == "ready", reply
                 assert saved.stat().st_ino == inode and mirror.stat().st_ino != inode
@@ -65,7 +85,7 @@ def exercise(create, git, fixture):
                 assert saved.stat().st_ino == inode and not (mirror / "refs").exists()
                 continue
             assert reply["state"] == "failed", (case, reply)
-            if case == "worktree":
+            if case in ("worktree", "late"):
                 assert "registered worktrees" in reply["error"]
                 assert (linked / "draft").read_text() == "unfinished"
             if case == "dependent":
@@ -77,6 +97,6 @@ def exercise(create, git, fixture):
                 assert "unpublished" in reply["error"]
             assert mirror.stat().st_ino == inode and not saved.parent.exists()
             assert (mirror / "config").read_bytes() == config and (mirror / "packed-refs").read_bytes() == packed
-            assert not (mirror / "refs").exists()
+            assert (mirror / "refs").exists() == (case == "late")
             assert git(base, "rev-parse", "HEAD") == revision
     print("generated mirror restoration and dependency refusals passed", flush=True)

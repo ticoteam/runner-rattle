@@ -242,7 +242,7 @@ impl Host {
         self.acp_history.replaced = false;
         self.acp_history.since = None;
         self.acp_history.busy.clear();
-        self.acp_history.work = acp_work::Work::default();
+        self.acp_history.work.next_turn();
         self.acp_history.boundary = false;
         self.acp_history.notice.clear();
         self.acp_history.prompt = req.get("acp_replacement").text().to_string();

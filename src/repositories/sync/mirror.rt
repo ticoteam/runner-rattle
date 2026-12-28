@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const UNCERTAIN: &str = "cannot establish private mirror ownership";
 const REFUSAL: &str = "mirror refs unpublished or different from fixture source";
 
-fn private_root() -> R<u64> {
+pub(super) fn private_root() -> R<u64> {
     let root = fs::canonicalize(".").map_err(|_| UNCERTAIN.to_string())?;
     let info = root.symlink_metadata().map_err(|_| UNCERTAIN.to_string())?;
     if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") ||

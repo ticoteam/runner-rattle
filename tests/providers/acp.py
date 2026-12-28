@@ -333,12 +333,75 @@ sys.stdin.read()
 '''
 
 
+IDENTITY = r'''
+import json, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+log = root / "processes"
+with log.open("a") as writer:
+    print("one", file=writer)
+process = len(log.read_text().splitlines())
+turns = {1: ("one", "two"), 2: ("higher",), 3: ("other", "stable")}[process]
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def read(method):
+    frame = json.loads(sys.stdin.readline())
+    assert frame["method"] == method
+    return frame
+
+def answer(req, **result):
+    send(id=req["id"], result=result)
+
+answer(read("initialize"), agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+answer(read("authenticate"))
+session = read("session/new" if process == 1 else "session/resume")
+if process > 1:
+    assert session["params"]["sessionId"] == "active"
+options = [
+    dict(type="select", id="model", currentValue="gemini-4-neon",
+         options=[dict(value=value) for value in ("gemini-4-neon", "gemini-4-hydrogen")]),
+    dict(type="select", id="thinking_level", category="thought_level", currentValue="high",
+         options=[dict(value=value) for value in ("medium", "high", "xhigh")])]
+answer(session, sessionId="active", configOptions=options)
+for index in ([0, 1] if process == 3 else [1]):
+    frame = read("session/set_config_option")
+    level = "medium" if process == 1 else "xhigh"
+    wanted = "gemini-4-hydrogen" if index == 0 else level
+    assert frame["params"] == dict(configId=options[index]["id"], sessionId="active", value=wanted)
+    options[index]["currentValue"] = wanted
+    answer(frame, configOptions=options)
+for name in turns:
+    frame = read("session/prompt")
+    assert name in frame["params"]["prompt"][0]["text"]
+    send(method="session/update", params=dict(sessionId="active", update=dict(
+        sessionUpdate="agent_message_chunk", content=dict(type="text", text=name))))
+    answer(frame, stopReason="end_turn")
+sys.stdin.read()
+'''
+
+
 class WakeHub(Handler):
     def do_POST(self):
         hub = self.server
         aid, op = self.path.split("/")[-2:]
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         data = json.loads(raw)
+        if op == "claim" and hub.woke is None:
+            order = ("one", "two", "higher", "other", "stable")
+            if hub.count == len(hub.done) and hub.count < len(order):
+                name = order[hub.count]
+                hub.count += 1
+                config = dict(runtime="antigravity",
+                              model="gemini-4-hydrogen" if hub.count >= 4 else "gemini-4-neon",
+                              reasoning_effort="xhigh" if hub.count >= 3 else "medium")
+                self.reply(dict(attempt=dict(id=name, bot="synthetic", prompt=name, thread_id=hub.thread,
+                                             config=config, lease_seconds=90)))
+            else:
+                self.reply({})
+            return
         if op == "claim":
             ready = not hub.count or hub.count == 1 and hub.woke and len(hub.posts) == 2
             if ready:
@@ -379,9 +442,9 @@ def wake(binary, woke):
         hub.woke, hub.thread = woke, str(uuid4())
         hub.folder = root / "fake"
         hub.folder.mkdir()
-        if not woke:
+        if woke is False:
             (hub.folder / "deny").touch()
-        (hub.folder / "antigravity.py").write_text(WAKE)
+        (hub.folder / "antigravity.py").write_text(IDENTITY if woke is None else WAKE)
         cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="wake", projects_dir="projects",
                    token="synthetic", keep_warm=True, capacity=1, synthetic_afterwatch=True,
                    synthetic_watch_retry_ms=100, synthetic_watch_grants=["synthetic-approval"])
@@ -391,7 +454,8 @@ def wake(binary, woke):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 18
-            while len(hub.done) != 1 + int(woke) or not (hub.folder / "answered").exists():
+            expected = 5 if woke is None else 1 + int(woke)
+            while len(hub.done) != expected or woke is not None and not (hub.folder / "answered").exists():
                 assert proc.poll() is None and time.monotonic() < deadline, (
                     "ACP parked response", woke, hub.count, len(hub.posts), len(hub.done))
                 time.sleep(.05)
@@ -399,18 +463,22 @@ def wake(binary, woke):
             proc.terminate()
             hub.shutdown()
             assert proc.wait(timeout=10) == 0
-        assert (hub.folder / "processes").read_text().splitlines() == ["one"]
-        assert len(hub.posts) == 2 and hub.posts[0] == hub.posts[1]
-        aid, key, body = hub.posts[0]
-        assert aid == "first" and key == "late-reply:first"
-        assert json.loads(body) == dict(text="late ••••", asked=["review ••••"])
+        launches = (hub.folder / "processes").read_text().splitlines()
+        if woke is None:
+            assert len(launches) == 3 and not hub.posts
+        else:
+            assert launches == ["one"]
+            assert len(hub.posts) == 2 and hub.posts[0] == hub.posts[1]
+            aid, key, body = hub.posts[0]
+            assert aid == "first" and key == "late-reply:first"
+            assert json.loads(body) == dict(text="late ••••", asked=["review ••••"])
         for case, data in hub.done.items():
             validate_completion(data)
             assert data["outcome"] == "completed" and data["text"] == case
         for batch in hub.events:
             validate_events(batch)
             assert "synthetic-approval" not in json.dumps(batch)
-        print("PASS ACP wake", woke)
+        print("PASS ACP identity" if woke is None else f"PASS ACP wake {woke}")
 
 
 if __name__ == "__main__":
@@ -422,5 +490,5 @@ if __name__ == "__main__":
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
         finally:
             hub.shutdown()
-    for woke in (False, True):
+    for woke in (False, True, None):
         wake(Path(sys.argv[1]).resolve(), woke)

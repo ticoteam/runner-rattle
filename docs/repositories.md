@@ -70,7 +70,13 @@ An exact copy of the target can be restored to a link. The step keeps a second n
 
 ## Format refusal
 
-The [configuration guard](../src/repositories/safety.rt) rejects ambiguous format declarations, unsupported versions, unknown hash or ref storage settings, and unsupported extension keys before launching Git in the affected checkout. [The format fixture](../tests/repositories/formats.py) compares the index bytes, local refs, stash, linked checkout and loose files around rejected sync attempts. [The adoption fixture](../tests/repositories/run.py) checks the original local origin survives a syntax error. These cases cover refusal and preservation. They do not implement the reference's configuration reconstruction, concurrent repair writer protocol or actual reftable migration.
+The [configuration guard](../src/repositories/safety.rt) rejects ambiguous format declarations, unsupported versions, unknown hash or ref storage settings, and unsupported extension keys before launching Git in the affected checkout. [The format fixture](../tests/repositories/formats.py) compares the index bytes, local refs, stash, linked checkout and loose files around rejected sync attempts. [The adoption fixture](../tests/repositories/run.py) checks the original local origin survives a syntax error. A separate conditional reftable probe explicitly reports a skip if the hosted Git init lacks the required option. No recovery from arbitrary malformed configs or migration of ref formats is implemented.
+
+### Managed configuration, 2026-12-28
+
+The standalone fixture can opt in to configure_mirror at first clone. It records a private receipt for the new admin directory and the generated configuration. On the next eligible clean refresh it adds one tico-mirror URL under the paired local mirrors directory. [The installer](../src/repositories/sync/configure.rt) rejects adoption and configuration changes, holds an exclusively created Git config.lock, rechecks the snapshot, saves an exclusive mode-0600 backup and renames the staged file. A cleanup check compares the live descriptor with the lock path. No arbitrary keys, URLs or Git commands are accepted. The URL is a local relative path. No transport uses it in this fixture.
+
+[Competing writer tests](../tests/repositories/configuration.py) use the existing supervisor request boundaries to run a fixed local Git editor before and during the lock and to introduce a foreign lock. A moved lock is preserved. An independent test registers a linked worktree while a mirror's second source read is outstanding. These checks exercise cooperation with Git's locking convention. A process writing directly to an inode or racing an ancestor replacement can still defeat a path check. A crash after a backup or rename may require manual review.
 
 ### Repair of a generated mirror, 2026-12-28
 
