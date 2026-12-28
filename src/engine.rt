@@ -229,7 +229,7 @@ impl Engine {
             spec.set("mcp_servers", Json::List(servers));
             attempt.set("config", spec);
         }
-        let logical = format!("{}|{}", bot, crate::turn::key(&attempt));
+        let logical = format!("{}|{}", attempt.get("bot").text().trim_start_matches("bot:"), crate::turn::key(&attempt));
         let thread = if attempt.get("thread_id").text().is_empty() &&
             !attempt.get("conversation").get("id").text().is_empty() {
             logical.as_str()
