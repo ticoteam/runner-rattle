@@ -6,6 +6,7 @@ use crate::bot_files::regular;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::time::{SystemTime, UNIX_EPOCH};
+mod low;
 
 const POLICY: &str = "synthetic_session_departures";
 const BATCH: usize = 10;
@@ -26,6 +27,7 @@ pub(super) struct Departures {
     protected: Vec<String>,
     assigned: Vec<String>,
     batch: Option<Batch>,
+    reclaim: low::Reclaim,
 }
 
 fn changed(config: &Json, bot: &str, task: &str, now: u64, used: &[String]) -> Option<u64> {
@@ -90,6 +92,7 @@ impl Departures {
         }
         let Ok(sandbox) = storage::canonical(".") else { return };
         if !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') { return; }
+        if policy.has("low_space") && !self.reclaim.arm(config) { return; }
         for row in rows.list() {
             let bot = row.get("bot").text();
             let base = config.get("repos").get(bot).text();
@@ -129,7 +132,7 @@ impl Departures {
     }
 
     fn report(&mut self, config: &Json, now: u64, removed: Vec<Json>) -> bool {
-        let more = removed.len() == BATCH;
+        let more = removed.len() == BATCH && !self.reclaim.done();
         if !more {
             self.until = 0;
             self.due = now.saturating_add(3_600_000);
@@ -154,11 +157,11 @@ impl Departures {
             let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { self.invalidate(); return };
             if !self.assigned.contains(&bot) &&
                 changed(config, &bot, &task, clock.as_secs(), &self.protected) == Some(age) &&
-                review::remove(config, &bot, &task, POLICY) {
+                self.reclaim.remove(config, &bot, &task) {
                 pending.removed.push(Json::Text(format!("{bot}/{task}")));
             }
         }
-        if pending.candidates.is_empty() || pending.removed.len() == BATCH {
+        if pending.candidates.is_empty() || pending.removed.len() == BATCH || self.reclaim.done() {
             self.report(config, now, pending.removed);
         } else {
             self.batch = Some(pending);

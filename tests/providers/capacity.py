@@ -182,6 +182,116 @@ def exercise(root, hub):
     print("PASS idle death, started handoff failure, exit drain, five actual busy waits, continuation and clear")
 
 
+CLAUDE = r'''
+import json, os, sys
+from pathlib import Path
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
+resumed = "--resume" in sys.argv
+assert prompt == ("continue" if resumed else "acted")
+if resumed:
+    assert sys.argv[sys.argv.index("--resume")+1] == "capacity-session"
+with (Path(os.environ["HOME"]) / "trace").open("a") as log:
+    print(prompt, file=log)
+emit(type="system", subtype="init", session_id="capacity-session")
+if resumed:
+    emit(type="result", result="finished")
+else:
+    emit(type="assistant", message=dict(content=[dict(type="text", text="Generated a test receipt")]))
+    emit(type="result", is_error=True, result="Selected model is at capacity. Please try a different model.")
+sys.stdin.read()
+'''
+
+
+class CapacityHub(Handler):
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hub = self.server
+        aid, op = self.path.split("/")[-2:]
+        if op == "heartbeat":
+            return self.answer(dict(turns_at_once=1, features=dict(capacity_continue=hub.enabled)))
+        if op == "claim":
+            if len(hub.done) != hub.index or hub.index == len(hub.order):
+                return self.answer({})
+            case = hub.order[hub.index]
+            hub.index += 1
+            claim = dict(id=case, bot="absent" if case == "absent" else "active", prompt=case,
+                         config=dict(runtime="claude", model="fixture", session="bot",
+                                     fallback=dict(harness="pi", model="fixture")),
+                         run_failure=True, lease_seconds=90)
+            if case != "acted":
+                claim["continue_thread"] = "capacity-session"
+            return self.answer(dict(attempt=claim))
+        if op == "started":
+            hub.starts.append((aid, data))
+        if op == "events":
+            hub.events.setdefault(aid, []).extend(data["events"])
+            return self.answer(dict(ack_seq=data["events"][-1]["seq"]))
+        if op == "complete":
+            hub.done[aid] = data
+            self.answer({})
+            if len(hub.done) == len(hub.order):
+                hub.end.set()
+            return
+        self.answer({})
+
+
+def busy_after_message(enabled):
+    import sqlite3
+    from contextlib import closing
+    with (tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as name,
+          ThreadingHTTPServer(("127.0.0.1", 0), CapacityHub) as hub):
+        root = Path(name)
+        (root / "fake").mkdir()
+        (root / "fake/claude.py").write_text(CLAUDE)
+        (root / "fake/pi.py").write_text(
+            'from pathlib import Path\nPath(__file__).with_name("unexpected").touch()\n')
+        hub.index, hub.done, hub.starts, hub.events, hub.end = 0, {}, [], {}, Event()
+        hub.enabled = enabled
+        hub.order = ["acted", "absent", "continue"] if enabled else ["acted"]
+        cfg = dict(runner_id="typed", token="synthetic", projects_dir="projects", keep_warm=False,
+                   url=f"http://127.0.0.1:{hub.server_port}")
+        (root / "runner.json").write_text(json.dumps(cfg))
+        Thread(target=hub.serve_forever, daemon=True).start()
+        proc = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary",
+                                 Path(sys.argv[1]).resolve(), "run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            assert hub.end.wait(25), ("Claude busy", enabled, hub.index, len(hub.done))
+        finally:
+            proc.terminate()
+            hub.shutdown()
+            assert proc.wait(timeout=10) == 0
+        assert [aid for aid, _ in hub.starts] == hub.order
+        for _, row in hub.starts:
+            validate_start(row)
+        for aid, row in hub.done.items():
+            validate_completion(row)
+            assert not row.get("limited") and not row.get("fallback")
+            assert row.get("continues", False) == (enabled and aid == "acted")
+            if aid in hub.events:
+                validate_events(dict(events=hub.events[aid]))
+        assert hub.done["acted"]["outcome"] == "failed"
+        assert hub.done["acted"]["failure"]["capacity"]
+        if enabled:
+            assert hub.done["absent"]["outcome"] == "interrupted"
+            assert any(e["kind"] == "error" and "could not be resumed" in e["payload"]["error"]
+                       for e in hub.events["absent"])
+            assert hub.done["continue"]["outcome"] == "completed" and hub.done["continue"]["text"] == "finished"
+        assert not (root / "fake/unexpected").exists()
+        assert (root / "trace").read_text().splitlines() == [key for key in hub.order if key != "absent"]
+        with closing(sqlite3.connect(root / "state-typed/runner.sqlite")) as db:
+            saved = db.execute("SELECT bot,thread FROM sessions").fetchall()
+        assert saved == [("active", "capacity-session")]
+        print("PASS acted Claude retains the primary thread with continuation", enabled)
+
+
+for negotiated in (False, True):
+    busy_after_message(negotiated)
+
+
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as name:
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
         Thread(target=hub.serve_forever, daemon=True).start()

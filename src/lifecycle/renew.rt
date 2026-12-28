@@ -32,10 +32,21 @@ struct Pipe {
     replies: Receiver<Renewal>,
 }
 
+fn retire(rows: &mut Vec<Registration>, draining: &mut Vec<Call>, serial: u64) {
+    if let Some(index) = rows.iter().position(|r| r.serial == serial) {
+        // A fully written request can race completion. Read only its reply
+        // until the original deadline, without delivering it or renewing again.
+        if let Some(call) = rows.swap_remove(index).call {
+            if call.sent() { draining.push(call); }
+        }
+    }
+}
+
 fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Renewal>) {
     let mut rows: Vec<Registration> = Vec::new();
+    let mut draining: Vec<Call> = Vec::new();
     loop {
-        if rows.is_empty() {
+        if rows.is_empty() && draining.is_empty() {
             match commands.recv() {
                 Ok(Command::Add(row)) => rows.push(row),
                 Ok(Command::Drop(_)) => {}
@@ -46,7 +57,7 @@ fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Ren
         let delay = if rows.iter().any(|r| r.call.is_some()) { 2 } else { 25 };
         match commands.recv_timeout(Duration::from_millis(delay)) {
             Ok(Command::Add(row)) => rows.push(row),
-            Ok(Command::Drop(id)) => rows.retain(|r| r.serial != id),
+            Ok(Command::Drop(id)) => retire(&mut rows, &mut draining, id),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -54,11 +65,12 @@ fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Ren
         loop {
             match commands.try_recv() {
                 Ok(Command::Add(row)) => rows.push(row),
-                Ok(Command::Drop(id)) => rows.retain(|r| r.serial != id),
+                Ok(Command::Drop(id)) => retire(&mut rows, &mut draining, id),
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }
         }
+        draining.retain_mut(|call| call.poll().is_none());
         for row in &mut rows {
             let elapsed = row.origin.elapsed().as_millis() as u64;
             if let Some(timer) = &mut row.timer {

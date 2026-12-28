@@ -1,49 +1,20 @@
 """Antigravity Connect with generated markers and a fake ACP session only."""
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import threading
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 
 
-class Fixture(ThreadingHTTPServer):
-    daemon_threads = False
-
-    def handle_error(self, request, client_address):
-        # A request thread must not fail silently while the main test
-        # continues on a successful report from another connection.
-        self.errors.append(type(sys.exc_info()[1]).__name__)
-        super().handle_error(request, client_address)
-
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, row):
-        data = json.dumps(row).encode()
-        try:
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            hub = self.server
-            routes = ("runners/heartbeat", "jobs/claim", "runner-claude-logins", "runner-logins",
-                      "runner-logins/side/report", "runner-subscription-refreshes", "runners/assignments")
-            route = next((name for name in routes if self.path == "/api/v2/" + name), "other")
-            if (self.command == "POST" and route == "runners/heartbeat" and len(hub.beats) > 1
-                    and hub.done.is_set() and hub.stopping.is_set() and hub.exited.wait(10)):
-                print("Connect fixture stopped with a pending heartbeat", hub.case, flush=True)
-                return
-            raise AssertionError((hub.case, self.command, route, "unexpected client disconnect"))
-
+class Handler(ReplyHandler):
     def do_GET(self):
         if self.path.endswith("/runners/assignments"):
             return self.reply([])
@@ -65,8 +36,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.cancelled.set()
                 return
         if self.path.endswith("/runner-logins/side/report"):
-            self.server.rows.append(data)
             self.reply(dict(state=data["state"]))
+            self.server.rows.append(data)
             if data["state"] in ("done", "failed"):
                 self.server.done.set()
             return
@@ -139,21 +110,15 @@ def exercise(root, server, case):
     (root / "runner.json").write_text(json.dumps(config))
     (root / "fake").mkdir()
     (root / "fake/login.py").write_text("case = " + repr(case) + "\n" + script)
-    server.case, server.beats, server.rows = case, [], []
-    server.done, server.stopping, server.exited = threading.Event(), threading.Event(), threading.Event()
+    server.beats, server.rows = [], []
+    server.done = threading.Event()
     server.held, server.cancelled = threading.Event(), threading.Event()
-    proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
-                            stdout=subprocess.DEVNULL)
-    try:
+    args = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
+    with server.run(args, case):
         assert server.done.wait(12), case
         if case == "current":
             assert server.held.wait(3), "no second heartbeat"
             assert not server.cancelled.is_set()
-    finally:
-        server.stopping.set()
-        proc.terminate()
-        assert proc.wait(timeout=10) == 0
-        server.exited.set()
     if case == "current":
         assert server.cancelled.wait(2), "heartbeat was not closed on stop"
         print("Connect fixture observed POST runners/heartbeat close after stop", flush=True)
@@ -186,14 +151,6 @@ def exercise(root, server, case):
 for scenario in ("current", "fallback", "flag", "choice", "refused", "exit", "missing", "wrong",
                  "unsupported", "replaced"):
     with Fixture(("127.0.0.1", 0), Handler) as server:
-        server.errors = []
-        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
-        thread.start()
-        try:
-            with tempfile.TemporaryDirectory(prefix="runner-rattle-side-", dir="/tmp") as tmp:
-                exercise(Path(tmp), server, scenario)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
-    assert not server.errors, (scenario, server.errors)
+        with tempfile.TemporaryDirectory(prefix="runner-rattle-side-", dir="/tmp") as tmp:
+            exercise(Path(tmp), server, scenario)
 print("Managed Antigravity Connect accepted only verified synthetic sessions with models")

@@ -1,5 +1,4 @@
 """Wake a synthetic harness action poll beside real loopback heartbeats."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import subprocess
@@ -9,6 +8,10 @@ import threading
 import time
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 release = threading.Event()
@@ -18,17 +21,7 @@ states = []
 reports = []
 
 
-class Hub(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, value, code=200):
-        raw = json.dumps(value).encode()
-        self.send_response(code)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
+class Hub(ReplyHandler):
     def do_GET(self):
         if self.path.startswith("/api/v2/runners/me/events?"):
             self.send_response(200)
@@ -57,13 +50,12 @@ class Hub(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             row = body["readiness"].get("harnesses", {}).get("claude-code", {})
-            if row:
+            if self.reply(dict(relay_hints_v1=True)) and row:
                 states.append((row["pinned"], row["pin"], row["version"]))
                 self.server.rows.append(row)
-            self.reply(dict(relay_hints_v1=True))
         elif "/runner-harness-actions/" in self.path:
-            reports.append((self.path.split("/")[-2], body["state"]))
             self.reply({}, 503 if self.server.refuse else 200)
+            reports.append((self.path.split("/")[-2], body["state"]))
         else:
             self.reply({})
 
@@ -78,27 +70,23 @@ def exercise(root, hub):
                harness_versions=dict(claude=policy),
                runtimes=dict(claude=dict(version="2.1.321", installed=True, authenticated="ready")))
     (root / "runner.json").write_text(json.dumps(cfg))
-    proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
-                            stdout=subprocess.DEVNULL)
-
     def wait(predicate, timeout):
         end = time.monotonic() + timeout
         while not predicate():
             assert proc.poll() is None and time.monotonic() < end, "missing fixture harness acknowledgment"
             time.sleep(.02)
 
-    try:
-        wait(lambda: reports and states and states[-1] == (True, "2.1.321", "2.1.321"), 12)
-        assert reports == [("pin", "done")]
-        release.set()
-        assert announced.wait(2)
-        wait(lambda: len(reports) >= 2 and states[-1] == (False, "", "2.1.321"), 4)
-        assert reports == [("pin", "done"), ("unpin", "done")]
-    finally:
-        stop.set()
-        proc.terminate()
-        proc.wait(timeout=10)
-    assert proc.returncode == 0
+    args = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
+    with hub.run(args, "harness-hints") as proc:
+        try:
+            wait(lambda: reports and states and states[-1] == (True, "2.1.321", "2.1.321"), 12)
+            assert reports == [("pin", "done")]
+            release.set()
+            assert announced.wait(2)
+            wait(lambda: len(reports) >= 2 and states[-1] == (False, "", "2.1.321"), 4)
+            assert reports == [("pin", "done"), ("unpin", "done")]
+        finally:
+            stop.set()
 
 
 def restarts(root, hub):
@@ -112,17 +100,12 @@ def restarts(root, hub):
     def check(predicate, requests=()):
         hub.rows, hub.actions = [], requests
         (root / "runner.json").write_text(json.dumps(config))
-        proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
-                                stdout=subprocess.DEVNULL)
-        try:
+        args = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
+        with hub.run(args, "harness-restart") as proc:
             end = time.monotonic() + 12
             while not hub.rows or not predicate(hub.rows[-1]):
                 assert proc.poll() is None and time.monotonic() < end, "missing restored harness label"
                 time.sleep(.02)
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
-        assert proc.returncode == 0
 
     request = dict(id="pin-again", action="pin", harness="claude-code", synthetic=True)
     hub.refuse = True
@@ -182,14 +165,8 @@ def retry_schedule(root):
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-harness-", dir="/tmp") as tmp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(Path(tmp), server)
-            restarts(Path(tmp), server)
-            retry_schedule(Path(tmp))
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    with Fixture(("127.0.0.1", 0), Hub) as server:
+        exercise(Path(tmp), server)
+        restarts(Path(tmp), server)
+        retry_schedule(Path(tmp))
 print("Loopback event woke the owner action poll and changed only fixture labels")

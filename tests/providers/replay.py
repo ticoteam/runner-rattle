@@ -1704,6 +1704,12 @@ def claude_failure(program, case):
         elif case == "busy":
             result.update(api_error_status=529)
             code = "api_error_529"
+        elif case == "busy_words":
+            result.update(result="Selected model is at capacity")
+            code = "api_error"
+        elif case == "busy_quota":
+            result.update(api_error_status=429, result="Selected model is at capacity (reset after 45s)")
+            reset = "00:00:45"
         elif case in ("size", "size_words"):
             result.update(result="HTTP 413 Payload Too Large (rate limited)")
             if case == "size":
@@ -1738,8 +1744,8 @@ def claude_failure(program, case):
         compare(error["class"], expected, "class")
         compare(error["code"], code, "code")
         compare(error["limit"], expected == "usage_limit", "quota")
-        compare(error["retryable"], expected == "usage_limit", "retry")
-        compare(error.get("capacity", False), case == "busy", "capacity")
+        compare(error.get("retryable"), None if case == "busy_words" else expected == "usage_limit", "retry")
+        compare(error.get("capacity", False), case in ("busy", "busy_words"), "capacity")
         compare(error.get("auth_rejected", False), case == "auth", "auth")
         compare(error.get("resets_at"), "2027-01-01T" + reset + "+00:00" if reset else None, "reset")
 
@@ -2447,7 +2453,7 @@ def main(program, fixtures=None):
               ("split", "huge", "far", "eof", "fork", "absent", "decrease", "malformed", "not_numeric",
                "missing", "public", "symlink")]
     cases += [("claude/failure/" + k, claude_failure, k) for k in
-              ("credit", "balance", "wrapped", "busy", "size", "size_words", "version", "auth", "wording",
+              ("credit", "balance", "wrapped", "busy", "busy_words", "busy_quota", "size", "size_words", "version", "auth", "wording",
                "rejected", "empty", "errors", "status", "valid", "past", "distant", "unordered")]
     cases += [("prepare/" + k, preparation, k) for k in
               ("pi", "claude", "antigravity", "fresh", "resume", "goal", "compact", "skills", "queued",

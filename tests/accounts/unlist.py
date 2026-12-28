@@ -1,30 +1,22 @@
 """Retire only the confirmed synthetic profile on the matching registration."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 remove = dict(id="drop", kind="remove", runtime="codex", profile="guest", synthetic=True)
 
 
-class Hub(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, obj):
-        raw = json.dumps(obj).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
+class Hub(ReplyHandler):
     def do_GET(self):
         if self.path.endswith("/runners/assignments"):
             self.reply([])
@@ -38,7 +30,10 @@ class Hub(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             assert "fixture.json" not in json.dumps(body)
-            hub.beats.append({p["name"]: p["runtimes"] for p in body["profiles"]})
+            profiles = {p["name"]: p["runtimes"] for p in body["profiles"]}
+            if self.reply({}):
+                hub.beats.append(profiles)
+            return
         elif self.path.endswith("/runner-logins/drop/report"):
             state = body["state"]
             if state == "finishing":
@@ -46,8 +41,9 @@ class Hub(BaseHTTPRequestHandler):
                 hub.update(config)
                 hub.path.write_text(json.dumps(config))
                 hub.confirmed = config
+            self.reply(dict(state=state))
             hub.reports.append(state)
-            return self.reply(dict(state=state))
+            return
         self.reply({})
 
 
@@ -75,16 +71,11 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     def run(update=None, expected=None):
         hub.beats, hub.reports = [], []
         hub.logins, hub.update = ([remove] if update else []), update
-        worker = subprocess.Popen([*args, "--config=fixture.json", "run"], stdout=subprocess.DEVNULL)
-        try:
+        with hub.run([*args, "--config=fixture.json", "run"], "unlist") as worker:
             end = time.monotonic() + 15
             while not hub.beats or (update and len(hub.reports) < 2):
                 assert worker.poll() is None and time.monotonic() < end, "missing removal report"
                 time.sleep(.03)
-        finally:
-            worker.terminate()
-            worker.wait(timeout=10)
-        assert worker.returncode == 0
         assert hub.reports == (["finishing", expected] if update else [])
         assert (root / "runner.json").read_text() == "{}"
         return json.loads(hub.path.read_text())
@@ -123,12 +114,6 @@ print(json.dumps(dict(synthetic=True, verified=True)))
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-unlist-", dir="/tmp") as tmp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(Path(tmp), server)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    with Fixture(("127.0.0.1", 0), Hub) as server:
+        exercise(Path(tmp), server)
 print("Confirmed synthetic removals survived restart and preserved changed registrations and sibling profiles")

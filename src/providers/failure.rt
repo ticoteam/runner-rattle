@@ -181,6 +181,38 @@ fn cooldown(text: &str, now: u64) -> Option<Json> {
     if super::null(&stamp) { None } else { Some(stamp) }
 }
 
+fn brief_wait(text: &str) -> bool {
+    for marker in ["retry after ", "retry in ", "try again after ", "try again in "] {
+        if let Some((_, rest)) = text.split_once(marker) {
+            let number = rest.trim_end().split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("");
+            let unit = rest[number.len()..].trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            if number.parse::<f64>().is_ok() && matches!(unit, "s" | "sec" | "secs" | "seconds") { return true; }
+        }
+    }
+    false
+}
+
+pub fn busy(text: &str) -> bool {
+    let s = text.to_ascii_lowercase();
+    for word in ["quota", "usage limit", "weekly limit", "session limit", "usage_limit",
+                 "rate limit", "spend limit", "spending limit", "monthly limit", "credit",
+                 "billing", "reset", "cloudflare", "429"] {
+        if s.contains(word) { return false; }
+    }
+    let overloaded = s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| matches!(word, "overloaded" | "overloaded_error"));
+    overloaded || s.contains("model is at capacity") || s.contains("no capacity available") ||
+        s.contains("status 503") || s.contains("http 503") || s.contains("code 503") || brief_wait(&s)
+}
+
+fn claude_code(event: &mut Json, last: &Json, status: u64) {
+    let code = last.get("terminal_reason").text();
+    if status > 0 { event.set("code", s(&format!("api_error_{status}"))); }
+    else if !code.is_empty() && code.len() <= 80 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        event.set("code", s(code));
+    }
+}
+
 pub(super) fn claude(h: &super::Host, event: &mut Json) {
     let last = h.pending.last().unwrap_or(&Json::Null);
     let status = last.get("api_error_status").number();
@@ -190,6 +222,8 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
     let blocked = h.seen.iter().any(|k| k == "quota_refused");
     let gateway = status == 503 && last.get("terminal_reason").text() == "api_error" &&
         text.contains("[429]") && text.contains("\"rate_limit_error\"");
+    let balance = status == 402 || credit(text) || credit(fallback);
+    let quota = gateway || status == 429 || (blocked && status == 0);
     if status == 413 || too_large(text) || too_large(fallback) {
         rejected(event, "request_too_large");
     } else if auth {
@@ -201,15 +235,21 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
     } else if let Some(note) = super::version::advice(text, h.config.get("synthetic_claude_version").text()) {
         rejected(event, "unsupported_version");
         event.set("error", Json::Text(note));
-    } else if gateway || status == 429 || status == 529 || (blocked && status == 0) ||
-        status == 402 || credit(text) || credit(fallback) || super::limit(text) {
+    } else if !quota && !balance && status != 529 && super::limit(text) && busy(text) {
+        // An untyped busy model can continue an already active thread.
+        // A structured quota refusal retains its own cooldown.
+        event.set("class", s("usage_limit"));
+        event.set("limit", Json::Flag(true));
+        event.set("capacity", Json::Flag(true));
+        claude_code(event, last, status);
+    } else if quota || status == 529 || balance || super::limit(text) {
         event.set("class", s("usage_limit"));
         event.set("limit", Json::Flag(true));
         event.set("retryable", Json::Flag(true));
         if status == 529 {
             event.set("capacity", Json::Flag(true));
             event.set("code", s("api_error_529"));
-        } else if status == 402 || credit(text) || credit(fallback) {
+        } else if balance {
             if status != 0 { event.set("code", s(&format!("api_error_{}", status))); }
         } else {
             event.set("code", s("api_error_429"));
@@ -225,13 +265,7 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
         event.set("retryable", Json::Flag(false));
     } else {
         event.set("class", s("provider_error"));
-        if status > 0 { event.set("code", s(&format!("api_error_{}", status))); }
-        else if !last.get("terminal_reason").text().is_empty() {
-            let code = last.get("terminal_reason").text();
-            if code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && code.len() <= 80 {
-                event.set("code", s(code));
-            }
-        }
+        claude_code(event, last, status);
     }
 }
 

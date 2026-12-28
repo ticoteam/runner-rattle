@@ -114,6 +114,10 @@ impl Hub {
 }
 
 impl Call {
+    pub(crate) fn sent(&self) -> bool {
+        self.socket.is_some() && self.written == self.bytes.len()
+    }
+
     pub fn poll(&mut self) -> Option<Reply> {
         if self.started.elapsed() > self.timeout { return Some(Reply::failed()); }
         let Some(socket) = self.socket.as_mut() else { return Some(Reply::failed()) };

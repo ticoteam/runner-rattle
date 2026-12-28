@@ -638,7 +638,10 @@ impl Engine {
                         w.admission.reserved(r.sent);
                         w.next_start = now;
                     }
-                    "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => w.interrupt(now),
+                    "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => {
+                        w.admission.release();
+                        w.interrupt(now);
+                    }
                     "place" if reply.ok() || reply.retry() => w.admission.release(),
                     "waiting" if reply.status == 422 => {
                         let call = self.hub.send(&format!("attempts/{aid}/start-place"), "",

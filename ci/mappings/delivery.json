@@ -197,7 +197,7 @@
   "src/worktrees.rs:6093": ["tests/worktrees/conflicts.py", "non-UTF-8 conflict bytes survive removal request"],
   "src/worktrees.rs:6122": ["tests/worktrees/release.py", "non-UTF-8 merged path prevents release and preserves all raw paths and bytes"],
   "src/sessions.rs:3991": ["tests/worktrees/lanes.py", "a real local ref conflict prevents task creation without main checkout fallback, retry requires empty path and unchanged base, no timeout simulation"],
-  "src/sessions.rs:4095": ["tests/worktrees/local_departures.py", "local ten and one cleanup without extra assignment reads, a reassignment after discovery, failed sync, SSE outage and staged and unstaged work preservation. Companion tests/worktrees/departures.py covers unknown holds and alias protection"],
+  "src/sessions.rs:4095": ["tests/worktrees/local_departures.py", "local ten and one cleanup without extra assignment reads, a reassignment after discovery, failed sync, SSE outage and staged and unstaged work preservation. Additional held and alias cases in tests/worktrees/departures.py, block estimates, observed free delta and binary recovery in tests/worktrees/space.py"],
   "src/sessions.rs:4212": ["tests/worktrees/copy_owners.py", "link replaces empty copy before local clone and replacement after clone fails, link and protected target preserved"],
   "src/sessions.rs:4262": ["tests/worktrees/review.py", "1201 generated directories yield exact 500, 500, 201 loopback request pages and a malformed page blocks cleanup"],
   "src/sessions.rs:4284": ["tests/worktrees/review.py", "globally orders finished, other and owned idle tasks with held lanes, missing times and day cutoff, retains open and dirty checkouts"],

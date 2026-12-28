@@ -31,6 +31,11 @@ class Hub(Endpoint):
             return self.answer(dict(ack_seq=h.rows[-1]["seq"]))
         elif route == "attempts/hold/renew":
             h.renewals.append((clock(), json.loads(data)))
+            if not h.timeout and h.waiting.is_set():
+                assert h.synced.wait(6)
+                self.answer(dict(stop=True))
+                h.late_reply.set()
+                return
             return self.answer(dict(lease_seconds=90))
         elif route == "attempts/hold/complete":
             h.calls.append((self.headers.get("Idempotency-Key"), data))
@@ -56,6 +61,7 @@ def exercise(root, h, timeout):
     h.claimed = h.starts = 0
     h.renewals, h.calls, h.rows, h.accepted = [], [], [], []
     h.waiting, h.retry, h.release = Event(), Event(), Event()
+    h.synced, h.late_reply = Event(), Event()
     Thread(target=h.serve_forever, daemon=True).start()
     (root / "fake").mkdir()
     (root / "fake/pi.py").write_text(PI)
@@ -96,6 +102,13 @@ def exercise(root, h, timeout):
             assert clock() < until and worker.poll() is None
             time.sleep(.02)
         end = clock()
+        if not timeout:
+            # Take the registration out of service before the reply arrives.
+            time.sleep(.1)
+            h.synced.set()
+            assert h.late_reply.wait(2), "client abandoned the accepted renewal"
+            phase, saved = state()
+            assert phase == "synced" and json.loads(saved)["outcome"] == "completed"
         time.sleep(interval + .4)
         assert worker.poll() is None and h.starts == 1 and len(h.accepted) == 1
         assert len(h.calls) == (2 if timeout else 1)
@@ -104,10 +117,12 @@ def exercise(root, h, timeout):
         print("LEASE", json.dumps(dict(interval_s=interval, held_s=h.accepted[0] - h.entered,
             renew_after_complete_s=[at - h.entered for at, _ in h.renewals if at > h.entered],
             posts=len(h.calls), unique_requests=len(set(h.calls)), accepted=len(h.accepted),
-            observed_after_sync_s=clock()-end, renew_after_sync=0)), flush=True)
+            observed_after_sync_s=clock()-end, renew_after_sync=0,
+            late_stop_reply=h.late_reply.is_set())), flush=True)
     finally:
         h.release.set()
         h.retry.set()
+        h.synced.set()
         worker.terminate()
         assert worker.wait(timeout=10) == 0
         h.shutdown()

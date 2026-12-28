@@ -316,6 +316,8 @@ import departures
 departures.exercise(BINARY, HOST)
 import local_departures
 local_departures.exercise(BINARY, HOST)
+import space
+space.exercise(BINARY, HOST)
 import release
 release.exercise(BINARY, HOST)
 import rebased

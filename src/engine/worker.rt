@@ -176,8 +176,7 @@ impl Worker {
         }
         if self.voice.enabled() { self.voice_started(); return Ok(()); }
         if self.admission.lost_continuation {
-            self.interrupted = true;
-            return Err("Capacity continuation requires its original session. Held for review".to_string());
+            return self.require_thread("", now);
         }
         if !self.host.prestart() { self.open_host(now)?; }
         if self.stage_source(now)? { return Ok(()); }
@@ -216,7 +215,7 @@ impl Worker {
             self.admission.lost_continuation = true;
             return Ok(());
         }
-        self.require_thread(&session)?;
+        self.require_thread(&session, now)?;
         self.prepare_session(&session)?;
         self.replacement_notice(now)?;
         open.set("goal", self.goal.request());
