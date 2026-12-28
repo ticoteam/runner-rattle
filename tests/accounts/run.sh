@@ -3,6 +3,7 @@ set -euo pipefail
 failed=0
 python3 ci/resources.py accounts-cases python3 "$(dirname "$0")/cases.py" "${1:?runner binary}" || failed=1
 python3 ci/resources.py accounts-size python3 "$(dirname "$0")/size.py" "$1" || failed=1
+python3 ci/resources.py accounts-device python3 "$(dirname "$0")/device.py" "$1" || failed=1
 python3 ci/resources.py accounts-rejected python3 "$(dirname "$0")/rejected.py" "$1" || failed=1
 python3 ci/resources.py accounts-marks python3 "$(dirname "$0")/marks.py" "$1" || failed=1
 python3 ci/resources.py accounts-windows python3 "$(dirname "$0")/windows.py" "$1" || failed=1

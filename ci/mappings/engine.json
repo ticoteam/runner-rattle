@@ -1,4 +1,7 @@
 {
+  "src/device_id.rs:78": ["tests/accounts/device.py","Salted fixture UUID and re-registration"],
+  "src/device_id.rs:96": ["tests/accounts/device.py","Missing, placeholder and Docker samples"],
+  "src/device_id.rs:108": ["tests/accounts/device.py","Generated ioreg text with a separate serial property"],
   "src/execute/tests.rs:6082": ["tests/worktrees/chat.py","Per-room Pi sessions inside private copy, lane retained through receipt"],
   "src/execute/tests.rs:6154": ["tests/worktrees/chat.py","Detached head and unreachable object isolation via full clone without a mirror"],
   "src/execute/tests.rs:6318": ["tests/worktrees/chat.py","First fetch, recent reuse, background staging and generation invalidation"],

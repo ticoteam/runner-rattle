@@ -37,7 +37,7 @@ Run `bash tests/accounts/run.sh BINARY` in the trusted hosted workflow. The refe
 
 | Reference | Synthetic case in tests/accounts/cases.py | Remaining boundary |
 | --- | --- | --- |
-| commands.rs, client.rs, device_id.rs | `registration` and `headers` check optional device ID negotiation, private registration writes, profile directories, refusal of links, HTTP method headers and distinct generated request IDs. | Loopback and fixed synthetic IDs only. No hardware discovery, enrollment with a real server or account authorization. |
+| commands.rs, client.rs, device_id.rs | `registration`, `headers` and `device.py` check device negotiation, private registration writes, profile directories, link refusal, HTTP headers and distinct generated request IDs. | Loopback and generated samples only. No hardware discovery, enrollment with a real server or account authorization. |
 | client.rs | `refusal_preserves_wait_and_uses_transport_retry_policy`, `failure_title_is_bounded_and_only_used_without_detail` and `disconnected_fixture_retains_the_operation_id` check extension data, structured detail, a 200-character title bound and a loopback connection closed before a reply. | [D71 core](https://github.com/ticoteam/runner-rattle/actions/runs/52343495541/job/161892582579) and [registration diagnostics](https://github.com/ticoteam/runner-rattle/actions/runs/52343495541/job/161892582472) passed. Each caller still owns its retry budget. |
 | main.rs, commands.rs | `commands` checks help, option syntax, usage errors and a standalone flight directory. `registration` checks a failing doctor report. `tests/integration.py` checks adoption text. | [Hosted command fixtures passed](https://github.com/ticoteam/runner-rattle/actions/runs/52296820869). The parser does not duplicate clap formatting, take arbitrary absolute paths or run live tools. |
 | main.rs, commands.rs | Further cases check nested help, profile runtime selection, malformed worktree arguments, ignored offline helper actions, combined team and bot adoption, and a doctor report with bot names, build ID and saved repository status. | Hosted diagnostic pending. Doctor uses labeled synthetic observations and reads a local repository index only for an opted-in synthetic repository fixture. |
@@ -103,3 +103,12 @@ The account worker began around 12:08 UTC on 2026-12-28 after the service and ev
 Between 16:10 and 16:27 UTC this worker added sharing-sensitive profile bindings, serialized runtime probe batches, cached named statuses, the three optional machine checks and separate Codex metadata reads. The implementation distinguishes the one-minute profile interval from the ten-minute metadata interval. The runner can accept a status update while a metadata reader is waiting for a reply.
 
 An Antigravity runtime fixture may supply synthetic `agy_usage` text. The parser chooses the first successful usage envelope and keeps the most used Gemini bucket in each weekly or five-hour window. The account projection normalizes supported reset times to UTC and suppresses readings for a signed-out profile. Invalid dates produce a null reset. Inputs over 1 MiB are refused. The fixture does not yet launch a separate usage reader, copy a synthetic read home, enforce the ten-minute plan interval or attribute a reading to a subscription turn.
+
+The legacy constant marker is mutually exclusive with a generated
+`synthetic_device` sample. The latter accepts `source` of linux or ioreg,
+invented `text` and an optional `kind`. The runner asks the existing
+supervisor digest operation to hash the public application salt and UUID
+bytes. A Docker sample, placeholder or unrecognized identifier gives no
+label. A sampled label survives an enrollment refusal for later heartbeat
+negotiation. The legacy constant marker records only an accepted label.
+An ioreg string tests parsing on Linux and does not establish Mac support.

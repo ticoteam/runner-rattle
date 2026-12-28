@@ -1,5 +1,6 @@
 //! Development command surface. Refuse to read an ambient registration.
 pub(crate) mod sizing;
+mod device;
 use crate::{engine, process, services, worktrees};
 use crate::engine::safe;
 use crate::hub::Hub;
@@ -200,11 +201,14 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     body.set("code", Json::string("synthetic"));
     body.set("label", Json::string(flag(args, "--label")));
     body.set("platform", Json::string("linux"));
-    // No device inspection. The opt-in synthetic marker gives this fixture
-    // a fixed, public label to exercise new and old hub contracts.
-    if code.get("synthetic_device_id").flag() {
-        body.set("device_id", Json::Text("ab".repeat(32)));
-    }
+    // No device inspection. A sample supplies invented platform text. The
+    // older marker still gives a fixture one fixed, public label.
+    let sampled = code.has("synthetic_device");
+    let marked = code.get("synthetic_device_id").flag();
+    if sampled && marked { return Err("expected one synthetic device fixture".to_string()); }
+    let device = if sampled { device::label(code.get("synthetic_device"))? }
+        else if marked { Some("ab".repeat(32)) } else { None };
+    if let Some(id) = &device { body.set("device_id", Json::string(id)); }
     let hub = Hub::new(url)?;
     let mut reply = hub.blocking("runners/enroll", &body.stringify());
     let detail = crate::hub::wire::detail(reply.status, &reply.body);
@@ -220,7 +224,11 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     }
     config.set("url", Json::string(url));
     config.set("projects_dir", Json::string(projects));
-    if body.has("device_id") { config.set("device_id", body.get("device_id").clone()); }
+    // An older hub can refuse the optional field here and learn a derived
+    // label from a later heartbeat. The marker keeps only an accepted label.
+    if let Some(id) = device {
+        if sampled || body.has("device_id") { config.set("device_id", Json::Text(id)); }
+    }
     if !flag(args, "--environment").is_empty() {
         config.set("environment", Json::string(flag(args, "--environment")));
     }
