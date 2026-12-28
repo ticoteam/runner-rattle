@@ -41,6 +41,7 @@ use crate::json::Json;
 // an automatic cleanup.
 pub(crate) fn cleanup_detail(row: &Json) -> Option<Json> {
     if row.has("detail") && row.has("detail_json") { return None; }
+    if row.has("left_behind") && (row.has("detail") || row.has("detail_json")) { return None; }
     let value = if row.has("detail_json") {
         match row.get("detail_json") {
             Json::Text(raw) if raw.len() <= 4096 => Json::parse(raw)?,
@@ -221,8 +222,9 @@ fn removal_allowed(config: &Json, current: &Json, row: &Json) -> bool {
     let id = row.get("link_id").text();
     let link = current.get("synthetic_worktree_links").get(id);
     let here = current.get("runner_id").text();
+    let Some(approval) = cleanup_detail(link) else { return false };
     !current.get("task_busy").flag() && here == config.get("runner_id").text() &&
-        moved_to(link, here) == Some(target) && link.get("bot").text() == config.get("bot").text() &&
+        moved_to(&approval, here) == Some(target) && link.get("bot").text() == config.get("bot").text() &&
         link.get("task_id").text() == task && link.get("repo").text() == row.get("repo").text() &&
         link.get("path").text() == row.get("path").text() &&
         link.get("branch").text() == row.get("branch").text() &&

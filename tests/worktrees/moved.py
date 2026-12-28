@@ -9,7 +9,8 @@ import threading
 from copy_retry import Fixture, WIP
 from maintenance import Hub
 
-CASES = ("clean", "same", "unapproved", "retained", "blocked", "closed", "open")
+# Check the conflicting ref before any background copy can hold the base lock.
+CASES = ("clean", "same", "unapproved", "mismatch", "blocked", "closed", "open", "retained")
 WARNING = "Worktree action failed, history kept"
 
 
@@ -57,10 +58,16 @@ def exercise(binary, supervisor):
         for name in CASES:
             f.call(name, "add")
             link = hub.links[name] = f.link(name)
-            if name not in ("unapproved", "closed", "open"):
-                link["left_behind"] = "r1" if name == "same" else "r2"
+            if name == "mismatch":
+                link["detail_json"] = json.dumps(dict(left_behind="r3"))
+            elif name == "retained":
+                link["left_behind"] = "r2"  # legacy local approval
+            elif name not in ("unapproved", "closed", "open"):
+                link["detail_json"] = listed(link)["detail_json"]
         tips = {}
         for name in ("retained", "blocked"):
+            (f.tree(name) / "one.txt").write_bytes(b"committed draft\n")
+            f.git(f.tree(name), "add", "one.txt")
             tips[name] = f.commit(name, "private work")
             (f.tree(name) / "two.txt").write_bytes(b"loose draft\n")
         for name in ("retained", "blocked", "closed"):
@@ -90,8 +97,10 @@ def exercise(binary, supervisor):
             else:
                 assert rows[name].get("error") == WARNING, rows[name]
         assert rows["retained"]["backed_up"] == f.ref(WIP + "retained") == tips["retained"]
+        assert f.git(f.base, "show", WIP + "retained:one.txt") == "committed draft"
+        assert f.git(f.base, "ls-tree", "--name-only", WIP + "retained", "--", "two.txt", "notes.local.md") == ""
         assert f.ref(WIP + "blocked") == conflict and "backed_up" not in rows["blocked"]
-        assert "backup_error" in rows["blocked"]
+        assert rows["blocked"]["backup_error"].endswith("Saved copy holds other work, kept as it is")
         for name, tip in tips.items():
             assert f.git(f.tree(name), "rev-parse", "HEAD") == tip == f.ref("refs/heads/task/" + name)
             assert (f.tree(name) / "two.txt").read_bytes() == b"loose draft\n"

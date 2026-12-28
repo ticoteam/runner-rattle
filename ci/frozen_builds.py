@@ -11,6 +11,10 @@ from report import BUILDS, job_data, load, read, reduce_group
 REPO = "ticoteam/runner-rattle"
 APP = "5b4aea18445531a5493dec32e2b2fc0fa044c623"
 COMPILER = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+TOOLCHAIN = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+# These are the two original executable digests recorded by the cold-5 seed.
+DEBUG = "88b3c19cdfc2cc86d021c8719ee1652a24ee852bca4ecc25b62d1e2a164deeaf"
+OPTIMIZED = "02bcce5f1dc26cba90ef9dfcad2a46828ae3d5f803086298d119459ce4354ad2"
 BUILD_ID = "c8f05ee37c839e2f"
 ORIGINAL, REPLACEMENT, EDIT = 52359842170, 52369631509, 52376411287
 DRIVERS = {
@@ -48,6 +52,18 @@ def metadata(run_id):
 def validate(folder, run_id, kind, n):
     opt = kind == "optimized-edit"
     s = load(folder / ("optimized.json" if opt else "summary.json"))
+    rows = [json.loads(line) for line in read(folder / "phases.jsonl").splitlines()]
+    result = validate_rows(s, rows, run_id, kind, n)
+    result["rejected_controls"] = controls(s, rows, run_id, kind, n)
+    if opt:
+        for row in s["binaries"]:
+            expected = "dev-probe" if row["mode"] == "edited" else "dev"
+            assert read(folder / (row["mode"] + ".txt")).strip() == expected
+    return result
+
+
+def validate_rows(s, rows, run_id, kind, n):
+    opt = kind == "optimized-edit"
     assert s["revision"] == DRIVERS[run_id][0] and s["app_revision"] == APP
     assert s["run"] == str(run_id) and not s["failures"] and s["finished_ns"] > s["started_ns"]
     assert s["flags"] == ["--jobs=3", "--sandbox_default_allow_network=false"]
@@ -57,26 +73,24 @@ def validate(folder, run_id, kind, n):
         assert s["seed_run"] == str(ORIGINAL) and s["seed"] == 5
         assert [row["mode"] for row in binaries] == ["baseline", "noop", "edited"]
         assert [row["build_id"] for row in binaries] == [BUILD_ID, BUILD_ID, "3ccecf5c418c289e"]
-        assert binaries[0]["sha256"] == binaries[1]["sha256"] != binaries[2]["sha256"]
-        for row in binaries:
-            expected = "dev-probe" if row["mode"] == "edited" else "dev"
-            assert read(folder / (row["mode"] + ".txt")).strip() == expected
+        assert OPTIMIZED == binaries[0]["sha256"] == binaries[1]["sha256"] != binaries[2]["sha256"]
     else:
         assert s["kind"] == kind and s["round"] == n and s["jobs"] == 3
         assert s["system"] == "x86_64" and s["compiler_sha256"] == COMPILER
+        assert s["compiler_revision"] == TOOLCHAIN and s["bazel"] == "9.3.1"
         assert s["seed"] == (5 if kind == "warm" else None)
         assert [row["mode"] for row in binaries] == ["debug", "optimized"]
+        assert [row["sha256"] for row in binaries] == [DEBUG, OPTIMIZED]
         assert all(row["build_id"] == BUILD_ID for row in binaries)
         if run_id == REPLACEMENT:
             assert s["steps"] == ["debug", "unit", "tests", "edit", "proof", "optimized", "validation"]
     phases = {}
     expected = EDIT_PHASES if opt else ALL_BUILDS
-    for line in read(folder / "phases.jsonl").splitlines():
-        p = json.loads(line)
+    for p in rows:
         assert p["revision"] == s["revision"] and p["app_revision"] == APP and p["run"] == str(run_id)
         assert p["attempt"] == "1" and int(p["round"]) == n and p["architecture"] == "x86_64"
         assert p["flavor"] == ("optimized-edit" if opt else "checked-study")
-        assert p["cache"] == ("warm" if opt else kind) and p["cores"] == 4
+        assert p["cache"] == ("warm" if opt else kind) and p["cores"] == 4 and p["ram_kib"] > 0
         assert type(p["exit_code"]) is int and p["exit_code"] == 0
         name = p["phase"]
         if name in expected:
@@ -85,7 +99,36 @@ def validate(folder, run_id, kind, n):
             assert all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values.values())
             phases[name] = values
     assert set(phases) == set(expected)
-    return dict(binaries=binaries, phases=phases, seed=s["seed"])
+    assert len({row["ram_kib"] for row in rows}) == 1
+    return dict(binaries=binaries, phases=phases, seed=s["seed"], ram_kib=rows[0]["ram_kib"],
+                architecture="x86_64", cores=4, flags=s["flags"])
+
+
+def controls(header, rows, run_id, kind, n):
+    """Challenge each valid measurement without changing the retained files."""
+    opt = kind == "optimized-edit"
+    key = "incremental-optimized" if opt else "proofs"
+    chosen, = [p for p in rows if p["phase"] == key]
+    others = [p for p in rows if p is not chosen]
+    binaries = [dict(b) for b in header["binaries"]]
+    binaries[0]["sha256"] = "0" * 64
+    corrupt = [
+        (dict(header, binaries=binaries), rows),
+        (dict(header, app_revision="changed"), rows),
+        (dict(header, seed=0), rows),
+        (header, others),
+        (header, [*rows, chosen]),
+        (header, [*others, dict(chosen, exit_code=1)]),
+        (header, [*others, dict(chosen, wall_s=float("nan"))]),
+        (header, [*others, dict(chosen, round="6")]),
+    ]
+    for changed, phases in corrupt:
+        try:
+            validate_rows(changed, phases, run_id, kind, n)
+        except AssertionError:
+            continue
+        raise RuntimeError("Invalid frozen measurement accepted")
+    return len(corrupt)
 
 
 def sample(metadata_by_run, kind, n):
