@@ -86,6 +86,8 @@ def host():
             end = time.monotonic() + 15
             while (root / "hold-receipt").exists() and not cancelled() and time.monotonic() < end:
                 time.sleep(.01)
+            if (root / "fail-receipt").exists():
+                return (1, *result[1:])
         return result
 
     supervisor.Processes.action = observed
@@ -476,7 +478,7 @@ def slow(binary):
 def interrupted_clone(binary):
     """Never reuse a partial stage or discard its replacement on late exit."""
     failed = "Could not fetch a complete local bot checkout"
-    for case in ("restart", "replacement", "occupied"):
+    for case in ("restart", "replacement", "occupied", "inner", "inner-draft", "inner-failed", "draft", "commit"):
         with Fixture(binary, "clone-" + case, ["demo"], "pi", synthetic_background_fetch=True,
                      bot_sources=dict(demo="projects/source")) as f:
             head = f.seed("source")
@@ -491,7 +493,10 @@ def interrupted_clone(binary):
             f.start()
             wait(lambda: f.traced("clone finished") == 1, lambda: f.hub.bots[-1:])
             stage, = [p for p in staging.iterdir() if p != old]
-            assert (stage / "repo/AGENT.md").is_file() and not dest.exists()
+            repo = stage / "repo"
+            assert (repo / "AGENT.md").is_file() and not dest.exists()
+            parent_id = stage.stat().st_ino
+            repo_id = repo.stat().st_ino
             if case == "replacement":
                 stage.rename(f.root / "moved")
                 stage.mkdir()
@@ -499,8 +504,36 @@ def interrupted_clone(binary):
             elif case == "occupied":
                 dest.mkdir()
                 (dest / "unrelated").write_bytes(b"keep")
+            elif case.startswith("inner"):
+                repo.rename(f.root / "saved")
+                # This is a valid clean clone which would pass a status-only check.
+                git(f.root, "source", "clone", "-q", "--no-local", "--", ".", str(repo))
+                assert repo.stat().st_ino != repo_id
+                if case != "inner":
+                    (repo / "draft").write_bytes(b"unpublished\x00work")
+                if case == "inner-failed":
+                    (f.root / "fail-receipt").touch()
+            elif case in ("draft", "commit"):
+                (repo / "draft").write_bytes(b"unpublished\x00work")
+                if case == "commit":
+                    git(f.root, repo, "add", "draft")
+                    git(f.root, repo, "commit", "-qm", "unpublished")
+                    saved = git(f.root, repo, "rev-parse", "HEAD").strip()
+                    assert saved != head and not git(f.root, repo, "status", "--porcelain")
             gate.unlink()
-            if case == "replacement":
+            if case.startswith("inner") or case in ("draft", "commit"):
+                wait(lambda: f.says("demo", "problems", failed), lambda: f.hub.bots[-1:])
+                assert not dest.exists() and stage.stat().st_ino == parent_id
+                assert (repo / "AGENT.md").read_text() == "AGENT.md\n"
+                assert not (repo / ".git/rattle-managed").exists()
+                if case.startswith("inner"):
+                    assert (f.root / "saved").stat().st_ino == repo_id
+                    assert git(f.root, repo, "remote").strip() == "origin"
+                if case != "inner":
+                    assert (repo / "draft").read_bytes() == b"unpublished\x00work"
+                if case == "commit":
+                    assert git(f.root, repo, "rev-parse", "HEAD").strip() == saved
+            elif case == "replacement":
                 wait(lambda: f.says("demo", "problems", failed), lambda: f.hub.bots[-1:])
                 assert not dest.exists() and (stage / "unrelated").read_bytes() == b"keep"
                 assert (f.root / "moved/repo/AGENT.md").is_file()

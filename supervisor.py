@@ -43,6 +43,19 @@ def below(root, name):
     return path
 
 
+def clone_target(root, cwd, req):
+    """Both paths must still name the runner's freshly opened directories."""
+    name = cwd / req["args"][5]
+    dest = below(root, name)
+    if (not re.fullmatch(r"\.rattle-fetch/stage-[0-9]+/repo", dest.relative_to(root).as_posix())
+            or Path(os.path.abspath(name)) != dest or not dest.is_dir()):
+        raise ValueError("invalid temporary checkout")
+    parent, child = dest.parent.lstat(), dest.lstat()
+    if (req.get("clone_identity") != [parent.st_dev, parent.st_ino, child.st_dev, child.st_ino]
+            or any(dest.iterdir())):
+        raise ValueError("temporary checkout changed")
+
+
 def disk_blobs(root, cwd, args):
     """Allow only read-only, unfiltered object IDs inside a sealed disposable checkout."""
     if args[:3] != ["hash-object", "--no-filters", "--"] or not 4 <= len(args) <= 67:
@@ -780,10 +793,7 @@ class Processes:
                     or cwd != self.root / req["cwd"] or not (cwd / ".git").is_dir()
                     or len(args) != 6 or args[:5] != ["clone", "-q", "--no-local", "--", "."]):
                 raise ValueError("invalid background clone")
-            dest = below(self.root, cwd / args[5])
-            if (not re.fullmatch(r"\.rattle-fetch/stage-[0-9]+/repo", dest.relative_to(self.root).as_posix())
-                    or dest.exists() or Path(os.path.abspath(cwd / args[5])) != dest):
-                raise ValueError("invalid temporary checkout")
+            clone_target(self.root, cwd, req)
             # A pending git_capture must finish reaping even during shutdown.
             return self.launch_git(key, cwd, args)
         if op in ("git", "copy_ref"):
@@ -863,7 +873,9 @@ class Processes:
                 args[6] = str(below(self.root, cwd / args[6]))
             elif len(args) == 6 and args[:5] == ["clone", "-q", "--no-local", "--", "."]:
                 dest = below(self.root, cwd / args[5])
-                if CLONE_DIRS.isdisjoint(dest.relative_to(self.root).parts[:-1]):
+                if ".rattle-fetch" in dest.relative_to(self.root).parts[:-1] or "clone_identity" in req:
+                    clone_target(self.root, cwd, req)
+                elif CLONE_DIRS.isdisjoint(dest.relative_to(self.root).parts[:-1]):
                     raise ValueError("invalid temporary checkout")
             elif args in (["remote"], ["remote", "remove", "origin"]):
                 if CLONE_DIRS.isdisjoint(cwd.relative_to(self.root).parts[:-1]):

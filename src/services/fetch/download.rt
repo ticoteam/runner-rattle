@@ -1,7 +1,7 @@
 //! Clone missing checkouts beside the heartbeat. The supervisor owns the Git
 //! child. Its exit wakes a heartbeat, which checks and places the result.
 use super::{Fetches, Stage, files, place};
-use crate::{json::Json, process};
+use crate::json::Json;
 
 pub(super) struct Download {
     id: String,
@@ -27,12 +27,12 @@ impl Download {
         let revision = if self.code == Some(0) && parent {
             place(&self.source, &self.stage, &self.dest, self.sync)
         } else { None };
-        self.stage.cleanup(revision.is_some());
+        self.stage.cleanup((self.code == Some(0) && revision.is_none()).then_some(self.source.as_str()));
         revision
     }
 
     pub(super) fn discard(self) {
-        self.stage.cleanup(false);
+        self.stage.cleanup((self.code == Some(0)).then_some(self.source.as_str()));
     }
 }
 
@@ -40,18 +40,12 @@ impl Fetches {
     pub(super) fn begin(&mut self, bot: &str, source: &str, dest: &str, sync: bool) -> bool {
         let Some(stage) = self.reserve(source, dest) else { return false; };
         let id = format!("svc-fetch-{}", self.serial);
-        let target = stage.target(source);
-        let mut request = Json::op("clone");
-        request.set("id", Json::string(&id));
-        request.set("cwd", Json::string(source));
-        request.set("args", Json::List(["clone", "-q", "--no-local", "--", ".", target.as_str()]
-            .iter().map(|arg| Json::string(arg)).collect()));
-        let download = Download { id, bot: bot.to_string(), source: source.to_string(),
-            dest: dest.to_string(), stage, sync, code: None };
-        if process::exchange(&request).is_err() {
-            download.discard();
+        if !stage.start(source, Some(&id)) {
+            stage.cleanup(None);
             return false;
         }
+        let download = Download { id, bot: bot.to_string(), source: source.to_string(),
+            dest: dest.to_string(), stage, sync, code: None };
         self.downloads.push(download);
         true
     }
@@ -88,7 +82,8 @@ fn only_a_known_exit_ends_a_download_and_wakes_once() {
     for id in ["svc-fetch-1", "svc-fetch-2"] {
         fetches.downloads.push(Download { id: id.to_string(), bot: "slow".to_string(),
             source: "source".to_string(), dest: "bot-slow".to_string(),
-            stage: Stage { dir: String::new(), handle: std::fs::File::open(".").unwrap() },
+            stage: Stage { dir: String::new(), handle: std::fs::File::open(".").unwrap(),
+                checkout: std::fs::File::open(".").unwrap() },
             sync: true, code: None });
     }
     let mut e = Json::op("exit");

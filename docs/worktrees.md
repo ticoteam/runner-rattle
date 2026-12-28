@@ -304,16 +304,24 @@ missing checkouts only. Existing checkouts still refresh synchronously.
 No external repository or network transport participates.
 
 For [the interrupted clone case](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L2183),
-both clone paths retain an open handle to the generated staging directory.
-Before placement and removal they compare its device and inode with the path.
-Cleanup targets the clone child and removes its parent only when empty.
-The fixture delays a real clone receipt, substitutes a directory or fills the
-destination, then checks the unrelated files. A separate case starts with a
+both clone paths retain open handles to the generated staging directory
+and its initially empty repo child. The supervisor checks both identities
+and emptiness of the target before starting Git. Placement and recursive
+cleanup require both device and inode pairs to match before and after a
+clean Git status including ignored files. A clone with a commit must still
+match its source HEAD. A changed tip stays in staging even with a clean
+working tree. An unsuccessful clone permits
+only empty-directory removal. Cleanup removes the parent only when empty.
+The fixture delays a real clone receipt, substitutes either directory or fills the
+destination, then checks the unrelated files. It also exercises a clean
+replacement, loose and committed drafts inside the original clone and an injected failed exit
+after Git returned. A separate case starts with a
 partial clone on disk. An old directory has no surviving ownership handle,
 so the runner skips it and tries a new name. This preserves leftovers for
 review and can exhaust the 64 attempts at reserving a stage. These checks
-do not protect against replacing the inner clone within the owned directory
-or a concurrent writer racing the last check. An empty source gives a generic
+do not detect arbitrary changes inside Git metadata, edits hidden from Git
+status, unrelated refs or a writer racing the final path operation.
+An empty source gives a generic
 failure. These additional checks await execution.
 
 The [turn-start shortcut](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L4233)

@@ -220,33 +220,70 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
 struct Stage {
     dir: String,
     handle: fs::File,
+    checkout: fs::File,
+}
+
+fn same_directory(path: &str, handle: &fs::File) -> bool {
+    if !files::safe(path, false) { return false; }
+    let Ok(here) = fs::symlink_metadata(path) else { return false; };
+    let Ok(held) = handle.metadata() else { return false; };
+    here.is_dir() && held.dev() == here.dev() && held.ino() == here.ino()
 }
 
 impl Stage {
     fn owns(&self) -> bool {
-        if !files::safe(&self.dir, false) { return false; }
-        let Ok(here) = fs::symlink_metadata(&self.dir) else { return false; };
-        let Ok(held) = self.handle.metadata() else { return false; };
-        here.is_dir() && held.dev() == here.dev() && held.ino() == here.ino()
+        same_directory(&self.dir, &self.handle) &&
+            same_directory(&format!("{}/repo", self.dir), &self.checkout)
     }
 
-    fn target(&self, source: &str) -> String {
-        format!("{}{}/repo", "../".repeat(source.split('/').count()), self.dir)
+    fn start(&self, source: &str, background: Option<&str>) -> bool {
+        if !self.owns() { return false; }
+        let Ok(parent) = self.handle.metadata() else { return false; };
+        let Ok(child) = self.checkout.metadata() else { return false; };
+        let target = format!("{}{}/repo", "../".repeat(source.split('/').count()), self.dir);
+        let mut request = Json::op(if background.is_some() { "clone" } else { "git" });
+        if let Some(id) = background { request.set("id", Json::string(id)); }
+        request.set("cwd", Json::string(source));
+        request.set("clone_identity", Json::List(vec![Json::uint(parent.dev()), Json::uint(parent.ino()),
+            Json::uint(child.dev()), Json::uint(child.ino())]));
+        request.set("args", Json::List(["clone", "-q", "--no-local", "--", ".", target.as_str()]
+            .iter().map(|arg| Json::string(arg)).collect()));
+        process::exchange(&request).is_ok()
     }
 
-    fn cleanup(self, placed: bool) {
-        if !self.owns() { return; }
+    fn pristine(&self, repo: &str, source: &str) -> bool {
+        if !self.owns() || !files::safe(&format!("{repo}/.git"), false) { return false; }
+        // Even a clean status can hide a new local commit. A genuinely
+        // empty clone has no tip and no reachable history to preserve.
+        let head = ["rev-parse", "--verify", "HEAD"];
+        let known = match git(repo, &head) {
+            Some(tip) => git(source, &head).is_some_and(|original| original == tip),
+            None => git(repo, &["rev-list", "--max-count=1", "--all"]).is_some_and(|s| s.is_empty()),
+        };
+        known && clean(repo) && self.owns()
+    }
+
+    fn cleanup(self, unused_source: Option<&str>) {
+        if !same_directory(&self.dir, &self.handle) { return; }
         let repo = format!("{}/repo", self.dir);
-        if !placed && files::safe(&repo, false) { let _ = fs::remove_dir_all(repo); }
+        if self.owns() {
+            // A failed command can leave arbitrary partial state. Only a
+            // successful, still clean checkout permits recursive cleanup.
+            if unused_source.is_some_and(|source| self.pristine(&repo, source)) {
+                let _ = fs::remove_dir_all(&repo);
+            } else if self.owns() {
+                let _ = fs::remove_dir(&repo);
+            }
+        }
         // Preserve any other files that have appeared next to the clone.
-        if self.owns() { let _ = fs::remove_dir(self.dir); }
+        if same_directory(&self.dir, &self.handle) { let _ = fs::remove_dir(self.dir); }
     }
 }
 
 fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> {
     let repo = format!("{}/repo", owner.dir);
     let stage = repo.as_str();
-    if !owner.owns() || !files::safe(stage, false) { return None; }
+    if !owner.pristine(stage, source) { return None; }
     git(stage, &["remote", "remove", "origin"])?;
     let head = git(stage, &["rev-parse", "--verify", "HEAD"])?;
     let revision = head.trim();
@@ -256,7 +293,7 @@ fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> 
         return None;
     }
     if sync && (!path_ok(source) || !stamp(stage, source, revision)) { return None; }
-    if !owner.owns() || fs::symlink_metadata(dest).is_ok() { return None; }
+    if !owner.pristine(stage, source) || fs::symlink_metadata(dest).is_ok() { return None; }
     fs::rename(stage, dest).ok()?;
     Some(revision.to_string())
 }
@@ -280,10 +317,9 @@ impl Fetches {
 
     fn acquire(&mut self, source: &str, dest: &str, sync: bool) -> Option<String> {
         let stage = self.reserve(source, dest)?;
-        let target = stage.target(source);
-        let revision = git(source, &["clone", "-q", "--no-local", "--", ".", &target])
-            .and_then(|_| place(source, &stage, dest, sync));
-        stage.cleanup(revision.is_some());
+        let completed = stage.start(source, None);
+        let revision = if completed { place(source, &stage, dest, sync) } else { None };
+        stage.cleanup((completed && revision.is_none()).then_some(source));
         revision
     }
 
@@ -302,7 +338,10 @@ impl Fetches {
             let dir = format!(".rattle-fetch/stage-{}", self.serial);
             if fs::create_dir(dir.as_str()).is_ok() {
                 let handle = fs::File::open(&dir).ok()?;
-                let stage = Stage { dir, handle };
+                let repo = format!("{dir}/repo");
+                fs::create_dir(&repo).ok()?;
+                let checkout = fs::File::open(&repo).ok()?;
+                let stage = Stage { dir, handle, checkout };
                 return stage.owns().then_some(stage);
             }
         }
