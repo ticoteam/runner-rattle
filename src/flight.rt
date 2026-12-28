@@ -200,6 +200,11 @@ pub fn summary(config: &Json, args: &[String]) -> Result<String, String> {
 pub fn request(flight: &Flight, req: &Json) -> Json {
     let dir = req.get("state_dir").text();
     match req.get("op").text() {
+        "git_failure" => {
+            let mut masks = Masks::new(&redaction::environment(req.get("synthetic_environment")));
+            masks.include(req);
+            Json::Text(redaction::git_failure(req.get("stderr").text(), &masks, 600))
+        }
         "record" => {
             record(flight, dir, req.get("attempt").text(), req.get("phase").text(), req.get("elapsed_ms").number());
             Json::Flag(true)

@@ -46,7 +46,7 @@ fn selected(turn: &Json, table: &[Json], row: &Json) -> bool {
 // Only test data is allowed in these diagnostics. Remove keyed placeholders
 // and literal synthetic grants before clipping the displayed command.
 fn redact(raw: &str, grants: &[String]) -> String {
-    let clean = crate::flight::redact(raw, grants);
+    let clean = crate::flight::Masks::new(grants).credentials(raw);
     let mut pieces = Vec::new();
     let mut consume = false;
     for part in clean.split_whitespace() {

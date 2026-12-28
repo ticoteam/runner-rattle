@@ -40,7 +40,9 @@ fn private(line: &str) -> bool {
 
 pub fn clean(text: &str, values: &Masks) -> String {
     let masked = values.apply(text);
-    let lines: Vec<&str> = masked.lines().map(|line| if private(line) { REDACTED } else { line }).collect();
+    let lines: Vec<String> = masked.lines().map(|line| if private(line) {
+        REDACTED.to_string()
+    } else { super::redaction::shapes(line) }).collect();
     lines.join("\n")
 }
 
@@ -52,9 +54,9 @@ pub fn stderr(text: &str, values: &Masks) -> String {
     let scrubbed = values.apply(text);
     let count = if text.len() >= 131072 { scrubbed.lines().count() } else { 0 };
     for (i, line) in scrubbed.lines().rev().take(200).enumerate() {
-        let row = if line.len() > 8192 { OVERSIZED }
-            else if private(line) || i + 1 == count { REDACTED }
-            else { line };
+        let row = if line.len() > 8192 { OVERSIZED.to_string() }
+            else if private(line) || i + 1 == count { REDACTED.to_string() }
+            else { super::redaction::shapes(line) };
         if bytes + row.len() + 1 > 65536 { break; }
         bytes += row.len() + 1;
         kept.push(row);

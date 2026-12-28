@@ -102,6 +102,14 @@ def test_redaction(exe, root):
     check(typed == ["α••••β 6712349 0671234 •••• 67890 67x123 １２３４５６",
                     "•••• 510001 •••• ••••", "ab56 •••• cd9 ••••", "••••"], "typed mask boundaries")
     print("PASS whole ASCII codes, last 32 distinct codes, short logins and overlapping values")
+    repeated, selected = run(exe, root, [
+        dict(op="redact", values=["α1234α1234"], text="α1234α1234α1234"),
+        dict(op="git_failure", synthetic_environment=dict(
+            TICO_GITHUB_TOKENS=json.dumps([dict(token="fixture-only-label")])),
+            stderr="Receiving objects: 80%\rfatal: fixture-only-label denied\nerror: token=sample"),
+    ])
+    check(repeated == "••••" and selected == "fatal: •••• denied / error: token=••••",
+          "overlapping occurrences and synthetic Git diagnostic")
     print("PASS synthetic grant masking and bounded stderr")
 
 

@@ -59,26 +59,51 @@ fn escape(c: char, upper: bool) -> String {
     format!("\\u{}\\u{}", hex(first, 4, upper), hex(second, 4, upper))
 }
 
+fn utf16(value: &str, little: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for c in value.chars() {
+        let (first, second) = units(c);
+        for word in [first, second] {
+            let lo = word as u8;
+            let hi = (word >> 8) as u8;
+            bytes.push(if little { lo } else { hi });
+            bytes.push(if little { hi } else { lo });
+            if second == 0 { break; }
+        }
+    }
+    bytes
+}
+
 // The fixture supervisor already decoded stderr as lossy UTF-8. Match
 // that representation as well as text retaining one character per byte.
 fn wide(forms: &mut Vec<String>, value: &str) {
     for little in [true, false] {
-        let mut bytes = Vec::new();
-        for c in value.chars() {
-            let (first, second) = units(c);
-            for word in [first, second] {
-                let lo = word as u8;
-                let hi = (word >> 8) as u8;
-                bytes.push(if little { lo } else { hi });
-                bytes.push(if little { hi } else { lo });
-                if second == 0 { break; }
-            }
-        }
+        let bytes = utf16(value, little);
         let mut literal = String::new();
         for byte in &bytes { literal.push(*byte as char); }
         add(forms, literal);
         add(forms, String::from_utf8_lossy(&bytes).to_string());
     }
+}
+
+// The inside of a JSON string. Encoders differ in non-ASCII escaping, hex
+// case and whether backspace and form feed use their short names.
+fn quoted(value: &str, ascii: bool, upper: bool, short: bool) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' if short => out.push_str("\\b"),
+            '\u{c}' if short => out.push_str("\\f"),
+            c if (c as u32) < 32 || (ascii && !c.is_ascii()) => out.push_str(&escape(c, upper)),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn add(forms: &mut Vec<String>, value: String) {
@@ -101,23 +126,155 @@ fn variants(forms: &mut Vec<String>, value: &str) {
         add(forms, encoded.trim_end_matches('=').to_string());
         add(forms, encoded);
     }
-    let quoted = Json::string(value).stringify();
-    let inside = &quoted[1..quoted.len() - 1];
-    add(forms, inside.to_string());
-    add(forms, inside.replace('/', "\\/"));
     for upper in [true, false] {
-        let mut ascii = String::new();
+        for ascii in [true, false] {
+            for short in [true, false] {
+                let inside = quoted(value, ascii, upper, short);
+                add(forms, inside.replace('/', "\\/"));
+                add(forms, inside);
+            }
+        }
         let mut full = String::new();
-        for c in value.chars() {
-            full.push_str(&escape(c, upper));
-        }
-        for c in inside.chars() {
-            if c.is_ascii() { ascii.push(c); } else { ascii.push_str(&escape(c, upper)); }
-        }
+        for c in value.chars() { full.push_str(&escape(c, upper)); }
         add(forms, full);
-        add(forms, ascii.replace('/', "\\/"));
-        add(forms, ascii);
     }
+}
+
+fn word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+
+// The end of the run of accepted characters starting at a boundary.
+fn span(text: &str, at: usize, mut accept: impl FnMut(char) -> bool) -> usize {
+    text[at..].find(|c: char| !accept(c)).map_or(text.len(), |n| at + n)
+}
+
+fn blank(text: &str, at: usize) -> usize { span(text, at, |c| c.is_whitespace()) }
+fn solid(text: &str, at: usize) -> usize { span(text, at, |c| !c.is_whitespace()) }
+
+fn named(text: &str, at: usize, names: &[&str]) -> Option<usize> {
+    for name in names {
+        let end = at + name.len();
+        if end <= text.len() && text.is_char_boundary(end) && text[at..end].eq_ignore_ascii_case(name) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+// What to keep up to, where the match ends and what stands in for the rest.
+type Hit = Option<(usize, usize, &'static str)>;
+
+// A probe sees each position outside earlier matches and whether a word may
+// begin there. Probes scan only after a fixed anchor such as :// or a key, so
+// long unbroken output is not rescanned from every position.
+fn swap(text: &str, mut probe: impl FnMut(&str, usize, bool) -> Hit) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    let mut at = 0;
+    let mut edge = true;
+    for c in text.chars() {
+        if at >= done {
+            if let Some((keep, end, mark)) = probe(text, at, edge) {
+                out.push_str(&text[done..keep]);
+                out.push_str(mark);
+                done = end;
+            }
+        }
+        edge = !word(c);
+        at += c.len_utf8();
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+// The user part of a URL. The last @ before the path separates the host, so
+// an unescaped @ in a password does not leave its tail behind.
+fn login(text: &str, at: usize, _edge: bool) -> Hit {
+    if !text[at..].starts_with("://") { return None; }
+    let scheme = text[..at].chars().rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '+' | '.' | '-'))
+        .any(|c| c.is_ascii_alphabetic());
+    if !scheme { return None; }
+    let start = at + 3;
+    let end = span(text, start, |c| !c.is_whitespace() && !matches!(c, '/' | '\'' | '"'));
+    match text[start..end].rfind('@') {
+        Some(n) if n > 0 => Some((start, start + n, MASK)),
+        _ => None,
+    }
+}
+
+// GitHub tokens, including dotted installation tokens, and Google OAuth.
+fn issued(text: &str, at: usize, edge: bool) -> Hit {
+    if !edge { return None; }
+    let rest = &text[at..];
+    let (head, dotted, least) = if rest.starts_with("github_pat_") { (11, false, 16) }
+        else if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"].iter().any(|p| rest.starts_with(*p)) { (4, true, 16) }
+        else if rest.starts_with("ya29.") { (5, true, 20) }
+        else if rest.starts_with("1//0") { (4, true, 20) }
+        else { return None; };
+    let start = at + head;
+    let end = span(text, start, |c| c.is_ascii_alphanumeric() || c == '_' ||
+        (dotted && matches!(c, '.' | '-')));
+    if end - start < least { return None; }
+    Some((at, end, MASK))
+}
+
+fn header(text: &str, at: usize, edge: bool) -> Hit {
+    if !edge { return None; }
+    let colon = blank(text, named(text, at, &["authorization"])?);
+    if !text[colon..].starts_with(':') { return None; }
+    let start = blank(text, colon + 1);
+    let mut from = start;
+    if let Some(scheme) = named(text, start, &["basic", "bearer", "token"]) {
+        let value = blank(text, scheme);
+        if value > scheme && value < text.len() { from = value; }
+    }
+    let end = solid(text, from);
+    if end == from { return None; }
+    Some((start, end, MASK))
+}
+
+fn bearer(text: &str, at: usize, edge: bool) -> Hit {
+    if !edge { return None; }
+    let keep = named(text, at, &["basic", "bearer"])?;
+    let start = blank(text, keep);
+    if start == keep { return None; }
+    let end = span(text, start, |c| c.is_ascii_alphanumeric() ||
+        matches!(c, '+' | '/' | '.' | '_' | '~' | '-'));
+    if end - start < 8 { return None; }
+    Some((keep, span(text, end, |c| c == '='), " ••••"))
+}
+
+fn assigned(text: &str, at: usize, edge: bool) -> Hit {
+    if !edge { return None; }
+    let keep = named(text, at, &["password", "oauth_refresh_token", "access_token", "token"])?;
+    let equals = blank(text, keep);
+    if !text[equals..].starts_with('=') { return None; }
+    let start = blank(text, equals + 1);
+    let end = solid(text, start);
+    if end == start { return None; }
+    Some((keep, end, "=••••"))
+}
+
+pub(super) fn shapes(text: &str) -> String {
+    let mut out = swap(text, login);
+    out = swap(&out, issued);
+    out = swap(&out, header);
+    out = swap(&out, bearer);
+    swap(&out, assigned)
+}
+
+// Sort and join overlapping spans. Touching spans keep separate marks.
+fn merge(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut joined = Vec::new();
+    let mut last = (0, 0);
+    for (start, end) in spans {
+        if start < last.1 { last.1 = last.1.max(end); continue; }
+        if last.1 > 0 { joined.push(last); }
+        last = (start, end);
+    }
+    if last.1 > 0 { joined.push(last); }
+    joined
 }
 
 // Build escaped spellings once for a host, including when it is reused.
@@ -125,6 +282,7 @@ fn variants(forms: &mut Vec<String>, value: &str) {
 #[derive(Default, Clone)]
 pub struct Masks {
     forms: Vec<String>,
+    wide: Vec<Vec<u8>>,
     codes: Vec<String>,
 }
 
@@ -135,13 +293,21 @@ impl Masks {
         result
     }
 
+    fn learn(&mut self, value: &str) {
+        variants(&mut self.forms, value);
+        for little in [true, false] {
+            let bytes = utf16(value, little);
+            if !self.wide.contains(&bytes) { self.wide.push(bytes); }
+        }
+    }
+
     pub fn add(&mut self, value: &str) {
         let raw = value.trim();
         if !eligible(raw) { return; }
-        variants(&mut self.forms, raw);
+        self.learn(raw);
         if !raw.contains('\n') {
             if let Some((_, tail)) = raw.split_once(':') {
-                if eligible(tail) { variants(&mut self.forms, tail); }
+                if eligible(tail) { self.learn(tail); }
             }
         }
     }
@@ -152,7 +318,7 @@ impl Masks {
             let raw = value.text().trim();
             self.add(raw);
             if raw.chars().count() >= 4 && !raw.contains('\n') {
-                variants(&mut self.forms, raw);
+                self.learn(raw);
             }
         }
         for value in config.get("synthetic_code_masks").list() {
@@ -166,40 +332,148 @@ impl Masks {
 
     pub fn empty(&self) -> bool { self.forms.is_empty() && self.codes.is_empty() }
 
+    // Mark digit runs within one stretch that are exactly a known code.
+    fn runs(&self, data: &[u8], from: usize, to: usize, spans: &mut Vec<(usize, usize)>) {
+        if self.codes.is_empty() { return; }
+        let mut begin = from;
+        for at in from..=to {
+            if at < to && data[at].is_ascii_digit() { continue; }
+            if at >= begin + 6 && self.codes.iter().any(|v| v.as_bytes() == &data[begin..at]) {
+                spans.push((begin, at));
+            }
+            begin = at + 1;
+        }
+    }
+
     // Coalesce overlapping spans on the original text. Rewriting one
     // spelling first could expose the tail of another or split a digit run.
+    // A code left standing alone between masked values is then marked too.
+    fn cover(&self, data: &[u8], mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        self.runs(data, 0, data.len(), &mut spans);
+        let mut joined = merge(spans);
+        if self.codes.is_empty() || joined.is_empty() { return joined; }
+        let mut extra = Vec::new();
+        let mut cursor = 0;
+        for (start, end) in &joined {
+            self.runs(data, cursor, *start, &mut extra);
+            cursor = *end;
+        }
+        self.runs(data, cursor, data.len(), &mut extra);
+        joined.append(&mut extra);
+        merge(joined)
+    }
+
     pub fn apply(&self, text: &str) -> String {
         if self.empty() { return text.to_string(); }
         let mut spans = Vec::new();
-        if !self.codes.is_empty() {
-            let mut begin = 0;
-            for (at, byte) in text.bytes().chain(std::iter::once(0)).enumerate() {
-                if byte.is_ascii_digit() { continue; }
-                if at >= begin + 6 && self.codes.iter().any(|v| v.as_str() == &text[begin..at]) {
-                    spans.push((begin, at));
-                }
-                begin = at + 1;
-            }
-        }
         for pattern in &self.forms {
-            for (start, matched) in text.match_indices(pattern.as_str()) {
-                spans.push((start, start + matched.len()));
+            // A repeated prefix can start a second occurrence inside the
+            // first one. Advance a single character to retain that overlap.
+            let mut offset = 0;
+            while let Some(at) = text[offset..].find(pattern.as_str()) {
+                let start = offset + at;
+                spans.push((start, start + pattern.len()));
+                offset = start + pattern.chars().next().unwrap().len_utf8();
             }
         }
-        if spans.is_empty() { return text.to_string(); }
-        spans.sort_unstable();
         let mut output = String::new();
         let mut cursor = 0;
-        for (start, end) in spans {
-            if start >= cursor {
-                output.push_str(&text[cursor..start]);
-                output.push_str(MASK);
-            }
-            cursor = cursor.max(end);
+        for (start, end) in self.cover(text.as_bytes(), spans) {
+            output.push_str(&text[cursor..start]);
+            output.push_str(MASK);
+            cursor = end;
         }
         output.push_str(&text[cursor..]);
         output
     }
+
+    // Raw output before any decoding. Unknown bytes stay as they are, and a
+    // non-ASCII value in UTF-16 is still recognizable here.
+    pub fn bytes(&self, data: &[u8]) -> Vec<u8> {
+        let mut spans = Vec::new();
+        for pattern in self.forms.iter().map(|v| v.as_bytes()).chain(self.wide.iter().map(|v| v.as_slice())) {
+            for (start, part) in data.windows(pattern.len()).enumerate() {
+                if part == pattern { spans.push((start, start + pattern.len())); }
+            }
+        }
+        let mut output = Vec::new();
+        let mut cursor = 0;
+        for (start, end) in self.cover(data, spans) {
+            output.extend_from_slice(&data[cursor..start]);
+            output.extend_from_slice(MASK.as_bytes());
+            cursor = end;
+        }
+        output.extend_from_slice(&data[cursor..]);
+        output
+    }
+
+    // Known values first, then anything shaped like a credential. Use this
+    // for command and transport errors, before clipping. Ordinary model text
+    // goes through apply, which never guesses.
+    pub fn credentials(&self, text: &str) -> String { shapes(&self.apply(text)) }
+}
+
+// Sensitive values in a synthetic environment, by variable name and inside
+// the list of repository tokens. Masks still applies its own exclusions.
+pub fn environment(env: &Json) -> Vec<String> {
+    let mut found = Vec::new();
+    for (key, value) in env.fields() {
+        let upper = key.to_uppercase();
+        if ["TOKEN", "SECRET", "PASSWORD", "API_KEY"].iter().any(|part| upper.contains(*part)) {
+            add(&mut found, value.text().to_string());
+        }
+        if key == "TICO_GITHUB_TOKENS" {
+            if let Some(groups) = Json::parse(value.text()) {
+                for group in groups.list() { add(&mut found, group.get("token").text().to_string()); }
+            }
+        }
+    }
+    found
+}
+
+fn phrase(line: &str, wanted: &str) -> bool {
+    line.match_indices(wanted).any(|(at, _)| {
+        !line[..at].chars().next_back().is_some_and(word) &&
+            !line[at + wanted.len()..].chars().next().is_some_and(word)
+    })
+}
+
+fn progress(line: &str) -> bool {
+    ["hint:", "cloning into", "remote: enumerating", "remote: counting", "remote: compressing",
+        "remote: total", "receiving objects", "resolving deltas", "updating files", "filtering content",
+        "checking out files", "you can inspect what was checked out", "and retry with",
+        "warning: clone succeeded"].iter().any(|start| line.starts_with(*start)) ||
+        (line.starts_with("fatal: credential helper ") && line.contains(" told us to quit"))
+}
+
+fn explains(line: &str) -> bool {
+    ["fatal:", "error:", "remote:", "git-lfs", "batch response", "smudge"].iter()
+        .any(|start| line.starts_with(*start)) ||
+        (line.starts_with("tico") && !line[4..].chars().next().is_some_and(word)) ||
+        ["error", "denied", "not found", "timed out", "too long", "failed"].iter()
+            .any(|part| phrase(line, part))
+}
+
+// The last three useful lines of a failed Git command. Scrub everything
+// before choosing and clipping, since half a token has no recognizable shape.
+pub fn git_failure(stderr: &str, masks: &Masks, limit: usize) -> String {
+    if limit == 0 { return String::new(); }
+    let clean = shapes(&masks.apply(stderr).replace('\r', "\n"));
+    let mut lines: Vec<String> = Vec::new();
+    for raw in clean.lines() {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() || progress(&line.to_ascii_lowercase()) || lines.contains(&line) { continue; }
+        lines.push(line);
+    }
+    let mut picked: Vec<&String> = lines.iter().filter(|line| explains(&line.to_ascii_lowercase())).collect();
+    if picked.is_empty() { picked = lines.iter().collect(); }
+    let text = picked[picked.len().saturating_sub(3)..].iter()
+        .map(|line| line.chars().take(200).collect::<String>())
+        .collect::<Vec<_>>().join(" / ");
+    if text.chars().count() <= limit { return text; }
+    let mut clipped = text.chars().take(limit.saturating_sub(1)).collect::<String>().trim_end().to_string();
+    clipped.push('…');
+    clipped
 }
 
 pub fn redact(text: &str, values: &[String]) -> String {
@@ -228,4 +502,97 @@ pub(super) fn clipped(clean: &str) -> String {
 fn preserves_unicode_on_either_side() {
     let grants = vec!["synthetic-abc".to_string(), "synthetic-abc-long".to_string()];
     assert_eq!(redact("αsynthetic-abc-longβ", &grants), "α••••β");
+}
+
+#[test]
+fn json_control_and_hex_spellings_are_masked() {
+    let masks = Masks::new(&["demo\u{8}\u{c}\u{1b}/é-grant".to_string()]);
+    for spelling in [
+        "demo\\b\\f\\u001b/é-grant", "demo\\b\\f\\u001B\\/\\u00E9-grant",
+        "demo\\u0008\\u000c\\u001b/\\u00e9-grant", "demo\\u0008\\u000C\\u001B/é-grant",
+    ] {
+        assert_eq!(masks.apply(&format!("{{\"note\":\"{spelling}\"}}")), "{\"note\":\"••••\"}");
+    }
+}
+
+#[test]
+fn a_code_beside_a_masked_value_is_masked() {
+    let mut config = Json::new();
+    config.set("synthetic_code_masks", Json::List(vec![Json::string("287082")]));
+    let mut masks = Masks::new(&["demo-grant-x9".to_string()]);
+    masks.include(&config);
+    assert_eq!(masks.apply("demo-grant-x9287082"), "••••••••");
+    assert_eq!(masks.apply("demo-grant-x92870821 1287082"), "••••2870821 1287082");
+    assert_eq!(masks.bytes(b"\xff287082 2870820"), [b"\xff".as_slice(), MASK.as_bytes(), b" 2870820"].concat());
+}
+
+#[test]
+fn utf16_values_are_masked_before_decoding() {
+    let value = "démo-wïde-🌲-grant";
+    let masks = Masks::new(&[value.to_string()]);
+    for little in [true, false] {
+        let mut raw = b"failed \xfe: ".to_vec();
+        raw.extend_from_slice(&utf16(value, little));
+        raw.push(b'!');
+        assert_eq!(masks.bytes(&raw), [b"failed \xfe: ".as_slice(), MASK.as_bytes(), b"!"].concat());
+    }
+    assert_eq!(masks.bytes(b"nothing \x80 here"), b"nothing \x80 here".to_vec());
+}
+
+#[test]
+fn unknown_credential_shapes_are_masked() {
+    let masks = Masks::default();
+    let body = "Synth3tic".repeat(4);
+    for token in [format!("ghs_42_{body}.{body}-{body}"), format!("ghp_{body}"),
+        format!("github_pat_{body}"), format!("ya29.{body}"), format!("1//0{body}")] {
+        assert_eq!(masks.credentials(&format!("α refused ({token}) twice")), "α refused (••••) twice");
+    }
+    for (raw, wanted) in [
+        ("fetch https://demo:p@ss@git.invalid/a.git", "fetch https://••••@git.invalid/a.git"),
+        ("Proxy-Authorization : Basic ZGVtbw== next", "Proxy-Authorization : •••• next"),
+        ("AUTHORIZATION: opaque", "AUTHORIZATION: ••••"),
+        ("{\"authorization\":\"Bearer demo.demo~demo==\"}", "{\"authorization\":\"Bearer ••••\"}"),
+        ("Password = demo access_token=é1", "Password=•••• access_token=••••"),
+    ] {
+        assert_eq!(masks.credentials(raw), wanted);
+        assert_eq!(masks.credentials(wanted), wanted);
+    }
+    for plain in ["https://git.invalid/a@b", "ghp_short", "xghp_abcdefghijklmnopqrst", "bearer of news",
+        "authorization:", "token =", "tokens=5", "://@", "α://é@host"] {
+        assert_eq!(masks.credentials(plain), plain);
+    }
+}
+
+#[test]
+fn known_values_do_not_imply_shape_guessing() {
+    let masks = Masks::new(&["demo-grant-one".to_string()]);
+    assert_eq!(masks.apply("token=visible demo-grant-one"), "token=visible ••••");
+    assert_eq!(masks.credentials("token=hidden demo-grant-one"), "token=•••• ••••");
+}
+
+#[test]
+fn environment_values_include_listed_repository_tokens() {
+    let mut env = Json::new();
+    env.set("PATH", Json::string("/usr/bin"));
+    env.set("demo_api_key", Json::string("demo-key-value"));
+    env.set("TICO_GITHUB_TOKENS", Json::string("[{\"token\":\"demo-listed-value\"},{\"repos\":[]}]"));
+    let masks = Masks::new(&environment(&env));
+    assert_eq!(masks.apply("/usr/bin demo-key-value demo-listed-value"), "/usr/bin •••• ••••");
+    env.set("TICO_GITHUB_TOKENS", Json::string("not json"));
+    assert_eq!(environment(&env), vec!["demo-key-value".to_string(), "not json".to_string()]);
+}
+
+#[test]
+fn git_failures_are_scrubbed_before_selection_and_clipping() {
+    let masks = Masks::new(&["demo-grant-one".to_string()]);
+    let stderr = "Cloning into 'demo'...\nReceiving objects: 10%\rReceiving objects: 90%\r\n\
+        hint: try again\nplain   context\nfatal: https://u:demo-grant-one@git.invalid/ denied\n\
+        fatal: https://u:demo-grant-one@git.invalid/ denied\nerror: token=demo\n";
+    assert_eq!(git_failure(stderr, &masks, 200), "fatal: https://••••@git.invalid/ denied / error: token=••••");
+    assert_eq!(git_failure("plain   context\n", &masks, 200), "plain context");
+    let long = format!("fatal: {} ghp_{}", "x".repeat(20), "Synth3tic".repeat(4));
+    assert_eq!(git_failure(&long, &masks, 32), format!("fatal: {} ••••", "x".repeat(20)));
+    assert_eq!(git_failure(&long, &masks, 31), format!("fatal: {} ••…", "x".repeat(20)));
+    assert_eq!(git_failure("fatal: abcdef", &masks, 8), "fatal:…");
+    assert_eq!(git_failure("", &masks, 8), "");
 }

@@ -1,4 +1,6 @@
 {
+  "src/redact.rs:1363": ["tests/flight/check.py", "nested synthetic repository token in a generated Git diagnostic"],
+  "src/redact.rs:1497": ["src/flight/redaction.rt", "unknown_credential_shapes_are_masked, synthetic text only"],
   "src/agy_usage.rs:266": ["tests/accounts/agy.py", "weekly and five-hour synthetic usage reaches readiness and a loopback heartbeat"],
   "src/agy_usage.rs:276": ["tests/accounts/agy.py", "unstarted windows, rounded greatest usage and stable ties"],
   "src/agy_usage.rs:298": ["tests/accounts/agy.py", "malformed, failed, unrelated and non-synthetic observations"],
@@ -471,7 +473,7 @@
   "src/prompt.rs:2212": ["tests/providers/prompts.py","run"],
   "src/redact.rs:1447": ["tests/flight/check.py","test_redaction"],
   "src/redact.rs:1547": ["tests/flight/check.py","test_redaction"],
-  "src/redact.rs:1774": ["tests/flight/check.py","test_redaction UTF-16 variants after lossy or byte-mapped text conversion only"],
+  "src/redact.rs:1774": ["src/flight/redaction.rt","utf16_values_are_masked_before_decoding unit, no raw process pipe integration"],
   "src/redact.rs:1787": ["tests/flight/check.py","test_redaction"],
   "src/redact.rs:1854": ["tests/flight/stream.py","nested text in managed capture with preserved JSON types"],
   "src/redact.rs:1875": ["tests/flight/check.py","whole ASCII digit runs and bounded code retention, text only"],

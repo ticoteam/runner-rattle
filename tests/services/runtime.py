@@ -101,7 +101,7 @@ def doctor(root, server):
         receipt.write_text("")
         result = subprocess.run([sys.executable, supervisor, "--root", root, "--binary", binary,
                                  "--config=doctor.json", "doctor"], text=True, capture_output=True, timeout=15)
-        assert result.returncode == int(signed_out) and server.asked
+        assert result.returncode == int(signed_out) and server.asked, (signed_out, result.returncode, server.asked)
         assert "private-marker" not in result.stdout
         report = json.loads(result.stdout)
         assert report["checks"][0]["bot"] == "relationship-worker"
@@ -152,5 +152,6 @@ print(json.dumps(reply))
     with Fixture(("127.0.0.1", 0), Hub) as server:
         exercise(root, server, True)
         exercise(root, server, False)
-        doctor(root, server)
+        with server.serving("runtime doctor"):
+            doctor(root, server)
 print("Synthetic runtime probes and legacy model-list negotiation passed")

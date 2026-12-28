@@ -20,13 +20,26 @@ class Fixture(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
     @contextmanager
-    def run(self, args, case, env=None):
+    def serving(self, case):
         self.case, self.handlers, self.errors = case, [], []
         self.stopping, self.exited = threading.Event(), threading.Event()
         self.answered_heartbeat = threading.Event()
         serving = threading.Thread(target=self.serve_forever, args=(.02,))
         serving.start()
         try:
+            yield
+        finally:
+            self.shutdown()
+            serving.join(timeout=5)
+            assert not serving.is_alive()
+            for handler in self.handlers:
+                handler.join(timeout=12)
+                assert not handler.is_alive(), (case, "handler stuck")
+            assert not self.errors, (case, self.errors)
+
+    @contextmanager
+    def run(self, args, case, env=None):
+        with self.serving(case):
             proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, env=env)
             try:
                 yield proc
@@ -36,14 +49,6 @@ class Fixture(ThreadingHTTPServer):
                 proc.terminate()
                 assert proc.wait(timeout=10) == 0, case
                 self.exited.set()
-        finally:
-            self.shutdown()
-            serving.join(timeout=5)
-            assert not serving.is_alive()
-            for handler in self.handlers:
-                handler.join(timeout=12)
-                assert not handler.is_alive(), (case, "handler stuck")
-            assert not self.errors, (case, self.errors)
 
 
 class ReplyHandler(BaseHTTPRequestHandler):
