@@ -136,3 +136,7 @@ Descriptor and inode checks assume a cooperating writer, no adversarial mounts
 and supervisor cleanup of orphans. The test uses fake processes only.
 
 The [Claude reset fixtures](../tests/accounts/credits.py) supplement the usage cases at claude_login.rs 1077–1221. An unusable utilization falls back to numeric percent. The first matching usable grant determines the next expiry, even if spent. Only positive counts enter the grouped options and total. Zero total hides the block. Readings are synthetic and bounded to the existing date range. The heartbeat exposes the accepted time windows and omits individual grant IDs. The separate usage HTTP contract at line 1232 needs its own transport evidence.
+
+### Synthetic Claude usage reads
+
+With synthetic accounts enabled, set `synthetic_usage_port` to an unprivileged local fixture port to handle a synthetic Claude usage job by HTTP. The only destination is 127.0.0.1, with a fixed fixture label and no redirects. An optional `synthetic_usage_version` supplies the three-part CLI version. Other jobs keep their existing child protocol. Requests share the four-job limit and the loopback transport's ten-second deadline. The test checks the CLI path and headers, weekly usage, reset credits without grant identifiers, invalid responses, version refusal, 429 with numeric or invalid Retry-After, redirect refusal and a service error. Real authentication, external HTTP, TLS and installed CLI discovery are outside this fixture.

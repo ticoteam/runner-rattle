@@ -1,4 +1,5 @@
 {
+  "src/claude_login.rs:1232": ["tests/accounts/usage_http.py","synthetic plan usage request, status and reset-credit report over loopback"],
   "src/readiness.rs:1669": ["tests/services/trust.py","allowed, absent, refused and held with synthetic markers"],
   "src/follow.rs:2149": ["tests/lifecycle/launch.py","projected launch arguments checked against pinned parser declarations"],
   "src/follow.rs:2265": ["tests/lifecycle/launch.py","separate unit names and explicit bus settings"],

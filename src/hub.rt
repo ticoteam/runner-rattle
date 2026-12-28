@@ -59,6 +59,16 @@ impl Hub {
         self.begin(name, "", body.as_bytes(), "/", false)
     }
 
+    pub(crate) fn plan_usage(port: u64, version: &str) -> Option<Call> {
+        if !(1024..=65535).contains(&port) { return None; }
+        if !version.is_empty() && (version.len() > 40 || version.split('.').count() != 3 ||
+            !version.split('.').all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))) {
+            return None;
+        }
+        let hub = Hub { port: port as u16 };
+        Some(hub.begin("usage?cedar_ember=1&skip_spend=1", version, &[], "/api/oauth/", false))
+    }
+
     fn begin(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool) -> Call {
         self.transfer(path, key, body, prefix, raw, false)
     }
@@ -85,6 +95,11 @@ impl Hub {
         let method = if patch { "PATCH" } else if post { "POST" } else { "GET" };
         let path = path.replace('#', "%23");
         let mut api = String::new();
+        if prefix == "/api/oauth/" {
+            let suffix = if key.is_empty() { String::new() } else { format!("/{key}") };
+            api.push_str(&format!("User-Agent: claude-cli{suffix} (external, cli)\r\n"));
+            api.push_str("Authorization: Bearer synthetic-fixture\r\nanthropic-beta: oauth-2025-04-20\r\n");
+        }
         if prefix == "/v1/gateway/" {
             api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic-fixture\r\nX-Tico-Bot: synthetic-bot\r\n");
         }
@@ -128,6 +143,17 @@ impl Hub {
 impl Call {
     pub(crate) fn sent(&self) -> bool {
         self.socket.is_some() && self.written == self.bytes.len()
+    }
+
+    pub(crate) fn retry_seconds(&self) -> Option<u64> {
+        let end = self.response.windows(4).position(|v| v == b"\r\n\r\n")?;
+        let header = std::str::from_utf8(&self.response[..end]).ok()?;
+        for line in header.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("retry-after") { return value.trim().parse().ok(); }
+            }
+        }
+        None
     }
 
     pub fn poll(&mut self) -> Option<Reply> {

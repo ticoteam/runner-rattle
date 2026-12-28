@@ -15,6 +15,7 @@ pub struct Work {
     until: u64,
     retry: u64,
     result: Json,
+    usage_read: Option<crate::hub::Call>,
     account: Json,
     verified: bool,
     committed: bool,
@@ -268,7 +269,7 @@ impl Accounts {
             owner, generation,
             stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
             until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
-            verified: false, committed: false, confirmed: false, unavailable, removal: None,
+            verified: false, committed: false, confirmed: false, unavailable, removal: None, usage_read: None,
             progress: super::progress::Progress::default(),
             connect: if kind == "connect" && rt == "antigravity" {
                 Some(connect::Connect::default())
@@ -393,11 +394,33 @@ impl Accounts {
             self.pending[i] = true;
             if !continued { self.due[i] = now.saturating_add(every); }
         }
-        let mut available = 4usize.saturating_sub(self.jobs.iter().filter(|j| j.live()).count());
+        let mut available = 4usize.saturating_sub(self.jobs.iter()
+            .filter(|j| j.live() || j.usage_read.is_some()).count());
         let mut uploads = 4usize.saturating_sub(self.jobs.iter()
             .filter(|j| j.kind == "recheck" && j.stage == "sending").count());
         for job in &mut self.jobs {
             if job.finished() || now < job.retry { continue; }
+            if job.stage == "reading" {
+                if closed {
+                    job.usage_read = None;
+                    job.stage = "done";
+                    continue;
+                }
+                if let Some(call) = &mut job.usage_read {
+                    let Some(reply) = call.poll() else { continue };
+                    if reply.status == 429 {
+                        job.result = Json::new();
+                        job.result.set("state", Json::string("limited"));
+                        job.result.set("retry_after", call.retry_seconds().map(Json::uint).unwrap_or(Json::Null));
+                        job.verified = true;
+                    } else if reply.ok() {
+                        job.result = super::credits::usage(&reply.body, self.epoch.saturating_add(now / 1000));
+                        job.verified = true;
+                    }
+                }
+                job.usage_read = None;
+                job.stage = "report";
+            }
             if job.stage == "ack" {
                 if self.receipts.update(&job.request, None) { job.stage = "done"; }
                 else { job.retry = now.saturating_add(2000); }
@@ -434,6 +457,12 @@ impl Accounts {
                     self.changed = true;
                 }
                 available -= 1;
+                if job.kind == "usage" && job.runtime == "claude" && config.has("synthetic_usage_port") {
+                    job.usage_read = crate::hub::Hub::plan_usage(config.get("synthetic_usage_port").number(),
+                        config.get("synthetic_usage_version").text());
+                    job.stage = "reading";
+                    continue;
+                }
                 let limit = match job.kind.as_str() {
                     "sign_out" | "remove" | "recheck" => 60_000,
                     "refresh" if !job.subscription.is_empty() => 90_000,
