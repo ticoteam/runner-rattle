@@ -35,6 +35,9 @@ fn report(config: &Json, assignment: &Json) -> Json {
     let mut row = Json::new();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
+    if config.get("sync_problems").has(bot) {
+        warnings.push(config.get("sync_problems").get(bot).clone());
+    }
     let repo = files::repo(config, bot);
     let instructions = files::instructions(&repo);
     let present = bot != "relationship-worker" && instructions.is_some();

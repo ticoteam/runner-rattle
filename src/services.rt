@@ -81,6 +81,11 @@ impl Services {
 
     pub fn running(&self) -> Json { self.jobs.running() }
     pub fn hint(&mut self) { self.side.hinted = true; }
+    pub fn pushed(&mut self, bots: Vec<String>) { self.fetches.pushed(bots); }
+    pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
+        if self.jobs.closing || self.busy() || self.resident() != 0 { return false; }
+        self.fetches.refresh(config, assignments, now)
+    }
     pub fn relays(&mut self, active: bool) {
         if self.side.pushed && !active { self.side.hinted = true; }
         self.side.pushed = active;

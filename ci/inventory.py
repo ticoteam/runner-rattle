@@ -43,12 +43,14 @@ def save(name, rows):
 # A per-feature match still needs review and a checked result.
 AREAS = {
     "pacing": ("src/delivery.rt", "tests/delivery/test.sh"),
-    "storage": ("src/delivery/journal.rt", "tests/delivery/test.sh"),
+    "storage": ("src/state.rt", "tests/state/run.py"),
     "bench": ("src/delivery/workload.rt", "tests/delivery/run.sh"),
     "worktrees": ("src/worktrees.rt", "tests/worktrees/run.py"),
     "rooms": ("src/worktrees/rooms.rt", "tests/worktrees/run.py"),
     "providers": ("src/providers.rt", "tests/providers/replay.py"),
     "models": ("src/lifecycle.rt", "tests/lifecycle/run.sh"),
+    "lifecycle": ("src/lifecycle.rt", "tests/lifecycle/run.sh"),
+    "events": ("src/events.rt", "tests/lifecycle/run.sh"),
     "cli": ("src/cli.rt", "tests/turn/check.py"),
     "manifest": ("src/manifest.rt", "tests/turn/check.py"),
     "turn": ("src/turn.rt", "tests/turn/check.py"),
@@ -63,14 +65,16 @@ AREAS = {
 NAMES = {
     "worktrees": "worktrees gitcred gittests",
     "providers": "hosts agy_usage codex_plans model_exit",
-    "models": "drain fv_trace",
+    "models": "fv_trace",
+    "lifecycle": "drain follow lease keeper",
+    "events": "events",
     "cli": "cli_contract cli_compat main commands profiles config",
     "manifest": "manifest harness_tools",
     "turn": "prompt instructions sessions continuity turn_limits",
     "storage": "state",
-    "wire": "wire client events",
-    "engine": "runner execute lease drive lanes",
-    "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access",
+    "wire": "wire client",
+    "engine": "runner execute drive lanes",
+    "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access job_probes fetchrepo inbox_rewrites job_repo",
     "flight": "flight",
     "redaction": "redact",
     "disk": "disk_clean",
@@ -87,6 +91,11 @@ DISK_CASES = {
     "daily": {3950, 4747},
     "migrated": {4880, 5349, 5382},
     "git_cases": {3400, 3424, 5140, 5261},
+}
+STATE_CASES = {
+    "imported": {785, 829, 861, 1062},
+    "active": {942, 980},
+    "storage_guards": {1034},
 }
 
 
@@ -181,8 +190,9 @@ for path in paths:
         ignored_here = bool(re.search(r"#\s*\[\s*ignore\b", attributes + (preceding[0] if preceding else "")))
         ignored += int(ignored_here)
         row.update(name=name, ignored=ignored_here, asynchronous=bool(re.search(r"\basync\b", attributes)))
-        if path == "src/disk_clean.rs":
-            fixture = next((fn for fn, lines in DISK_CASES.items() if row["line"] in lines), None)
+        if path in ("src/disk_clean.rs", "src/state.rs"):
+            cases = DISK_CASES if path == "src/disk_clean.rs" else STATE_CASES
+            fixture = next((fn for fn, lines in cases.items() if row["line"] in lines), None)
             row["related_scenario"] = fixture
             row["status"] = "partial-fixture" if fixture else "individual-gap"
             if not fixture:

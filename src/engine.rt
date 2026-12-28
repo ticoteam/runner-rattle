@@ -312,6 +312,11 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
+            self.services.pushed(self.events.pushed());
+            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
+                self.services.refresh(&mut self.config, &self.assignments, now) {
+                self.beat = now;
+            }
             if self.events.take("claim") { self.next_claim = now; }
             if self.events.take("heartbeat") | self.events.take("sync") { self.beat = now; }
             if self.events.take("importers") { self.services.hint(); }

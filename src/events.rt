@@ -63,6 +63,7 @@ pub struct Events {
     consumed: Vec<(String, u64)>,
     notices: Option<u64>,
     listeners: Vec<Listener>,
+    pushed: Vec<String>,
     voice: bool,
     relay: bool,
     seed: u64,
@@ -83,7 +84,7 @@ impl Events {
             now: 0, next: 0, delay: 1000, down: None, live: false, heard: 0,
             hint_until: 0, hint_delay: 2000, grace_until: 0,
             release: None, cursor: None, resume: None, pending: Vec::new(), consumed: Vec::new(),
-            notices: None, listeners: Vec::new(), voice: false, relay: false,
+            notices: None, listeners: Vec::new(), pushed: Vec::new(), voice: false, relay: false,
             seed: spread(config.get("runner_id").text()),
         }
     }
@@ -133,6 +134,9 @@ impl Events {
     }
 
     pub fn forget(&mut self, aid: &str) { self.listeners.retain(|row| row.aid != aid); }
+    pub fn pushed(&mut self) -> Vec<String> {
+        if self.take("pushed") { std::mem::take(&mut self.pushed) } else { Vec::new() }
+    }
 
     pub fn take(&mut self, channel: &str) -> bool {
         let Some(i) = self.pending.iter().position(|(k, t)| *k == channel && *t <= self.now)
@@ -218,6 +222,15 @@ impl Events {
             "runner" => {
                 let kind = data.get("kind").text();
                 let wanted = channels(kind);
+                if kind == "pushed" {
+                    for bot in data.get("bots").list() {
+                        let name = bot.text().trim_start_matches("bot:");
+                        if self.pushed.len() < 256 && !name.is_empty() && name.len() <= 128 &&
+                            !self.pushed.iter().any(|s| s == name) {
+                            self.pushed.push(name.to_string());
+                        }
+                    }
+                }
                 if kind == "voice_inputs" {
                     for row in &mut self.listeners {
                         row.wake |= !row.call.is_empty() && row.aid == data.get("attempt_id").text()

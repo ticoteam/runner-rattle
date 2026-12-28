@@ -4,6 +4,7 @@ import contextlib
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -31,6 +32,15 @@ def reader(reference):
 
 
 in_flight = reader(sys.argv[2])
+
+
+def reference_tables(reference):
+    source = subprocess.check_output(["git", "-C", reference, "show",
+                                      PIN + ":runner-rs/src/state.rs"], text=True)
+    ddl = source.split("pub const SCHEMA: &str =", 1)[1].split('";', 1)[0]
+    tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", ddl)
+    assert "attempts" in tables and "close_transcript_pending" in tables
+    return sorted(tables)
 
 
 def select(directory, sql):
@@ -165,10 +175,14 @@ def imported(root, hub):
                                   completion TEXT,ack INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE events(attempt_id TEXT,seq INTEGER,kind TEXT,payload TEXT,PRIMARY KEY(attempt_id,seq));
             CREATE TABLE import_cursors(source TEXT PRIMARY KEY,cursor TEXT NOT NULL);
+            CREATE TABLE sessions(bot TEXT,conversation TEXT,runtime TEXT,thread TEXT,PRIMARY KEY(bot,conversation,runtime));
+            CREATE TABLE session_sizes(thread TEXT PRIMARY KEY,turns INTEGER,last_input INTEGER);
             CREATE TABLE imports(source TEXT,external_id TEXT,phase TEXT,meeting_id TEXT,PRIMARY KEY(source,external_id));
             CREATE TABLE close_transcript_pending(resource_type TEXT,external_id TEXT,created TEXT,
                                                  last_checked TEXT,PRIMARY KEY(resource_type,external_id));
             INSERT INTO import_cursors VALUES ('fixture','page');
+            INSERT INTO sessions VALUES ('test','legacy','pi','thread');
+            INSERT INTO session_sizes VALUES ('thread',7,42);
             INSERT INTO imports VALUES ('fixture','item','saved','meeting');
             INSERT INTO close_transcript_pending VALUES ('call','item','first','second');
         """)
@@ -207,9 +221,50 @@ def imported(root, hub):
     for aid in ("active", "saved"):
         assert hub.rows[aid] == [dict(seq=2, kind="delta", payload=dict(text="2"))]
     assert select(directory, "SELECT count(*) FROM events") == [(5,)]
+    assert select(directory, "PRAGMA journal_mode") == [("wal",)]
+    assert [name for name, in select(directory, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")] == reference_tables(sys.argv[2])
+    assert select(directory, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='attempts_unfinished'") == [(1,)]
+    assert select(directory, "SELECT * FROM sessions") == [("test", "legacy", "pi", "thread")]
+    assert select(directory, "SELECT * FROM session_sizes") == [("thread", 7, 42)]
     assert select(directory, "SELECT * FROM import_cursors") == [("fixture", "page")]
     assert select(directory, "SELECT * FROM imports") == [("fixture", "item", "saved", "meeting")]
     assert select(directory, "SELECT * FROM close_transcript_pending") == [("call", "item", "first", "second")]
+
+    # A conflicting committed event must stop startup before any hub traffic.
+    hub.startup.clear()
+    with contextlib.closing(sqlite3.connect(directory / "runner.sqlite")) as db:
+        db.execute("UPDATE attempts SET phase='running',completion=NULL WHERE id='active'")
+        db.execute("UPDATE events SET payload='{}' WHERE attempt_id='active' AND seq=1")
+        db.commit()
+    with running(root) as proc:
+        assert proc.wait(timeout=8) == 1
+    assert not hub.startup.is_set() and in_flight(directory) == 1
+    assert select(directory, "SELECT payload FROM events WHERE attempt_id='active' AND seq=1") == [("{}",)]
+
+
+def storage_guards(root):
+    sys.path.insert(0, str(TESTS.parent))
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir()
+    schema = [["schema", []]]
+
+    def run(statements, directory="state-test"):
+        return sqlite_bridge.action(root, dict(directory=directory, statements=statements))
+
+    assert "error" in run(schema, "state-test/../state-test")
+    (root / "state-link").symlink_to(state)
+    assert "error" in run(schema, "state-link")
+    link = state / "runner.sqlite"
+    link.symlink_to(root / "missing")
+    assert "error" in run(schema) and not (root / "missing").exists()
+    link.unlink()
+    assert run(schema) == {"rows": []}
+    assert "error" in run([["unknown", []]])
+    event = ["append", ["attempt", 1, "delta", "{}"]]
+    assert "error" in run([event, event])
+    assert select(state, "SELECT count(*) FROM events") == [(0,)]
+    print("SQLite storage scope and transactional rollback passed", flush=True)
 
 
 def exercise(root, hub, case):
@@ -235,6 +290,9 @@ def exercise(root, hub, case):
         hub.accept.set()
         hub.shutdown()
 
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
+    storage_guards(Path(temporary))
 
 for scenario in ("complete", "crash", "import", "loss"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:

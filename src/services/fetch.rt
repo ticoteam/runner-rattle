@@ -3,6 +3,8 @@
 use crate::{json::Json, process};
 use super::files;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 
 struct Failure {
     bot: String,
@@ -15,13 +17,65 @@ struct Failure {
 pub struct Fetches {
     failed: Vec<Failure>,
     serial: u64,
+    pending: Vec<(String, u64)>,
+}
+
+fn path_ok(path: &str) -> bool {
+    files::relative(path) && path.len() <= 1024 &&
+        path.split('/').all(|part| !part.starts_with('.') && part.bytes().all(|b|
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+fn stamp(folder: &str, source: &str, revision: &str) -> bool {
+    let marker = format!("{}/.git/rattle-managed", folder);
+    let tmp = format!("{}.tmp", marker);
+    let Ok(mut f) = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(tmp.as_str())
+        else { return false; };
+    f.write_all(format!("{}\n{}\n", source, revision).as_bytes()).is_ok()
+        && f.sync_all().is_ok() && fs::rename(tmp.as_str(), marker.as_str()).is_ok()
+}
+
+fn clean(folder: &str) -> bool {
+    git(folder, &["status", "--porcelain=v1", "--untracked-files=all", "--ignored"])
+        .is_some_and(|output| output.is_empty())
+}
+
+fn fast_forward(source: &str, folder: &str) -> Option<String> {
+    let marker = format!("{}/.git/rattle-managed", folder);
+    if !path_ok(folder) || !path_ok(source) || !files::file(&marker) ||
+        !files::safe(&format!("{}/.git", source), false) ||
+        fs::symlink_metadata(marker.as_str()).ok()?.len() > 1200 { return None; }
+    let old = git(folder, &["rev-parse", "--verify", "HEAD"])?;
+    let base = old.trim();
+    if fs::read_to_string(marker.as_str()).ok()? != format!("{}\n{}\n", source, base) ||
+        !matches!(git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim(), "main" | "master") ||
+        !clean(folder) { return None; }
+    let relative = format!("{}{}", "../".repeat(folder.split('/').count()), source);
+    git(folder, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", &relative,
+        "HEAD:refs/rattle/fetched"])?;
+    let fetched = git(folder, &["rev-parse", "--verify", "refs/rattle/fetched"])?;
+    let head = fetched.trim();
+    if head == base { return Some(head.to_string()); }
+    if git(folder, &["rev-list", "--count", "refs/rattle/fetched..HEAD"])?.trim() != "0" ||
+        git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != base || !clean(folder) {
+        return None;
+    }
+    if git(folder, &["rev-parse", "--verify", "refs/rattle/fetched:AGENTS.md"]).is_none() &&
+        git(folder, &["rev-parse", "--verify", "refs/rattle/fetched:AGENT.md"]).is_none() {
+        return None;
+    }
+    git(folder, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
+    if git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() == head && stamp(folder, source, head) {
+        return Some(head.to_string());
+    }
+    None
 }
 
 fn git(cwd: &str, args: &[&str]) -> Option<String> {
     process::git(cwd, args.iter().map(|s| s.to_string()).collect()).ok()
 }
 
-fn copy(source: &str, stage: &str, dest: &str) -> Option<String> {
+fn copy(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
     let relative = format!("{}{}", "../".repeat(source.split('/').count()), stage);
     git(source, &["clone", "-q", "--no-local", "--", ".", &relative])?;
     git(stage, &["remote", "remove", "origin"])?;
@@ -32,12 +86,13 @@ fn copy(source: &str, stage: &str, dest: &str) -> Option<String> {
         files::instructions(stage).is_none() || fs::symlink_metadata(dest).is_ok() {
         return None;
     }
+    if sync && (!path_ok(source) || !stamp(stage, source, revision)) { return None; }
     fs::rename(stage, dest).ok()?;
     Some(revision.to_string())
 }
 
 impl Fetches {
-    fn acquire(&mut self, source: &str, dest: &str) -> Option<String> {
+    fn acquire(&mut self, source: &str, dest: &str, sync: bool) -> Option<String> {
         if !files::relative(source) || source.split('/').any(|part| part == ".")
             || !files::safe(&format!("{}/.git", source), false) || !files::relative(dest)
             || dest.starts_with(".rattle-") || dest.split('/').any(|p| p == ".git")
@@ -51,11 +106,51 @@ impl Fetches {
             self.serial += 1;
             let dir = format!(".rattle-fetch/stage-{}", self.serial);
             if fs::create_dir(dir.as_str()).is_err() { continue; }
-            let revision = copy(source, &format!("{}/repo", dir), dest);
+            let revision = copy(source, &format!("{}/repo", dir), dest, sync);
             let _ = fs::remove_dir_all(dir.as_str());
             return revision;
         }
         None
+    }
+
+    pub fn pushed(&mut self, bots: Vec<String>) {
+        for bot in bots {
+            if self.pending.len() < 256 && !self.pending.iter().any(|(name, _)| name == &bot) {
+                self.pending.push((bot, 0));
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
+        if !config.get("sync_bots").flag() {
+            self.pending.clear();
+            return false;
+        }
+        let Some(index) = self.pending.iter().position(|(_, due)| now >= *due) else { return false; };
+        let (bot, _) = self.pending.remove(index);
+        if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
+            row.get("state").text() != "archived" &&
+            row.get("runner_id").text() == config.get("runner_id").text() &&
+            row.get("config").get("shared_from").text().is_empty()) { return false; }
+        let folder = files::repo(config, &bot);
+        let folder = folder.strip_prefix("./").unwrap_or(&folder);
+        let source = config.get("bot_sources").get(&bot).text();
+        let mut errors = match config.get("sync_problems") {
+            Json::Object(_) => config.get("sync_problems").clone(),
+            _ => Json::new(),
+        };
+        if let Some(head) = fast_forward(source, folder) {
+            let mut revisions = config.get("revisions").clone();
+            if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+            revisions.set(&bot, Json::Text(head));
+            config.set("revisions", revisions);
+            errors.remove(&bot);
+        } else if !source.is_empty() {
+            errors.set(&bot, Json::string("Local checkout could not fast-forward safely"));
+            self.pending.push((bot, now.saturating_add(120_000)));
+        } else { return false; }
+        config.set("sync_problems", errors);
+        true
     }
 
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
@@ -86,7 +181,7 @@ impl Fetches {
                     continue;
                 }
                 budget -= 1;
-                if let Some(head) = self.acquire(source, &dest) {
+                if let Some(head) = self.acquire(source, &dest, config.get("sync_bots").flag()) {
                     revisions.set(bot, Json::Text(head));
                     continue;
                 }

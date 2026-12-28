@@ -81,7 +81,23 @@ class Processes:
             args = req["args"]
             cwd = below(self.root, req["cwd"])
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
-            if args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
+            sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
+            advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
+            if sync or advance:
+                marker = cwd / ".git" / "rattle-managed"
+                if (not cwd.name.startswith("bot-") or marker.is_symlink() or
+                        below(self.root, marker) != marker or not marker.is_file() or marker.stat().st_size > 1200):
+                    raise ValueError("expected managed synthetic repository")
+                source, revision = marker.read_text().splitlines()
+                if not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", revision):
+                    raise ValueError("invalid managed revision")
+                if sync:
+                    repo = below(self.root, source)
+                    if (args[6] != "HEAD:refs/rattle/fetched" or not repo.is_dir()
+                            or repo != below(self.root, cwd / args[5])):
+                        raise ValueError("invalid synthetic fetch")
+                    args[5] = str(repo)
+            elif args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
                 if not cwd.is_relative_to(self.root / "disk-fixture"):
                     raise ValueError("invalid disk fixture")
             elif job and args in (["init", "-q"], ["checkout", "-q", "--detach", "FETCH_HEAD"]):

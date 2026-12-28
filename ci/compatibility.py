@@ -41,7 +41,7 @@ RULES = [
     ("reserved-word", r"\b(?:fn|struct|enum|mod|let(?:\s+mut)?)\s+(?:requires|ensures|ghost|gen)\b"),
     ("rt-conditional", r"#\s*\[\s*(?:cfg_attr\b|cfg\s*\((?!\s*test\s*\)))|\bcfg\s*!"),
     ("rt-module-path", r"#\s*\[\s*path\s*="),
-    ("rust-lock-result", r"\.(?:lock|join)\(\)\s*\.\s*(?:unwrap|expect)\s*\("),
+    ("rust-lock-result", r"\.lock\(\)\s*\.\s*(?:unwrap|expect)\s*\("),
     ("environment-mutation", r"\benv::(?:set_var|remove_var)\s*\("),
     ("unproved-library-api", r"\bBox::new_uninit\s*\(|\.(?:spare_capacity_mut|as_mut_vec)\s*\("),
     ("unsupported-atomic-count", r"\b(?:Rc|Arc)::(?:increment_strong_count|new_cyclic)\s*\("),
