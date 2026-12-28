@@ -127,6 +127,8 @@ def exercise(binary, supervisor):
                                     stdout=subprocess.DEVNULL)
             try:
                 assert hub.done.wait(18), (proc.poll(), hub.trace[-24:], hub.reports[-4:])
+                restored = hub.trace.index(("action", "restore", "removed"))
+                assert ("list", "open", True, True) in hub.trace[restored + 1:]
                 assert all(len(rows) == 1 and rows[0]["link_id"] == "approved" for rows in hub.reports)
                 assert any(rows[0]["state"] == "present" for rows in hub.reports)
                 assert hub.commit and any(rows[0].get("backed_up") == hub.commit and rows[0]["ahead"] == 1

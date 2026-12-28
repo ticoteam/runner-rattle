@@ -134,6 +134,9 @@ impl Maintenance {
         urgent_action.set("action", Json::string("remove"));
         let pending = self.actions.iter().find(|a| a.get("link_id").text() == id)
             .or(if expedite { Some(&urgent_action) } else { None });
+        let restore_requested = idle && !closed && pending.is_some_and(|action|
+            action.get("action").text() == "restore" &&
+            action.get("cleanup_retry_generation").text().is_empty());
         let release_requested = !closed && details.get("release_requested").flag();
         let release = release_requested && idle && listed.get("task_status").text() == "open" &&
             spec.get("allow_release").flag() && pending.is_some_and(|action| action.get("release").flag());
@@ -207,7 +210,11 @@ impl Maintenance {
         }
         // Report only fixed descriptions. A fresh inspection is more useful
         // than an old failure unless the restore explains that exact refusal.
-        if self.attempts.get(id).get("occupied").flag() {
+        // Even during a previous action's backoff, the fresh inspection
+        // can establish that a requested restore has an occupied target.
+        // Never retry a mutation merely to obtain a more useful error.
+        let unlinked = matches!(&inspection, Err(reason) if reason == "Expected a linked Git worktree");
+        if unlinked && (restore_requested || self.attempts.get(id).get("occupied").flag()) {
             result.set("error", Json::string("Restore refused because the path is occupied by another folder"));
         } else if let Err(reason) = inspection {
             if reason == "Expected a linked Git worktree" {

@@ -90,3 +90,5 @@ redaction (12), Codex (11), Claude (10), the CLI contract (10) and browser
 exit (10). Run-specific execution belongs to the checked workflow artifacts.
 D101 and later retain an early resource checkpoint for the checked binary
 before the optimized build.
+
+The [D123 inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52367796370) records 1,402 partial links, 150 individual gaps, six unmapped cases and three fresh-install exclusions across 1,561 tests. That adds 57 links since D102. The 33 upstream ignored cases are tagged separately. Extraction gaps were zero and the pass count remains unknown. The [D121 storage job](https://github.com/ticoteam/runner-rattle/actions/runs/52366829740/job/161972538828) passed the scratch cases including deleted-index and permission controls, but failed worktree maintenance.
