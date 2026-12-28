@@ -129,6 +129,12 @@ The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_
 
 The [loopback fixture](../tests/worktrees/session_sizes.py) compares heartbeat totals with independent Python filesystem queries. It includes a sparse file, links within and across bots, malformed names, symlinked directories, a permission change and more than 200 valid bots. A 750 ms test interval replaces the ordinary 30-minute cadence. The ordinary interval, live mount changes and concurrent hostile replacements remain untested. This pass ran from about 13:12 to 13:15 UTC on 2026-12-28.
 
+## Start reservations during checkout
+
+The [checkout wait fixture](../tests/worktrees/checkout_wait.py) holds a literal worktree add for generated repositories at the process boundary. The independent lease worker must make a waiting request after the 1.5 second grace period and renew the claim once the synthetic server clock has advanced past the original 180 second reservation. The wrapper then lets the real Git command run. The hub checks the order of release, renewal, fresh grant, start and completion, including on a retry after a real branch conflict. A stop on the release request must prevent the provider from opening.
+
+The ordinary scheduler blocks on the synchronous command throughout that wait. In the last case the supervisor receives shutdown at the first poll after Git has returned, while the lease worker is still waiting on the release acknowledgement. That case covers prestart cancellation after Git and before the grant. Cancellation during the Git operation, holding the same checkout while a separate provider makes progress, remote publication and the long fallback wait remain outside this fixture. The server advances its reservation clock synthetically. The grace period and renewal cadence use elapsed time.
+
 ## Managed personal rooms
 
 The [managed private room fixture](../tests/worktrees/personal.py) exercises a personal Assistant chat and a personal Make page. A fake Claude child commits, reverts, commits again and writes a loose draft in a disposable clone. It sees committed shared files and no origin. The shared repository retains its uncommitted file and original history. A separate bare comparison clone retains only the initial commit. The page verifies an empty workspace except for its ownership marker. Both directories and their external copy records must disappear after settlement.

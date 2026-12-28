@@ -60,6 +60,78 @@ fn terminal_features_are_independent() {
     assert_eq!(row.get("limit_resets_at").text(), event.get("resets_at").text());
 }
 
+// A service page can mention overload, login errors or credit in boilerplate.
+// Limit only the explicitly identified provider failures. Keep external
+// identifiers out of this synthetic runner's summary.
+pub(super) fn edge(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("cloudflare") { return None; }
+    let marker = lower.split_once("\"cloudflare_error\"").and_then(|(_, tail)|
+        tail.trim_start().strip_prefix(':')).is_some_and(|value| value.trim_start().starts_with("true"));
+    let code = lower.split(|c: char| !c.is_ascii_alphanumeric()).find(|word|
+        word.len() == 3 && word.starts_with('5') && word.bytes().all(|b| b.is_ascii_digit()));
+    if !marker && !lower.contains("/cloudflare-5xx-errors/") &&
+        !(lower.contains("error code 5") && code.is_some()) { return None; }
+    let title = match code {
+        Some("502") => "502 Bad gateway",
+        Some("503") => "503 Service unavailable",
+        Some("504") => "504 Gateway timeout",
+        _ => "Server error",
+    };
+    Some(format!("{title} from Cloudflare"))
+}
+
+pub(super) fn limited(text: &str) -> bool {
+    if too_large(text) || edge(text).is_some() { return false; }
+    if credit(text) { return true; }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("disk quota exceeded") { return false; }
+    if ["usage limit", "session limit", "hit your weekly limit", "usage_limit_reached", "rate limit",
+        "rate_limit", "quota exceeded", "exceeded your current quota", "quota exhausted", "quota_exhausted",
+        "insufficient_quota", "insufficient quota", "spend limit", "spending limit", "monthly limit",
+        "no capacity available", "model is at capacity", "resource_exhausted"].iter()
+        .any(|value| lower.contains(*value)) { return true; }
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|v| !v.is_empty()) {
+        if matches!(word, "out_of_credit" | "overloaded" | "overloaded_error") { return true; }
+        if matches!(word, "429" | "503") && matches!(previous, "status" | "code" | "http" | "error") {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+// Recognize only a terminal refresh refusal. A transient lock or a login
+// that changed during refresh must leave the current synthetic label usable.
+pub fn dead_refresh(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("since logged out or signed in to another account") &&
+        (lower.contains("log out and sign in again") || lower.contains("has no refresh token; sign in again") ||
+         lower.contains("oauth session expired and could not be refreshed"))
+}
+
+#[test]
+fn terminal_refresh_and_provider_limits() {
+    for text in ["Refresh expired. Please log out and sign in again.",
+        "Codex account has no refresh token; sign in again", "OAuth session expired and could not be refreshed"] {
+        assert!(dead_refresh(text));
+    }
+    for text in ["Another process is refreshing", "OAuth lock_timeout",
+        "You have since logged out or signed in to another account. Please log out and sign in again."] {
+        assert!(!dead_refresh(text));
+    }
+    for text in ["Monthly spending limit reached", "Hit your weekly limit", "usage_limit_reached",
+        "HTTP 503 overloaded", "overloaded_error", "Model is at capacity", "RESOURCE_EXHAUSTED",
+        "Error 429", "out_of_credit"] {
+        assert!(limited(text));
+    }
+    for text in ["Disk quota exceeded", "payload too large: HTTP 429", "sample 14296", "record 429",
+        "overloaded_fields", "draft the monthly spend report", "Error code 502 Cloudflare overloaded"] {
+        assert!(!limited(text));
+    }
+}
+
 pub(super) fn too_large(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("payload too large") || lower.contains("request entity too large") ||

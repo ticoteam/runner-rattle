@@ -156,6 +156,16 @@ if case == "changed":
     reason["message"] = "You have since logged out or signed in to another account."
 if case == "plain":
     reason = dict(message="unexpected status 401 Unauthorized")
+if case == "dead":
+    reason = dict(message="Refresh expired. Please log out and sign in again.")
+if case == "transient":
+    reason = dict(message="OAuth lock_timeout")
+if case == "edge":
+    reason = dict(message="Error code 502 Cloudflare: overloaded synthetic-detail")
+if case == "sample":
+    reason = dict(message="Record 14296")
+if case == "monthly":
+    reason = dict(message="Monthly spend limit reached")
 if case in ("today", "dated", "past", "disabled", "reading"):
     when = {"dated": "Oct 11th, 2025 12:05 AM", "past": "8:45 AM"}.get(case, "3:37 PM")
     reason = dict(message="You've hit your usage limit. Try again at " + when + ".",
@@ -189,6 +199,8 @@ class Labels(Handler):
                 limit_resets_at=case != "disabled",
                 synthetic_verification=case != "ordinary")))
         if action == "events":
+            if "synthetic-detail" in json.dumps(row):
+                hub.leaked = True
             return self.reply(dict(ack_seq=row["events"][-1]["seq"]))
         if action == "complete":
             hub.ends[aid] = row
@@ -201,10 +213,12 @@ class Labels(Handler):
 
 def labels(binary, root, hub):
     hub.ends, hub.index, hub.done = {}, 0, Event()
+    hub.leaked = False
     resets = {"today": "2025-10-09T13:38:00+00:00", "dated": "2025-10-10T22:06:00+00:00",
               "past": None, "disabled": None,
               "reading": datetime.fromtimestamp(1760010000, timezone.utc).isoformat()}
-    hub.cases = ("ordinary", "changed", "plain", "retry", *resets, "verified")
+    hub.cases = ("ordinary", "changed", "plain", "retry", "edge", "monthly", "sample",
+                 "dead", "transient", *resets, "verified")
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="labels", synthetic_accounts=True,
                   synthetic_codex_zone=[dict(at=0, minutes=120)],
                   fixture_epoch_s=1760000000, runtimes=dict(codex=dict(installed=True, authenticated="ready")))
@@ -214,17 +228,18 @@ def labels(binary, root, hub):
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        assert hub.done.wait(30), f"missing label result at case {hub.index}"
+        assert hub.done.wait(45), f"missing label result at case {hub.index}"
+        assert not hub.leaked, "raw edge boilerplate"
         for case in hub.cases:
             row = hub.ends[case]
             validate_completion(row)
             assert row["outcome"] == ("completed" if case == "retry" else "failed"), "outcome " + case
-            assert ("auth_rejected" in row) == (case == "verified"), "verification " + case
+            assert ("auth_rejected" in row) == (case in ("verified", "dead")), "verification " + case
             if case in resets:
                 assert row["limited"] and row["failure"]["kind"] == "usage_limit", "limit " + case
                 assert row.get("limit_resets_at") == resets[case], "reset " + case
                 continue
-            assert not row.get("limited")
+            assert bool(row.get("limited")) == (case == "monthly"), "limit text " + case
             if case in ("verified", "ordinary"):
                 assert row["failure"]["code"] == "api_error_401"
                 assert row["failure"]["kind"] == "permission_error"
@@ -234,6 +249,7 @@ def labels(binary, root, hub):
         child.terminate()
         assert child.wait(timeout=10) == 0
     print("PASS synthetic Codex labels, active retry and changed sign-in")
+    print("PASS refresh verification, outage, spend limit and incidental numbers")
     print("PASS Codex text reset dates, feature gate and account precedence")
 
 

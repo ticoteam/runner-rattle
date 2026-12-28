@@ -11,15 +11,16 @@ fn declared(entry: &Json) -> bool {
 }
 
 fn matching(expected: &Json, supplied: &Json, runtime: &str) -> Option<Json> {
+    let acp = runtime == "antigravity";
     if !declared(expected) || !plans::valid(supplied) ||
         supplied.get("runtime").text() != runtime ||
-        !matches!(supplied.get("kind").text(), "claude_token" | "claude_login" | "claude_key" |
-            "codex_login" | "codex_key") ||
+        (acp && !matches!(supplied.get("encoding").text(), "legacy" | "unified")) ||
+        (!acp && supplied.has("encoding")) ||
         ["id", "kind", "runtime", "revision"].iter().any(|k|
             expected.get(k).stringify() != supplied.get(k).stringify()) ||
         (supplied.has("billing") && !matches!(supplied.get("billing").text(), "api" | "subscription")) ||
         supplied.fields().iter().any(|(k, _)| !matches!(k.as_str(),
-            "synthetic" | "id" | "kind" | "runtime" | "revision" | "billing")) {
+            "synthetic" | "id" | "kind" | "runtime" | "revision" | "billing" | "encoding")) {
         return None;
     }
     let mut row = supplied.clone();
@@ -27,35 +28,59 @@ fn matching(expected: &Json, supplied: &Json, runtime: &str) -> Option<Json> {
     Some(row)
 }
 
-fn select(config: &Json, a: &Json, bundle: &Json) -> Option<Vec<Json>> {
-    if !config.get("synthetic_accounts").flag() || !config.get("synthetic_plans").flag() ||
-        !config.get("synthetic_attempt_plans").flag() ||
-        !matches!(a.get("synthetic_subscription"), Json::Null) {
-        return None;
-    }
-    let expected = a.get("subscriptions").list();
+fn enabled(config: &Json, a: &Json) -> bool {
+    config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
+        config.get("synthetic_attempt_plans").flag() &&
+        matches!(a.get("synthetic_subscription"), Json::Null)
+}
+
+// A command label is optional and independent of the turn's own payer.
+// Remove its declaration before the operator or plan binding is resolved.
+fn shell(config: &Json, a: &mut Json, bundle: &mut Json) -> Option<()> {
+    let issued = bundle.has("shell");
     let runtime = a.get("config").get("runtime").text();
-    let mut primary = bundle.clone();
-    primary.remove("shell");
-    let mut rows = vec![matching(expected.first()?, &primary, runtime)?];
-    if !matches!(bundle.get("shell"), Json::Null) {
-        if runtime != "claude" || expected.len() != 2 ||
-            expected[0].get("id").text() == expected[1].get("id").text() { return None; }
-        let shell = matching(&expected[1], bundle.get("shell"), "codex")?;
-        if shell.get("kind").text() != "codex_login" { return None; }
-        rows.push(shell);
-    } else if expected.len() != 1 { return None; }
-    Some(rows)
+    if runtime == "codex" || runtime.is_empty() { return (!issued).then_some(()); }
+    let mut rows = a.get("subscriptions").list().to_vec();
+    let Some(i) = rows.iter().position(|r| r.get("runtime").text() == "codex" &&
+        r.get("source").text() == "agent" && r.get("synthetic").flag()) else {
+        return (!issued).then_some(());
+    };
+    let entry = rows.remove(i);
+    if !enabled(config, a) || !declared(&entry) || entry.get("kind").text() != "codex_login" ||
+        rows.len() > 1 || rows.iter().any(|row| row.get("id").text() == entry.get("id").text() ||
+            row.get("runtime").text() == "codex") { return None; }
+    if issued {
+        matching(&entry, bundle.get("shell"), "codex")?;
+        bundle.remove("shell");
+        if bundle.fields().is_empty() { *bundle = Json::Null; }
+        a.set("_attempt_shell", Json::Flag(true));
+        a.set("_managed_plans", Json::Flag(true));
+    }
+    a.set("subscriptions", Json::List(rows));
+    Some(())
+}
+
+fn select(config: &Json, a: &Json, bundle: &Json) -> Option<Json> {
+    let rows = a.get("subscriptions").list();
+    if !enabled(config, a) || rows.len() != 1 { return None; }
+    matching(&rows[0], bundle, a.get("config").get("runtime").text())
 }
 
 pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
     a.remove("_paid_labels");
     a.remove("_payer_unavailable");
     a.remove("_model_route");
+    a.remove("_attempt_shell");
     let required = a.get("attempt_credential_required").flag();
-    let supplied = a.get("attempt_credential").clone();
-    let had = !matches!(a.get("attempt_credential"), Json::Null);
+    let mut supplied = a.get("attempt_credential").clone();
     a.remove("attempt_credential");
+    if shell(config, a, &mut supplied).is_none() ||
+        (!required && a.get("_attempt_shell").flag() && !matches!(supplied, Json::Null)) {
+        a.remove("subscriptions");
+        a.set("_payer_unavailable", Json::Flag(true));
+        return Some(false);
+    }
+    let had = !matches!(supplied, Json::Null);
     let declarations = a.get("subscriptions").list();
     if let Some(exit) = declarations.iter().find(|r| r.get("delivery").text() == "model_exit") {
         let runtime = a.get("config").get("runtime").text();
@@ -83,12 +108,12 @@ pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
         return None;
     }
     a.set("paid_by", Json::Flag(true));
-    let Some(rows) = select(config, a, &supplied) else {
+    let Some(row) = select(config, a, &supplied) else {
         a.remove("subscriptions");
         a.set("_payer_unavailable", Json::Flag(true));
         return Some(false);
     };
-    a.set("_paid_labels", Json::List(rows));
+    a.set("_paid_labels", Json::List(vec![row]));
     a.set("_managed_plans", Json::Flag(true));
     Some(true)
 }

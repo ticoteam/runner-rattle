@@ -372,13 +372,7 @@ fn message(text: &str, last: bool) -> Json {
 }
 
 fn limit(text: &str) -> bool {
-    if failure::too_large(text) { return false; }
-    if failure::credit(text) { return true; }
-    let lower = text.to_lowercase();
-    lower.contains("usage limit") || lower.contains("session limit") ||
-    lower.contains("rate limit") || lower.contains("quota exceeded") ||
-    lower.contains("exceeded your current quota") || lower.contains("quota exhausted") ||
-    lower.contains("insufficient_quota") || lower.contains("429")
+    failure::limited(text)
 }
 
 fn failure(error: &str) -> Json {

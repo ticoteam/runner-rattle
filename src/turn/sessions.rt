@@ -44,17 +44,38 @@ pub fn compact_first(a: &Json) -> bool {
     yes(a.get("compact_first")) || yes(a.get("config").get("compact_first"))
 }
 
+pub fn stateless_chat(a: &Json) -> bool {
+    yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty()
+}
+
+#[test]
+fn task_scoped_stateless_turns_are_reusable() {
+    for mode in ["bot", "task"] {
+        let mut a = Json::parse(r#"{"config":{"stateless":true},"conversation":{"id":"chat"}}"#).unwrap();
+        let mut config = a.get("config").clone();
+        config.set("session", Json::string(mode));
+        a.set("config", config);
+        assert!(stateless_chat(&a));
+        assert!(!reusable(&a));
+        if mode == "bot" { assert_eq!(key(&a), "bot"); }
+        a.set("task", Json::parse(r#"{"id":"work"}"#).unwrap());
+        assert!(!stateless_chat(&a));
+        assert_eq!(key(&a), "task:work");
+        assert!(reusable(&a));
+    }
+}
+
 pub fn release(a: &Json) -> bool {
     (yes(a.get("fresh_session")) || !text(a, "fork_thread").is_empty()) &&
         text(a, "continue_thread").is_empty() && !side(a) && !yes(a.get("fallback_side")) &&
-        !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
+        !stateless_chat(a)
 }
 
 pub fn reusable(a: &Json) -> bool {
     if personal(a) && owner(a).is_empty() { return false; }
     !relationship(a) && !page(a) && (!release(a) || a.get("_save_release").flag()) &&
         (!yes(a.get("fallback_side")) || side(a)) &&
-        !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
+        !stateless_chat(a)
 }
 
 fn personal(a: &Json) -> bool {

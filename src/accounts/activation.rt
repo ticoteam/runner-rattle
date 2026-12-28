@@ -166,8 +166,9 @@ impl Gate {
         }
         // A Claude process can also receive a scoped Codex command label.
         // That separate slot has no effect on the active runtime's billing.
-        self.scoped = runtime == "claude" && self.direct.iter().any(|row|
-            row.get("source").text() == "attempt" && row.get("runtime").text() == "codex");
+        self.scoped = runtime != "codex" && (a.get("_attempt_shell").flag() ||
+            self.direct.iter().any(|row| row.get("source").text() == "attempt" &&
+                row.get("runtime").text() == "codex"));
         if let Some(target) = declared.iter().find(|r| r.get("runtime").text() == runtime) {
             let automatic = target.get("activate").flag();
             let candidates = if automatic {

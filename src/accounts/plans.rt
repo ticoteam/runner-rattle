@@ -5,7 +5,8 @@ use super::{Json, label};
 pub(super) fn valid(spec: &Json) -> bool {
     spec.get("synthetic").flag() && !spec.has("value") && label(spec.get("id").text()) &&
         matches!((spec.get("runtime").text(), spec.get("kind").text()),
-            ("codex", "codex_login" | "codex_key") | ("claude", "claude_token" | "claude_login" | "claude_key") |
+            ("codex", "codex_login" | "codex_key" | "openai_key") |
+            ("claude", "claude_token" | "claude_login" | "claude_key" | "anthropic_key") |
             ("antigravity", "antigravity_login"))
 }
 

@@ -326,3 +326,5 @@ import memory
 memory.exercise(BINARY, HOST)
 import personal
 personal.exercise(BINARY, HOST)
+import checkout_wait
+checkout_wait.exercise(BINARY)

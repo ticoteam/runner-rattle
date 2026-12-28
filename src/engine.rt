@@ -333,7 +333,7 @@ impl Engine {
             && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
             && !attempt.get("lane").text().starts_with("entity:")
             && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
-            && !attempt.get("config").get("stateless").flag();
+            && !crate::turn::sessions::stateless_chat(&attempt);
         if keep { reg.set("thread", Json::string(thread)); }
         // Pi changes effort over stdin. Other launch inputs still select
         // a fresh process, including model and synthetic grant changes.

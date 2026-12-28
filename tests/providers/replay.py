@@ -1334,6 +1334,15 @@ def pi_protocol(program, case):
             host.incoming(dict(type="response", command="prompt", id=key, success=False))
             check(any(e["kind"] == "turn_failed" and e["error"] for e in host.events), "empty refusal succeeded")
             return
+        if case == "edge":
+            page = dict(status=502, cloudflare_error=True, zone="gateway.example.test",
+                        detail="origin overloaded", ray_id="synthetic-detail")
+            host.incoming(dict(type="error", error=dict(message="502 " + json.dumps(page))))
+            host.incoming(dict(type="agent_settled"))
+            event, = [e for e in host.events if e["kind"] == "turn_failed"]
+            check(not event["limit"] and "502 Bad gateway" in event["error"], "edge classification")
+            check("synthetic-detail" not in event["error"] and "overloaded" not in event["error"], "edge fields")
+            return
         category = "429" if case in ("rate_limited", "cap_reached", "out_of_credit") else (
             "401" if case in ("unknown_key", "revoked_key") else "400")
         body = json.dumps(dict(error=dict(code=case, message="synthetic-detail")))
@@ -2379,7 +2388,7 @@ def main(program, fixtures=None):
                "warning", "structured", "outside", "suffix", "auth", "capacity")]
     cases += [("codex/child/" + k, child_retry, k) for k in ("deadline", "recovered", "completed")]
     cases += [("pi/protocol/" + k, pi_protocol, k) for k in
-              ("extension", "handled", "refused", "rate_limited", "cap_reached", "out_of_credit",
+              ("extension", "handled", "refused", "edge", "rate_limited", "cap_reached", "out_of_credit",
                "unknown_key", "revoked_key", "unknown_model", "no_route", "unsupported_field", "bad_request",
                "upstream_refused", "upstream_unavailable")]
     if fixtures is not None:

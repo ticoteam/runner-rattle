@@ -427,11 +427,11 @@ impl Worker {
                             self.recovery.refused_login = payload.get("code").text() == "api_error_401";
                             // A structured failure alone cannot park a login.
                             // A fixture flag stands in for a verification step.
+                            let refused = self.attempt.get("config").get("runtime").text() == "codex" &&
+                                (self.recovery.refused_login || providers::failure::dead_refresh(payload.get("error").text()));
                             self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
                                 (self.attempt.get("synthetic_verification").flag() &&
-                                    (payload.get("auth_rejected").flag() ||
-                                     (self.attempt.get("config").get("runtime").text() == "codex" &&
-                                      self.recovery.refused_login)));
+                                    (payload.get("auth_rejected").flag() || refused));
                             if !self.interrupted && !self.capacity.message &&
                                 !self.recovery.mirror_failed {
                                 self.fallback = turn::fallback_after(&self.attempt, &payload, self.tools_ran);

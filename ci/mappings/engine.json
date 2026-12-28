@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:409": ["src/turn/sessions.rt", "task_scoped_stateless_turns_are_reusable covers both bot and task modes"],
   "src/execute/tests.rs:1020": ["tests/turn_users.py", "empty synthetic pool records a nonretryable error before starting a provider"],
   "src/execute/tests.rs:1045": ["tests/turn_users.py", "one busy label, two waits returning the grant, renew and retry without completion"],
   "src/execute/tests.rs:1078": ["tests/turn_users.py", "idle Pi evicted while a matching session reuses its child, synthetic labels only"],

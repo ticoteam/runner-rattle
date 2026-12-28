@@ -353,6 +353,8 @@
   "src/hosts/mod.rs:2101": ["src/providers/shell.rt","summaries_hide_arguments_and_comments"],
   "src/hosts/mod.rs:2190": ["src/providers/shell.rt","summaries_hide_arguments_and_comments"],
   "src/hosts/mod.rs:2222": ["src/providers/shell.rt","summaries_hide_arguments_and_comments"],
+  "src/hosts/mod.rs:2308": ["tests/providers/windows.py","labels dead refresh, transient lock, changed login"],
+  "src/hosts/mod.rs:2326": ["src/providers/failure.rt","terminal_refresh_and_provider_limits plus synthetic Pi and Codex edge cases"],
   "src/hosts/pi.rs:2290": ["tests/providers/replay.py","legacy"],
   "src/hosts/pi.rs:2372": ["tests/providers/replay.py","pi_protocol"],
   "src/hosts/pi.rs:2420": ["tests/providers/replay.py","pi_protocol"],

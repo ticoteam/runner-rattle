@@ -245,6 +245,9 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
 // Classify only the documented synthetic gateway shapes. Unexpected
 // metadata in a response must not be quoted back as a diagnostic.
 fn gateway_error(raw: &str) -> Option<Json> {
+    if let Some(edge) = failure::edge(raw) {
+        return Some(failure(&format!("Tico AI Gateway is unavailable, try again: {edge} (upstream_unavailable)")));
+    }
     let (status, body) = raw.split_once(':').unwrap_or(("", ""));
     let doc = Json::parse(body.trim()).unwrap_or(Json::Null);
     let nested = doc.get("error").get("code").text();

@@ -17,18 +17,35 @@ codex = dict(id="second", kind="codex_login", runtime="codex", revision=2, synth
 
 def job(case):
     primary = codex if case in ("held", "limited") else claude
+    if case == "apiopen":
+        primary = dict(codex, kind="openai_key")
+    if case == "apianthropic":
+        primary = dict(claude, kind="anthropic_key")
+    if case == "login":
+        primary = dict(claude, kind="claude_login")
+    if case in ("acp", "badacp", "noacp"):
+        primary = dict(id="third", runtime="antigravity", kind="antigravity_login", revision=7, synthetic=True)
     config = dict(runtime=primary["runtime"])
     attempt = dict(id=case, bot="agent-" + case, prompt=case, config=config, lease_seconds=60,
                    subscriptions=[dict(primary, source="agent")], attempt_credential_required=True,
-                   attempt_credential=dict(primary, billing="subscription"),
+                   attempt_credential=dict(primary, billing="api" if case.startswith("api") else "subscription"),
                    fixture_environment=dict(TICO_FIXTURE_CASE=case))
     if case in ("held", "limited"):
         config["fallback"] = dict(harness="claude", model="fallback")
         if case == "held":
             config["primary_held"] = "2099-01-01T00:00:00Z"
-    if case in ("shell", "bad-shell"):
+    if case in ("shell", "bad-shell", "optional-shell"):
         attempt["subscriptions"].append(dict(codex, source="agent"))
-        attempt["attempt_credential"]["shell"] = dict(codex, revision=2 if case == "shell" else 1)
+        if case != "optional-shell":
+            attempt["attempt_credential"]["shell"] = dict(codex, revision=2 if case == "shell" else 1)
+    if case in ("shellonly", "badonly", "extraonly"):
+        attempt.pop("attempt_credential_required")
+        attempt["subscriptions"] = [dict(codex, source="agent")]
+        attempt["attempt_credential"] = dict(shell=dict(codex, revision=1 if case == "badonly" else 2))
+        if case == "extraonly":
+            attempt["attempt_credential"]["extra"] = True
+    if case in ("acp", "badacp", "wrongformat"):
+        attempt["attempt_credential"]["encoding"] = "invalid" if case == "badacp" else "unified"
     edits = dict(wrong=dict(id="other"), kind=dict(kind="claude_login"),
                  runtime=dict(runtime="codex"), stale=dict(revision=1), extra=dict(unexpected="unused"),
                  unmarked=dict(synthetic=False))
@@ -86,7 +103,9 @@ case = os.environ["TICO_FIXTURE_CASE"]
 with (root / "trace").open("a") as trace:
     print(kind, case, file=trace)
 names = {provider: os.environ.get("TICO_FIXTURE_" + provider.upper() + "_SLOT") for provider in ("claude", "codex")}
-expected = {"claude", "codex"} if case == "shell" else {kind}
+expected = {"claude", "codex"} if case == "shell" else set() if kind == "antigravity" else {kind}
+if case == "shellonly":
+    expected = {"codex"}
 assert {k for k, v in names.items() if v} == expected
 assert len(set(names[k] for k in expected)) == len(expected)
 for provider in expected:
@@ -102,6 +121,23 @@ def receive():
 if kind == "claude":
     receive()
     emit(type="result", result="ok", usage=dict(input_tokens=3, output_tokens=1))
+elif kind == "antigravity":
+    home = Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+    assert home.parent == Path("state-payer") and home.name.startswith("acp-plan-")
+    assert (root / home / "fixture-format").read_text() == "unified"
+    init = receive()
+    assert init["method"] == "initialize"
+    emit(id=init["id"], result={})
+    auth = receive()
+    assert auth["method"] == "authenticate"
+    emit(id=auth["id"], result={})
+    session = receive()
+    assert session["method"] == "session/new"
+    option = dict(id="model", type="select", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")])
+    emit(id=session["id"], result=dict(sessionId="fixture", configOptions=[option]))
+    prompt = receive()
+    assert prompt["method"] == "session/prompt"
+    emit(id=prompt["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=20, outputTokens=3)))
 else:
     emit(id=receive()["id"], result={})
     assert receive()["method"] == "initialized"
@@ -120,12 +156,13 @@ sys.stdin.read()
 
 
 def exercise(root, hub, enabled):
-    launch = ["ordinary", "shell", "held", "limited"] if enabled else []
+    launch = ["ordinary", "shell", "held", "limited", "apiopen", "apianthropic", "login", "acp",
+              "shellonly", "optional-shell"] if enabled else []
     refuse = ["missing", "null", "absent", "agent", "wrong", "kind", "runtime", "stale", "bad-shell", "extra",
-              "unmarked"] if enabled else ["disabled"]
+              "unmarked", "badacp", "noacp", "wrongformat", "badonly", "extraonly"] if enabled else ["disabled"]
     hub.queue, hub.live, hub.fetch, hub.offers, hub.done = launch + refuse, [], 0, [], {}
     (root / "fake").mkdir()
-    for kind in ("claude", "codex"):
+    for kind in ("claude", "codex", "antigravity"):
         (root / "fake" / f"{kind}.py").write_text(child)
     config = dict(runner_id="payer", url=f"http://127.0.0.1:{hub.server_port}", capacity=1,
                   synthetic_plans=True, synthetic_accounts=True, synthetic_attempt_plans=enabled)
@@ -148,13 +185,15 @@ def exercise(root, hub, enabled):
     for case in launch:
         result = hub.done[case]
         assert result["outcome"] == ("failed" if case == "limited" else "completed"), case
-        assert "fallback" not in result and result["usage"]["billing"] == "subscription", case
+        target = "api" if case.startswith("api") or case == "shellonly" else "subscription"
+        assert "fallback" not in result and result["usage"]["billing"] == target, case
         if case == "limited":
             assert result["limited"]
     trace = root / "trace"
     observed = trace.read_text().splitlines() if trace.is_file() else []
-    assert observed == (["claude ordinary", "claude shell", "codex held", "codex limited"] if enabled else [])
+    assert observed == [job(case)["config"]["runtime"] + " " + case for case in launch]
     assert not list((root / "state-payer").glob("attempt-plan-*"))
+    assert not list((root / "state-payer").glob("acp-plan-*"))
 
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

@@ -326,6 +326,11 @@ fn error(err: &Json, retry: bool) -> Json {
     let mut text = if !details.is_empty() { details.to_string() }
         else if !message.is_empty() { message.to_string() }
         else { crate::turn::pretty(err).chars().take(500).collect() };
+    if let Some(summary) = failure::edge(&text) {
+        let mut event = failure(&summary);
+        if retry { event.set("kind", s("error")); }
+        return event;
+    }
     let info = err.get("codexErrorInfo");
     let mut kind = info.text();
     let mut status = 0;
