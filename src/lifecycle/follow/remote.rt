@@ -1,0 +1,244 @@
+// Optional transport used only by the synthetic runner. The sidecar host is
+// constructed by the same loopback-only client as the hub. No native update
+// process is ever started.
+use crate::hub::{Call, Hub, Reply};
+use crate::json::Json;
+use super::{Follower, number_or};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn wall() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(t) => t.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+
+fn load(path: &str) -> Result<Option<Json>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 8192 => {
+            let text = fs::read_to_string(path).map_err(|_| ())?;
+            Ok(Some(Json::parse(&text).ok_or(())?))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn write(dir: &str, path: &str, body: &Json) -> bool {
+    let tmp = format!("{}.tmp", path);
+    let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(0x20000).open(tmp.as_str()) else { return false };
+    f.write_all(body.stringify().as_bytes()).is_ok() && f.sync_all().is_ok()
+        && fs::rename(tmp.as_str(), path).is_ok()
+        && File::open(dir).and_then(|d| d.sync_all()).is_ok()
+}
+
+fn receive(slot: &mut Option<Call>) -> Option<Reply> {
+    let answer = slot.as_mut()?.poll()?;
+    *slot = None;
+    Some(answer)
+}
+
+pub struct Remote {
+    enabled: bool,
+    sidecar: Option<Hub>,
+    directory: String,
+    loaded: bool,
+    initial: bool,
+    publish: bool,
+    every: u64,
+    next: u64,
+    desired: Option<Call>,
+    status: Option<Call>,
+    launch: Option<Call>,
+    version: String,
+    status_epoch: u64,
+    saved_retry: u64,
+}
+
+impl Remote {
+    pub fn new(config: &Json) -> Self {
+        let runner = config.get("runner_id").text();
+        let enabled = config.get("synthetic_updates").flag() && !runner.is_empty() &&
+            runner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        Self {
+            enabled, sidecar: Hub::new(config.get("updater_url").text()).ok(),
+            directory: format!("state-{}", runner), loaded: false, initial: true,
+            publish: false, every: number_or(config, "update_poll_ms", 10_000).max(100),
+            next: 0, desired: None, status: None, launch: None, version: String::new(),
+            status_epoch: 0, saved_retry: 0,
+        }
+    }
+
+    pub fn waiting(&self) -> bool { self.enabled && self.initial }
+
+    fn initialize(&mut self, f: &mut Follower, now: u64) {
+        self.loaded = true;
+        f.external = true;
+        f.unavailable |= self.sidecar.is_none();
+        if f.docker {
+            let path = format!("{}/docker-update-hold.json", self.directory);
+            f.saved = match load(&path) {
+                Ok(Some(v)) => Some(v.get("to").text().to_string()),
+                Err(_) => Some(String::new()),
+                Ok(None) => None,
+            };
+            if f.saved.is_some() { f.state = "updating"; }
+        } else {
+            let path = format!("{}/update-status.json", self.directory);
+            if let Ok(Some(record)) = load(&path) {
+                f.retry.target = record.get("target").text().to_string();
+                f.retry.count = record.get("deferrals").number().min(5);
+                f.retry.repeats = record.get("cause_count").number().min(3);
+                f.retry.cause = record.get("cause").text().to_string();
+                f.retry.blocked = record.get("blocked").flag();
+                let left = record.get("not_before_ms").number().saturating_sub(wall());
+                f.retry.until = now.saturating_add(left);
+                f.retry.since = now;
+                self.saved_retry = f.retry.until;
+            }
+        }
+    }
+
+    fn store_retry(&mut self, f: &Follower, now: u64) {
+        if f.docker || f.retry.until == self.saved_retry { return; }
+        let mut record = Json::new();
+        record.set("target", Json::string(&f.retry.target));
+        record.set("deferrals", Json::uint(f.retry.count));
+        record.set("cause_count", Json::uint(f.retry.repeats));
+        record.set("cause", Json::string(&f.retry.cause));
+        record.set("blocked", Json::Flag(f.retry.blocked));
+        let due = wall().saturating_add(f.retry.until.saturating_sub(now));
+        record.set("not_before_ms", Json::uint(due));
+        if write(&self.directory, &format!("{}/update-status.json", self.directory), &record) {
+            self.saved_retry = f.retry.until;
+        }
+    }
+
+    fn store_hold(&self, f: &mut Follower, before: &Option<String>) {
+        if !f.docker { return; }
+        let path = format!("{}/docker-update-hold.json", self.directory);
+        if let Some(held) = &f.hold {
+            if f.saved == *before && before.as_ref() == Some(held) { return; }
+            let mut body = Json::new();
+            body.set("to", Json::string(held));
+            if !write(&self.directory, &path, &body) {
+                f.saved = before.clone();
+                f.endpoint.unsaved = true;
+            }
+        } else if f.saved.is_none() && before.is_some() {
+            if let Err(e) = fs::remove_file(path.as_str()) {
+                if e.kind() != ErrorKind::NotFound {
+                    f.saved = before.clone();
+                    f.state = "updating";
+                    f.pending.clear();
+                }
+            }
+        }
+    }
+
+    fn status_answer(&mut self, f: &mut Follower, reply: Reply, now: u64) {
+        let stale = self.status_epoch != f.epoch || self.launch.is_some() || f.queued.is_some();
+        let before = f.saved.clone();
+        if reply.ok() {
+            f.endpoint.answer(&reply.body);
+        } else {
+            let mut unavailable = Json::new();
+            unavailable.set("state", Json::string("unreachable"));
+            f.endpoint.answer(&unavailable);
+        }
+        if !stale || f.endpoint.alive {
+            if f.begin(now) {
+                if let Some(poll) = &mut f.deciding { poll.epoch = self.status_epoch; }
+                f.commit(now);
+            }
+            self.store_hold(f, &before);
+        }
+        self.initial = false;
+    }
+
+    fn result(&mut self, f: &mut Follower, reply: Reply, now: u64) {
+        f.epoch += 1;
+        if reply.ok() || (f.docker && reply.status == 409) {
+            if reply.status != 409 { f.endpoint.launches += 1; }
+            f.state = "updating";
+            f.endpoint.alive = true;
+        } else if f.docker {
+            f.state = "failed";
+            f.endpoint.alive = false;
+        } else {
+            f.retry.defer(&self.version, now, "launcher");
+            f.state = if f.retry.blocked { "blocked" } else { "deferred" };
+        }
+        self.next = now.saturating_add(self.every);
+    }
+
+    pub fn poll(&mut self, f: &mut Follower, hub: &Hub, now: u64) {
+        if !self.enabled { return; }
+        if !self.loaded { self.initialize(f, now); }
+        if let Some(reply) = receive(&mut self.launch) { self.result(f, reply, now); }
+        if let Some(reply) = receive(&mut self.status) { self.status_answer(f, reply, now); }
+        if let Some(reply) = receive(&mut self.desired) {
+            if self.launch.is_some() || f.queued.is_some() {
+                // The next complete poll observes the accepted launch.
+            } else if reply.ok() || reply.status == 404 || reply.status == 405 {
+                self.publish = reply.ok();
+                let response = if reply.ok() { reply.body } else { Json::Null };
+                f.desired = response.get("version").text().to_string();
+                let features = response.get("features");
+                f.modern = features.get("runner_drain").flag();
+                f.planned = features.get("planned_drain").flag();
+                if let Some(api) = &self.sidecar {
+                    self.status_epoch = f.epoch;
+                    self.status = Some(api.sidecar("/status", ""));
+                } else {
+                    if f.begin(now) { f.commit(now); }
+                    self.initial = false;
+                }
+            } else {
+                // A hub outage retains the previous decision, including a
+                // saved hold loaded on this process's first poll.
+                self.initial = false;
+            }
+        }
+        if let Some(target) = f.queued.take() {
+            if let Some(api) = &self.sidecar {
+                self.version = target;
+                let mut body = Json::new();
+                body.set("version", Json::string(&self.version));
+                self.launch = Some(api.sidecar("/update", &body.stringify()));
+            }
+        }
+        if self.launch.is_none() && self.status.is_none() && self.desired.is_none() && now >= self.next {
+            let path = if f.docker { "runners/desired?kind=docker" } else { "runners/desired?kind=linux" };
+            self.desired = Some(hub.send(path, "", ""));
+            self.next = now.saturating_add(self.every);
+        }
+        self.store_retry(f, now);
+    }
+
+    pub fn report(&self, f: &Follower, body: &mut Json) {
+        if !self.enabled || !self.publish { return; }
+        let mut update = Json::new();
+        let state = if f.state == "deferred" { "idle" } else { f.state };
+        let target = if f.running() && !self.version.is_empty() { &self.version } else { &f.desired };
+        let reason = match f.state {
+            "deferred" => "update paused",
+            "pinned" => "pinned to this release",
+            "blocked" => "updater unavailable",
+            "failed" if f.endpoint.status == "unreachable" => "the updater did not answer",
+            "failed" => "update failed",
+            _ if f.endpoint.unsaved => "could not save the update hold",
+            _ => "",
+        };
+        update.set("target", Json::string(target));
+        update.set("state", Json::string(state));
+        update.set("error", Json::string(reason));
+        body.set("kind", Json::string(if f.docker { "docker" } else { "linux" }));
+        body.set("release", Json::string(if f.release.is_empty() { "dev" } else { &f.release }));
+        body.set("update", update);
+    }
+}

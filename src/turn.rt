@@ -6,6 +6,7 @@ mod labels;
 mod sessions;
 
 pub use sessions::{key, remember, session};
+pub use context::pretty;
 
 fn text<'a>(v: &'a Json, name: &str) -> &'a str { v.get(name).text() }
 

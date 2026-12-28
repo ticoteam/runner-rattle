@@ -56,7 +56,7 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
 }
 
 fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
-    if frame.get("id").number() != h.rpc || !h.active { return; }
+    if frame.get("id").number() != h.rpc || !h.active || h.waiting.is_empty() { return; }
     let result = frame.get("result");
     if !null(frame.get("error")) {
         publish(out, &h.thread, &h.turn, error(frame.get("error"), false));
@@ -135,21 +135,38 @@ fn publish(out: &mut Vec<Json>, thread: &str, turn: &str, mut event: Json) {
 fn error(err: &Json, retry: bool) -> Json {
     let details = err.get("additionalDetails").text().trim();
     let message = err.get("message").text();
-    let text = if !details.is_empty() { details.to_string() }
+    let mut text = if !details.is_empty() { details.to_string() }
         else if !message.is_empty() { message.to_string() }
-        else if !err.text().is_empty() { err.text().to_string() }
-        else if err.fields().len() == 1 && !null(err.get("code")) {
-            format!("{{\"code\": {}}}", err.get("code").stringify())
-        } else { err.stringify() };
-    let mut event = failure(&text);
-    if retry { event.set("kind", s("error")); return event; }
+        else { crate::turn::pretty(err).chars().take(500).collect() };
     let info = err.get("codexErrorInfo");
-    let mut code = match info.text() {
-        "usageLimitExceeded" | "rateLimitExceeded" => 429,
+    let mut kind = info.text();
+    let mut status = 0;
+    if let Some((key, detail)) = info.fields().first() {
+        kind = key.as_str();
+        status = detail.get("httpStatusCode").number();
+    }
+    if kind.is_empty() { kind = err.get("type").text(); }
+    if kind.is_empty() { kind = err.get("error").get("type").text(); }
+    let kind = kind.to_lowercase();
+    let lower = text.to_lowercase();
+    let code = match kind.as_str() {
+        "usagelimitexceeded" | "ratelimitexceeded" => 429,
         "unauthorized" => 401,
-        _ => 0,
+        _ if lower.contains("workspace routing discovery unauthorized (401)") => 401,
+        _ => status,
     };
-    for (_, detail) in info.fields() { code = detail.get("httpStatusCode").number(); }
+    let quota = kind.contains("usagelimit") || kind.contains("ratelimit") ||
+        kind.contains("usage_limit") || kind.contains("rate_limit");
+    if quota && (!limit(&text) || lower.contains("try again in ")) {
+        text.push_str(" (usage limit)");
+    } else if !limit(&text) {
+        if kind.contains("overloaded") { text.push_str(" (overloaded)"); }
+        else if code == 503 { text.push_str(" (status 503)"); }
+        else if code == 429 { text.push_str(" (status 429)"); }
+    }
+    let mut event = failure(&text);
+    if quota || kind.contains("overloaded") || code == 503 { event.set("limit", Json::Flag(true)); }
+    if retry { event.set("kind", s("error")); return event; }
     if code == 429 {
         event.set("limit", Json::Flag(true));
         event.set("code", s("api_error_429"));
@@ -159,6 +176,21 @@ fn error(err: &Json, retry: bool) -> Json {
         event.set("class", s("permission_error"));
     }
     event
+}
+
+pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(start) = h.retry_since else { return };
+    if h.elapsed_ms.saturating_sub(start) < 600000 || h.interrupted || h.closing { return; }
+    h.retry_since = None;
+    let mut event = error(&h.retry_error, false);
+    let text = format!("{} (Codex was still retrying 10 minutes after its first retry notice, so the turn was ended)",
+        event.get("error").text());
+    event.set("error", s(&text));
+    publish(out, &h.thread, &h.turn, event);
+    h.active = false;
+    h.interrupted = true;
+    control(h, out, &Json::Null);
+    h.stop(out, true);
 }
 
 fn tool(info: &Json) -> (String, String) {
@@ -257,15 +289,25 @@ fn meter(out: &mut Vec<Json>, p: &Json) {
 fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
     let turn = p.get("turn");
     let thread = p.get("threadId").text();
-    let id = if failed { p.get("turnId").text() } else { turn.get("id").text() };
+    let current = h.turn.clone();
+    let id = if failed { p.get("turnId").text() } else if turn.get("id").text().is_empty() {
+        current.as_str()
+    } else { turn.get("id").text() };
     if h.children.has(thread) { return; }
-    let retry = failed && p.get("willRetry").flag();
+    let retry = failed && (p.get("willRetry").flag() || id.is_empty());
+    if retry && id == h.turn.as_str() {
+        if h.retry_since.is_none() { h.retry_since = Some(h.elapsed_ms); }
+        h.retry_error = p.get("error").clone();
+    }
     if !retry && !h.first(format!("terminal:{}", id)) { return; }
+    let state = turn.get("status").text();
+    let state = if state.is_empty() { "completed" } else { state };
     let event = if failed { error(p.get("error"), retry) }
-        else if turn.get("status").text() == "failed" { error(turn.get("error"), false) }
-        else { obj(vec![("kind", s("turn_completed")), ("status", turn.get("status").clone())]) };
+        else if state == "failed" && null(turn.get("error")) { failure("the turn failed") }
+        else if state == "failed" { error(turn.get("error"), false) }
+        else { obj(vec![("kind", s("turn_completed")), ("status", s(state))]) };
     publish(out, thread, id, event);
-    if !retry && id == h.turn.as_str() { h.active = false; }
+    if !retry && id == h.turn.as_str() { h.active = false; h.retry_since = None; }
 }
 
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
@@ -283,6 +325,14 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         let id = if turn.is_empty() { p.get("turn").get("id").text() } else { turn };
         if !id.is_empty() && id == h.prior_turn.as_str() { return; }
         if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
+    }
+    if !h.children.has(thread) && h.turn.as_str() == turn &&
+       (matches!(method, "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" |
+            "item/reasoning/textDelta" | "item/plan/delta") ||
+        (method == "item/started" && !matches!(p.get("item").get("type").text(),
+            "subAgentActivity" | "contextCompaction" | "userMessage"))) {
+        h.retry_since = None;
+        h.retry_error = Json::Null;
     }
     match method {
         "thread/started" => {

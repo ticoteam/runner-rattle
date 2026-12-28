@@ -126,11 +126,22 @@ impl Worker {
         self.handle(&begin, now)
     }
 
+    pub fn tick(&mut self, now: u64) -> Result<(), String> {
+        let actions = providers::tick(&mut self.host, now);
+        if actions.is_empty() { return Ok(()); }
+        self.actions(actions, false, now)
+    }
+
     pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
         if req.get("op").text() == "exit" { self.exited = true; }
         if self.sealed { return Ok(()); }
+        let actions = providers::dispatch(&mut self.host, req);
+        self.actions(actions, req.get("op").text() == "exit", now)
+    }
+
+    fn actions(&mut self, actions: Vec<Json>, exit: bool, now: u64) -> Result<(), String> {
         let mut rows = Vec::new();
-        for mut action in providers::dispatch(&mut self.host, req) {
+        for mut action in actions {
             match action.get("op").text() {
                 "event" => {
                     let mut payload = action.get("frame").clone();
@@ -180,7 +191,7 @@ impl Worker {
             }
             self.completion.set("thread_id", Json::string(session));
         }
-        if self.exited && req.get("op").text() == "exit" && !self.completion.has("outcome") {
+        if self.exited && exit && !self.completion.has("outcome") {
             self.fail("child ended without a terminal event");
         }
         Ok(())

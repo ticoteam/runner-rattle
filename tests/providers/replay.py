@@ -296,9 +296,53 @@ def session(program, provider):
         compare(host.signals, ["TERM"], "single fallback termination")
 
 
+def codex_retry(program, case):
+    with fake(program, "codex") as host:
+        host.send("turn", prompt="sample")
+        host.ack("initialize")
+        host.ack("thread/start", thread={"id": "main"})
+        host.ack("turn/start", turn={"id": "active"})
+        host.incoming(dict(method="turn/started", params=dict(threadId="main", turn=dict(id="active"))))
+
+        def send(ms, method, **params):
+            host.send("in", elapsed_ms=ms, frame=dict(method=method,
+                      params=dict(threadId="main", turnId="active", **params)))
+
+        if case == "capacity":
+            send(0, "error", error=dict(message="Busy", codexErrorInfo="serverOverloaded"))
+            compare(host.events[-1]["error"], "Busy (overloaded)", case)
+            check(host.events[-1]["limit"], "capacity treated as usage")
+            return
+        if case == "quota":
+            send(0, "error", error=dict(message="Too many requests", codexErrorInfo="rateLimitExceeded"))
+            check(host.events[-1]["limit"] and host.events[-1]["class"] == "usage_limit" and
+                  host.events[-1]["code"] == "api_error_429", "quota fields")
+            return
+        retry = dict(message="Reconnecting", codexErrorInfo={"responseStreamDisconnected": {}})
+        send(100, "error", willRetry=True, error=retry)
+        send(200, "item/started", item=dict(type="subAgentActivity", id="sa", agentThreadId="child"))
+        if case == "recovery":
+            send(300000, "item/agentMessage/delta", delta="ok")
+            compare(host.send("tick", elapsed_ms=700000), [], "recovered")
+            first = 700100
+        else:
+            first = 100
+        refused = dict(message="Reconnecting", additionalDetails="workspace routing discovery unauthorized (401)")
+        send(first + 500000 if first == 100 else first, "error", willRetry=True, error=refused)
+        check(host.events[-1]["kind"] == "error" and "code" not in host.events[-1], "retry classification")
+        compare(host.send("tick", elapsed_ms=first + 599999), [], "early timeout")
+        host.send("tick", elapsed_ms=first + 600000)
+        check(host.events[-1]["kind"] == "turn_failed" and host.events[-1]["code"] == "api_error_401",
+              "stalled retry classification")
+        compare(host.frames[-1]["method"], "turn/interrupt", "interrupt on stalled retry")
+        compare(host.signals, ["TERM"], "release stalled process")
+        compare(host.send("tick", elapsed_ms=first + 700000), [], "repeated timeout")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
+    cases += [("codex/" + k, codex_retry, k) for k in ("recovery", "deadline", "quota", "capacity")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

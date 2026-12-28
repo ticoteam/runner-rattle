@@ -1,5 +1,8 @@
 // Simulate /status and /update independently. A poll can remain in flight
 // across a launch, and the reply may describe the pre-launch endpoint.
+mod remote;
+pub use remote::Remote;
+
 use crate::json::Json;
 use super::{guards, number_or, version};
 
@@ -112,6 +115,8 @@ pub struct Follower {
     deferring: String,
     claimed_during_update: bool,
     main_busy: bool,
+    external: bool,
+    queued: Option<String>,
 }
 
 impl Follower {
@@ -138,6 +143,7 @@ impl Follower {
             retry: Delay::default(), epoch: 0, pending: String::new(),
             since: 0, state: "idle", deciding: None, decisions: 0,
             deferring: String::new(), claimed_during_update: false, main_busy: false,
+            external: false, queued: None,
         }
     }
 
@@ -180,10 +186,10 @@ impl Follower {
             return "blocked";
         }
         let api = &self.endpoint;
+        if api.status == "unreachable" {
+            return "failed";
+        }
         if self.docker {
-            if api.status == "unreachable" {
-                return "failed";
-            }
             if api.to.trim_start_matches('v') == self.desired.as_str() {
                 match api.status.as_str() {
                     "pulling" | "restarting" => return "updating",
@@ -306,7 +312,10 @@ impl Follower {
         }
         self.epoch += 1;
         self.state = "updating";
-        if !self.endpoint.launch(&self.pending, self.docker) {
+        if self.external {
+            self.queued = Some(self.pending.clone());
+            self.endpoint.posted += 1;
+        } else if !self.endpoint.launch(&self.pending, self.docker) {
             if self.docker {
                 self.state = "failed";
             } else {
@@ -348,7 +357,7 @@ impl Follower {
                     }
                 }
                 self.main_busy = event.get("main_busy").flag();
-                return self.begin(now) && self.commit(now);
+                return self.external || (self.begin(now) && self.commit(now));
             }
             _ => return false,
         }

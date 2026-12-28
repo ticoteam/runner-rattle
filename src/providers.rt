@@ -30,6 +30,9 @@ pub struct Host {
     turns: u64,
     turn: String,
     prior_turn: String,
+    elapsed_ms: u64,
+    retry_since: Option<u64>,
+    retry_error: Json,
     prompt: String,
     seen: Vec<String>,
     tools: Json,
@@ -54,6 +57,7 @@ impl Host {
             closing: false, interrupted: false, active: false, confirmed: false,
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
+            elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
             pending: Vec::new(), answer: String::new(), message_id: String::new(),
@@ -67,6 +71,9 @@ impl Host {
         self.compacted = false;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
+        self.elapsed_ms = 0;
+        self.retry_since = None;
+        self.retry_error = Json::Null;
         self.turn = format!("turn-{}", self.turns);
         self.prompt = req.get("prompt").text().to_string();
         self.answer.clear();
@@ -238,7 +245,6 @@ fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     if !h.running { return; }
-    if req.has("turn_number") && req.get("turn_number").number() != h.turns { return; }
     let frame = req.get("frame");
     let sid = frame.get("session_id").text();
     if h.provider == "claude" && h.turns > 1 && !sid.is_empty() && !h.session.is_empty() &&
@@ -277,10 +283,16 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
     let mut out = Vec::new();
+    if req.has("turn_number") && req.get("turn_number").number() != h.turns &&
+        matches!(req.get("op").text(), "tick" | "in" | "exit" | "timeout") { return out; }
+    h.elapsed_ms = h.elapsed_ms.max(req.get("elapsed_ms").number());
     match req.get("op").text() {
         "open" => open(h, req, &mut out),
         "turn" => turn(h, req, &mut out),
         "in" => receive(h, req, &mut out),
+        "tick" => {
+            if h.active && h.provider == "codex" { codex::tick(h, &mut out); }
+        }
         "interrupt" | "steer" | "background" => control(h, req, &mut out),
         "timeout" if h.interrupted && h.active => h.stop(&mut out, true),
         "exit" => exited(h, req, &mut out),
@@ -297,11 +309,21 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
     out
 }
 
+pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
+    dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
+}
+
 fn mask(value: &mut Json, values: &[String]) {
     match value {
         Json::Text(raw) => *raw = crate::flight::redact(raw, values),
         Json::List(items) => { for item in items { mask(item, values); } }
-        Json::Object(fields) => { for (_, field) in fields { mask(field, values); } }
+        Json::Object(fields) => {
+            for (key, field) in fields {
+                if !matches!(key.as_str(), "op" | "kind" | "state" | "class" | "code" | "status" | "delta_kind") {
+                    mask(field, values);
+                }
+            }
+        }
         _ => {}
     }
 }

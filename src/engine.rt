@@ -87,6 +87,7 @@ impl Engine {
         body.set("capabilities", Json::List(Vec::new()));
         body.set("readiness", services::readiness(&self.config, &self.assignments));
         body.set("compute_running", self.services.running());
+        self.lifecycle.update_fields(&mut body);
         let mut cfg = self.config.clone();
         cfg.set("heartbeat_bytes", Json::uint(body.stringify().len() as u64 + 64));
         self.page = services::instructions(&cfg, &self.assignments, &self.published);
@@ -271,6 +272,7 @@ impl Engine {
                 self.receive(req, reply, now)?;
             } else { i += 1; }
         }
+        if !self.stopping { self.lifecycle.poll_update(&self.hub, now); }
         if !self.stopping && now >= self.beat && !self.has("heartbeat", "") {
             if !self.has("assignments", "") {
                 let call = self.hub.send("runners/assignments", "", "");
@@ -310,6 +312,9 @@ impl Engine {
                     w.interrupt(now);
                 }
                 if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
+                if w.started && !w.interrupted && !w.completion.has("outcome") {
+                    w.tick(now)?;
+                }
                 if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
                     if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
                 } else if w.completion.has("outcome") {

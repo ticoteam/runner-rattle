@@ -2,7 +2,7 @@ name: Rattle graph (proofs require compiler cache)
 on:
   push:
     branches: [mchusma/runner-rattle]
-    paths: ['src/**', 'proofs/**', 'specs/**', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/bazel.sh', 'ci/checked.sh']
+    paths: ['src/**', 'proofs/**', 'specs/**', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/bazel.sh', 'ci/checked.sh', 'ci/compatibility.py', 'ci/source_tokens.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,13 @@ jobs:
           ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           path: toolchain
           persist-credentials: false
+      - name: Compare source spellings with pinned toolchain
+        run: python3 ci/compatibility.py toolchain/rattle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compatibility
+          path: compatibility/
+          if-no-files-found: error
       - run: bash ci/bazel.sh
       - name: Resolve checked rules and test harness
         run: bazel query 'deps(//:runner_test) + deps(//:optimized)' --output=label_kind | wc -l

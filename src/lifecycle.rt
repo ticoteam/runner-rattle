@@ -10,7 +10,8 @@ mod version;
 use crate::json::Json;
 use attempt::Attempt;
 use drain::Drain;
-use follow::Follower;
+use follow::{Follower, Remote};
+use crate::hub::Hub;
 use keeper::Keeper;
 
 fn number_or(obj: &Json, key: &str, fallback: u64) -> u64 {
@@ -28,6 +29,7 @@ pub struct Lifecycle {
     keeper: Keeper,
     drain: Drain,
     follower: Follower,
+    remote: Remote,
     processes: u64,
     pending: bool,
     job_hold: bool,
@@ -39,8 +41,25 @@ impl Lifecycle {
             now: 0, capacity: number_or(config, "capacity", 1),
             start_places: config.get("start_places").flag(), attempts: Vec::new(),
             keeper: Keeper::new(number_or(config, "keep_limit", 8)),
-            drain: Drain::default(), follower: Follower::new(config),
+            drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
             processes: 0, pending: false, job_hold: false,
+        }
+    }
+
+    pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) {
+        if !self.drain.stopping() {
+            self.remote.poll(&mut self.follower, hub, now_ms);
+        }
+    }
+
+    pub fn update_fields(&self, body: &mut Json) {
+        self.remote.report(&self.follower, body);
+        if self.drain.active(self.now) && body.has("update") {
+            let mut status = body.get("update").clone();
+            let running = self.attempts.iter().filter(|a| a.active && a.started && a.returning.is_empty()).count();
+            status.set("running", Json::uint(running as u64));
+            status.set("handed_back", Json::uint(self.drain.handed_back));
+            body.set("update", status);
         }
     }
 
@@ -174,7 +193,7 @@ impl Lifecycle {
             }
             self.tick();
         }
-        let blocked = update_block || self.follower.running() || (!self.job_hold && self.follower.blocks(self.now)) ||
+        let blocked = self.remote.waiting() || update_block || self.follower.running() || (!self.job_hold && self.follower.blocks(self.now)) ||
             self.drain.active(self.now) || self.pending || self.full();
         if ok && op == "check" && !blocked {
             self.follower.record_claim();

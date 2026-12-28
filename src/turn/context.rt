@@ -3,7 +3,7 @@
 use super::*;
 use super::labels::*;
 
-fn pretty(v: &Json) -> String {
+pub fn pretty(v: &Json) -> String {
     match v {
         Json::List(rows) => {
             let body: Vec<String> = rows.iter().map(|v| pretty(v)).collect();
