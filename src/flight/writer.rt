@@ -119,3 +119,9 @@ pub fn active(flight: &Flight, turns: usize) {
         pipe.count.active.store(turns as u64, Ordering::Relaxed);
     }
 }
+
+pub(super) fn dropped(flight: &Flight, n: u64) {
+    if let Some(pipe) = flight.sink.borrow().as_ref() {
+        pipe.count.dropped.fetch_add(n, Ordering::Relaxed);
+    }
+}

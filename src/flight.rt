@@ -14,6 +14,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_BYTES: u64 = 10 * 1024 * 1024;
+const OLDEST: usize = 4;
+
 const PHASES: &[&str] = &[
     "claimed", "prepared", "refreshed", "placed", "harness_started", "skills_ready",
     "acknowledged", "claude_spawned", "harness_spawned", "claude_init", "first_output",
@@ -47,30 +50,89 @@ fn path(dir: &str, index: usize) -> String {
     else { format!("{}/flight.ndjson.{}", dir, index) }
 }
 
+// Check every file before moving one. Stopping at the first free slot means
+// a rotation that keeps failing does not push older history out on each retry.
+fn rotate(dir: &str) -> Option<()> {
+    let mut free = OLDEST;
+    for i in 1..OLDEST + 1 {
+        match fs::symlink_metadata(path(dir, i).as_str()) {
+            Ok(info) => if !info.is_file() { return None; },
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound { return None; }
+                free = i;
+                break;
+            }
+        }
+    }
+    for i in (0..free).rev() {
+        fs::rename(path(dir, i).as_str(), path(dir, i + 1).as_str()).ok()?;
+    }
+    Some(())
+}
+
+// None means the record was dropped. The recorder thread counts it.
 fn append(dir: &str, fields: Json) -> Option<()> {
     fs::create_dir_all(dir).ok()?;
     let lock = format!("{}/flight.lock", dir);
     let guard = OpenOptions::new().write(true).create(true).mode(0o600)
         .custom_flags(0x20000).open(lock.as_str()).ok()?;
     guard.try_lock().ok()?;
+    let row = format!("{}\n", fields.stringify());
     let file = path(dir, 0);
     if let Ok(info) = fs::symlink_metadata(file.as_str()) {
         if !info.is_file() { return None; }
-        if info.len() >= 10 * 1024 * 1024 {
-            for i in (0..4).rev() {
-                let from = path(dir, i);
-                let to = path(dir, i + 1);
-                if let Ok(meta) = fs::symlink_metadata(from.as_str()) {
-                    if !meta.is_file() { return None; }
-                    fs::rename(from.as_str(), to.as_str()).ok()?;
-                }
-            }
-        }
+        if info.len() > 0 && info.len().saturating_add(row.len() as u64) > MAX_BYTES { rotate(dir)?; }
     }
-    let row = format!("{}\n", fields.stringify());
     let mut writer = OpenOptions::new().append(true).create(true).mode(0o600)
         .custom_flags(0x20000).open(file.as_str()).ok()?;
     writer.write_all(row.as_bytes()).ok()
+}
+
+// The subcommand after Git's global options. Option values can be paths or
+// settings, so they are skipped. simple() replaces any unlisted verb.
+fn git_verb(argv: &[Json]) -> &'static str {
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].text();
+        if matches!(arg, "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env") { i += 2; }
+        else if arg.starts_with('-') { i += 1; }
+        else {
+            for name in ["fetch", "pull", "push", "worktree", "checkout", "status", "rebase",
+                "clone", "add", "commit", "diff", "merge", "log", "show"] {
+                if arg == name { return name; }
+            }
+            return "other";
+        }
+    }
+    ""
+}
+
+// Only static verb labels and numbers cross the synchronous Git boundary.
+// This fixed buffer has no destructor. Flight and its writer remain owned
+// by the scheduler. A separate CLI invocation never opens a managed recorder.
+type GitSample = (&'static str, u64, bool);
+std::thread_local! {
+    static GIT: RefCell<([GitSample; 64], usize)> = RefCell::new(([("", 0, false); 64], 0));
+}
+
+pub(crate) fn git_call(args: &[Json], ms: u64, ok: bool) {
+    GIT.with(|pending| {
+        let mut batch = pending.borrow_mut();
+        let n = batch.1;
+        if n < batch.0.len() { batch.0[n] = (git_verb(args), ms, ok); }
+        batch.1 = n.saturating_add(1);
+    });
+}
+
+pub(crate) fn flush_git(flight: &Flight, dir: &str) {
+    GIT.with(|pending| {
+        let mut batch = pending.borrow_mut();
+        let n = std::mem::take(&mut batch.1);
+        for &(verb, ms, ok) in batch.0.iter().take(n) {
+            simple(flight, dir, "git", ms, ok, 1, verb);
+        }
+        if n > batch.0.len() { writer::dropped(flight, (n - batch.0.len()) as u64); }
+    });
 }
 
 fn simple(flight: &Flight, dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
@@ -210,8 +272,10 @@ pub fn request(flight: &Flight, req: &Json) -> Json {
             Json::Flag(true)
         }
         "heartbeat" | "git" => {
+            let verb = if req.has("argv") { git_verb(req.get("argv").list().get(1..).unwrap_or(&[])) }
+                else { req.get("verb").text() };
             simple(flight, dir, req.get("op").text(), req.get("elapsed_ms").number(), req.get("ok").flag(),
-                req.get("tries").number(), req.get("verb").text());
+                req.get("tries").number(), verb);
             Json::Flag(true)
         }
         "summary" => {

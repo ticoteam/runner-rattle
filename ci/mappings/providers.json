@@ -1,4 +1,6 @@
 {
+  "src/flight.rs:795": ["tests/flight/check.py","test_rotation_failure drops record and resumes"],
+  "src/flight.rs:926": ["tests/flight/check.py","test_git_verb omits path. Managed timeout also in checkout_locks.py"],
   "src/browser/cdp.rs:248": ["tests/integrations/cdp.py","synthetic waiter matching"],
   "src/browser/cdp.rs:279": ["tests/integrations/cdp.py","fragmented and combined messages"],
   "src/browser/cdp.rs:305": ["tests/integrations/cdp.py","reader shutdown"],

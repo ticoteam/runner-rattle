@@ -69,6 +69,80 @@ def test_record(exe, root):
     print("PASS flight thresholds, summaries, rotation and permissions")
 
 
+def test_rotation_failure(exe, root):
+    folder = Path(root) / "rotation"
+    folder.mkdir()
+    current = folder / "flight.ndjson"
+    older = [folder / f"flight.ndjson.{i}" for i in range(1, 5)]
+    # One byte below the limit, so any new record would exceed it.
+    size = 10 * 1024 * 1024 - 1
+    with current.open("wb") as file:
+        file.truncate(size)
+    for i in (1, 2, 3):
+        older[i].write_text(f"fixture-{i + 1}")
+    start = [dict(op="record", phase="start", elapsed_ms=0)] * 2
+
+    def unchanged(why):
+        check(current.stat().st_size == size, why + " grew the current file")
+        check([p.read_text() for p in older[1:]] == ["fixture-2", "fixture-3", "fixture-4"],
+              why + " moved older files")
+
+    older[0].mkdir()
+    run(exe, str(folder), start)
+    unchanged("blocked rotation")
+    check(older[0].is_dir(), "blocked rotation replaced a directory")
+    older[0].rmdir()
+    # The lock file exists now, so only the renames need directory access.
+    # First the .1 slot is free, then every slot is occupied.
+    for fill in (False, True):
+        if fill:
+            older[0].write_text("fixture-1")
+        folder.chmod(0o500)
+        try:
+            run(exe, str(folder), start)
+        finally:
+            folder.chmod(0o700)
+        unchanged("denied rotation")
+        check(older[0].exists() == fill, "denied rotation changed the first slot")
+    run(exe, str(folder), start)
+    check(older[0].stat().st_size == size, "rotation did not resume")
+    check([p.read_text() for p in older[1:]] == ["fixture-1", "fixture-2", "fixture-3"],
+          "resumed rotation order")
+    rows = [json.loads(line) for line in current.read_text().splitlines()]
+    check([row["kind"] for row in rows] == ["runner.start"] * 2, "records after resumed rotation")
+    check(len(list(folder.glob("flight.ndjson*"))) == 5, "rotation kept more than five files")
+    print("PASS failed rotation drops records, keeps history and resumes")
+
+
+def test_git_verb(exe, root):
+    folder = Path(root) / "verbs"
+    folder.mkdir()
+    place = "/invented/fixture-folder"
+    scrub = ["git", "--no-optional-locks", "-c", "core.hooksPath=/invented/hooks", "-c", "core.fsmonitor=false",
+             "-c", "safe.directory=" + place, "-C", place, "log", "-p", "--since=invented-argument"]
+    cases = [
+        (scrub, "log"),
+        (["git", "-C", "push", "status"], "status"),
+        (["git", "--git-dir", "push", "fetch"], "fetch"),
+        (["git", "--git-dir=" + place, "diff", "log"], "diff"),
+        (["git", "invented-command", "log"], "other"),
+        (["git", "-C"], "other"),
+        (["git"], "other"),
+    ]
+    batch = [dict(op="git", argv=argv, elapsed_ms=2000, ok=True) for argv, _ in cases]
+    batch += [dict(op="git", argv=scrub, elapsed_ms=1999, ok=True),
+              dict(op="git", argv=scrub, elapsed_ms=5, ok=False)]
+    run(exe, str(folder), batch)
+    text = (folder / "flight.ndjson").read_text()
+    rows = [json.loads(line) for line in text.splitlines()]
+    check([row["verb"] for row in rows] == [verb for _, verb in cases] + ["log"], "git verb selection")
+    fields = {"v", "ts", "kind", "verb", "ms"}
+    check(all(set(row) == fields for row in rows[:-1]), "git row has extra fields")
+    check(set(rows[-1]) == fields | {"fault"} and rows[-1]["fault"] == "io", "failed git row")
+    check("invented" not in text and "fixture-folder" not in text, "git arguments reached the flight file")
+    print("PASS scrub Git records contain only the verb")
+
+
 def test_redaction(exe, root):
     value = "sample α+/🌲"
     forms = [value, quote(value, safe=""), quote_plus(value), json.dumps(value)[1:-1]]
@@ -117,4 +191,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         binary = str(Path(sys.argv[1]).resolve())
         test_record(binary, root)
+        test_rotation_failure(binary, root)
+        test_git_verb(binary, root)
         test_redaction(binary, root)

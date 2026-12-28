@@ -3,6 +3,17 @@ use crate::json::Json;
 use std::io::{self, Write};
 
 pub fn exchange(request: &Json) -> Result<Json, String> {
+    if request.get("op").text() != "git" { return transact(request); }
+    let start = std::time::Instant::now();
+    let result = transact(request);
+    let ms = start.elapsed().as_millis() as u64;
+    if ms >= 2000 || result.is_err() {
+        crate::flight::git_call(request.get("args").list(), ms, result.is_ok());
+    }
+    result
+}
+
+fn transact(request: &Json) -> Result<Json, String> {
     let mut stream = io::stdout();
     writeln!(stream, "@{}", request.stringify()).and_then(|_| stream.flush())
         .map_err(|_| "cannot contact supervisor".to_string())?;

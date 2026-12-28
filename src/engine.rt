@@ -1428,7 +1428,9 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
             timed_out = true;
             break;
         }
-        runner.advance(now)?;
+        let advanced = runner.advance(now);
+        crate::flight::flush_git(&runner.flight, &runner.directory);
+        advanced?;
         if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&
             runner.workers.iter().all(|w| w.exited && w.sealed) {
             // A sealed worker has committed its terminal payload. Drain normally

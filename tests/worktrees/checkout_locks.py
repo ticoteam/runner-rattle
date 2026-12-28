@@ -168,6 +168,12 @@ def case(binary, key):
                 details = [e["payload"] for e in hub.events if e["payload"].get("error_type") == "CheckoutTimeout"]
                 if key == "timeout":
                     assert (root / "timeout-called").is_file()
+                    records = (root / "state-sessionwaits/flight.ndjson").read_text().splitlines()
+                    failures = [r for r in map(json.loads, records)
+                                if r["kind"] == "runner.git" and r.get("verb") == "worktree"
+                                and r.get("fault") == "io"]
+                    assert failures and all(set(r) == {"v", "ts", "kind", "ms", "verb", "fault"}
+                                            for r in failures)
                     assert len(details) == 1 and details[0]["runner_error"].startswith(
                         "the task's checkout did not finish in time"), details
                 else:

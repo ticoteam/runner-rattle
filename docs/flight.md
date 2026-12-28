@@ -46,3 +46,15 @@ The readiness log retains the last 50 selected HTTP failures using UTC seconds, 
 D42 adds a per-host mask set. Ordinary grants retain the existing eligibility test. A synthetic login can also supply a non-multiline value of four or more characters. A synthetic code is an ASCII digit string at least six digits long. Codes apply only to complete ASCII digit runs in text. The newest 32 distinct codes are retained, including across warm reuse. Pattern preparation now happens at setup or adoption instead of every text field. Capture decodes JSON before masking text, preserving native numbers and booleans, and masks unparsed lines as text. The SQLite claim excludes the mask declarations. The generated tests do not establish coverage of every path containing the same data, browser-wide broadcasts, a value split across separate provider frames, or binary data.
 
 D79 expands synthetic redaction. Exact matches still apply to ordinary output. Process sweep descriptions additionally mask common credential forms. Diagnostics retain their conservative whole-line filter and scrub recognizable forms in the remaining lines. The Git diagnostic replay selects up to three distinct useful lines after masking. Actual supervisor Git failures still report a command and exit code only. Raw UTF-16 matching is unit coverage only. Process stderr reaches Rattle after decoding. The matcher scans each spelling separately and has no bounded-memory file walker or workspace rewriting. The tests exercise generated values only.
+
+### Failed rotation and live Git calls
+
+D105 rotates before an append would exceed 10 MiB. A blocked slot or refused
+rename drops the incoming record. Direct tests inspect history before and after
+repeated failures and recovery. The runner times synchronous supervisor Git
+requests and passes only an allowlisted verb, duration and success flag to the
+scheduler. A fixed 64-entry buffer with no destructor keeps those scalars until
+the next scheduler pass. Further observations contribute to the recorder drop
+count. The managed checkout timeout test requires a failed worktree observation.
+No command arguments, working directories or errors enter the record. This
+intentionally omits the reference's folder name. A crash can lose pending rows.
