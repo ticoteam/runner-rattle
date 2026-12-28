@@ -37,6 +37,12 @@ def worker(kind, index):
             emit(phase, **common, phase=build, round=str(index), wall_s=index * 0.5)
         return
     for r in range(1, 6):
+        for n in (1, 10, 30):
+            emit(phase, **common, phase=f"overlap-{n}", round=str(r))
+            mem = {p+"_"+m+"_kib": 1 for m in ("pss", "rss")
+                   for p in ("runner", "providers", "supervisor", "reapers", "hub")}
+            emit(folder / f"overlap-{n}-{r}.json", **common, **mem, turns=n, round=r, provider="pi",
+                 starts=n, concurrent=n, completions=n, events=n*5, exact=True)
         emit(folder / "pacer.jsonl", mode="startup", round=r, elapsed_us=1)
         for size, policy in report.LOADS + [(0, "adaptive")]:
             for mode in ("sim", "wall") if size else ():
@@ -60,9 +66,11 @@ with tempfile.TemporaryDirectory() as directory:
     assert result["groups"]["warm/job"]["created_to_start_s"]["median"] == 2
     jobs[0]["conclusion"] = "skipped"
     (Path("samples") / "study-runtime-1-1" / "elapsed-30-adaptive-2.json").unlink()
+    (Path("samples") / "study-runtime-1-1" / "overlap-10-3.json").unlink()
     bad = report.collect(info, jobs, {})
     assert bad["errors"] and "INCOMPLETE" in report.render(bad)
     assert "cold/noop" not in bad["groups"] and "http/30/adaptive" not in bad["groups"]
+    assert "overlap/10" not in bad["groups"]
     for rows in ([(1, {})] * 5, [(i, {"exit_code": i == 3}) for i in range(1, 6)]):
         try:
             report.reduce_group(rows)

@@ -94,6 +94,8 @@ def runtime():
         phase("modeled", "bash", "tests/delivery/run.sh", path, "both", "5", stdout=out)
     for n in range(1, 6):
         os.environ["STUDY_ROUND"] = str(n)
+        for size in (1, 10, 30):
+            phase(f"overlap-{size}", sys.executable, "ci/overlap.py", path, str(size), str(n))
         for size in (1, 10, 30, 0):
             policies = ["adaptive", "fixed"] if size else ["adaptive"]
             if n % 2 == 0:

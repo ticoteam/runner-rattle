@@ -54,6 +54,16 @@ def job_data(job, run, billing):
 
 
 def runtime(path, groups, sha):
+    for sample in path.glob("overlap-*.json"):
+        row = load(sample)
+        n, r = row["turns"], row["round"]
+        assert row["revision"] == sha and row["flavor"] == "checked-study" and row["provider"] == "pi"
+        assert n in (1, 10, 30) and sample.name == f"overlap-{n}-{r}.json"
+        assert row["starts"] == row["concurrent"] == row["completions"] == n
+        assert row["events"] == 5*n and row["exact"]
+        for part in ("runner", "providers", "supervisor", "reapers", "hub"):
+            assert row[part+"_rss_kib"] >= row[part+"_pss_kib"] > 0
+        groups[f"overlap/{n}"].append((r, row))
     for line in read(path / "pacer.jsonl").splitlines():
         row = json.loads(line)
         if "summary" in row:
@@ -102,7 +112,7 @@ def collect(run, jobs, billing):
                 if kind == "runtime":
                     runtime(path, groups, revision)
                     for p in phases:
-                        if p["phase"].startswith("http-") or p["phase"] == "idle":
+                        if p["phase"].startswith(("http-", "overlap-")) or p["phase"] == "idle":
                             groups["outer/" + p["phase"]].append((int(p["round"]), p))
                 else:
                     groups[kind + "/job"].append((index, measured))
@@ -121,6 +131,7 @@ def collect(run, jobs, billing):
                 for part in (*BUILDS, "job", "bytes/debug", "bytes/optimized")}
     expected.update(f"{kind}/{n}/{policy}" for n, policy in LOADS for kind in ("sim", "wall", "http"))
     expected.update(f"outer/http-{n}-{policy}" for n, policy in LOADS)
+    expected.update(f"{prefix}{n}" for prefix in ("outer/overlap-", "overlap/") for n in (1, 10, 30))
     expected.update(["startup", "idle", "outer/idle"])
     result = {}
     for key in sorted(expected | set(groups)):
@@ -137,7 +148,8 @@ def render(report):
     lines = [f"# {title}", "", f"[GitHub Actions]({run['html_url']}) at {run['head_sha']}", "",
              "Each cell gives the median and range across five successful rounds. CPU includes waited children. "
              "RSS is the largest single process. Ingress latencies are within-round nearest-rank p95 values. "
-             "HTTP totals include the adapter and hub. Outer phases include validation.", ""]
+             "HTTP totals include the adapter and hub. Outer phases include validation. "
+             "Overlap uses a barrier snapshot with RSS and PSS summed separately per role.", ""]
     lines.extend("- " + message for message in report["errors"])
     for fields in (("wall_s", "cpu_s", "average_cores", "max_process_rss_kib"),
                    ("created_to_start_s", "duration_s", "trigger_to_result_s", "billed_ms"),

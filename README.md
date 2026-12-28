@@ -9,7 +9,7 @@ The Rattle scheduler in [src/engine.rt](src/engine.rt) owns admission, lease ren
 | Question | Where to look |
 | --- | --- |
 | What has run and what remains unknown? | [Development log](docs/development.md) and [inventory methodology](docs/coverage.md) |
-| Which contracts and tests define parity? | [Comparison](COMPARISON.md), [lifecycle models](docs/lifecycle.md) and [delivery](docs/delivery.md) |
+| Which contracts and tests define parity? | [Comparison](COMPARISON.md), [wire evidence](docs/wire.md), [lifecycle models](docs/lifecycle.md) and [delivery](docs/delivery.md) |
 | Where are the proof obligations and fixture boundaries? | [Proofs](docs/proofs.md), [Linux process control](docs/processes.md), [health](docs/health.md), [isolation](docs/isolation.md) and [background work](docs/afterwatch.md) |
 | What is supported in this environment? | [Manifests](docs/manifest.md), [turns](docs/turn.md), [worktrees](docs/worktrees.md), [services](docs/services.md) and [flight diagnostics](docs/flight.md) |
 | Which jobs count as Rattle evidence? | Only a completed **Checked Rattle builds, proofs and functional tests** job and corresponding checked benchmark runs. Graph resolution, skipped jobs and rustc diagnostics establish no Rattle verdict. |

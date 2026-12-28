@@ -17,8 +17,12 @@ export MEASURE_FLAVOR=diagnostic
 if [[ ${DIALECT_LANE:-all} == wire ]]; then
     test "$(git -C reference rev-parse HEAD)" = c4cf6bd11319fd042c6d2156ad8bdc991ba35327
     python3 ci/resources.py compile-wire rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
-    python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$out/runner" "$PWD/reference"
-    exit 0
+    failed=0
+    python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$out/runner" "$PWD/reference" || failed=1
+    for size in 1 10 30; do
+        python3 ci/resources.py "overlap-$size" python3 ci/overlap.py "$out/runner" "$size" 1 || failed=1
+    done
+    exit "$failed"
 fi
 python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
 python3 ci/resources.py unit "$out/unit" --test-threads=1
