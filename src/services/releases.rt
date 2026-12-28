@@ -27,6 +27,7 @@ pub struct Harness {
     gateway: String,
     models: bool,
     computer_logins: Option<bool>,
+    compute_jobs: Option<bool>,
     legacy: bool,
     reads: u64,
 }
@@ -65,6 +66,9 @@ impl Harness {
 
     pub fn project(&mut self, config: &mut Json, now: u64) {
         config.set("_listed_models", Json::Flag(self.models));
+        if let Some(confirmed) = self.compute_jobs {
+            config.set("_server_compute_jobs", Json::Flag(confirmed));
+        }
         if let Some(confirmed) = self.computer_logins {
             config.set("_server_computer_logins", Json::Flag(confirmed));
         }
@@ -113,6 +117,9 @@ impl Harness {
         let shared = body.get("computer_logins_v1").flag();
         self.changed |= self.computer_logins.unwrap_or(false) != shared;
         self.computer_logins = Some(shared);
+        let compute = body.get("readiness_compute_jobs").flag();
+        self.changed |= self.compute_jobs != Some(compute);
+        self.compute_jobs = Some(compute);
         let legacy = body.get("readiness_listed_legacy").flag();
         self.changed |= self.models != models || self.legacy != legacy;
         self.models = models;

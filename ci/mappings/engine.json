@@ -1,4 +1,6 @@
 {
+  "src/lanes.rs:574": ["tests/lane_matrix.py","Current and kept request enums with public gates and one rejection per synthetic offer"],
+  "src/lanes.rs:596": ["tests/lane_matrix.py","Five managed task and parent lanes with legacy busy bot fallback"],
   "src/device_id.rs:78": ["tests/accounts/device.py","Salted fixture UUID and re-registration"],
   "src/device_id.rs:96": ["tests/accounts/device.py","Missing, placeholder and Docker samples"],
   "src/device_id.rs:108": ["tests/accounts/device.py","Generated ioreg text with a separate serial property"],

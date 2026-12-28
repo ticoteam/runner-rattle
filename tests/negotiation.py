@@ -63,7 +63,8 @@ def run(root, binary, hub):
     reports = dict(profiles=[dict(runtimes=dict(pi=dict(weekly=week, five_hour=short)))],
                    worktrees=[dict(link_id="abc", state="present", backed_up="a" * 40)])
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="older", token="synthetic",
-               projects_dir="projects", capacity=64, fixture_reports=reports)
+               projects_dir="projects", capacity=64, fixture_reports=reports,
+               features=dict(readiness_compute_jobs=True))
     (root / "runner.json").write_text(json.dumps(cfg))
     proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
                              "--root", root, "--binary", binary, "run"], stdout=subprocess.DEVNULL)

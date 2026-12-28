@@ -41,6 +41,13 @@ const WIRE: &[&str] = &[
     "computer_logins_v1", "compute_jobs_v2", "burst_lease_v1",
 ];
 
+/// The server must say it reads plain compute before the runner offers it.
+/// A kept config answer replaces the heartbeat's feature flag.
+pub(super) fn takes_compute(config: &Json) -> bool {
+    if config.has("_server_compute_jobs") { return config.get("_server_compute_jobs").flag(); }
+    config.get("features").get("readiness_compute_jobs").flag()
+}
+
 pub fn capabilities(config: &Json, assignments: &Json) -> Json {
     let mut send = Vec::new();
     let accounts = config.get("synthetic_accounts").flag();
@@ -63,7 +70,7 @@ pub fn capabilities(config: &Json, assignments: &Json) -> Json {
             "computer_logins_v1" => crate::services::computer_logins(config, assignments),
             "compute_jobs_v1" => config.get("fake_docker").flag() &&
                 (!config.has("job_probe") || config.get("compute").get("docker").flag()),
-            "compute_jobs_v2" => config.has("job_probe") && config.get("compute").get("plain").flag(),
+            "compute_jobs_v2" => takes_compute(config) && config.has("job_probe") && config.get("compute").get("plain").flag(),
             "inbox_rewrites_v1" | "inbox_rewrites_v2" => config.get("synthetic_inbox").flag(),
             "screen_v1" => config.get("screen_report").get("available").flag(),
             "browser_v1" => config.get("browser_report").get("chrome").flag(),
@@ -153,6 +160,18 @@ fn strip(body: &mut Json, key: &str) -> bool {
     changed
 }
 
+/// The account usage field a profile path names, at any depth below it.
+fn usage(path: &str) -> Option<&'static str> {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts[0] != "profiles" { return None; }
+    let at = parts.iter().position(|part| *part == "runtimes")?;
+    ["account", "five_hour"].into_iter().find(|name| parts.get(at + 2) == Some(name))
+}
+
+fn mentions(detail: &str, field: &str) -> bool {
+    detail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == field)
+}
+
 fn split(body: &mut Json, page: &mut Json) -> bool {
     for key in ["agent_instructions", "mail_agent_instructions"] {
         let fields = body.get(key).fields();
@@ -236,10 +255,9 @@ impl Negotiation {
         // which validation error happened to be printed first.
         if extra {
             for path in &paths {
-                let leaf = path.rsplit('.').next().unwrap_or("");
-                if path.starts_with("profiles.") && path.contains(".runtimes.") &&
-                    matches!(leaf, "account" | "five_hour") &&
-                    self.hold(&format!("profiles.{leaf}"), now) { return true; }
+                if let Some(field) = usage(path) {
+                    if self.hold(&format!("profiles.{field}"), now) { return true; }
+                }
             }
             if detail.contains("weekly") && self.hold("profiles.weekly", now) { return true; }
             for field in ["record_updated", "backed_up", "backup_error"] {
@@ -256,8 +274,15 @@ impl Negotiation {
                 path.strip_prefix(field).is_some_and(|tail| tail.starts_with('.'))) &&
                 self.hold(field, now) { return true; }
         }
-        if extra && !detail.contains("body.") && !detail.contains("readiness.") {
-            for &field in OPTIONAL { if self.hold(field, now) { return true; } }
+        if !detail.contains("body.") && !detail.contains("readiness.") {
+            // Prose without a path can still name the field. Only an
+            // anonymous refusal may cost the first one present.
+            for &field in OPTIONAL {
+                if mentions(detail, field) && self.hold(field, now) { return true; }
+            }
+            if extra {
+                for &field in OPTIONAL { if self.hold(field, now) { return true; } }
+            }
         }
         if paths.contains(&"capacity") && self.body.get("capacity").number() > 32 {
             // This limit applies to this retry only. The next heartbeat
@@ -377,5 +402,74 @@ mod tests {
         assert_eq!(n.body.stringify(), short);
         n.begin(beat.clone(), HOLD_MS + 1);
         assert_eq!(n.body.stringify(), beat.stringify());
+    }
+
+    fn names(body: &Json) -> Vec<&str> {
+        body.get("capabilities").list().iter().map(|name| name.text()).collect()
+    }
+
+    fn everything() -> Json {
+        Json::parse(r#"{"synthetic_accounts":true,"synthetic_plans":true,"synthetic_acp_plans":true,
+            "synthetic_attempt_plans":true,"synthetic_events":true,"sync_bots":true,"synthetic_inbox":true,
+            "burst_managed":true,"synthetic_burst_checkouts":{"demo":{}},"fake_docker":true,"job_probe":{},
+            "compute":{"docker":true,"plain":true},"screen_report":{"available":true},
+            "browser_report":{"chrome":true},
+            "features":{"computer_logins_v1":true,"readiness_compute_jobs":true}}"#).unwrap()
+    }
+
+    #[test]
+    fn each_offer_is_held_alone_for_ten_minutes() {
+        let mut beat = Json::new();
+        beat.set("capabilities", capabilities(&everything(), &Json::Null));
+        let offers = names(&beat);
+        // Every wire name except the four exit forwarders has an implementation.
+        assert_eq!(offers.len(), WIRE.len() - 4);
+        assert!(!offers.iter().any(|name| name.contains("_exit_")));
+        for (i, refused) in offers.iter().enumerate() {
+            let mut n = Negotiation::new();
+            let mut page = Json::new();
+            n.begin(beat.clone(), 0);
+            assert!(n.retry(422, &format!("body.capabilities.{i}: Input should be 'other'"), 0, &mut page));
+            let kept: Vec<&str> = offers.iter().copied().filter(|name| name != refused).collect();
+            assert_eq!(names(&n.body), kept);
+            n.begin(beat.clone(), HOLD_MS - 1);
+            assert_eq!(names(&n.body), kept);
+            n.begin(beat.clone(), HOLD_MS);
+            assert_eq!(names(&n.body), offers);
+        }
+    }
+
+    #[test]
+    fn plain_compute_waits_for_the_server() {
+        let offered = |config: &Json| capabilities(config, &Json::Null).list().iter()
+            .any(|name| name.text() == "compute_jobs_v2");
+        let mut config = everything();
+        assert!(offered(&config));
+        config.set("_server_compute_jobs", Json::Flag(false));
+        assert!(!offered(&config));
+        config.remove("features");
+        assert!(!offered(&config));
+        config.set("_server_compute_jobs", Json::Flag(true));
+        assert!(offered(&config));
+        config.remove("_server_compute_jobs");
+        assert!(!offered(&config));
+    }
+
+    #[test]
+    fn a_refusal_costs_only_the_field_it_names() {
+        let beat = Json::parse(r#"{"worktrees":[{"link_id":"a"}],"kept_sessions":["s"],
+            "profiles":[{"runtimes":{"codex":{"signed_in":true,"account":{"id":"x"},"five_hour":{}}}}]}"#).unwrap();
+        let mut page = Json::new();
+        let mut n = Negotiation::new();
+        n.accepted(&Json::parse(r#"{"subscription_accounts":true}"#).unwrap());
+        n.begin(beat.clone(), 0);
+        assert!(n.retry(422, "body.profiles.0.runtimes.codex.account.id: Extra inputs are not permitted", 0, &mut page));
+        let row = n.body.get("profiles").list()[0].get("runtimes").get("codex");
+        assert!(row.get("signed_in").flag() && row.has("five_hour") && !row.has("account"));
+        assert!(n.retry(422, "Extra inputs are not permitted: kept_sessions", 0, &mut page));
+        assert!(!n.body.has("kept_sessions") && n.body.has("worktrees") && n.body.has("profiles"));
+        // Nothing named: the first optional field present goes.
+        assert!(n.retry(422, "Extra inputs are not permitted", 0, &mut page));
+        assert!(!n.body.has("worktrees") && n.body.has("profiles"));
     }
 }

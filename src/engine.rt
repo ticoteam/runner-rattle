@@ -162,8 +162,12 @@ impl Engine {
         self.services.health(&mut readiness);
         self.faults.report(&mut readiness);
         self.disk_maintenance.report(&self.config, &mut readiness);
+        if negotiation::takes_compute(&self.config) {
+            body.set("compute_running", self.services.running());
+        } else {
+            readiness.remove("compute");
+        }
         body.set("readiness", readiness);
-        body.set("compute_running", self.services.running());
         self.lifecycle.update_fields(&mut body);
         let stable = body.clone();
         if !sample { self.repositories.report(&mut body); }

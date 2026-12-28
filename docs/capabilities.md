@@ -66,7 +66,14 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 37 browser_v1 | Synthetic page list | Managed page commands in services/optional.py. No live browser. |
 | 38 plan_usage_v1 | Synthetic accounts | Replay of plan-week reporting and managed usage reads in accounts/cases.py. The pin offers this unconditionally. |
 | 39 computer_logins_v1 | Synthetic accounts, server feature and all current candidates opted in | D26 adds mixed and replaced assignments with archived rows in capabilities.py. The fixture feature flag supplies the initial config until a server config response arrives. |
-| 40 compute_jobs_v2 | Successful synthetic plain probe | Probe and job lifecycle in services/cases.py. Resource decisions use fixture observations. |
+| 40 compute_jobs_v2 | Successful synthetic plain probe and readiness_compute_jobs grant | Probe and job lifecycle in services/cases.py. Company config takes precedence over fixture features. The grant also gates compute readiness and the running list. |
 | 41 burst_lease_v1 | burst_managed | Managed handback and refusal in handback.py, drain transitions in lifecycle/cases.py. |
 
 No other name is eligible. Conditions are development gates and may be stricter than the reference. The omissions above remain in scope. No live infrastructure is required to test the public contracts.
+
+The additional lane matrix uses the same generated registration across
+successive refusals, including the screen offer. It compares the supported
+set with the current and retained public request contracts, then drives
+five simultaneous fake Pi tasks into the legacy claim fallback. Hold
+expiration at ten minutes uses a unit clock. Independent provider and
+service tests remain necessary to substantiate each advertised behavior.

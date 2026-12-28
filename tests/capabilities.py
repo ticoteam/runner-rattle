@@ -52,7 +52,8 @@ browser_v1 plan_usage_v1 computer_logins_v1 compute_jobs_v2 burst_lease_v1""".sp
 managed = {"model_subscriptions_v1", "model_subscription_activation_v1", "plan_switch_resume_v1",
            "antigravity_plan_v1", "attempt_credentials_v1"}
 enabled = base | optional | managed
-settings = dict(synthetic_accounts=True, synthetic_plans=True, features=dict(computer_logins_v1=True),
+granted = dict(computer_logins_v1=True, readiness_compute_jobs=True)
+settings = dict(synthetic_accounts=True, synthetic_plans=True, features=granted,
                 synthetic_acp_plans=True, synthetic_attempt_plans=True,
                 synthetic_events=True, sync_bots=True, synthetic_inbox=True, burst_managed=True,
                 synthetic_burst_checkouts=dict(demo=dict(source="demo", repository="demo/name")),
@@ -86,7 +87,7 @@ class Hub(Endpoint):
                           "body.readiness.dict[constrained-str,bool].schema_version: Input should be a valid boolean")
                 return self.answer(422, dict(error=dict(code="validation", detail=detail)))
             h.finished.set()
-        self.answer(200, dict(features=dict(computer_logins_v1=True)))
+        self.answer(200, dict(features=granted))
 
 
 def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=(), reject_browser=False):
@@ -105,6 +106,11 @@ def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=(), rej
             try:
                 assert h.finished.wait(12), (label, h.beats[-1:], proc.poll())
                 expect = [name for name in wire if name in offered]
+                if label in ("default", "compute-ungranted"):
+                    assert all("compute" not in b["readiness"] and "compute_running" not in b for b in h.bodies)
+                if "compute_jobs_v2" in offered:
+                    assert h.bodies[0]["readiness"]["compute"]["plain"] is True
+                    assert "compute_running" in h.bodies[0]
                 for i, row in enumerate(h.beats):
                     assert row == expect, (label, i, row, expect)
                     assert h.profiles[i] == (cfg.get("default_profile", "") if "computer_logins_v1" in offered else None)
@@ -143,6 +149,8 @@ observe("accounts-without-plans", dict(settings, synthetic_plans=False), enabled
 observe("without-acp-plans", dict(settings, synthetic_acp_plans=False), enabled - {"antigravity_plan_v1"}, set(wire))
 observe("without-attempt-plans", dict(settings, synthetic_attempt_plans=False),
         enabled - {"attempt_credentials_v1"}, set(wire))
+observe("compute-ungranted", dict(settings, features=dict(computer_logins_v1=True)),
+        enabled - {"compute_jobs_v2"}, set(wire))
 for cap in sorted(managed):
     observe("selective-" + cap, settings, enabled, enabled - {cap}, indexed=True)
 legacy = dict(bot="demo", state="active", config=dict(runtime="codex"))

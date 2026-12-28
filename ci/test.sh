@@ -79,6 +79,7 @@ phase services roots python3 tests/material/roots.py "$bin" || fail=1
 phase admission integration python3 tests/integration.py "$bin" || fail=1
 phase admission negotiation python3 tests/negotiation.py "$bin" || fail=1
 phase admission offers python3 tests/capabilities.py "$bin" "$ref" || fail=1
+phase admission lane-matrix python3 tests/lane_matrix.py "$bin" "$ref" || fail=1
 phase services services bash tests/services/run.sh "$bin" "$ref" || fail=1
 phase services flight python3 tests/flight/check.py "$bin" || fail=1
 phase services diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1
