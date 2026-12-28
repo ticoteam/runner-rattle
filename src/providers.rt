@@ -1,0 +1,318 @@
+//! Stateful provider protocols. The caller performs IO and feeds its outcomes
+//! back one line at a time. No credentials or ambient provider discovery.
+use crate::json::Json;
+
+mod acp;
+mod claude;
+mod codex;
+mod guards;
+mod pi;
+mod usage;
+
+pub struct Host {
+    provider: String,
+    config: Json,
+    session: String,
+    thread: String,
+    effort: String,
+    running: bool,
+    closing: bool,
+    interrupted: bool,
+    active: bool,
+    confirmed: bool,
+    rpc: u64,
+    next_control: u64,
+    acp_init: Json,
+    acp_options: Json,
+    acp_step: u8,
+    waiting: String,
+    turns: u64,
+    turn: String,
+    prompt: String,
+    seen: Vec<String>,
+    tools: Json,
+    children: Json,
+    requests: Vec<usage::Charge>,
+    streams: Json,
+    pending: Vec<Json>,
+    answer: String,
+    message_id: String,
+    questions: String,
+    error: String,
+    compacted: bool,
+}
+
+impl Host {
+    pub fn new() -> Host {
+        Host {
+            provider: String::new(), config: Json::Null, session: String::new(),
+            thread: String::new(), effort: String::new(), running: false,
+            closing: false, interrupted: false, active: false, confirmed: false,
+            rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
+            acp_init: Json::Null, acp_options: Json::Null, acp_step: 0,
+            prompt: String::new(), seen: Vec::new(), tools: Json::new(),
+            children: Json::new(), requests: Vec::new(), streams: Json::new(),
+            pending: Vec::new(), answer: String::new(), message_id: String::new(),
+            questions: String::new(), error: String::new(), compacted: false,
+        }
+    }
+
+    fn begin(&mut self, req: &Json) {
+        self.active = true;
+        self.interrupted = false;
+        self.compacted = false;
+        self.turns += 1;
+        self.turn = format!("turn-{}", self.turns);
+        self.prompt = req.get("prompt").text().to_string();
+        self.answer.clear();
+        self.message_id.clear();
+        self.questions.clear();
+        self.error.clear();
+        self.seen.clear();
+        self.tools = Json::new();
+        self.streams = Json::new();
+        self.requests.clear();
+        self.pending.clear();
+    }
+
+    fn start(&mut self, out: &mut Vec<Json>, args: Vec<Json>) {
+        self.running = true;
+        self.closing = false;
+        self.rpc = 0;
+        out.push(obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]));
+    }
+
+    fn stop(&mut self, out: &mut Vec<Json>, signal: bool) {
+        if guards::can_stop(self.running, self.closing) {
+            self.closing = true;
+            out.push(tag("op", "close"));
+            if signal {
+                out.push(obj(vec![("op", s("signal")), ("signal", s("TERM"))]));
+            }
+        }
+    }
+
+    fn call(&mut self, out: &mut Vec<Json>, method: &str, params: Json) {
+        self.rpc += 1;
+        self.waiting = method.to_string();
+        send(out, rpc(method, params, self.rpc));
+    }
+
+    fn first(&mut self, key: String) -> bool {
+        for old in &self.seen {
+            if old == &key { return false; }
+        }
+        self.seen.push(key);
+        true
+    }
+}
+
+fn obj(entries: Vec<(&str, Json)>) -> Json {
+    let mut result = Json::new();
+    for (k, v) in entries { result.set(k, v); }
+    result
+}
+
+fn s(value: &str) -> Json { Json::string(value) }
+fn n(value: u64) -> Json { Json::uint(value) }
+fn tag(k: &str, v: &str) -> Json { obj(vec![(k, s(v))]) }
+fn null(v: &Json) -> bool { matches!(v, Json::Null) }
+fn nullable(value: &str) -> Json { if value.is_empty() { Json::Null } else { s(value) } }
+fn item(kind: &str) -> Json { tag("kind", kind) }
+fn status(state: &str) -> Json { obj(vec![("kind", s("status")), ("state", s(state))]) }
+fn input(text: &str) -> Json {
+    Json::List(vec![obj(vec![("type", s("text")), ("text", s(text))])])
+}
+
+fn rpc(method: &str, params: Json, id: u64) -> Json {
+    let mut frame = obj(vec![("jsonrpc", s("2.0")), ("method", s(method)), ("params", params)]);
+    if id != 0 { frame.set("id", n(id)); }
+    frame
+}
+
+fn send(out: &mut Vec<Json>, frame: Json) {
+    out.push(obj(vec![("op", s("out")), ("frame", frame)]));
+}
+
+fn emit(out: &mut Vec<Json>, frame: Json) {
+    out.push(obj(vec![("op", s("event")), ("frame", frame)]));
+}
+
+fn reject(out: &mut Vec<Json>, reason: &str) {
+    out.push(obj(vec![("op", s("error")), ("error", s(reason))]));
+}
+
+fn delta(out: &mut Vec<Json>, kind: &str, text: &str) {
+    emit(out, obj(vec![("kind", s("delta")), ("delta_kind", s(kind)), ("text", s(text))]));
+}
+
+fn message(text: &str, last: bool) -> Json {
+    obj(vec![("kind", s("message")), ("text", s(text)), ("final", Json::Flag(last))])
+}
+
+fn limit(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("usage limit") || lower.contains("session limit") ||
+    lower.contains("rate limit") || lower.contains("quota exceeded") ||
+    lower.contains("exceeded your current quota") || lower.contains("quota exhausted") ||
+    lower.contains("insufficient_quota") || lower.contains("429")
+}
+
+fn failure(error: &str) -> Json {
+    obj(vec![("kind", s("turn_failed")), ("error", s(error)), ("limit", Json::Flag(limit(error)))])
+}
+
+fn finish(h: &mut Host, out: &mut Vec<Json>, event: Json) {
+    if !h.active { return; }
+    h.active = false;
+    emit(out, event);
+    emit(out, status("idle"));
+}
+
+fn complete(h: &mut Host, out: &mut Vec<Json>) {
+    let state = if h.interrupted { "interrupted" } else { "completed" };
+    let mut event = item("turn_completed");
+    event.set("status", s(state));
+    if h.compacted { event.set("compacted", Json::Flag(true)); }
+    finish(h, out, event);
+}
+
+fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.running || h.active { reject(out, "host busy"); return; }
+    let name = req.get("provider").text();
+    if !matches!(name, "codex" | "claude" | "claude-code" | "antigravity" | "pi") {
+        reject(out, "unknown provider");
+        return;
+    }
+    *h = Host::new();
+    h.provider = if name == "claude-code" { "claude".to_string() } else { name.to_string() };
+    h.config = req.clone();
+    h.session = req.get("session_id").text().to_string();
+    h.thread = req.get("thread_id").text().to_string();
+    if !h.session.is_empty() { h.thread = h.session.clone(); }
+    h.effort = req.get("effort").text().to_string();
+}
+
+fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.provider.is_empty() || h.active || h.closing { reject(out, "host unavailable"); return; }
+    h.begin(req);
+    let requested = req.get("effort").text();
+    let changed = !requested.is_empty() && requested != h.effort.as_str();
+    if changed { h.effort = requested.to_string(); }
+    match h.provider.as_str() {
+        "claude" => claude::start(h, out, req),
+        "codex" => codex::start(h, out),
+        "pi" => pi::start(h, out, changed),
+        _ => acp::start(h, out, changed),
+    }
+}
+
+fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if !h.running || !h.active || h.closing || h.interrupted {
+        reject(out, "no controllable turn");
+        return;
+    }
+    let op = req.get("op").text();
+    if op == "background" && h.provider != "claude" {
+        reject(out, "background control requires Claude");
+        return;
+    }
+    h.interrupted = op == "interrupt";
+    match h.provider.as_str() {
+        "claude" => claude::control(h, out, req),
+        "pi" => pi::control(h, out, req),
+        "codex" => codex::control(h, out, req),
+        _ => acp::control(h, out, req),
+    }
+}
+
+fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if !h.running { return; }
+    let frame = req.get("frame");
+    match h.provider.as_str() {
+        "codex" => codex::receive(h, out, frame),
+        "claude" if h.active => claude::receive(h, out, frame),
+        "pi" if h.active => pi::receive(h, out, frame),
+        "antigravity" if h.active => acp::receive(h, out, frame, req.get("line").text()),
+        _ => {}
+    }
+}
+
+fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    h.running = false;
+    h.closing = false;
+    if !h.active { return; }
+    if h.provider == "claude" { claude::exited(h, out); }
+    if !h.active { return; }
+    if h.interrupted { complete(h, out); return; }
+    let code = req.get("code");
+    let stderr = req.get("stderr").text().trim();
+    let detail = if stderr.is_empty() { h.error.trim() } else { stderr };
+    let mut text = format!("Process exited (exit code {})", code.stringify());
+    if !detail.is_empty() { text.push_str(": "); text.push_str(detail); }
+    let mut event = failure(&text);
+    event.set("process_exit", Json::Flag(true));
+    event.set("exit_code", code.clone());
+    if text.contains("401") {
+        event.set("class", s("permission_error"));
+        event.set("code", s("api_error_401"));
+        event.set("retryable", Json::Flag(false));
+    }
+    finish(h, out, event);
+}
+
+pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
+    let mut out = Vec::new();
+    match req.get("op").text() {
+        "open" => open(h, req, &mut out),
+        "turn" => turn(h, req, &mut out),
+        "in" => receive(h, req, &mut out),
+        "interrupt" | "steer" | "background" => control(h, req, &mut out),
+        "timeout" if h.interrupted && h.active => h.stop(&mut out, true),
+        "exit" => exited(h, req, &mut out),
+        "close" => h.stop(&mut out, true),
+        _ => reject(&mut out, "unsupported operation"),
+    }
+    out
+}
+
+#[test]
+fn refuses_unknown_provider_and_idle_interrupt() {
+    let mut h = Host::new();
+    let mut req = tag("op", "open");
+    req.set("provider", s("unknown"));
+    assert_eq!(dispatch(&mut h, &req)[0].get("op").text(), "error");
+    assert_eq!(dispatch(&mut h, &tag("op", "interrupt"))[0].get("op").text(), "error");
+}
+
+// A shell summary never carries the argument vector. Only unambiguous,
+// single-program reads are safe to label as read-only during recovery.
+fn program(command: &str) -> String {
+    let word = command.split_whitespace().next().unwrap_or("");
+    let name = word.rsplit('/').next().unwrap_or("");
+    if name.len() > 48 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+        return String::new();
+    }
+    name.to_string()
+}
+
+fn shell_labels(event: &mut Json, command: &str) {
+    let plain = command.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b' ' | b'/'));
+    let reads = matches!(program(command).as_str(), "ls" | "pwd" | "cat" | "head" | "tail" | "wc" |
+        "stat" | "which" | "diff" | "du" | "df" | "echo" | "printf" | "cut" | "tr" | "realpath");
+    event.set("reads_only", Json::Flag(plain && reads));
+    let mut labels = Vec::new();
+    let lower = command.to_lowercase();
+    for (phrase, label) in [
+        ("gh pr merge", "merge pull request"), ("gh release create", "publish release"),
+        ("release now", "publish release"), ("npm publish", "publish package"),
+        ("cargo publish", "publish package"), ("twine upload", "publish package"),
+        ("docker push", "publish package"), ("approval consume", "consume approval"),
+        ("mail send", "send email"), ("sendmail", "send email"),
+        ("webhook send", "send webhook"), ("webhook retry", "send webhook"),
+        ("support send", "send support report"), ("stripe payments create", "make payment"),
+    ] {
+        if lower.contains(phrase) { labels.push(s(label)); }
+    }
+    event.set("outside_actions", Json::List(labels));
+}

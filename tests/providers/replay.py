@@ -1,0 +1,312 @@
+"""Provider replay on one runner process at a time. Fixtures are data only.
+
+No recordings, model output, child stderr or paths are printed by this test.
+"""
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime
+import json
+from pathlib import Path
+import select
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+
+class Mismatch(Exception):
+    pass
+
+
+def check(ok, where):
+    if not ok:
+        raise Mismatch(where)
+
+
+def compare(actual, expected, label):
+    if actual == expected:
+        return
+    if isinstance(actual, list) and isinstance(expected, list):
+        for i, (a, b) in enumerate(zip(actual, expected)):
+            if a != b:
+                compare(a, b, f"{label}[{i}]")
+        raise Mismatch(f"{label} count {len(actual)} expected {len(expected)}")
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        for i, key in enumerate(expected):
+            if key not in actual or expected[key] != actual[key]:
+                # Never echo a dynamic tool or frame key into public logs.
+                compare(actual.get(key), expected[key], f"{label} field #{i + 1}")
+                raise Mismatch(f"{label} missing field #{i + 1}")
+        raise Mismatch(f"{label} unexpected field")
+    raise Mismatch(f"{label} value")
+
+
+class Fake:
+    """A synchronous fake CLI. Never invoke a child named by a spawn action."""
+
+    def __init__(self, child, provider):
+        self.child = child
+        self.provider = provider
+        self.frames = []
+        self.events = []
+        self.args = []
+        self.closed = 0
+        self.signals = []
+
+    def send(self, op, **fields):
+        msg = json.dumps(dict(op=op, **fields), ensure_ascii=False)
+        self.child.stdin.write(msg + "\n")
+        self.child.stdin.flush()
+        check(select.select([self.child.stdout], [], [], 15)[0], "no response")
+        result = json.loads(self.child.stdout.readline())
+        check(isinstance(result, list), "action array")
+        for action in result:
+            kind = action["op"]
+            if kind == "event":
+                self.events.append(action["frame"])
+            elif kind == "spawn":
+                check(action["provider"] == self.provider, "spawn target")
+                self.args.append(action["args"])
+            elif kind == "close":
+                self.closed += 1
+            elif kind == "signal":
+                self.signals.append(action["signal"])
+            elif kind == "out":
+                self.frames.append(action["frame"])
+            else:
+                raise Mismatch("unexpected host action")
+        return result
+
+    def incoming(self, frame):
+        return self.send("in", frame=frame)
+
+    def ack(self, method, **result):
+        sent = self.frames[-1]
+        compare(sent["method"], method, "RPC method")
+        self.incoming({"id": sent["id"], "result": result})
+
+
+@contextmanager
+def fake(program, provider, **kwargs):
+    with TemporaryDirectory() as work:
+        child = subprocess.Popen(
+            [program, "--provider"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, cwd=work, encoding="utf-8",
+            env={"HOME": work, "LANG": "C.UTF-8"},
+        )
+        try:
+            host = Fake(child, provider)
+            host.send("open", provider=provider, thread_id=str(uuid4()), home=work,
+                      cwd=kwargs.pop("cwd", work), **kwargs)
+            yield host
+            child.stdin.close()
+            check(child.wait(timeout=5) == 0, "provider process exit")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdin.close()
+            child.stdout.close()
+
+
+def wire(provider, frames):
+    # Only the runner-generated fields listed in REPLAY.md are variable.
+    normalized = []
+    for original in frames:
+        frame = original.copy()
+        if provider == "claude":
+            if frame["type"] == "user":
+                check(frame.pop("uuid"), "missing message uuid")
+            elif frame["type"] == "control_request":
+                check(frame.pop("request_id"), "missing control id")
+        if provider == "codex" and frame["method"] in ("thread/start", "thread/resume"):
+            params = frame["params"].copy()
+            params.pop("config")
+            params.pop("cwd")
+            frame["params"] = params
+        normalized.append(frame)
+    return normalized
+
+
+def replay(program, case):
+    plan = json.loads((case / "input.json").read_text())
+    expected = json.loads((case / "output.json").read_text())
+    transcript = (case / "transcript.ndjson").read_text()
+    rows = [json.loads(line) for line in transcript.splitlines()]
+    provider = plan["harness"]
+    writes = [row["frame"] for row in rows if row["dir"] == "out"]
+    # Supply the recorded workspace as inert protocol data. Do not relax the
+    # comparison of turn/start.cwd, even though hosts/replay.rs also masks it.
+    cwd = next((f["params"]["cwd"] for f in writes if f.get("method") == "thread/start"), "")
+    turns = []
+    after = []
+    events = after
+    actions = deque()
+    with fake(program, provider, cwd=cwd) as host:
+        for row in rows:
+            direction = row["dir"]
+            if direction == "spawn":
+                check(not actions, "unfired action")
+                turn = plan["turns"][len(turns)]
+                actions = deque(turn["actions"])
+                events = []
+                turns.append(events)
+                host.send("turn", prompt=turn["prompt"], uuid=str(uuid4()))
+            elif direction == "in":
+                host.send("in", **{k: row[k] for k in ("line", "frame") if k in row})
+            elif direction == "close" and provider == "codex":
+                host.send("close")
+            elif direction == "signal" and not host.signals:
+                host.send("timeout")
+            elif direction == "exit":
+                host.send("exit", code=row["code"], stderr=row["stderr"])
+            batch, host.events = host.events, []
+            for e in batch:
+                # Same filtering as hosts/replay.rs, Pace::Replay.
+                if ("stderr_tail" in e or "failed_tool" in e or e.get("process_exit")
+                        or e.get("kind") == "thread_confirmed"):
+                    continue
+                for field in ("turn_id", "thread_id"):
+                    if provider == "claude":
+                        e.pop(field, None)
+                    elif isinstance(e.get(field), str) and json.dumps(e[field]) not in transcript:
+                        e[field] = "<runner>"
+                events.append(e)
+                while actions and len(events) >= actions[0]["after_events"]:
+                    action = actions.popleft()
+                    kind = "steer" if "steer" in action else "interrupt"
+                    host.send(kind, prompt=action.get("steer", ""), uuid=str(uuid4()))
+                    events.append({"act": kind, "ok": True})
+            if direction == "exit":
+                events = after
+        check(not actions, "unfired action")
+        compare(len(host.args), sum(r["dir"] == "spawn" for r in rows), "processes")
+        compare(host.closed, sum(r["dir"] == "close" for r in rows), "closes")
+        compare(host.signals, [r["signal"] for r in rows if r["dir"] == "signal"], "signals")
+        compare(wire(provider, host.frames), wire(provider, writes), "outgoing")
+        compare({"turns": turns, "after": after}, expected, "events")
+
+
+def legacy(program, path):
+    provider = path.parent.name
+    expected = json.loads(path.with_suffix(".expected.json").read_text())
+    # Legacy snapshots predate shell recovery labels and Claude warm state.
+    # Mirror the additions in the pinned hosts' fixture tests.
+    for e in expected:
+        if provider == "codex" and e.get("tool") == "shell":
+            e.update(outside_actions=[], reads_only=e["item_id"] != "c3")
+        if provider == "claude":
+            if e.get("tool") == "Bash" and e["status"] == "started":
+                e.update(outside_actions=[], reads_only=e["summary"] in ("cat", "wc"))
+            if e["kind"] == "status" and e["state"] == "active":
+                e.update(warm=False, warm_miss="not_reused")
+    now = 1800000000
+    with fake(program, provider, now=now) as host:
+        host.send("turn", prompt="hello")
+        if provider == "antigravity":
+            host.ack("initialize")
+            host.ack("authenticate")
+            host.ack("session/new", sessionId="fixture")
+            prompt_id = host.frames[-1]["id"]
+        for line in path.read_text().splitlines():
+            if provider == "antigravity":
+                line = line.replace("@ID@", str(prompt_id)).replace("@SID@", "fixture")
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                host.send("in", line=line)
+            else:
+                host.incoming(frame)
+        if provider == "claude":
+            host.send("exit", code=0)
+        elif provider == "pi":
+            host.incoming({"type": "agent_settled"})
+        elif provider == "antigravity":
+            if path.stem == "junk":
+                host.send("exit", code=1, stderr=path.with_suffix(".stderr").read_text())
+            if path.stem == "quota":
+                failed = next(e for e in host.events if e["kind"] == "turn_failed")
+                reset = datetime.fromisoformat(failed.pop("resets_at"))
+                compare(reset.timestamp(), now + 3600, "quota reset")
+            if path.stem in ("turn", "question"):
+                answers = [f["result"]["outcome"] for f in host.frames if "result" in f]
+                want = [{"outcome": "selected", "optionId": "allow" if path.stem == "turn" else "once"}]
+                if path.stem == "question":
+                    want.append({"outcome": "cancelled"})
+                compare(answers, want, "permission responses")
+        compare(host.events, expected, "events")
+
+
+def session(program, provider):
+    with fake(program, provider, keep=True) as host:
+        host.send("turn", prompt="first")
+        if provider == "pi":
+            compare(host.frames[0]["type"], "prompt", "pi prompt")
+            host.send("steer", prompt="follow")
+            compare(host.frames[-1], {"type": "steer", "message": "follow"}, "pi steer")
+            host.incoming({"type": "agent_end"})
+            check(len(host.events) == 1, "premature completion")
+            host.incoming({"type": "agent_settled"})
+        elif provider == "antigravity":
+            host.ack("initialize")
+            host.ack("authenticate")
+            host.ack("session/new", sessionId="saved")
+            host.ack("session/prompt", stopReason="end_turn")
+        elif provider == "claude":
+            host.incoming({"type": "system", "subtype": "init", "session_id": "saved"})
+            host.incoming({"type": "result", "result": "ok", "is_error": False})
+        else:
+            host.ack("initialize")
+            host.ack("thread/start", thread={"id": "saved"})
+            host.ack("turn/start", turn={"id": "first"})
+            for method in ("turn/started", "turn/completed", "turn/completed"):
+                host.incoming({"method": method, "params": {"threadId": "saved",
+                              "turn": {"id": "first", "status": "completed"}}})
+        compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "terminal count")
+        host.send("turn", prompt="second", effort="high" if provider == "pi" else "")
+        compare(len(host.args), 1, "warm process count")
+        if provider == "pi":
+            compare(host.frames[-2], {"type": "set_thinking_level", "level": "high"}, "pi effort")
+        if provider == "claude":
+            check(host.events[-1]["warm"], "warm Claude")
+        if provider == "codex":
+            compare(host.frames[-1]["params"]["threadId"], "saved", "codex thread")
+            host.ack("turn/start", turn={"id": "second"})
+        if provider == "antigravity":
+            compare(host.frames[-1]["params"]["sessionId"], "saved", "ACP session")
+        host.send("interrupt")
+        last = host.frames[-1]
+        actual = last.get("method", last.get("type"))
+        compare(actual, {"pi": "abort", "claude": "control_request", "codex": "turn/interrupt",
+                         "antigravity": "session/cancel"}[provider], "interrupt")
+        host.send("timeout")
+        host.send("timeout")
+        compare(host.signals, ["TERM"], "single fallback termination")
+
+
+def main(program, fixtures=None):
+    program = str(Path(program).resolve())
+    cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
+    if fixtures is not None:
+        base = Path(fixtures)
+        recorded = sorted(base.glob("*/replay/*/input.json"))
+        snapshots = sorted(base.glob("*/*.expected.json"))
+        check(len(recorded) == 10 and len(snapshots) == 14, "incomplete reference corpus")
+        cases += [(str(p.parent.relative_to(base)), replay, p.parent) for p in recorded]
+        cases += [(str(p.relative_to(base)), legacy, p.with_suffix("").with_suffix(".jsonl")) for p in snapshots]
+    else:
+        print("SKIP reference corpus (fixtures directory omitted)")
+    failures = 0
+    for label, test, data in cases:
+        try:
+            test(program, data)
+        except Exception as error:
+            failures += 1
+            print("FAIL", label, str(error) if isinstance(error, Mismatch) else type(error).__name__)
+        else:
+            print("PASS", label)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(*sys.argv[1:]))

@@ -6,4 +6,5 @@ test "$(git -C "$ref" rev-parse HEAD)" = c4cf6bd11319fd042c6d2156ad8bdc991ba3532
 fail=0
 bash tests/delivery/test.sh "$bin" || fail=1
 bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
+python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 exit "$fail"

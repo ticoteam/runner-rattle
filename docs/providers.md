@@ -1,0 +1,46 @@
+# Provider boundary
+
+The runner's `--provider` entry point owns one isolated host for the life of its stdin. Send one JSON object per line. Each reply is a single JSON array of actions in order, including an empty array if the frame was ignored. This boundary lets a process supervisor execute the actions and return a child frame without a process library in Rattle. Use only fake children and a disposable work directory.
+
+| Request op | Additional fields |
+| --- | --- |
+| open | `provider` (codex, claude, antigravity or pi), optional `session_id`, `cwd`, `model`, `effort`, `home`, `keep` for warm Claude reuse. Supply a fresh synthetic UUID in `thread_id` when starting a Pi session. |
+| turn | `prompt`, optional `uuid`, `effort` |
+| in | `frame` from stdout or `line` for non-JSON output |
+| exit | integer `code` and optional `stderr` |
+| steer | `prompt`, optional `uuid` |
+| interrupt | optional `uuid` |
+| timeout | interrupt grace expired, terminate process |
+| background | Claude `tool_use_id`, optional `uuid` |
+| close | end the session |
+
+The supervisor sends `open` then `turn` before reading the child. It must use a separate host per process allocation and wait for the old child's exit before restarting. For a warm second turn send only `turn`. The test driver supplies predictable request identifiers. Production-grade UUID generation is outside this boundary.
+
+| Action op | Payload |
+| --- | --- |
+| spawn | `provider` and `args` (array of CLI arguments without executable). Resolve to a fixed fake via an allowlist. |
+| out | `frame` to serialize as one line to the child's stdin |
+| event | `frame` to deliver to the runner |
+| close | close the child's stdin |
+| signal | `signal` set to TERM |
+| error | `error` describing an invalid state transition. No provider frame sent for this request. |
+
+## Coverage and evidence
+
+All times UTC on 2026-12-28. The provider worker began at approximately 11:14. At 11:16 the guide confirmed that the standard library lacks process startup support. I separated protocol state and decisions from the synthetic child supervisor. At 11:17 I chose `src/providers.rt` as the root because the dialect's module search docs omitted `mod.rt`. At 11:23 all four protocol implementations were in place. At 11:25 the replay driver and candidate contracts were ready. No local compilation or test execution. Worker-specific token counts, cache split and cost are unknown.
+
+Run `python3 tests/providers/replay.py BINARY reference/runner-rs/tests/fixtures` in the trusted CI job. Use the public Tico revision pinned by COMPARISON.md for the data checkout. The fake sends the fixture's provider input frames and reads the runner's actions over pipes in a temporary directory. No live CLI runs. It compares all provider writes in order, process counts, close counts, signals and the ordered event arrays for each turn. The test uses the recorded cwd as an inert protocol input, keeping the literal comparison of Codex turn/start.cwd. It masks the other fields described in REPLAY.md and applies the special event filters in the pinned hosts/replay.rs. Older shared snapshots get the same recovery and warm-state additions as the Rust fixture tests. The ACP quota case injects a simulated epoch and checks the one-hour reset.
+
+| Reference | Implementation | Checks | Status |
+| --- | --- | --- | --- |
+| hosts/codex.rs, codex_limits | codex.rt, usage.rt | auth-rejected, limit-notice, turn, quota, tools, warm interrupt | Awaiting CI |
+| hosts/claude.rs, claude/process | claude.rt, usage.rt | turn, auth-expired, compaction, fallback-replay, interrupt-mid-tool, both steers, subagent and five older cases | Awaiting CI |
+| hosts/antigravity.rs, acp.rs | acp.rt | junk, quota, question, turn, warm interrupt | Awaiting CI |
+| hosts/pi.rs | pi.rt | turn, error, warm effort change and interrupt | Awaiting CI |
+| process close and permission guards | guards.rt | `can_stop` and `selectable` postconditions | Proofs pending |
+
+Each warm case sends two turns on one process, interrupts the second, fires the fallback timer twice, and checks for a single termination request. The driver does not test OS-level signal delivery or scheduling. It prints only case names and mismatch locations. The pinned fixtures and licenses remain in the separate read-only checkout.
+
+### Remaining gaps
+
+The host only models synthetic settings. Unverified areas include version-dependent switches, live identity and credential handling, staged company skills, MCP grant rotation, dynamic model catalogs and gateway configuration, process isolation and transcript fingerprint checks, full crash cleanup, resource limits, recovery classification for complex shell syntax, failure capture redaction, compaction race ordering and stale RPCs. Request usage covers replayed cache reporting. Cost deltas across resumed processes and unsplit interrupted requests still need coverage. Auth and quota handling cover selected structured errors, with incomplete retry, reset and capacity heuristics. The protocol uses simulated timeout requests and does not measure deadlines. The supervisor must prevent stale children from feeding a newer allocation. The guard contracts alone do not establish overall protocol safety or liveness.

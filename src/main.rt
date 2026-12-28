@@ -4,6 +4,10 @@
 mod delivery;
 mod json;
 mod lifecycle;
+mod manifest;
+mod providers;
+mod hub;
+mod process;
 
 use json::Json;
 use std::io::{self, BufRead, Write};
@@ -24,6 +28,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()).unwrap_or("") {
         "--lifecycle" => lines(lifecycle::request),
+        "--provider" => {
+            let mut host = providers::Host::new();
+            lines(|req| Json::List(providers::dispatch(&mut host, req)));
+        }
         "--delivery" => delivery::command(args.into_iter().skip(1).collect()),
         "--version" | "-V" => println!("tico-runner 0.5.4 (Rattle development)"),
         _ => std::process::exit(2),

@@ -1,0 +1,264 @@
+//! Claude stream-json. One provider session can span several processes.
+//! Non-kept processes settle on EOF so late task notifications are included.
+use super::*;
+
+fn send_user(out: &mut Vec<Json>, uuid: &str, text: &str, steer: bool) {
+    let content = obj(vec![("role", s("user")), ("content", input(text))]);
+    let mut frame = obj(vec![("type", s("user")), ("uuid", s(uuid)), ("message", content)]);
+    if steer { frame.set("priority", s("next")); }
+    send(out, frame);
+}
+
+fn id(h: &mut Host, req: &Json) -> String {
+    let uuid = req.get("uuid").text();
+    if !uuid.is_empty() { return uuid.to_string(); }
+    h.next_control += 1;
+    format!("00000000-0000-4000-8000-00000{}", h.next_control)
+}
+
+fn args(h: &Host) -> Vec<Json> {
+    let mut args = vec![s("-p"), s("--input-format"), s("stream-json"), s("--replay-user-messages"),
+        s("--output-format"), s("stream-json"), s("--verbose"), s("--include-partial-messages"),
+        s("--setting-sources"), s("project,local"), s("--strict-mcp-config"),
+        s("--permission-mode"), s("bypassPermissions"), s("--disallowedTools"), s("AskUserQuestion")];
+    let model = h.config.get("model").text();
+    if !model.is_empty() && model != "default" && !model.starts_with("gpt-") {
+        args.push(s("--model")); args.push(s(model));
+    }
+    if matches!(h.effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+        args.push(s("--effort")); args.push(s(&h.effort));
+    }
+    if !h.session.is_empty() {
+        args.push(s("--resume")); args.push(s(&h.session));
+    } else {
+        let fork = h.config.get("fork_from").text();
+        if !fork.is_empty() {
+            args.push(s("--resume")); args.push(s(fork)); args.push(s("--fork-session"));
+        }
+        if !h.thread.is_empty() { args.push(s("--session-id")); args.push(s(&h.thread)); }
+    }
+    args
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    let warm = h.running;
+    if !warm {
+        let argv = args(h);
+        h.start(out, argv);
+    }
+    let uuid = id(h, req);
+    send_user(out, &uuid, &h.prompt, false);
+    let mut active = status("active");
+    active.set("tool_events", Json::Flag(true));
+    active.set("warm", Json::Flag(warm));
+    if !warm { active.set("warm_miss", s("not_reused")); }
+    emit(out, active);
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    let uuid = id(h, req);
+    if req.get("op").text() == "steer" {
+        send_user(out, &uuid, req.get("prompt").text(), true);
+        return;
+    }
+    let request = if h.interrupted {
+        obj(vec![("subtype", s("interrupt")), ("cancel_queued", Json::Flag(true))])
+    } else {
+        obj(vec![("subtype", s("background_tasks")), ("tool_use_id", req.get("tool_use_id").clone())])
+    };
+    send(out, obj(vec![("type", s("control_request")), ("request_id", s(&uuid)), ("request", request)]));
+}
+
+fn stream(h: &mut Host, out: &mut Vec<Json>, parent: &str, event: &Json) {
+    match event.get("type").text() {
+        "message_start" => usage::record(h, parent, event.get("message")),
+        "message_delta" => usage::record(h, parent, event),
+        "content_block_delta" if parent.is_empty() => {
+            let change = event.get("delta");
+            match change.get("type").text() {
+                "text_delta" => delta(out, "text", change.get("text").text()),
+                "thinking_delta" => delta(out, "thought", change.get("thinking").text()),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json) {
+    let id = block.get("id").text();
+    let name = block.get("name").text();
+    if id.is_empty() || h.tools.has(id) { return; }
+    let input = block.get("input");
+    let mut event = obj(vec![("kind", s("tool")), ("status", s("started")), ("tool", s(name)),
+        ("item_id", s(id)), ("parent_id", nullable(parent))]);
+    let mut summary = String::new();
+    if name == "Bash" {
+        let command = input.get("command").text();
+        summary = program(command);
+        shell_labels(&mut event, command);
+        if input.get("run_in_background").flag() { event.set("background", Json::Flag(true)); }
+    } else if name == "Agent" || name == "Task" {
+        event.set("subagent", obj(vec![("id", s(id)), ("parent_id", nullable(parent)),
+            ("type", input.get("subagent_type").clone()), ("model", input.get("model").clone()), ("status", s("started"))]));
+    } else {
+        for key in ["file_path", "path", "pattern"] {
+            if !input.get(key).text().is_empty() {
+                summary = input.get(key).text().to_string();
+                break;
+            }
+        }
+    }
+    event.set("summary", s(&summary));
+    emit(out, event.clone());
+    event.remove("summary");
+    event.remove("outside_actions");
+    event.remove("reads_only");
+    h.tools.set(id, event);
+}
+
+fn tool_finished(h: &mut Host, out: &mut Vec<Json>, id: &str, state: &str, counts: &Json) {
+    let mut event = h.tools.get(id).clone();
+    if null(&event) || !h.first(format!("finished:{}", id)) { return; }
+    event.set("status", s(state));
+    if !null(event.get("subagent")) {
+        let mut agent = event.get("subagent").clone();
+        agent.set("status", s(state));
+        for key in ["tool_uses", "duration_ms"] {
+            if !null(counts.get(key)) { agent.set(key, counts.get(key).clone()); }
+        }
+        event.set("subagent", agent);
+    }
+    h.tools.set(id, Json::Null);
+    emit(out, event);
+}
+
+fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let id = f.get("tool_use_id").text();
+    let task = f.get("task_id").text();
+    match f.get("subtype").text() {
+        "init" => {
+            h.session = f.get("session_id").text().to_string();
+            if !h.session.is_empty() {
+                emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
+            }
+        }
+        "task_started" => {
+            h.children.set(task, s(id));
+            let mut event = h.tools.get(id).clone();
+            if f.get("is_backgrounded").flag() && !null(&event) && !event.get("background").flag() {
+                event.set("background", Json::Flag(true));
+                h.tools.set(id, event.clone());
+                event.remove("subagent");
+                event.set("status", s("backgrounded"));
+                emit(out, event);
+            }
+        }
+        "task_notification" => {
+            let state = if f.get("status").text() == "completed" { "completed" } else { "failed" };
+            let key = if id.is_empty() { h.children.get(task).text().to_string() } else { id.to_string() };
+            tool_finished(h, out, &key, state, f.get("usage"));
+            if !h.pending.is_empty() && !background_running(h) && !h.config.get("keep").flag() {
+                h.stop(out, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+    usage::record(h, parent, msg);
+    let id = msg.get("id").text();
+    for block in msg.get("content").list() {
+        match block.get("type").text() {
+            "tool_use" => tool_started(h, out, parent, block),
+            "text" if parent.is_empty() => {
+                let text = block.get("text").text();
+                if text.is_empty() || !h.first(format!("message:{}:{}", id, text)) { continue; }
+                let mut event = message(text, false);
+                event.set("item_id", nullable(id));
+                emit(out, event);
+                if !error.is_empty() { h.error = text.to_string(); }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
+    let main = info.get("rateLimitType").text();
+    let windows = info.get("unifiedWindows");
+    for (name, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
+        let window = windows.get(name);
+        if null(window) && main != name { continue; }
+        let w = if null(window) { info } else { window };
+        let state = if main == name { info.get("status").clone() } else { Json::Null };
+        let event = obj(vec![("kind", s("rate_limits")), ("window_minutes", n(minutes)),
+            ("used_percent", usage::percent(w.get("utilization"))), ("resets_at", usage::date(w.get("resetsAt"))),
+            ("status", state)]);
+        if h.first(event.stringify()) { emit(out, event); }
+    }
+}
+
+fn background_running(h: &Host) -> bool {
+    h.tools.fields().iter().any(|(_, tool)| tool.get("background").flag())
+}
+
+fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    if f.get("is_error").flag() {
+        h.error = f.get("result").text().to_string();
+        if h.error.is_empty() { h.error = f.get("subtype").text().to_string(); }
+    } else { h.answer = f.get("result").text().to_string(); }
+    h.pending.push(f.clone());
+    if background_running(h) || f.get("queued_turn_count").number() > 0 { return; }
+    if h.config.get("keep").flag() && !h.interrupted && h.error.is_empty() {
+        exited(h, out);
+    } else { h.stop(out, false); }
+}
+
+pub fn exited(h: &mut Host, out: &mut Vec<Json>) {
+    usage::settle(h, out);
+    if h.interrupted { complete(h, out); return; }
+    if !h.error.is_empty() {
+        let mut event = failure(&h.error);
+        event.set("auth_retry", Json::Flag(false));
+        if limit(&h.error) {
+            event.set("class", s("usage_limit"));
+            event.set("code", s("api_error_429"));
+            event.set("retryable", Json::Flag(true));
+        } else if h.error.to_lowercase().contains("authenticat") || h.error.contains("OAuth") {
+            event.set("class", s("permission_error"));
+            event.set("code", s("authentication_failed"));
+            event.set("auth_rejected", Json::Flag(true));
+            event.set("retryable", Json::Flag(false));
+        }
+        finish(h, out, event);
+    } else if let Some(last) = h.pending.last() {
+        if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }
+        let event = obj(vec![("kind", s("turn_completed")), ("status", s("completed")),
+            ("stop_reason", last.get("stop_reason").clone())]);
+        finish(h, out, event);
+    }
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let parent = f.get("parent_tool_use_id").text();
+    let msg = f.get("message");
+    match f.get("type").text() {
+        "system" => system(h, out, f),
+        "stream_event" => stream(h, out, parent, f.get("event")),
+        "assistant" => assistant(h, out, parent, msg, f.get("error").text()),
+        "user" => {
+            for block in msg.get("content").list() {
+                let id = block.get("tool_use_id").text();
+                if block.get("type").text() == "tool_result" && !h.tools.get(id).get("background").flag() {
+                    let state = if block.get("is_error").flag() { "failed" } else { "completed" };
+                    tool_finished(h, out, id, state, &Json::Null);
+                }
+            }
+        }
+        "rate_limit_event" => rate(h, out, f.get("rate_limit_info")),
+        "result" => result(h, out, f),
+        _ => {}
+    }
+}

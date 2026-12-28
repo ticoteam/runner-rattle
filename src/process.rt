@@ -1,0 +1,28 @@
+//! Synchronous process commands. Only the runner loop consumes these replies.
+use crate::json::Json;
+use std::io::{self, Write};
+
+pub fn exchange(request: &Json) -> Result<Json, String> {
+    println!("@{}", request.stringify());
+    io::stdout().flush().map_err(|_| "cannot contact supervisor".to_string())?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|_| "supervisor read failed".to_string())?;
+    let response = Json::parse(&line).ok_or("invalid supervisor response".to_string())?;
+    if response.has("error") {
+        return Err(response.get("error").text().to_string());
+    }
+    Ok(response)
+}
+
+pub fn git(cwd: &str, args: Vec<String>) -> Result<String, String> {
+    let mut cmd = Json::op("git");
+    cmd.set("cwd", Json::string(cwd));
+    cmd.set("args", Json::List(args.into_iter().map(Json::Text).collect()));
+    Ok(exchange(&cmd)?.get("text").text().to_string())
+}
+
+pub fn poll(ms: u64) -> Result<Json, String> {
+    let mut cmd = Json::op("poll");
+    cmd.set("ms", Json::uint(ms));
+    exchange(&cmd)
+}

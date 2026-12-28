@@ -1,0 +1,147 @@
+"""Trusted development harness. Only process I/O and local Git live here."""
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import subprocess
+import sys
+import threading
+
+PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
+             "watcher", "mcp", "browser", "screen", "search", "tool", "login"}
+GIT = {"status", "rev-parse", "worktree", "check-ref-format",
+       "symbolic-ref", "ls-files", "rev-list"}
+
+
+def below(root, name):
+    path = (root / name).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("outside temporary root")
+    return path
+
+
+def send(stream, value):
+    stream.write(json.dumps(value, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=1)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+class Processes:
+    def __init__(self, root):
+        self.root = root
+        self.live = {}
+        self.events = queue.Queue(maxsize=512)
+        self.stopping = False
+        self.env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8",
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                        GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
+                        TICO_SYNTHETIC="1")
+
+    def monitor(self, key, proc):
+        for raw in proc.stdout:
+            self.events.put(dict(op="in", id=key, line=raw.rstrip("\r\n")))
+        self.events.put(dict(op="exit", id=key, code=proc.wait()))
+
+    def action(self, req):
+        op, key = req["op"], req.get("id", "")
+        if op == "poll":
+            batch = []
+            for i in range(128):
+                try:
+                    item = self.events.get(timeout=0 if i else min(req["ms"], 1000) / 1000)
+                except queue.Empty:
+                    break
+                if item["op"] == "exit":
+                    self.live.pop(item["id"], None)
+                batch.append(item)
+            return dict(events=batch, stopping=self.stopping, live=len(self.live))
+        if op == "git":
+            args = req["args"]
+            if not args or args[0] not in GIT:
+                raise ValueError("unknown git operation")
+            result = subprocess.run(
+                ["/usr/bin/git", *args],
+                cwd=below(self.root, req["cwd"]), env=self.env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=30)
+            if result.returncode:
+                return dict(error=f"git {args[0]} failed ({result.returncode})")
+            return dict(text=result.stdout)
+        if op == "spawn":
+            if key in self.live or req["provider"] not in PROVIDERS:
+                raise ValueError("invalid child")
+            script = below(self.root, "fake/" + req["provider"] + ".py")
+            cwd = below(self.root, req.get("cwd") or ".")
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(script), *req["args"]], cwd=cwd,
+                env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                text=True, encoding="utf8", errors="replace")
+            self.live[key] = proc
+            threading.Thread(target=self.monitor, args=(key, proc), daemon=True).start()
+        elif op == "out":
+            send(self.live[key].stdin, req["frame"])
+        elif op == "close":
+            if key in self.live:
+                self.live[key].stdin.close()
+        elif op == "signal":
+            if key in self.live and self.live[key].poll() is None:
+                os.killpg(self.live[key].pid, signal.SIGKILL if req["signal"] == "KILL" else signal.SIGTERM)
+        else:
+            raise ValueError("unknown operation")
+        return {}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, required=True)
+    args, command = parser.parse_known_args()
+    root = args.root.resolve(strict=True)
+    if root.parent != Path("/tmp").resolve() or not root.name.startswith("runner-rattle-"):
+        parser.error("expected a disposable runner-rattle- directory in /tmp")
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        parser.error("temporary directory must be private")
+    os.umask(0o077)
+    children = Processes(root)
+    def shutdown(*_):
+        children.stopping = True
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    proc = subprocess.Popen([str(args.binary.resolve(strict=True)), *command],
+                            cwd=root, env=children.env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        for line in proc.stdout:
+            if not line.startswith("@"):
+                print(line, end="", flush=True)
+                continue
+            try:
+                reply = children.action(json.loads(line[1:]))
+            except (KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                reply = dict(error=type(exc).__name__)
+            send(proc.stdin, reply)
+        return proc.wait()
+    finally:
+        if proc.poll() is None:
+            stop(proc)
+        for child in children.live.values():
+            stop(child)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

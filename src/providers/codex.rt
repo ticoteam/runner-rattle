@@ -1,0 +1,304 @@
+//! Codex app-server, multiplexed JSON-RPC.
+use super::*;
+
+fn policy(h: &Host) -> Json {
+    let granular = obj(vec![("mcp_elicitations", Json::Flag(true)), ("request_permissions", Json::Flag(false)),
+        ("rules", Json::Flag(false)), ("sandbox_approval", Json::Flag(false)), ("skill_approval", Json::Flag(false))]);
+    let mut params = obj(vec![("approvalPolicy", obj(vec![("granular", granular)])), ("approvalsReviewer", s("user"))]);
+    for key in ["cwd", "model"] {
+        let v = h.config.get(key).text();
+        if !v.is_empty() { params.set(key, s(v)); }
+    }
+    params
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>) {
+    if h.running { prompt(h, out); return; }
+    h.start(out, vec![s("app-server")]);
+    let client = obj(vec![("name", s("tico-keeper")), ("title", s("Tico keeper")), ("version", s("0.1"))]);
+    let caps = obj(vec![("experimentalApi", Json::Flag(true)),
+        ("optOutNotificationMethods", Json::List(vec![s("turn/diff/updated")]))]);
+    h.call(out, "initialize", obj(vec![("clientInfo", client), ("capabilities", caps)]));
+}
+
+fn prompt(h: &mut Host, out: &mut Vec<Json>) {
+    if h.prompt == "/compact" {
+        let params = tag("threadId", &h.thread);
+        h.call(out, "thread/compact/start", params);
+        return;
+    }
+    let mut args = policy(h);
+    args.set("threadId", s(&h.thread));
+    args.set("input", if h.prompt.is_empty() { Json::List(Vec::new()) } else { input(&h.prompt) });
+    args.set("summary", s("auto"));
+    args.set("sandboxPolicy", tag("type", "dangerFullAccess"));
+    if !h.effort.is_empty() { args.set("effort", s(&h.effort)); }
+    if !null(args.get("model")) {
+        let mut settings = tag("model", args.get("model").text());
+        if !h.effort.is_empty() { settings.set("reasoning_effort", s(&h.effort)); }
+        args.set("collaborationMode", obj(vec![("mode", s("default")), ("settings", settings)]));
+    }
+    h.call(out, "turn/start", args);
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    let mut args = tag("threadId", &h.thread);
+    h.next_control += 1;
+    if h.interrupted {
+        args.set("turnId", s(&h.turn));
+        send(out, rpc("turn/interrupt", args, h.next_control));
+    } else {
+        args.set("expectedTurnId", s(&h.turn));
+        args.set("clientUserMessageId", req.get("uuid").clone());
+        args.set("input", input(req.get("prompt").text()));
+        send(out, rpc("turn/steer", args, h.next_control));
+    }
+}
+
+fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    if frame.get("id").number() != h.rpc || !h.active { return; }
+    let result = frame.get("result");
+    if !null(frame.get("error")) {
+        publish(out, &h.thread, &h.turn, error(frame.get("error"), false));
+        h.active = false;
+        h.stop(out, true);
+        return;
+    }
+    match h.waiting.as_str() {
+        "initialize" => {
+            send(out, rpc("initialized", Json::new(), 0));
+            let mut args = policy(h);
+            args.set("sandbox", s("danger-full-access"));
+            let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);
+            args.set("config", obj(vec![("shell_environment_policy", env), ("model_auto_compact_token_limit", n(250000))]));
+            if h.session.is_empty() {
+                h.call(out, "thread/start", args);
+            } else {
+                args.set("threadId", s(&h.session));
+                h.call(out, "thread/resume", args);
+            }
+        }
+        "thread/start" | "thread/resume" => {
+            h.thread = result.get("thread").get("id").text().to_string();
+            if h.thread.is_empty() {
+                publish(out, "", &h.turn, failure("Missing thread id"));
+                h.active = false;
+                h.stop(out, true);
+            } else { prompt(h, out); }
+        }
+        "turn/start" => {
+            let id = result.get("turn").get("id").text();
+            if !id.is_empty() { h.turn = id.to_string(); }
+            h.waiting.clear();
+        }
+        "thread/compact/start" => {
+            publish(out, &h.thread, &h.turn, obj(vec![("kind", s("turn_completed")), ("status", s("completed"))]));
+            h.active = false;
+            h.waiting.clear();
+        }
+        _ => {}
+    }
+}
+
+fn respond(out: &mut Vec<Json>, frame: &Json) {
+    let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", frame.get("id").clone())]);
+    let method = frame.get("method").text();
+    let result = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => tag("decision", "decline"),
+        "item/permissions/requestApproval" => obj(vec![("permissions", Json::new()), ("scope", s("turn"))]),
+        "mcpServer/elicitation/request" => tag("action", "cancel"),
+        "item/tool/requestUserInput" => obj(vec![("answers", Json::new())]),
+        "item/tool/call" => {
+            let text = obj(vec![("type", s("inputText")), ("text", s("Tico registered no dynamic tools."))]);
+            obj(vec![("contentItems", Json::List(vec![text])), ("success", Json::Flag(false))])
+        }
+        _ => {
+            reply.set("error", obj(vec![("code", Json::Num("-32601".to_string())),
+                ("message", s(&format!("the runner does not answer {}", method)))]));
+            send(out, reply);
+            return;
+        }
+    };
+    reply.set("result", result);
+    send(out, reply);
+}
+
+fn publish(out: &mut Vec<Json>, thread: &str, turn: &str, mut event: Json) {
+    event.set("thread_id", nullable(thread));
+    event.set("turn_id", nullable(turn));
+    emit(out, event);
+}
+
+fn error(err: &Json, retry: bool) -> Json {
+    let details = err.get("additionalDetails").text().trim();
+    let message = err.get("message").text();
+    let text = if !details.is_empty() { details.to_string() }
+        else if !message.is_empty() { message.to_string() }
+        else if !err.text().is_empty() { err.text().to_string() }
+        else if err.fields().len() == 1 && !null(err.get("code")) {
+            format!("{{\"code\": {}}}", err.get("code").stringify())
+        } else { err.stringify() };
+    let mut event = failure(&text);
+    if retry { event.set("kind", s("error")); return event; }
+    let info = err.get("codexErrorInfo");
+    let mut code = match info.text() {
+        "usageLimitExceeded" | "rateLimitExceeded" => 429,
+        "unauthorized" => 401,
+        _ => 0,
+    };
+    for (_, detail) in info.fields() { code = detail.get("httpStatusCode").number(); }
+    if code == 429 {
+        event.set("limit", Json::Flag(true));
+        event.set("code", s("api_error_429"));
+        event.set("class", s("usage_limit"));
+    } else if code == 401 {
+        event.set("code", s("api_error_401"));
+        event.set("class", s("permission_error"));
+    }
+    event
+}
+
+fn tool(info: &Json) -> (String, String) {
+    let kind = info.get("type").text();
+    let mut summary = String::new();
+    let name = match kind {
+        "commandExecution" => {
+            summary = program(info.get("command").text());
+            "shell".to_string()
+        }
+        "fileChange" => {
+            for change in info.get("changes").list() {
+                if !summary.is_empty() { summary.push(' '); }
+                summary.push_str(change.get("path").text());
+            }
+            "apply_patch".to_string()
+        }
+        "mcpToolCall" => format!("mcp__{}__{}", info.get("server").text(), info.get("tool").text()),
+        "collabAgentToolCall" | "dynamicToolCall" => info.get("tool").text().to_string(),
+        "functionCallOutput" => {
+            let ns = info.get("namespace").text();
+            let name = info.get("name").text();
+            if ns.is_empty() { name.to_string() } else { format!("{}__{}", ns, name) }
+        }
+        "imageView" => { summary = info.get("path").text().to_string(); "view_image".to_string() }
+        "webSearch" => "web_search".to_string(),
+        "subAgentActivity" => "subagent".to_string(),
+        _ => kind.to_string(),
+    };
+    (name, summary)
+}
+
+fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
+    let info = p.get("item");
+    let kind = info.get("type").text();
+    let thread = p.get("threadId").text();
+    let turn = p.get("turnId").text();
+    if matches!(kind, "userMessage" | "reasoning" | "contextCompaction" | "plan" | "") { return; }
+    if kind == "agentMessage" {
+        if ended {
+            let phase = info.get("phase").text();
+            let mut event = message(info.get("text").text(), phase == "final_answer");
+            event.set("item_id", info.get("id").clone());
+            if phase == "commentary" { event.set("progress", Json::Flag(true)); }
+            publish(out, thread, turn, event);
+        }
+        return;
+    }
+    for child in info.get("receiverThreadIds").list() {
+        if !child.text().is_empty() { h.children.set(child.text(), s(&h.turn)); }
+    }
+    let child = info.get("agentThreadId").text();
+    let agent = kind == "subAgentActivity";
+    let id = if agent { format!("agent:{}", child) } else { info.get("id").text().to_string() };
+    let state = if agent { info.get("kind").text() }
+        else if !ended { "started" } else if matches!(info.get("status").text(), "failed" | "declined") {
+            info.get("status").text()
+        } else { "completed" };
+    if !h.first(format!("tool:{}:{}:{}", thread, id, state)) { return; }
+    let (name, summary) = tool(info);
+    let parent = if h.children.has(thread) { s(thread) } else { Json::Null };
+    let mut event = obj(vec![("kind", s("tool")), ("item_id", s(&id)), ("status", s(state)),
+        ("tool", s(&name)), ("parent_id", parent.clone())]);
+    if agent {
+        h.children.set(child, s(&h.turn));
+        event.set("subagent", obj(vec![("id", s(child)), ("type", info.get("agentPath").clone()),
+            ("parent_id", parent), ("model", info.get("model").clone()), ("status", s(state))]));
+    } else if !ended { event.set("summary", s(&summary)); }
+    if kind == "commandExecution" { shell_labels(&mut event, info.get("command").text()); }
+    if h.children.has(thread) { publish(out, &h.thread, h.children.get(thread).text(), event); }
+    else { publish(out, thread, turn, event); }
+}
+
+fn rates(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
+    let limits = p.get("rateLimits");
+    for key in ["primary", "secondary"] {
+        let window = limits.get(key);
+        if null(window) { continue; }
+        let event = obj(vec![("kind", s("rate_limits")), ("used_percent", window.get("usedPercent").clone()),
+            ("window_minutes", window.get("windowDurationMins").clone()),
+            ("resets_at", usage::date(window.get("resetsAt"))), ("plan_type", limits.get("planType").clone())]);
+        if h.first(event.stringify()) { publish(out, p.get("threadId").text(), p.get("turnId").text(), event); }
+    }
+}
+
+fn meter(out: &mut Vec<Json>, p: &Json) {
+    let total = p.get("tokenUsage").get("total");
+    let last = p.get("tokenUsage").get("last");
+    let mut event = usage::tokens(total.get("inputTokens").number(), total.get("outputTokens").number(),
+        total.get("totalTokens").number());
+    event.set("usage", usage::increment(last.get("inputTokens").number(), last.get("cachedInputTokens").number(),
+        last.get("outputTokens").number()));
+    publish(out, p.get("threadId").text(), p.get("turnId").text(), event);
+}
+
+fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
+    let turn = p.get("turn");
+    let thread = p.get("threadId").text();
+    let id = if failed { p.get("turnId").text() } else { turn.get("id").text() };
+    if h.children.has(thread) { return; }
+    let retry = failed && p.get("willRetry").flag();
+    if !retry && !h.first(format!("terminal:{}", id)) { return; }
+    let event = if failed { error(p.get("error"), retry) }
+        else if turn.get("status").text() == "failed" { error(turn.get("error"), false) }
+        else { obj(vec![("kind", s("turn_completed")), ("status", turn.get("status").clone())]) };
+    publish(out, thread, id, event);
+    if !retry && id == h.turn.as_str() { h.active = false; }
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    let method = frame.get("method").text();
+    if method.is_empty() { response(h, out, frame); return; }
+    if !null(frame.get("id")) { respond(out, frame); return; }
+    let p = frame.get("params");
+    let thread = p.get("threadId").text();
+    let turn = p.get("turnId").text();
+    match method {
+        "thread/started" => {
+            let info = p.get("thread");
+            let parent = info.get("source").get("subAgent").get("thread_spawn").get("parent_thread_id");
+            if !null(info.get("parentThreadId")) || !null(parent) {
+                h.children.set(info.get("id").text(), s(&h.turn));
+            }
+        }
+        "turn/started" if !h.children.has(thread) => {
+            h.active = true;
+            h.thread = thread.to_string();
+            h.turn = p.get("turn").get("id").text().to_string();
+            let mut event = status("active");
+            event.set("tool_events", Json::Flag(true));
+            publish(out, thread, &h.turn, event);
+            if !h.confirmed {
+                h.confirmed = true;
+                h.session = h.thread.clone();
+                publish(out, thread, &h.turn, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(thread))]));
+            }
+        }
+        "thread/status/changed" => publish(out, thread, "", status(p.get("status").get("type").text())),
+        "item/agentMessage/delta" => publish(out, thread, turn, obj(vec![("kind", s("delta")), ("text", p.get("delta").clone())])),
+        "item/started" | "item/completed" => handle_item(h, out, p, method == "item/completed"),
+        "error" | "turn/completed" => ended(h, out, p, method == "error"),
+        "thread/tokenUsage/updated" => meter(out, p),
+        "account/rateLimits/updated" => rates(h, out, p),
+        _ => {}
+    }
+}

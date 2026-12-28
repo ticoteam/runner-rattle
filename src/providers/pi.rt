@@ -1,0 +1,155 @@
+use super::*;
+
+fn model(name: &str) -> &str {
+    match name {
+        "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
+        "deepseek-v4-pro" => "deepseek/deepseek-v4-pro",
+        "kimi-k3" => "moonshotai/kimi-k3",
+        "kimi-k2.7-code" => "moonshotai/kimi-k2.7-code",
+        "llama-4-maverick" => "meta-llama/llama-4-maverick",
+        "mistral-medium-3.5" => "mistralai/mistral-medium-3-5",
+        "devstral-2512" => "mistralai/devstral-2512",
+        "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
+        _ => name,
+    }
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    let level = match h.effort.as_str() {
+        "high" => "high",
+        "max" | "xhigh" => "max",
+        _ => "low",
+    };
+    if !h.running {
+        let name = model(h.config.get("model").text());
+        let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
+        let args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),
+            s("--thinking"), s(level), s("--tools"), s("read,bash,edit,write,grep,find,ls,tool_search"),
+            s("--session-id"), s(&h.thread), s("--session-dir"), s(h.config.get("home").text()), s("--approve")];
+        h.start(out, args);
+    } else if changed {
+        send(out, obj(vec![("type", s("set_thinking_level")), ("level", s(level))]));
+    }
+    emit(out, status("active"));
+    let mut req = if h.prompt == "/compact" {
+        tag("type", "compact")
+    } else {
+        obj(vec![("type", s("prompt")), ("message", s(&h.prompt))])
+    };
+    req.set("id", s(&h.turn));
+    send(out, req);
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    if h.interrupted {
+        send(out, tag("type", "clear_queue"));
+        send(out, tag("type", "abort"));
+    } else {
+        send(out, obj(vec![("type", s("steer")), ("message", req.get("prompt").clone())]));
+    }
+}
+
+fn meter(out: &mut Vec<Json>, u: &Json, settled: bool) {
+    if null(u) { return; }
+    let input = usage::count(u, &["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"]);
+    let output = usage::count(u, &["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"]);
+    let mut total = usage::count(u, &["total", "total_tokens", "totalTokens"]);
+    if total == 0 { total = input + output; }
+    if total == 0 && !settled { return; }
+    let mut event = usage::tokens(input, output, total);
+    if settled {
+        let cached = usage::count(u, &["cacheRead", "cache_read", "cachedTokens"]);
+        let written = usage::count(u, &["cacheWrite", "cache_write"]);
+        let mut detail = usage::increment(input + cached + written, cached, output);
+        detail.set("cache_write", n(written));
+        let row = Json::List(vec![n(input + written), n(cached), n(output)]);
+        detail.set("requests", Json::List(vec![row]));
+        event.set("usage", detail);
+    }
+    emit(out, event);
+}
+
+fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
+    if msg.get("role").text() != "assistant" { return; }
+    let content = msg.get("content");
+    let mut text = content.text().to_string();
+    for block in content.list() {
+        if block.get("type").text() == "text" { text.push_str(block.get("text").text()); }
+    }
+    if msg.get("stopReason").text() == "error" {
+        let error = msg.get("errorMessage").text();
+        if msg.get("provider").text() == "tico" && !text.is_empty() {
+            text.push_str(&format!("\n\n(The Tico AI Gateway cut this reply off: {})", error));
+        } else { h.error = error.to_string(); }
+    }
+    if ended { meter(out, msg.get("usage"), true); }
+    if !text.is_empty() {
+        if ended { emit(out, message(&text, false)); }
+        h.answer = text;
+    }
+}
+
+fn end(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.error.is_empty() && !h.interrupted {
+        let mut err = failure(&h.error);
+        if h.error.contains("cap_reached") || h.error.contains("out_of_credit") {
+            err.set("limit", Json::Flag(true));
+            err.set("class", s("usage_limit"));
+            err.set("code", s("api_error_429"));
+        }
+        finish(h, out, err);
+        return;
+    }
+    if !h.answer.is_empty() && !h.interrupted { emit(out, message(&h.answer, true)); }
+    complete(h, out);
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let kind = f.get("type").text();
+    match kind {
+        "session" if !f.get("id").text().is_empty() && !h.confirmed => {
+            h.session = f.get("id").text().to_string();
+            h.confirmed = true;
+            emit(out, item("thread_confirmed"));
+        }
+        "message_update" => {
+            let change = f.get("assistantMessageEvent");
+            let text = change.get("delta").text();
+            if change.get("type").text() == "text_delta" && !text.is_empty() { delta(out, "text", text); }
+            meter(out, f.get("usage"), false);
+        }
+        "message_end" | "turn_end" => assistant(h, out, f.get("message"), kind == "message_end"),
+        "tool_execution_start" | "tool_execution_end" => {
+            if kind == "tool_execution_start" { h.answer.clear(); }
+            let name = f.get("toolName").text();
+            emit(out, obj(vec![("kind", s("tool")), ("name", s(name)), ("tool", s(name)), ("phase", s(kind))]));
+        }
+        "extension_ui_request" => send(out, obj(vec![("type", s("extension_ui_response")),
+            ("id", f.get("id").clone()), ("cancelled", Json::Flag(true))])),
+        "error" => {
+            let e = f.get("error");
+            h.error = if !e.get("message").text().is_empty() { e.get("message").text().to_string() }
+                else if !e.text().is_empty() { e.text().to_string() }
+                else { f.get("message").text().to_string() };
+        }
+        "compaction_end" => h.compacted = !null(f.get("result")),
+        "agent_settled" => {
+            if f.get("aborted").flag() { h.interrupted = true; }
+            end(h, out);
+        }
+        "response" if f.get("id").text() == h.turn.as_str() => {
+            if !f.get("success").flag() {
+                h.error = f.get("error").text().to_string();
+                end(h, out);
+            } else if f.get("command").text() == "compact" { end(h, out); }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn accounts_for_both_cache_directions() {
+    let mut out = Vec::new();
+    meter(&mut out, &obj(vec![("input", n(3)), ("cacheRead", n(7)), ("cacheWrite", n(9))]), true);
+    assert_eq!(out[0].get("frame").get("usage").get("input").number(), 19);
+}

@@ -1,0 +1,121 @@
+//! Loopback-only synthetic HTTP/1.1 transport. A pending upload never owns
+//! the execution loop. The fake hub answers with a length and closes.
+use crate::json::Json;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+pub struct Hub { port: u16 }
+pub struct Reply { pub status: u64, pub body: Json }
+pub struct Call {
+    socket: Option<TcpStream>,
+    bytes: Vec<u8>,
+    written: usize,
+    response: Vec<u8>,
+    started: Instant,
+}
+
+impl Reply {
+    fn failed() -> Reply { Reply { status: 0, body: Json::Null } }
+    pub fn ok(&self) -> bool { self.status >= 200 && self.status < 300 }
+    pub fn retry(&self) -> bool {
+        self.status == 0 || self.status == 429 || self.status >= 500 ||
+            self.body.get("error").get("retryable").flag()
+    }
+}
+
+impl Hub {
+    pub fn new(url: &str) -> Result<Hub, String> {
+        if let Some(s) = url.strip_prefix("http://127.0.0.1:") {
+            if let Ok(port) = s.trim_end_matches('/').parse::<u16>() {
+                if port >= 1024 { return Ok(Hub { port }); }
+            }
+        }
+        Err("only a synthetic loopback hub on an unprivileged port is supported".to_string())
+    }
+
+    pub fn send(&self, path: &str, key: &str, body: &str) -> Call {
+        let mut call = Call {
+            socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
+        };
+        if path.is_empty() || path.starts_with('/') || path.contains("..") ||
+            !path.bytes().chain(key.bytes()).all(|c| c.is_ascii_graphic()) {
+            return call;
+        }
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        let id = if key.is_empty() { String::new() } else { format!("Idempotency-Key: {key}\r\n") };
+        let port = self.port;
+        let head = format!("{method} /api/v2/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAuthorization: Bearer synthetic\r\n{id}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        call.bytes = head.into_bytes();
+        call.bytes.extend_from_slice(body.as_bytes());
+        if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {
+            if socket.set_nonblocking(true).is_ok() { call.socket = Some(socket); }
+        }
+        call
+    }
+
+    pub fn request(&self, path: &str, body: &str) -> Result<Json, String> {
+        let mut req = self.send(path, "", body);
+        loop {
+            if let Some(r) = req.poll() {
+                if r.ok() { return Ok(r.body); }
+                return Err(format!("hub {path} failed (HTTP {})", r.status));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Call {
+    pub fn poll(&mut self) -> Option<Reply> {
+        if self.started.elapsed() > Duration::from_secs(10) { return Some(Reply::failed()); }
+        let Some(socket) = self.socket.as_mut() else { return Some(Reply::failed()) };
+        while self.written < self.bytes.len() {
+            match socket.write(&self.bytes[self.written..]) {
+                Ok(0) => return Some(Reply::failed()),
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(_) => return Some(Reply::failed()),
+            }
+        }
+        let mut buffer = [0u8; 8192];
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => return Some(decode(&self.response).unwrap_or_else(Reply::failed)),
+                Ok(n) => self.response.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(_) => return Some(Reply::failed()),
+            }
+            if self.response.len() > 8_388_608 { return Some(Reply::failed()); }
+        }
+    }
+}
+
+fn decode(bytes: &[u8]) -> Option<Reply> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut headers = head.lines();
+    let status = headers.next()?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    for line in headers {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") && value.trim().parse::<usize>().ok()? != body.len() {
+            return None;
+        }
+    }
+    let payload = match Json::parse(body) {
+        Some(obj) => obj,
+        None if status >= 400 => Json::Null,
+        None => return None,
+    };
+    Some(Reply { status, body: payload })
+}
+
+#[test]
+fn synthetic_network_boundary() {
+    assert!(Hub::new("http://127.0.0.1:12345").is_ok());
+    for url in ["https://example.invalid", "http://127.0.0.1:12345/path", "http://localhost:4567", "http://127.0.0.1:80"] {
+        assert!(Hub::new(url).is_err());
+    }
+    assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n{}").is_none());
+    assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap().ok());
+}

@@ -1,0 +1,117 @@
+// Recognize comments and structural separators only outside quoted strings.
+// In particular, a label such as owner:ops is a single scalar.
+use crate::json::Json;
+
+pub struct Line {
+    pub column: usize,
+    pub body: String,
+}
+
+pub fn separator(text: &str, wanted: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut nesting = 0usize;
+    let mut quote = 0u8;
+    let mut escaped = false;
+    for (i, b) in text.bytes().enumerate() {
+        if quote != 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && quote == b'"' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if b == wanted && b == b'#' && boundary { return Some(i); }
+        if b == wanted && b == b',' && nesting == 0 { return Some(i); }
+        if b == wanted && b == b':' && nesting == 0 {
+            if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()
+                || (i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'')) {
+                return Some(i);
+            }
+        }
+        match b {
+            b'"' | b'\'' if boundary || matches!(bytes[i - 1], b'[' | b'{' | b',' | b':') => quote = b,
+            b'[' | b'{' => nesting += 1,
+            b']' | b'}' => nesting = nesting.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn push(lines: &mut Vec<Line>, mut column: usize, mut body: &str) {
+    // Give a compact list item its own indentation. A subsequent mapping
+    // key can then continue the item without a special parsing mode.
+    while body.starts_with("- ") {
+        lines.push(Line { column, body: "-".to_string() });
+        let rest = body[1..].trim_start();
+        column += body.len() - rest.len();
+        body = rest;
+    }
+    if !body.is_empty() {
+        lines.push(Line { column, body: body.to_string() });
+    }
+}
+
+fn multiline(raw: &[&str], offset: &mut usize, column: usize, marker: &str) -> Option<String> {
+    let mut indent = 0;
+    let mut out = String::new();
+    let mut between = false;
+    while *offset < raw.len() {
+        let line = raw[*offset];
+        let leading = line.len() - line.trim_start_matches(' ').len();
+        if !line.trim().is_empty() {
+            if leading <= column { break; }
+            if indent == 0 { indent = leading; }
+            if leading < indent { return None; }
+            if between {
+                out.push(if marker.starts_with('>') { ' ' } else { '\n' });
+            }
+            out.push_str(&line[indent..]);
+            between = true;
+        } else {
+            out.push('\n');
+            between = false;
+        }
+        *offset += 1;
+    }
+    if marker.ends_with('-') {
+        return Some(out.trim_end_matches('\n').to_string());
+    }
+    if between { out.push('\n'); }
+    Some(out)
+}
+
+pub fn read(text: &str) -> Option<Vec<Line>> {
+    let raw: Vec<&str> = text.lines().collect();
+    let mut offset = 0;
+    let mut lines = Vec::new();
+    while offset < raw.len() {
+        let line = raw[offset];
+        offset += 1;
+        let end = separator(line, b'#').unwrap_or(line.len());
+        let body = line[..end].trim_start_matches(' ').trim_end();
+        if body.starts_with('\t') { return None; }
+        if body.is_empty() { continue; }
+        let column = line.len() - line.trim_start_matches(' ').len();
+        if column == 0 && body == "---" {
+            if !lines.is_empty() { break; }
+            continue;
+        }
+        if column == 0 && body == "..." { break; }
+        if let Some(i) = separator(body, b':') {
+            let marker = body[i + 1..].trim();
+            if matches!(marker, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+                let value = multiline(&raw, &mut offset, column, marker)?;
+                let unfolded = format!("{} {}", &body[..=i], Json::Text(value).stringify());
+                push(&mut lines, column, &unfolded);
+                continue;
+            }
+        }
+        push(&mut lines, column, body);
+    }
+    Some(lines)
+}

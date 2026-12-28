@@ -1,0 +1,158 @@
+use super::*;
+
+// The fixtures use UTC calendar dates, with a numeric offset and no
+// fractional seconds. Reject invalid timestamps before the year loop.
+fn two(x: u64) -> String {
+    if x < 10 { format!("0{}", x) } else { x.to_string() }
+}
+
+pub fn date(timestamp: &Json) -> Json {
+    let t = timestamp.number();
+    if t == 0 || t > 253402300799 { return Json::Null; }
+    let mut days = t / 86400;
+    let mut year = 1970u64;
+    let mut month = 1u64;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if days < length { break; }
+        days -= length;
+        month += 1;
+        if month > 12 { year += 1; month = 1; }
+    }
+    s(&format!("{}-{}-{}T{}:{}:{}+00:00", year, two(month), two(days + 1),
+        two(t / 3600 % 24), two(t / 60 % 60), two(t % 60)))
+}
+
+// Shift the decimal point without a binary floating point round trip.
+pub fn percent(v: &Json) -> Json {
+    let raw = v.stringify();
+    let mut digits = String::new();
+    let mut past_point = false;
+    let mut shift = 2u64;
+    for b in raw.bytes() {
+        if b == b'.' && !past_point { past_point = true; continue; }
+        if !b.is_ascii_digit() { return Json::Null; }
+        if past_point && shift == 0 { digits.push('.'); past_point = false; }
+        if past_point { shift -= 1; }
+        if !digits.is_empty() || b != b'0' { digits.push(b as char); }
+    }
+    if digits.is_empty() { return n(0); }
+    if digits.starts_with('.') { digits = format!("0{}", digits); }
+    while shift > 0 { digits.push('0'); shift -= 1; }
+    Json::Num(digits)
+}
+
+pub fn count(v: &Json, names: &[&str]) -> u64 {
+    for key in names {
+        let value = v.get(key).number();
+        // Accept counters up to a quadrillion tokens per message.
+        if value > 0 && value <= 1000000000000000 { return value; }
+    }
+    0
+}
+
+pub fn tokens(input: u64, output: u64, total: u64) -> Json {
+    obj(vec![("kind", s("tokens")), ("input", n(input)), ("output", n(output)), ("total", n(total))])
+}
+
+pub fn increment(input: u64, cached: u64, output: u64) -> Json {
+    obj(vec![("input", n(input)), ("cached", n(cached)), ("output", n(output))])
+}
+
+pub struct Charge {
+    id: String,
+    uncached: u64,
+    cached: u64,
+    written: u64,
+    output: u64,
+    main: bool,
+}
+
+fn charge(id: &str, u: &Json, main: bool) -> Charge {
+    let written = count(u, &["cache_creation_input_tokens"]);
+    Charge {
+        id: id.to_string(),
+        uncached: count(u, &["input_tokens"]) + written,
+        cached: count(u, &["cache_read_input_tokens"]),
+        written, output: count(u, &["output_tokens"]), main,
+    }
+}
+
+impl Charge {
+    fn merge(&mut self, other: &Charge) {
+        self.uncached = self.uncached.max(other.uncached);
+        self.cached = self.cached.max(other.cached);
+        self.written = self.written.max(other.written);
+        self.output = self.output.max(other.output);
+    }
+
+    fn add(&mut self, other: &Charge) {
+        self.uncached = self.uncached.saturating_add(other.uncached);
+        self.cached = self.cached.saturating_add(other.cached);
+        self.written = self.written.saturating_add(other.written);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+// Assistant blocks, message start and message delta may report the same
+// request. Deltas without an id belong to the latest request in that stream.
+pub fn record(h: &mut Host, parent: &str, msg: &Json) {
+    let id = msg.get("id").text();
+    if !id.is_empty() { h.streams.set(parent, s(id)); }
+    let current = h.streams.get(parent).text();
+    if current.is_empty() { return; }
+    let next = charge(current, msg.get("usage"), parent.is_empty());
+    if next.uncached + next.cached + next.output == 0 { return; }
+    for had in &mut h.requests {
+        if had.id == next.id { had.merge(&next); return; }
+    }
+    h.requests.push(next);
+}
+
+pub fn settle(h: &Host, out: &mut Vec<Json>) {
+    let mut totals = charge("", &Json::Null, true);
+    let mut cost = Json::Null;
+    let mut hourly = 0u64;
+    let mut split = false;
+    let mut missing = false;
+    for result in &h.pending {
+        let u = result.get("usage");
+        let part = charge("", u, true);
+        totals.add(&part);
+        let hour = u.get("cache_creation").get("ephemeral_1h_input_tokens");
+        if !null(hour) {
+            split = true;
+            hourly = hourly.saturating_add(hour.number());
+        } else if part.written > 0 { missing = true; }
+        cost = result.get("total_cost_usd").clone();
+    }
+    let mut requests = Vec::new();
+    for req in &h.requests {
+        if h.pending.is_empty() { totals.add(req); }
+        let main = if req.main { 1 } else { 0 };
+        requests.push(Json::List(vec![n(req.uncached), n(req.cached), n(req.output), n(main)]));
+    }
+    let input = totals.uncached.saturating_add(totals.cached);
+    let total = input.saturating_add(totals.output);
+    if total == 0 { return; }
+    let mut event = tokens(input, totals.output, total);
+    let mut usage = increment(input, totals.cached, totals.output);
+    usage.set("requests", Json::List(requests));
+    usage.set("cache_write", n(totals.written));
+    if split && !missing { usage.set("cache_write_1h", n(hourly)); }
+    event.set("usage", usage);
+    event.set("cost_usd", cost);
+    emit(out, event);
+}
+
+#[test]
+fn utc_on_leap_day() {
+    assert_eq!(date(&n(1709164800)).text(), "2024-02-29T00:00:00+00:00");
+    assert_eq!(percent(&Json::Num("0.019".to_string())).stringify(), "1.9");
+}

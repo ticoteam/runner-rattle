@@ -1,0 +1,260 @@
+//! Antigravity over the Agent Client Protocol.
+use super::*;
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    if h.running {
+        if changed { h.acp_step = 1; }
+        configure(h, out);
+        return;
+    }
+    let args = vec![s("acp"), s("--gemini-dir"), s(h.config.get("home").text()),
+        s("--app-data-dir"), s("antigravity-cli")];
+    h.start(out, args);
+    let fs = obj(vec![("readTextFile", Json::Flag(false)), ("writeTextFile", Json::Flag(false))]);
+    let caps = obj(vec![("fs", fs), ("terminal", Json::Flag(false))]);
+    let info = obj(vec![("name", s("tico")), ("title", s("Tico")), ("version", s("0.5.4"))]);
+    let params = obj(vec![("protocolVersion", n(1)), ("clientCapabilities", caps), ("clientInfo", info)]);
+    h.call(out, "initialize", params);
+}
+
+fn connect(h: &mut Host, out: &mut Vec<Json>) {
+    let mut params = obj(vec![("cwd", s(h.config.get("cwd").text())), ("mcpServers", Json::List(Vec::new()))]);
+    if h.session.is_empty() {
+        h.call(out, "session/new", params);
+        return;
+    }
+    params.set("sessionId", s(&h.session));
+    let caps = h.acp_init.get("agentCapabilities");
+    if matches!(caps.get("sessionCapabilities").get("resume"), Json::Object(_)) {
+        h.call(out, "session/resume", params);
+    } else if caps.get("loadSession").flag() {
+        h.call(out, "session/load", params);
+    } else {
+        finish(h, out, failure("Antigravity cannot resume this session"));
+        h.stop(out, true);
+    }
+}
+
+fn configure(h: &mut Host, out: &mut Vec<Json>) {
+    while h.acp_step < 2 {
+        let model = h.acp_step == 0;
+        h.acp_step += 1;
+        let desired = if model { h.config.get("model").text() } else { h.effort.as_str() };
+        if desired.is_empty() || desired == "default" { continue; }
+        for opt in h.acp_options.list() {
+            let id = opt.get("id").text();
+            let relevant = if model { id == "model" } else { opt.get("category").text() == "thought_level" };
+            if !relevant { continue; }
+            let legacy = format!("{}-{}", desired, h.effort);
+            let mut choice = String::new();
+            for value in opt.get("options").list() {
+                let name = value.get("value").text();
+                if name == desired { choice = name.to_string(); break; }
+                if model && name == legacy.as_str() { choice = name.to_string(); }
+            }
+            if model && choice.is_empty() {
+                let error = format!("Antigravity model '{}' is unavailable for this Google account. Select an available model.", desired);
+                finish(h, out, failure(&error));
+                h.stop(out, true);
+                return;
+            }
+            if choice.is_empty() || choice == opt.get("currentValue").text() { continue; }
+            let args = obj(vec![("configId", s(id)), ("sessionId", s(&h.session)), ("value", s(&choice))]);
+            h.call(out, "session/set_config_option", args);
+            return;
+        }
+    }
+    emit(out, status("active"));
+    let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input(&h.prompt))]);
+    h.call(out, "session/prompt", params);
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    if h.waiting != "session/prompt" {
+        if h.interrupted { h.stop(out, true); } else { reject(out, "session is opening"); }
+        return;
+    }
+    let mut params = tag("sessionId", &h.session);
+    if h.interrupted {
+        send(out, rpc("session/cancel", params, 0));
+    } else {
+        params.set("prompt", input(req.get("prompt").text()));
+        h.next_control += 1;
+        send(out, rpc("session/prompt", params, h.next_control));
+    }
+}
+
+fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
+    let title = params.get("toolCall").get("title").text().trim();
+    let mut asked = if title.is_empty() { params.get("message").text().to_string() } else { title.to_string() };
+    if asked.is_empty() { asked.push_str("Choose an option."); }
+    let mut choices = String::new();
+    for opt in params.get("options").list() {
+        let name = opt.get("name").text().trim();
+        let choice = if name.is_empty() { opt.get("optionId").text() } else { name };
+        if !choice.is_empty() {
+            if !choices.is_empty() { choices.push_str(", "); }
+            choices.push_str(choice);
+        }
+    }
+    if !choices.is_empty() { asked.push_str(&format!(" (choices: {})", choices)); }
+    let mut text = String::new();
+    if !h.answer.is_empty() || !h.questions.is_empty() { text.push_str("\n\n"); }
+    text.push_str("Antigravity asked a question during the run that no one could answer, so it was cancelled: ");
+    text.push_str(&asked);
+    text.push_str(". Ask it on the task to get an answer.");
+    delta(out, "text", &text);
+    if !h.questions.is_empty() { h.questions.push_str("\n\n"); }
+    h.questions.push_str(text.trim());
+}
+
+fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let params = f.get("params");
+    let ours = params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt" && !h.interrupted;
+    let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", f.get("id").clone())]);
+    match f.get("method").text() {
+        "session/request_permission" => {
+            let mut outcome = tag("outcome", "cancelled");
+            let interactive = params.get("toolCall").get("toolCallId").text().starts_with("interaction_");
+            if ours && interactive {
+                question(h, out, params);
+            } else {
+                for option in params.get("options").list() {
+                    let id = option.get("optionId").text();
+                    let once = option.get("kind").text() == "allow_once";
+                    if guards::selectable(ours, once, interactive) && !id.is_empty() {
+                        outcome = obj(vec![("outcome", s("selected")), ("optionId", s(id))]);
+                        break;
+                    }
+                }
+            }
+            reply.set("result", obj(vec![("outcome", outcome)]));
+        }
+        "elicitation/create" | "session/elicitation" => {
+            if ours { question(h, out, params); }
+            reply.set("result", tag("action", "cancel"));
+        }
+        _ => reply.set("error", obj(vec![("code", Json::Num("-32601".to_string())),
+            ("message", s("unsupported client request"))])),
+    }
+    send(out, reply);
+}
+
+fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
+    if h.waiting != "session/prompt" || p.get("sessionId").text() != h.session.as_str() { return; }
+    let u = p.get("update");
+    let text = u.get("content").get("text").text();
+    match u.get("sessionUpdate").text() {
+        "agent_thought_chunk" if !text.is_empty() => delta(out, "thought", text),
+        "agent_message_chunk" if !text.is_empty() => {
+            let id = u.get("messageId").text();
+            let split = !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
+            if split { h.answer.clear(); }
+            if !id.is_empty() { h.message_id = id.to_string(); }
+            h.answer.push_str(text);
+            if split { delta(out, "text", &format!("\n\n{}", text)); }
+            else { delta(out, "text", text); }
+        }
+        "tool_call" => {
+            let id = u.get("toolCallId").text();
+            if h.first(id.to_string()) {
+                emit(out, obj(vec![("kind", s("tool")), ("tool", u.get("kind").clone()),
+                    ("status", s("started")), ("item_id", s(id))]));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
+    let u = result.get("usage");
+    let cached = usage::count(u, &["cachedReadTokens"]);
+    let written = usage::count(u, &["cachedWriteTokens"]);
+    let input = usage::count(u, &["inputTokens"]) + cached + written;
+    let output = usage::count(u, &["outputTokens"]);
+    if input + output > 0 {
+        let mut counts = usage::tokens(input, output, input + output);
+        counts.set("cached", n(cached));
+        let mut detail = usage::increment(input, cached, output);
+        if written > 0 { detail.set("cache_write", n(written)); }
+        counts.set("usage", detail);
+        emit(out, counts);
+    }
+    let error = match result.get("stopReason").text() {
+        "cancelled" => { h.interrupted = true; "" }
+        "max_tokens" => "Antigravity stopped: the answer reached the model's output token limit",
+        "max_turn_requests" => "Antigravity stopped: the turn reached its limit of model requests",
+        "error" => "Antigravity stopped: error",
+        "refusal" => "Quota exhausted",
+        _ => "",
+    };
+    if !error.is_empty() { failed(h, out, error); return; }
+    if !h.questions.is_empty() {
+        if !h.answer.is_empty() { h.answer.push_str("\n\n"); }
+        h.answer.push_str(&h.questions);
+    }
+    if !h.answer.is_empty() && !h.interrupted { emit(out, message(h.answer.trim(), true)); }
+    complete(h, out);
+}
+
+fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
+    let mut event = failure(text);
+    if limit(text) {
+        event.set("class", s("usage_limit"));
+        event.set("code", s("api_error_429"));
+        event.set("capacity", Json::Flag(text.to_lowercase().contains("capacity")));
+        event.set("retryable", Json::Flag(true));
+        let now = h.config.get("now").number();
+        if now > 0 && text.contains("quotaResetDelay:") {
+            let tail = text.split("quotaResetDelay:").nth(1).unwrap_or("");
+            let delay = tail.split('s').next().unwrap_or("").parse::<u64>().unwrap_or(0);
+            if delay > 0 {
+                event.set("resets_at", usage::date(&n(now.saturating_add(delay))));
+            }
+        }
+    } else if text.contains("401") || text.contains("UNAUTHENTICATED") {
+        event.set("class", s("permission_error"));
+        event.set("code", s("api_error_401"));
+        event.set("retryable", Json::Flag(false));
+    }
+    finish(h, out, event);
+    h.stop(out, true);
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
+    if !line.is_empty() && h.error.len() < 4096 {
+        if !h.error.is_empty() { h.error.push('\n'); }
+        h.error.push_str(line);
+    }
+    if !f.get("method").text().is_empty() {
+        if !null(f.get("id")) { respond(h, out, f); }
+        else if f.get("method").text() == "session/update" { update(h, out, f.get("params")); }
+        return;
+    }
+    if f.get("id").number() != h.rpc { return; }
+    if !null(f.get("error")) { failed(h, out, f.get("error").get("message").text()); return; }
+    let result = f.get("result");
+    match h.waiting.as_str() {
+        "initialize" => {
+            h.acp_init = result.clone();
+            let auth = h.config.get("auth_method").text();
+            let method = if auth.is_empty() { "oauth-personal" } else { auth };
+            let params = tag("methodId", method);
+            h.call(out, "authenticate", params);
+        }
+        "authenticate" => connect(h, out),
+        "session/new" | "session/resume" | "session/load" => {
+            if !result.get("sessionId").text().is_empty() { h.session = result.get("sessionId").text().to_string(); }
+            if h.session.is_empty() { failed(h, out, "Missing ACP session identifier"); return; }
+            h.acp_options = result.get("configOptions").clone();
+            h.acp_step = 0;
+            configure(h, out);
+        }
+        "session/set_config_option" => {
+            if !null(result.get("configOptions")) { h.acp_options = result.get("configOptions").clone(); }
+            configure(h, out);
+        }
+        "session/prompt" => settle(h, out, result),
+        _ => {}
+    }
+}
