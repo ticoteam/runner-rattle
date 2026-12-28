@@ -23,6 +23,21 @@ fn original(file: &File, path: &str) -> bool {
     created.dev() == current.dev() && created.ino() == current.ino()
 }
 
+impl Home {
+    pub(crate) fn intact(&self, encoding: &str) -> bool {
+        let (Some(marker), Some(receipt)) = (&self.marker, &self.receipt) else { return false };
+        let Ok(meta) = self.root.metadata() else { return false };
+        let path = under(&self.root, &self.name);
+        let issued = under(&self.root, &format!(".rattle-slot-{}", self.name));
+        let leaf = under(&self.directory, "fixture-format");
+        if !original(&self.directory, &path) || !original(receipt, &issued) || !original(marker, &leaf) {
+            return false;
+        }
+        let Some((_, saved)) = private_text(&issued, 512, meta.uid()) else { return false };
+        signature(&self.root, &self.directory, marker, &self.name, encoding).as_deref() == Some(saved.as_str())
+    }
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
         if let Some(witness) = &self.receipt {

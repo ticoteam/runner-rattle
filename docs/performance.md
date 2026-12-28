@@ -109,3 +109,17 @@ Linux wait4 reports cumulative CPU for the measured process and reaped descendan
 | Idle | 0 | — | — | — | — | 0.065 / 0.109 / 0.075 | 0.265 | 21,128 |
 
 The 30-turn control p95 from emission increased from 19.381 to 31.712 ms while first text fell from 18.938 to 11.387 ms. The delivery source and HTTP driver were unchanged between these revisions. The observed SQLite call count changed from 39,222 to 61,738. Timing affects which due events arrive together. These single runs cannot isolate a cause or establish a sustained change. The adapter remains the largest CPU component. The 60-second idle interval observed six heartbeats and 31 claims. This producer drives the durable outbox directly. Concurrent CLI memory and the five-round checked comparison are separate measurements.
+
+## D52 verification costs, 2026-12-28
+
+[Diagnostic e33cc53](https://github.com/ticoteam/runner-rattle/actions/runs/52332063722) passed all four groups. [Raw measurements](results/d52-checks.jsonl) combine numeric phase records from artifacts 18065606696, 18065303412, 18066510507 and 18065362978, adding the lane name. Each standard hosted x86-64 Ubuntu job had four cores. These were unoptimized rustc projections. The test process, synthetic hub, supervisor and waited children contribute to CPU, I/O and context switches. Peak RSS is the maximum single process in KiB. Neither that maximum nor summing per-test peaks gives simultaneous group memory. Suite times include the individual phases.
+
+| Phase | Wall s | User s | System s | Mean cores | Peak KiB | File blocks in / out | Switches voluntary / involuntary |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Restart request and replacement | 11.363 | 0.274 | 0.104 | 0.033 | 21,832 | 0 / 1,000 | 11,908 / 3 |
+| Drain with five held polls | 4.185 | 0.517 | 0.129 | 0.154 | 22,520 | 0 / 3,280 | 4,307 / 181 |
+| Four turn-user scenarios | 7.226 | 0.536 | 0.159 | 0.096 | 22,192 | 0 / 4,704 | 4,799 / 17 |
+| Wire and grant timing | 34.452 | 1.677 | 0.436 | 0.061 | 30,212 | 472 / 3,656 | 36,536 / 18 |
+| 30 overlapping Pi fixtures | 2.931 | 1.189 | 0.447 | 0.558 | 27,036 | 0 / 16,808 | 9,478 / 700 |
+
+The drain phase includes preparing the saved session and waiting for two input polls per active child. From the first update request until the last result, [D50](https://github.com/ticoteam/runner-rattle/actions/runs/52330966752/job/161849649091) took 9.994 s and [D52](https://github.com/ticoteam/runner-rattle/actions/runs/52332063722/job/161853408890) took 1.071 s. The same five attempts reached the hold and renewed in each run. This single regression comparison isolates an unanswered poll at a one-second drain deadline. It does not estimate normal service latency.

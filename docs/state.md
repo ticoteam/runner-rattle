@@ -27,6 +27,8 @@ Run `python3 tests/state/run.py "$binary" "$reference"` in the trusted GitHub-ho
 
 ## Repair validation
 
+[Hosted diagnostic 52332063722](https://github.com/ticoteam/runner-rattle/actions/runs/52332063722/job/161853408700) at e33cc53 passed the recovery, rejection, repair, page seek and pressure cases. The conditional retention race fixture was added later.
+
 Recovery validates a whole attempt before extending either store. A late gap, malformed payload, acknowledgement outside a saved request, or conflicting terminal result can no longer commit the first page of a rejected import. An unreadable committed journal with a valid attempt name now blocks startup even when there is no corresponding SQL receipt. A final record without a newline is still a torn write. Recovery truncates that suffix without trying to decode a partial UTF-8 character.
 
 The validator reads committed lines from the locked file and compares them to SQLite in pages of 100, including rows already acknowledged. The first SQL page includes malformed nonpositive numbers. Later pages seek on the attempt and sequence key. The hosted test inspects the query plan for the sequence condition. Only a missing suffix needs a second pass. Each import page checkpoints its acknowledged prefix. This avoids holding a second complete event history. The live outbox still holds outstanding rows, and memory use also depends on the largest journal record, largest SQL page and number of active receipts. The two passes assume the registration lock and the same single writer. A subsequent interruption during repair can leave a valid shorter prefix for the next startup.

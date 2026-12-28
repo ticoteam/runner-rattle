@@ -533,8 +533,103 @@ def run(root, binary, hub):
     print("PASS parked Codex pause before second prompt")
 
 
+PROBE = r'''
+from pathlib import Path
+import json, sys
+assert sys.argv[1:] == ["probe", "claude", "sample"]
+version = Path("fake/claude.py").read_text().splitlines()[0].removeprefix("# ")
+with Path("queries").open("a") as log:
+    print(version, file=log)
+print(json.dumps(dict(synthetic=True, installed=True, authenticated="ready", version=version)))
+'''
+
+PROGRAM = r'''
+from pathlib import Path
+import json, sys
+request = json.loads(sys.stdin.readline())
+name = request["message"]["content"][0]["text"]
+options = ["--name", "--thinking-display", "--effort"]
+with (Path(__file__).parent / "options").open("a") as log:
+    print(json.dumps([name, *[flag in sys.argv for flag in options]]), file=log)
+thread = sys.argv[sys.argv.index("--session-id") + 1]
+print(json.dumps(dict(type="system", subtype="init", session_id=thread)), flush=True)
+print(json.dumps(dict(type="result", result="done")), flush=True)
+sys.stdin.read()
+'''
+
+
+class ReprobeHub(Handler):
+    def do_GET(self):
+        self.reply([])
+
+    def do_POST(self):
+        hub = self.server
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        aid, op = self.path.split("/")[-2:]
+        if op == "claim" and hub.index == len(hub.done) and hub.index < len(hub.order):
+            case = hub.order[hub.index]
+            hub.index += 1
+            return self.reply(dict(attempt=dict(id=case, bot=case, lease_seconds=90, prompt=case,
+                config=dict(runtime="claude", reasoning_effort="high", synthetic_claude_version="2.1.999 (Claude Code)"))))
+        if op == "events":
+            return self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        if op == "heartbeat":
+            return self.reply(dict(turns_at_once=1))
+        if op == "started":
+            validate_start(data)
+        if op == "complete":
+            if aid == "again":
+                install_fixture(hub.folder, "2.1.75 (Claude Code)")
+            if aid == "older":
+                install_fixture(hub.folder, "unrecognized")
+            hub.done[aid] = data
+        self.reply({})
+        if len(hub.done) == len(hub.order):
+            hub.end.set()
+
+
+def install_fixture(folder, version):
+    staged = folder / "next.py"
+    staged.write_text("# " + version + "\n" + PROGRAM)
+    staged.replace(folder / "claude.py")
+
+
+def reprobe(root, binary, hub):
+    hub.folder = root / "fake"
+    hub.folder.mkdir()
+    (hub.folder / "tool.py").write_text(PROBE)
+    install_fixture(hub.folder, "2.1.332 (Claude Code)")
+    hub.order = ("modern", "again", "older", "unknown")
+    hub.index, hub.done, hub.end = 0, {}, Event()
+    config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="probe", capacity=1,
+                  runtimes=dict(claude=dict(probe="sample", managed_settings=True)))
+    (root / "runner.json").write_text(json.dumps(config))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert hub.end.wait(35), f"reprobe blocked at case {hub.index}"
+        for name in hub.order:
+            validate_completion(hub.done[name])
+            assert hub.done[name]["outcome"] == "completed", "probe launch " + name
+        observations = [json.loads(line) for line in (hub.folder / "options").read_text().splitlines()]
+        assert observations == [["modern", True, True, True], ["again", True, True, True],
+                                ["older", False, False, True], ["unknown", False, False, False]], "version flags"
+        assert (root / "queries").read_text().splitlines() == [
+            "2.1.332 (Claude Code)", "2.1.75 (Claude Code)", "unrecognized"], "version cache"
+    finally:
+        child.terminate()
+        assert child.wait(timeout=10) == 0
+    print("PASS Claude release reprobe, reuse, rollback and unknown flag handling")
+
+
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), ReprobeHub) as hub:
+        Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            reprobe(Path(tmp), binary, hub)
+        finally:
+            hub.shutdown()
     for case in ("before", "after", "timeout", "refusal", "paused"):
         release(binary, case)
         print("PASS parked Codex", case)

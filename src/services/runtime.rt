@@ -41,6 +41,7 @@ fn inputs(config: &Json, assignments: &Json, kind: &str, probe: &Json) -> String
     let mut data = vec![config.get("default_profile").clone(), probe.get("_login_generation").clone(),
         probe.get("signed_out").clone(), Json::Flag(probe.get("authenticated").text() == "rejected"),
         Json::Flag(hold_listing(probe))];
+    if kind == "claude" { data.push(crate::engine::claude_program().unwrap_or(Json::Null)); }
     for (name, row) in config.get("profiles").fields() {
         data.push(Json::string(name));
         data.push(row.get("dir").clone());
@@ -139,6 +140,7 @@ impl Probes {
             p.wanted = true;
             let mut updated = row.clone();
             updated.remove("_probe_models");
+            if kind == "claude" && p.status.is_empty() { updated.remove("version"); }
             if !p.status.is_empty() {
                 updated.set("installed", Json::Flag(p.installed));
                 updated.set("version", Json::string(&p.version));
@@ -227,6 +229,28 @@ impl Probes {
         for p in &self.entries {
             if !p.id.is_empty() { actions.push(signal(&p.id, "KILL")); }
         }
+    }
+}
+
+// Only a configured fixture label enables the startup gate. Re-evaluate
+// the probe's scope at admission as the program may have been replaced
+// after the last heartbeat. Unknown or late replies permit baseline flags.
+impl super::Services {
+    pub(crate) fn claude_pending(&mut self, config: &mut Json, assignments: &Json,
+        attempt: &mut Json, elapsed: u64) -> bool {
+        let runtime = attempt.get("config").get("runtime").text();
+        if !matches!(runtime, "claude" | "claude-code" | "claude_code") { return false; }
+        let label = config.get("runtimes").get("claude").get("probe").text();
+        if !crate::engine::safe(label) || label.len() > 64 { return false; }
+        self.runtime.prepare(config, assignments);
+        let probe = self.runtime.entries.iter().find(|p| p.runtime == "claude" && p.wanted);
+        if elapsed < DEADLINE && probe.is_some_and(|p| p.status.is_empty()) { return true; }
+        let version = probe.filter(|p| p.installed && !p.status.is_empty())
+            .map_or("", |p| p.version.as_str());
+        let mut cfg = attempt.get("config").clone();
+        cfg.set("synthetic_claude_version", Json::string(version));
+        attempt.set("config", cfg);
+        false
     }
 }
 

@@ -8,6 +8,7 @@ mod capture;
 mod thread;
 mod timings;
 mod resume;
+pub(crate) use resume::claude_program;
 mod capacity;
 mod inputs;
 mod goals;
@@ -333,6 +334,7 @@ impl Engine {
         } else { attempt.get("thread_id").text() };
         let program = resume::program(&self.config, &attempt);
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty() && program.is_some()
+            && !worktrees::notes::selected(&self.config, &attempt)
             && !attempt.get("config").get("memory_pass").flag()
             && !attempt.get("_managed_plans").flag()
             && matches!(attempt.get("browser_exit"), Json::Null)
@@ -879,7 +881,8 @@ impl Engine {
                             }
                         }
                     }
-                } else if memory && w.completion.has("outcome") && !w.exited {
+                } else if (memory || worktrees::notes::selected(&self.config, &w.attempt)) &&
+                    w.completion.has("outcome") && !w.exited {
                     // Keep renewing while the provider releases its private checkout.
                     if w.stopping == 0 {
                         w.close();
@@ -920,6 +923,17 @@ impl Engine {
                             }
                         }
                     }
+                    if permitted && w.started && !w.interrupted && w.completion.get("outcome").text() == "completed" &&
+                        !w.completion.has("fallback") && worktrees::notes::selected(&self.config, &w.attempt) {
+                        if w.checkout.verify(&w.cwd).is_err() ||
+                            worktrees::notes::save(&self.config, &w.attempt, &w.cwd).is_err() {
+                            let mut note = Json::new();
+                            note.set("text", Json::string("Local notes could not be committed. Review the generated checkout."));
+                            if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot journal the local notes warning".to_string());
+                            }
+                        }
+                    }
                     let mut finished = w.finish(now, park)?;
                     let busy = park && w.host.background(now);
                     if busy { finished.set("background", Json::Flag(true)); }
@@ -943,10 +957,15 @@ impl Engine {
                 } else if permitted && !w.interrupted && blocked.get(slot).copied().unwrap_or(false) {
                     checkouts::wait(w, &self.hub, &mut self.requests, now);
                 } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
+                    if !w.started && !w.recovery.probed {
+                        w.recovery.probed = !self.services.claude_pending(&mut self.config, &self.assignments,
+                            &mut w.attempt, now.saturating_sub(w.claimed));
+                    }
                     let room = admission::room(places, state.get("capacity").number(),
                         state.get("routine_limit").number(), admission::person(w.attempt.get("message")));
                     let occupied = w.started || w.admission.local;
-                    if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || room {
+                    if (w.started || w.recovery.probed) &&
+                        (occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || room) {
                         let idle = if self.users.full() {
                             self.parked.iter().find(|p| !p.busy && p.host.idle_pi() && !self.lifecycle.preparing(p.handle))
                         } else { None };

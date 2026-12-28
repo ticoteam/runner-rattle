@@ -7,11 +7,15 @@ use crate::turn::continuity;
 // A missing file or any alternate path disables reuse. The tuple remains
 // process-local and never enters the provider event stream.
 pub(super) fn program(config: &Json, attempt: &Json) -> Option<Json> {
-    use std::os::unix::fs::MetadataExt;
     let runtime = attempt.get("config").get("runtime").text();
     if !config.get("keep_warm").flag() || !matches!(runtime, "claude" | "claude-code" | "claude_code") {
         return Some(Json::Null);
     }
+    claude_program()
+}
+
+pub(crate) fn claude_program() -> Option<Json> {
+    use std::os::unix::fs::MetadataExt;
     let parent = std::fs::symlink_metadata("fake").ok()?;
     if !parent.is_dir() { return None; }
     let file = std::fs::symlink_metadata("fake/claude.py").ok()?;
@@ -22,6 +26,7 @@ pub(super) fn program(config: &Json, attempt: &Json) -> Option<Json> {
 
 #[derive(Default)]
 pub struct Recovery {
+    pub probed: bool,
     pub meter: crate::providers::meter::Meter,
     pub cache: crate::turn::cache::Cache,
     pub prior_report: Option<Json>,

@@ -143,6 +143,12 @@ The [managed private room fixture](../tests/worktrees/personal.py) exercises a p
 
 The supervisor receives synthetic placeholder variables in a minimal test environment. The fake children require those names to be absent and verify the restricted Git configuration. There are no credentials, push attempts, grant refreshes or helper invocation in this test. The host uses an environment allowlist, so this covers the child boundary and leaves the pinned helper rewriting behavior unverified. A stale memory ledger prevents a personal room at the same path from being allocated or discarded.
 
+## Turn-scoped note commits
+
+The [notes fixture](../tests/worktrees/notes.py) exercises local Git on generated task and main checkouts. It requires the explicit synthetic_note_commits and synthetic_session_checkouts options, a configured bot base and a private rattle-notes marker under its Git directory. The marker binds the bot and runner names to the Git directory identity. A linked task needs a matching ready registration. The provider must exit before the runner records notes on a completed controlled turn. A failed or stateless turn leaves its changes untouched.
+
+Only memory and knowledge directories are eligible. The runner checks the configured checkout, branch, Git gate, regular files, size bounds and owner registration. The supervisor restricts argument vectors, the generated configuration and hooks, and the exact message derived from a validated run ID. A path-limited commit includes a Tico-Run trailer. The fixture verifies an unrelated staged deletion, two versions of a code file, uncommitted scratch, a stateless task commit, a link, a Git attribute file and a disputed bot owner. The synthetic scope excludes publications, artifact holds, rebasing, merging other lanes, stamping older commits and upstream recovery. An unsuccessful commit can leave intent-to-add entries for review.
+
 ## Memory passes
 
 [Hosted storage diagnostic 52329396163](https://github.com/ticoteam/runner-rattle/actions/runs/52329396163/job/161844223760) at f2a4ec4 passed the branch bot and shared private checkout, guidance, approved fallback, memory exit, discard, retained ownership and unchanged Git heads cases. Later ownership checks have their own test revision.

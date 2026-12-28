@@ -176,6 +176,69 @@ def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
             proc.wait()
 
 
+def note_git(root, cwd, args):
+    """Allow only a marked synthetic repository and two literal directory names."""
+    if args[:3] == ["add", "-N", "--"]:
+        scope = args[3:]
+    elif (args[:4] == ["commit", "-q", "--only", "-m"] and len(args) >= 7 and args[5] == "--" and
+          re.fullmatch(r"Memory from run ([a-z][a-z0-9_-]{0,49})\n\nTico-Run: \1", args[4])):
+        scope = args[6:]
+    else:
+        return False
+    if scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
+        return False
+    location = re.fullmatch(r"projects/(sessions/)?bot-([a-z][a-z0-9_-]{0,49})(?:/([a-z][a-z0-9_-]{0,49}))?",
+                            cwd.relative_to(root).as_posix())
+    if not location or bool(location[1]) != bool(location[3]):
+        return False
+    bot, task = location[2], location[3]
+    base = root / "projects" / ("bot-" + bot)
+    common = base / ".git"
+
+    def text(path):
+        if (below(root, path) != path or not path.is_file() or path.stat().st_nlink != 1 or
+                path.stat().st_uid != os.getuid() or path.stat().st_size > 65536):
+            raise ValueError("unverified note fixture")
+        return path.read_text()
+
+    config = json.loads(text(root / "runner.json"))
+    runner = config.get("runner_id", "")
+    if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner) or config.get("synthetic_note_commits") is not True or
+            config.get("synthetic_session_checkouts") is not True or config.get("projects_dir") != "projects" or
+            config.get("repos", {}).get(bot) != base.relative_to(root).as_posix() or
+            below(root, common) != common or not common.is_dir()):
+        return False
+    inode = f"{common.stat().st_dev}-{common.stat().st_ino}"
+    if json.loads(text(common / "rattle-notes")) != dict(runner=runner, bot=bot, admin=inode):
+        return False
+    # The generated fixture starts with just the four Git init defaults.
+    lines = [s.strip().lower() for s in text(common / "config").splitlines()]
+    if lines != ["[core]", "repositoryformatversion = 0", "filemode = true", "bare = false", "logallrefupdates = true"]:
+        return False
+    if any(item.is_symlink() or not item.name.endswith(".sample") for item in (common / "hooks").iterdir()):
+        return False
+    admin = common
+    if task:
+        admin = Path(text(cwd / ".git").strip().removeprefix("gitdir: "))
+        if (admin.parent != common / "worktrees" or below(root, admin) != admin or
+                text(admin / "commondir").strip() != "../.." or text(admin / "gitdir").strip() != str(cwd / ".git")):
+            return False
+        record = root / f"projects/.rattle-worktrees/{len(task)}-{task}-{len(bot)}-{bot}.json"
+        row = json.loads(text(record))
+        if (row.get("task_id") != task or row.get("repo") != bot or row.get("expected_base") != inode or
+                row.get("path") != f"sessions/bot-{bot}/{task}" or row.get("checkout_state") != "ready"):
+            return False
+    branch = f"rattle-session/{bot}/{task}" if task else "main"
+    if text(admin / "HEAD").strip() != "ref: refs/heads/" + branch:
+        return False
+    refused = [common / "info/attributes", cwd / ".gitattributes", common / "config.worktree",
+               admin / "config.worktree", admin / "MERGE_HEAD", admin / "CHERRY_PICK_HEAD",
+               admin / "REVERT_HEAD", admin / "rebase-merge", admin / "rebase-apply"]
+    if any(p.exists() or p.is_symlink() for p in refused):
+        return False
+    return all((cwd / name).is_dir() and below(root, cwd / name) == cwd / name for name in scope)
+
+
 def fixture_git(root, cwd, args):
     """Allow only the source -> bare mirror -> base links in this fixture."""
     if not args:
@@ -446,7 +509,7 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if fixture_git(self.root, cwd, args):
+            if fixture_git(self.root, cwd, args) or note_git(self.root, cwd, args):
                 pass
             elif args in INSTRUCTION_READS:
                 raise ValueError("expected generated base for instruction probe")
@@ -521,6 +584,15 @@ class Processes:
                 return dict(error="provider file absent before allocation")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] == "login" and req.get("cwd") not in ("", ".", None):
+                # The scheduler selects a generated home. Never resolve an
+                # alias to another fixture's directory for a profile job.
+                relative = req["cwd"]
+                if (not re.fullmatch(r"(?:profiles/[a-zA-Z0-9_][a-zA-Z0-9._-]{0,199}|"
+                                     r"state-[a-zA-Z0-9._-]+/acp-plan-[0-9a-f-]{36})", relative)
+                        or cwd != self.root / relative or not cwd.is_dir()):
+                    raise ValueError("invalid synthetic login directory")
+                env["HOME"] = str(cwd)
             if req["provider"] in ("pi", "codex", "claude", "antigravity"):
                 for name, value in req.get("env", {}).items():
                     if name in ("TICO_LEASE_FILE", "TICO_SKILLS_DIR"):

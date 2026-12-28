@@ -1,4 +1,5 @@
 use super::{Accounts, Json, child, http, kill, label, receipts, report, runtime};
+mod connect;
 
 pub struct Work {
     pub id: String,
@@ -21,6 +22,7 @@ pub struct Work {
     removal: Option<super::removal::Removal>,
     unavailable: bool,
     progress: super::progress::Progress,
+    connect: Option<connect::Connect>,
     received: u64,
     models: bool,
     version: Option<String>,
@@ -46,6 +48,12 @@ impl Work {
                 if line.len() > 65_536 { return; }
                 let Some(frame) = Json::parse(line) else { return };
                 if !frame.get("synthetic").flag() { return; }
+                if let Some(connect) = &mut self.connect {
+                    if connect.checking() {
+                        connect.read(&frame);
+                        return;
+                    }
+                }
                 if self.login() && self.progress.observe(&frame, now.saturating_sub(self.received)) {
                     if self.progress.blocked() {
                         self.verified = false;
@@ -53,6 +61,10 @@ impl Work {
                         return;
                     }
                     if !frame.has("verified") { return; }
+                }
+                if let Some(connect) = &mut self.connect {
+                    connect.read(&frame);
+                    return;
                 }
                 self.verified = frame.get("verified").flag();
                 if self.kind == "recheck" {
@@ -76,6 +88,21 @@ impl Work {
             }
             "exit" if self.live() => {
                 let ok = self.stage == "running" && now < self.until && event.get("code").stringify() == "0";
+                if let Some(connect) = &mut self.connect {
+                    if self.stage == "running" && now < self.until {
+                        match connect.exited(&event.get("code").stringify()) {
+                            Some(verdict) => self.verified = verdict,
+                            None => {
+                                if connect.checking() {
+                                    self.until = self.until.min(now.saturating_add(30_000));
+                                }
+                                self.stage = "new";
+                                return;
+                            }
+                        }
+                    }
+                    self.connect = None;
+                }
                 self.verified &= ok;
                 self.stage = if self.stage == "cancel" { "done" } else if self.verified && self.kind == "switch" {
                     self.until = now.saturating_add(30_000);
@@ -242,6 +269,9 @@ impl Accounts {
             until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
             verified: false, committed: false, confirmed: false, unavailable, removal: None,
             progress: super::progress::Progress::default(),
+            connect: if kind == "connect" && rt == "antigravity" {
+                Some(connect::Connect::default())
+            } else { None },
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
             version: None,
@@ -398,8 +428,19 @@ impl Accounts {
                     _ if job.login() => 900_000,
                     _ => 15_000,
                 };
-                job.until = now.saturating_add(limit);
-                actions.push(child(&job.id, &job.kind, &job.runtime, &job.profile));
+                if let Some(connect) = &mut job.connect {
+                    if !connect.checking() { job.until = job.received.saturating_add(limit); }
+                    let command = if now < job.until { connect.launch(config, &job.id) } else { None };
+                    let Some(launch) = command else {
+                        job.connect = None;
+                        job.stage = "report";
+                        continue;
+                    };
+                    actions.push(launch);
+                } else {
+                    job.until = now.saturating_add(limit);
+                    actions.push(child(&job.id, &job.kind, &job.runtime, &job.profile));
+                }
                 job.stage = "running";
             }
             if job.stage == "cancel" || (job.stage == "running" && now >= job.until) {
@@ -407,6 +448,7 @@ impl Accounts {
                 job.stage = if job.stage == "cancel" { "done" } else { "kill" };
             }
             if job.stage == "running" {
+                if let Some(connect) = &mut job.connect { connect.flush(&job.id, actions); }
                 if let Some(action) = job.progress.report(&job.id, &job.request, now) { actions.push(action); }
             }
             if job.progress.pending { continue; }
@@ -499,6 +541,9 @@ impl Accounts {
                 actions.push(job.message(false));
                 job.stage = "sending";
             }
+        }
+        for job in &mut self.jobs {
+            if job.finished() && job.connect.is_some() { job.connect = None; }
         }
     }
 }

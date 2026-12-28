@@ -8,6 +8,7 @@ mod release;
 mod git;
 mod rooms;
 pub mod memory;
+pub mod notes;
 pub mod relationship;
 mod maintenance;
 mod departures;

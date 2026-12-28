@@ -1,0 +1,118 @@
+//! The Antigravity side sign-in runs only fake/login.py. Both phases
+//! use the same private disposable working directory and a format marker.
+use super::{Json, child};
+use crate::accounts::slot;
+
+#[derive(Default)]
+pub(super) struct Connect {
+    home: Option<slot::Home>,
+    legacy: bool,
+    unsupported: bool,
+    prepared: bool,
+    step: u64,
+    writing: bool,
+    valid: bool,
+}
+
+fn offers_model(session: &Json) -> bool {
+    crate::providers::acp_conversation(session.get("sessionId").text()) &&
+        session.get("configOptions").list().iter().any(|row| {
+            row.get("type").text() == "select" && row.get("id").text() == "model" &&
+                row.get("options").list().iter().any(|item| {
+                    let offered = |v: &Json| !v.get("value").text().trim().is_empty();
+                    offered(item) || item.get("options").list().iter().any(offered)
+                })
+        })
+}
+
+impl Connect {
+    fn encoding(&self) -> &'static str {
+        if self.legacy { "legacy" } else { "unified" }
+    }
+
+    pub(super) fn launch(&mut self, config: &Json, id: &str) -> Option<Json> {
+        let runner = config.get("runner_id").text();
+        if !crate::engine::safe(runner) { return None; }
+        let base = format!("state-{runner}");
+        if self.home.is_none() { self.home = Some(slot::create(&base, self.encoding())?); }
+        let home = self.home.as_ref()?;
+        if !home.intact(self.encoding()) { return None; }
+        let kind = if self.step > 0 { "verify" } else if self.legacy { "connect-legacy" } else { "connect" };
+        let mut row = child(id, kind, "antigravity", "");
+        row.set("cwd", Json::Text(format!("{base}/{}", home.name)));
+        Some(row)
+    }
+
+    pub(super) fn checking(&self) -> bool { self.step > 0 }
+
+    pub(super) fn read(&mut self, frame: &Json) {
+        if !self.checking() {
+            if self.prepared || self.unsupported {
+                self.valid = false;
+                self.prepared = false;
+                self.unsupported = false;
+                return;
+            }
+            self.unsupported = !self.legacy && !frame.get("verified").flag() && matches!(
+                frame.get("category").text(), "unsupported_login" | "unsupported_no_browser");
+            self.prepared = frame.get("verified").flag() && frame.get("encoding").text() == self.encoding();
+            return;
+        }
+        let result = frame.get("result");
+        if self.writing || self.step > 3 || frame.has("method") || frame.get("id").number() != self.step ||
+            !matches!(frame.get("error"), Json::Null) || !matches!(result, Json::Object(_)) ||
+            (self.step == 3 && !offers_model(result)) {
+            self.valid = false;
+            self.step = 4;
+        } else {
+            self.valid = self.step == 3;
+            self.step += 1;
+        }
+        self.writing = true;
+    }
+
+    pub(super) fn flush(&mut self, id: &str, actions: &mut Vec<Json>) {
+        if !self.writing { return; }
+        self.writing = false;
+        let mut action = Json::op(if self.step <= 3 { "out" } else { "close" });
+        action.set("id", Json::string(id));
+        let mut params = Json::new();
+        let method = match self.step {
+            1 => {
+                params.set("protocolVersion", Json::uint(1));
+                params.set("clientCapabilities", Json::new());
+                "initialize"
+            }
+            2 => { params.set("methodId", Json::string("fixture")); "authenticate" }
+            3 => {
+                params.set("cwd", Json::string("."));
+                params.set("mcpServers", Json::List(Vec::new()));
+                "session/new"
+            }
+            _ => { actions.push(action); return; }
+        };
+        let mut frame = Json::new();
+        frame.set("jsonrpc", Json::string("2.0"));
+        frame.set("id", Json::uint(self.step));
+        frame.set("method", Json::string(method));
+        frame.set("params", params);
+        action.set("frame", frame);
+        actions.push(action);
+    }
+
+    // None requests exactly one more child. A verdict ends this job.
+    pub(super) fn exited(&mut self, code: &str) -> Option<bool> {
+        if !self.home.as_ref().is_some_and(|home| home.intact(self.encoding())) { return Some(false); }
+        if self.checking() { return Some(code == "0" && self.valid && self.step == 4); }
+        if code == "1" && self.unsupported && !self.legacy {
+            self.legacy = true;
+            self.unsupported = false;
+            self.home = None;
+            return None;
+        }
+        if code != "0" || !self.prepared { return Some(false); }
+        self.step = 1;
+        self.writing = true;
+        None
+    }
+}

@@ -10,7 +10,7 @@ import threading
 from lanes import git
 from restart import Endpoint
 
-JOBS = ("failed", "changed", "retained", "substitute", "disputed")
+JOBS = ("failed", "changed", "quiet", "reverse", "retained", "substitute", "disputed")
 CLAUDE = r'''
 import json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ["HOME"])
@@ -18,7 +18,7 @@ here = pathlib.Path.cwd()
 key = here.name.removeprefix("memory-")
 assert root.parent == pathlib.Path("/tmp") and root.name.startswith("runner-rattle-")
 assert here == root / f".rattle-personal/nightly/ops/memory-{key}"
-assert key in ("failed", "changed", "retained", "substitute", "disputed")
+assert key in ("failed", "changed", "quiet", "reverse", "retained", "substitute", "disputed")
 assert json.loads(sys.stdin.readline())["type"] == "user"
 def local(*args):
     return subprocess.check_output(["/usr/bin/git", *args], cwd=here,
@@ -30,12 +30,15 @@ def local(*args):
 assert not local("remote")
 assert (here/".git").is_dir() and not (here/".git").is_symlink()
 base = local("rev-parse", "HEAD")
-(here/"memory").mkdir()
-(here/"memory/note").write_text("private")
-local("add", "--", "memory/note")
-local("commit", "-qm", "isolated update")
-assert local("rev-parse", "HEAD") != base
-(here/"stray.txt").write_text("loose")
+if key != "quiet":
+    (here/"memory").mkdir()
+    (here/"memory/note").write_text("private")
+    (here/"stray.txt").write_text("loose")
+    local("add", "--", "stray.txt" if key == "reverse" else "memory/note")
+    local("commit", "-qm", "isolated update")
+    assert local("rev-parse", "HEAD") != base
+else:
+    assert not local("status", "--porcelain")
 if key == "retained":
     (here/".rattle-preserve").touch()
 elif key == "substitute":
@@ -77,8 +80,9 @@ def snapshot(hub, key):
         main=not git(root, "bot-ops", "status", "--porcelain") and
              git(root, "bot-ops", "rev-parse", "HEAD") == hub.seed and
              git(root, "comparison.git", "rev-parse", "main") == hub.seed,
-        reported=any(text.startswith("Nightly memory tidy kept an unverified private checkout" if retained
-                                     else "Nightly memory tidy: this pass changed") for text in hub.notes[key]),
+        reported=(not any(text.startswith("Nightly memory tidy") for text in hub.notes[key]) if key == "quiet"
+                  else any(text.startswith("Nightly memory tidy kept an unverified private checkout" if retained
+                           else "Nightly memory tidy: this pass changed") for text in hub.notes[key])),
     )
 
 
