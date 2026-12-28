@@ -167,6 +167,7 @@ def measure(root, binary, hub, size, policy, round_number):
         assert cost["exit_code"] == 0 and cost["sqlite_calls"] > 0
         row.update(**cost, hub=hub_cost, round=round_number, duration_s=duration,
                    revision=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"],
+                   app_revision=os.getenv("APP_REVISION", os.environ["GITHUB_SHA"]),
                    flavor=os.environ["MEASURE_FLAVOR"])
         row["total_cpu_s"] = sum(row[actor]["cpu_s"] for actor in ("hub", "runner", "adapter"))
         row["total_average_cores"] = row["total_cpu_s"] / duration

@@ -19,9 +19,14 @@ dest.mkdir(exist_ok=True)
 store = Path(os.environ["RUNNER_TEMP"]) / "study-cache"
 if cache == "warm":
     assert (store / "debug").is_dir() and (store / "proofs").is_dir()
+    assert (store / "optimized").is_dir()
+    seed = int((store / "seed").read_text())
+    assert seed in range(1, 6)
 else:
     assert not store.exists()
 store.mkdir(exist_ok=True)
+if cache == "cold":
+    (store / "seed").write_text(str(round_id))
 repo = f"--repository_cache={store}/repo"
 flags = ["--jobs=3", "--sandbox_default_allow_network=false"]
 bazel = ["bazel", "--batch"]
@@ -125,6 +130,7 @@ def runtime():
 if __name__ == "__main__":
     compiler = Path("toolchain/rattle/build/rattle")
     summary = dict(kind=cache, round=round_id, revision=os.environ["GITHUB_SHA"],
+                   app_revision=os.environ["APP_REVISION"], seed=seed if cache == "warm" else None,
                    run=os.environ["GITHUB_RUN_ID"], system=platform.machine(), jobs=3,
                    compiler_revision=subprocess.check_output(["git", "-C", "toolchain", "rev-parse", "HEAD"],
                                                              text=True).strip(),

@@ -31,6 +31,7 @@ def run(label, command, *, stdout=None):
         if entry.parts[:1] == ("tests",) and ".." not in entry.parts and entry.suffix in (".py", ".sh"):
             row["fixture"] = entry.as_posix()
     row.update(phase=label, exit_code=proc.returncode, revision=os.environ["GITHUB_SHA"],
+               app_revision=os.getenv("APP_REVISION", os.environ["GITHUB_SHA"]),
                run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                architecture=platform.machine(), cores=os.cpu_count(),
                ram_kib=os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 1024,

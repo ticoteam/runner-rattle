@@ -125,7 +125,12 @@ def children(parent):
 
 def memory(pid):
     text = Path(f"/proc/{pid}/smaps_rollup").read_text()
-    return {k.lower()+"_kib": int(v) for k, v in re.findall(r"^(Rss|Pss):\s+(\d+) kB$", text, re.M)}
+    row = {k.lower()+"_kib": int(v) for k, v in re.findall(r"^(Rss|Pss):\s+(\d+) kB$", text, re.M)}
+    # Fields 14 and 15 are process CPU ticks, excluding child time.
+    stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    hz = os.sysconf("SC_CLK_TCK")
+    row.update(user_to_barrier_s=int(stat[11])/hz, system_to_barrier_s=int(stat[12])/hz)
+    return row
 
 
 def sample(h, home, parent):
@@ -146,7 +151,7 @@ def sample(h, home, parent):
     result = {}
     for label, pids in groups.items():
         rows = [memory(pid) for pid in pids]
-        for key in ("rss_kib", "pss_kib"):
+        for key in ("rss_kib", "pss_kib", "user_to_barrier_s", "system_to_barrier_s"):
             result[label+"_"+key] = sum(row[key] for row in rows)
     result["scan_ms"] = (monotonic()-began)*1000
     assert children(parent) == reapers | {runner}
@@ -197,6 +202,7 @@ def exercise(home, h):
             assert stored == h.events[aid]
             assert db.execute("select ack,phase from attempts where id=?", (aid,)).fetchone() == (5,"synced")
     result.update(revision=os.environ["GITHUB_SHA"], flavor=os.environ["MEASURE_FLAVOR"],
+                  app_revision=os.getenv("APP_REVISION", os.environ["GITHUB_SHA"]),
                   round=iteration, turns=size, starts=len(h.starts), concurrent=size, completions=len(h.finished),
                   events=5*size, exact=True, provider="pi", to_barrier_s=reached-origin, to_complete_s=done-origin)
     return result

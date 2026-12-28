@@ -18,6 +18,7 @@ jobs:
       sample: ${{ matrix.sample }}
   warm:
     needs: cold
+    if: ${{ !cancelled() && github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +35,7 @@ jobs:
       sample: 1
   report:
     needs: [cold, warm, runtime]
-    if: always() && github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    if: ${{ !cancelled() && github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' }}
     permissions:
       contents: read
       actions: read

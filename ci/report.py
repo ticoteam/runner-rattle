@@ -100,9 +100,11 @@ def collect(run, jobs, billing):
                 measured = job_data(by_name[name], run, billing)
                 if kind == "warm":
                     assert "Restore matching baseline" in measured
-                if name == "cold-1":
-                    assert "Save first cold worker outputs" in measured
                 summary = load(path / "summary.json")
+                if "app_revision" in run:
+                    assert summary["app_revision"] == run["app_revision"] and not summary["failures"]
+                    if kind == "warm":
+                        assert summary["seed"] in ROUNDS
                 assert (summary["revision"], summary["kind"], summary["round"]) == (revision, kind, index)
                 assert summary["system"] == "x86_64" and summary["run"] == os.environ["GITHUB_RUN_ID"]
                 phases = [json.loads(line) for line in read(path / "phases.jsonl").splitlines()]
@@ -127,6 +129,10 @@ def collect(run, jobs, billing):
     compilers = {v["summary"]["compiler_sha256"] for v in data.values()}
     if len(ids) != 1 or len(compilers) != 1:
         errors.append("Missing or inconsistent compiler or source fingerprint")
+    if "app_revision" in run:
+        seeds = {v["summary"]["seed"] for k, v in data.items() if k.startswith("warm-")}
+        if len(seeds) != 1 or any(f"cold-{i}" not in data for i in seeds):
+            errors.append("Missing or inconsistent successful cold cache seed")
     expected = {f"{kind}/{part}" for kind in ("cold", "warm")
                 for part in (*BUILDS, "job", "bytes/debug", "bytes/optimized")}
     expected.update(f"{kind}/{n}/{policy}" for n, policy in LOADS for kind in ("sim", "wall", "http"))
@@ -145,7 +151,8 @@ def collect(run, jobs, billing):
 def render(report):
     run = report["run"]
     title = "INCOMPLETE" if report["errors"] else "Five checked rounds"
-    lines = [f"# {title}", "", f"[GitHub Actions]({run['html_url']}) at {run['head_sha']}", "",
+    lines = [f"# {title}", "", f"[GitHub Actions]({run['html_url']}) with driver {run['head_sha']}",
+             f"and application {run.get('app_revision', run['head_sha'])}", "",
              "Each cell gives the median and range across five successful rounds. CPU includes waited children. "
              "RSS is the largest single process. Ingress latencies are within-round nearest-rank p95 values. "
              "HTTP totals include the adapter and hub. Outer phases include validation. "
@@ -172,7 +179,9 @@ if __name__ == "__main__":
     assert __debug__ and os.environ["GITHUB_ACTIONS"] == "true"
     billed = {j["job_id"]: j["duration_ms"] for osrow in load("timing.json").get("billable", {}).values()
               for j in osrow.get("job_runs", [])}
-    report = collect(load("run.json"), load("jobs.json")["jobs"], billed)
+    run = load("run.json")
+    run["app_revision"] = read("ci/study.baseline").strip()
+    report = collect(run, load("jobs.json")["jobs"], billed)
     dest = Path("results")
     dest.mkdir(exist_ok=True)
     (dest / "comparison.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

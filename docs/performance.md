@@ -175,3 +175,25 @@ The phase file retains exit codes, the summary lists failures, and the worker
 still fails. A failed worker cannot contribute to a complete comparison.
 The report controls inject failing exit codes in a separate temporary directory
 to check scheduling. Those controls contribute no timings to a study.
+
+### Frozen checked comparison A
+
+The application, test suite and helper are pinned to
+[5b4aea1](https://github.com/ticoteam/runner-rattle/actions/runs/52350396187).
+The separate workflow revision provides the sampling and reporting scripts.
+The worker checks both revisions and verifies the compiler digest. All
+five cold workers start with empty application caches. The first successful
+cold cache reservation seeds the five warm workers, with the sample number
+written inside that cache. A sibling failure cannot block warm scheduling.
+Only an exact cache match in the same run and attempt is accepted.
+The cache contains separate debug, proof and optimized action directories.
+A missing seed, failure, mixed inputs or missing sample prevents a complete
+result. The source stamp includes the pinned C reaper and Python adapters.
+This cohort predates selective child cleanup.
+
+Each overlap sample records per-role RSS, PSS and process user and system
+CPU through the barrier at kernel tick precision. The scan is sequential
+while all children wait. Full-command wait4 measurements include teardown,
+child time, block I/O and context switches. HTTP samples account separately
+for hub, adapter including SQLite, and runner. See the phase exits in the
+worker artifacts. No shared Pi pilot times enter this study.
