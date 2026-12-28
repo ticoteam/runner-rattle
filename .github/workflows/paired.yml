@@ -1,0 +1,88 @@
+name: Paired checked application measurements
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/paired.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: Checked pair ${{ matrix.sample }}
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      STUDY_ROUND: ${{ matrix.sample }}
+      APP_REVISION: 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.APP_REVISION }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Check application and measurement revisions
+        run: |
+          test "$(git rev-parse HEAD)" = "$APP_REVISION"
+          test "$(git -C driver rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f driver/ci/paired/action.yml
+          cmp ci/stamp.py driver/ci/stamp.py
+          cmp ci/resources.py driver/ci/resources.py
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - name: Restore pinned compiler
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Record machine and provision swap
+        run: |
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          grep -qw avx2 /proc/cpuinfo
+          grep MemTotal /proc/meminfo
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\):'
+          sudo fallocate -l 16G /swap-rattle
+          sudo chmod 600 /swap-rattle
+          sudo mkswap /swap-rattle
+          sudo swapon /swap-rattle
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      - name: Fetch and verify Bazel
+        run: bash ci/bazel.sh
+      - name: Cold builds, verification and transfer
+        uses: ./driver/ci/paired
+        env:
+          CACHE_STATE: cold
+      - name: Record capacity before the restored builds
+        run: df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      - name: Restored builds and verification
+        uses: ./driver/ci/paired
+        env:
+          CACHE_STATE: warm
+      - name: Report remaining capacity
+        if: always()
+        run: df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
