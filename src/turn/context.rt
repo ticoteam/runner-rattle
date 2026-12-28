@@ -107,7 +107,7 @@ fn history(a: &Json, parts: &mut Vec<String>, page: bool) {
     let logical = key(a);
     let fresh = !a.get("resumed").flag() && after.is_empty() &&
         (logical == "public" || logical.starts_with("root:"));
-    if a.has("moved_history") || a.get("fallback_side").flag() || fresh {
+    if a.has("moved_history") || (a.get("fallback_side").flag() && !a.get("resumed").flag()) || fresh {
         let block = replay(a, 16000);
         if !block.is_empty() { parts.push(block); }
         return;
@@ -129,7 +129,8 @@ fn task(a: &Json, parts: &mut Vec<String>) {
     for k in ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"] { shown.remove(k); }
     parts.push(format!("Assigned task:\n{}", pretty(&shown)));
     let changed = key(a).starts_with("task:") && yes(a.get("config").get("task_model"));
-    if (!a.get("resumed").flag() || changed || yes(a.get("_side_ran"))) && yes(task.get("checkpoint")) {
+    if (!a.get("resumed").flag() || changed || yes(a.get("_side_ran")) || sessions::side(a)) &&
+        yes(task.get("checkpoint")) {
         let at = present(text(task, "checkpoint_at"), "None");
         parts.push(format!("Where this task stood after its last turn ({}):\n{}", at, text(task, "checkpoint")));
     }

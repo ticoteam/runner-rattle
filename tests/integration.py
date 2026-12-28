@@ -197,7 +197,10 @@ def test(root, hub):
     for aid in ("a0", "a1"):
         row = hub.completed[aid]
         assert row["outcome"] == "completed" and row["text"] == "answer"
-        assert row["thread_id"] == "synthetic-session"
+        assert "thread_id" not in row and "error" not in row
+        records = (root / f"state-test/{aid}.outbox").read_text().splitlines()
+        receipt, = [v["data"] for v in map(json.loads, records) if v["op"] == "completion"]
+        assert receipt["thread_id"] == "synthetic-session"
         assert any(e["kind"] == "delta" for e in hub.events[aid].values())
     print("Three concurrent Pi turns, lock exclusion, lost claim, failed uploads, renew/stop and shutdown passed")
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 fn ack(seq: u64) -> Json {
     let mut answer = Json::new();
     answer.set("ack_seq", Json::uint(seq));
+    answer.set("historical", Json::Flag(false));
     answer
 }
 
@@ -368,11 +369,15 @@ pub fn crash(directory: &str, restart: bool) {
     if restart {
         assert!(log.recover(false));
     } else {
-        assert!(log.append("delta", &Json::string("synthetic"), 0));
+        let mut delta = Json::new();
+        delta.set("text", Json::string("synthetic"));
+        assert!(log.append("delta", &delta, 0));
     }
     let request = log.next(0, &load, true).unwrap();
     if !restart {
-        assert!(log.append("status", &Json::string("terminal"), 1));
+        let mut status = Json::new();
+        status.set("phase", Json::string("terminal"));
+        assert!(log.append("status", &status, 1));
         let mut done = Json::new();
         done.set("outcome", Json::string("completed"));
         assert!(log.finish(&done));

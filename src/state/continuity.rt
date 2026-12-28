@@ -67,11 +67,11 @@ pub fn restore(a: &Json, dir: &str) -> Result<(), String> {
         if old.number() != expected { return Ok(()); }
     }
     let mut metadata = Json::new();
-    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision")] {
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision"), ("side", "side_ran")] {
         let tag = s(&format!("{name}:{id}"));
         let saved = first(dir, "rules-get", vec![tag], "digest")?;
         if saved.text().is_empty() { continue; }
-        if name == "interrupted" { metadata.set(key, Json::Flag(true)); }
+        if name == "interrupted" || name == "side" { metadata.set(key, Json::Flag(saved.text() == "1")); }
         else if name == "refused" {
             metadata.set(key, s(if saved.text() == "not_found" { "not_found" } else { "resume_failed" }));
         } else { metadata.set(key, saved); }
@@ -108,7 +108,7 @@ pub fn save(a: &Json, dir: &str) -> Result<(), String> {
         key.push(Json::uint(if fence { address.fence } else { address.epoch }));
         commands.push(statement("epoch-set", key));
     }
-    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision")] {
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision"), ("side", "side_ran")] {
         let tag = s(&format!("{}:{}", name, thread.text()));
         let text = if row.get(key).flag() { "1" } else { row.get(key).text() };
         commands.push(statement("rules-set", vec![tag, s(text)]));

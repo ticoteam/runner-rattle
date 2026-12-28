@@ -19,13 +19,15 @@ impl Maintenance {
         if !matches!(input.get("op").text(), "apply" | "plan") { return false; }
         if self.low > input.get("last_low").number() { input.set("last_low", Json::uint(self.low)); }
         if self.daily > input.get("last_daily").number() { input.set("last_daily", Json::uint(self.daily)); }
-        let report = handle(&input, true);
+        let mut report = handle(&input, true);
         let stamp = input.get("now").number();
         match report.get("mode").text() {
             "low" => self.low = stamp,
             "daily" => self.daily = stamp,
             _ => return false,
         }
+        let Some(at) = crate::accounts::stamp(stamp) else { return false };
+        report.set("at", Json::Text(at));
         let changed = report.stringify() != self.last.stringify();
         self.last = report;
         changed
@@ -34,7 +36,19 @@ impl Maintenance {
     pub fn report(&self, config: &Json, readiness: &mut Json) {
         if matches!(self.last, Json::Object(_)) {
             let report = if config.get("compact_disk").flag() { compact(&self.last) } else { self.last.clone() };
-            readiness.set("disk_cleanup", report);
+            // Planning and scan diagnostics are local. The hub accepts only
+            // the measured outcome and bounded counters.
+            let mut summary = Json::new();
+            for field in ["at", "free_before_bytes", "free_after_bytes", "low_bytes", "freed_bytes", "still_low"] {
+                if !report.has(field) { return; }
+                summary.set(field, report.get(field).clone());
+            }
+            for field in ["classes", "blocked"] {
+                if let Json::List(entries) = report.get(field) {
+                    summary.set(field, Json::List(entries.iter().take(10).cloned().collect()));
+                }
+            }
+            readiness.set("disk_cleanup", summary);
         }
     }
 }

@@ -73,10 +73,13 @@ impl Worker {
     pub fn prepare_session(&mut self, session: &str) -> Result<(), String> {
         let a = &mut self.attempt;
         let prior = continuity::revision(a, &self.directory, session);
-        if !session.is_empty() && !a.has("after") {
+        if !session.is_empty() {
             let saved = crate::turn::sessions::record(a, &self.directory);
-            if saved.get("session").text() == session && !saved.get("cursor").text().is_empty() {
-                a.set("after", saved.get("cursor").clone());
+            if saved.get("session").text() == session {
+                if saved.get("side_ran").flag() { a.set("_side_ran", Json::Flag(true)); }
+                if !a.has("after") && !saved.get("cursor").text().is_empty() {
+                    a.set("after", saved.get("cursor").clone());
+                }
             }
         }
         self.goal.row = goals::request(a, &prior);

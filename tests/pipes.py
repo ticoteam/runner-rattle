@@ -29,6 +29,17 @@ else:
     for line in sys.stdin:
         print(line.strip(), flush=True)
 """)
+    (fake / "codex.py").write_text("""
+import os, pathlib, signal, subprocess, sys
+marker = pathlib.Path("codex-leftover")
+if marker.exists():
+    assert not (pathlib.Path("/proc") / marker.read_text()).exists()
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                         start_new_session=True)
+marker.write_text(str(child.pid))
+if sys.argv[1] == "crash":
+    os.kill(os.getpid(), signal.SIGKILL)
+""")
     host = supervisor.Processes(root)
     try:
         for key in ("blocked", "ready"):
@@ -62,6 +73,16 @@ else:
         assert rows[0]["line"] == "last line"
         assert rows[1]["code"] == 6 and rows[1]["stderr"] == "last error"
         assert not (Path("/proc") / (root/"child-id").read_text()).exists()
+        # The exit event allows replacement under the same logical handle.
+        # Its first instruction checks that the old descendant is gone.
+        for reason, expected in (("crash", -9), ("ordinary", 0)):
+            host.action(dict(op="spawn", id="server", provider="codex", args=[reason]))
+            events = []
+            while host.live:
+                assert time.monotonic() < end
+                events.extend(host.action(dict(op="poll", ms=50))["events"])
+            assert len(events) == 1 and events[0]["op"] == "exit" and events[0]["code"] == expected
+            assert not (Path("/proc") / (root/"codex-leftover").read_text()).exists()
         # A stop may race Python initialization and the provider fork.
         host.action(dict(op="spawn", id="early", provider="pi", args=["blocked"]))
         host.action(dict(op="signal", id="early", signal="KILL"))
@@ -72,4 +93,5 @@ else:
     finally:
         for child in host.live.values():
             supervisor.stop(child)
+        host.writer.close()
 print("Backpressured stdin, ordered EOF, bounded stderr and group kill passed")

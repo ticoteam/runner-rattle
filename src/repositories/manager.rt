@@ -23,7 +23,19 @@ impl Manager {
     pub fn pending(&self) -> bool { self.call.is_some() }
 
     pub fn report(&self, body: &mut Json) {
-        if matches!(self.rows, Json::List(_)) { body.set("repositories", self.rows.clone()); }
+        if let Json::List(rows) = &self.rows {
+            let mut public = Vec::new();
+            for row in rows {
+                let mut item = row.clone();
+                if row.get("state").text() == "ready" { item.set("state", Json::string("cloned")); }
+                if matches!(row.get("last_fetch"), Json::Num(_)) {
+                    let stamp = crate::accounts::stamp(row.get("last_fetch").number());
+                    item.set("last_fetch", stamp.map(Json::Text).unwrap_or(Json::Null));
+                }
+                public.push(item);
+            }
+            body.set("repositories", Json::List(public));
+        }
     }
 
     fn bind(&mut self, config: &mut Json, targets: &[Json]) {

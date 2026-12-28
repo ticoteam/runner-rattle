@@ -153,7 +153,10 @@ def run(root, binary, hub):
                ("before", "diagnostics", "pi", "completed"), ("after", "diagnostics", "pi", "failed")],
           "turn metadata")
     check(hub.done["before"]["outcome"] == "completed", "first process turn")
-    check(hub.done["after"]["error"] == "Process exited (exit code 7)", "opaque exit reason")
+    check("error" not in hub.done["after"], "private error on completion wire")
+    journal = root / "state-diag/after.outbox"
+    local, = [row["data"] for row in map(json.loads, journal.read_text().splitlines()) if row["op"] == "completion"]
+    check(local["error"] == "Process exited (exit code 7)", "opaque exit reason")
     check(len(hub.tails) == 2 and hub.tails[0] == hub.tails[1], "retry changed snapshot")
     tail = hub.tails[-1]
     check(tail.endswith("last line") and "[oversized stderr line omitted]" in tail, "oversize handling")

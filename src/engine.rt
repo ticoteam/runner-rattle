@@ -1,6 +1,8 @@
 //! One scheduler owns the admission, lease and upload state. HTTP requests
 //! progress independently of the child stream and of other attempts.
 mod worker;
+mod admission;
+mod timings;
 mod resume;
 mod capacity;
 mod inputs;
@@ -58,6 +60,7 @@ fn schedule(queue: &mut Vec<Pending>, purpose: &'static str, aid: &str, call: Ca
 struct Claim { key: String, body: String, since: u64 }
 
 struct Engine {
+    config_path: String,
     hub: Hub,
     directory: String,
     config: Json,
@@ -100,6 +103,7 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64) {
+        crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         self.services.prepare(&mut self.config, &self.assignments, now);
         let mut body = Json::new();
         body.set("version", Json::string("0.5.4"));
@@ -107,8 +111,21 @@ impl Engine {
         body.set("capacity", self.config.get("capacity").clone());
         body.set("capabilities", negotiation::capabilities(&self.config));
         let report = self.config.get("fixture_reports");
-        for name in ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions"] {
-            if report.has(name) { body.set(name, report.get(name).clone()); }
+        for name in ["worktrees", "profiles", "repositories"] {
+            if matches!(report.get(name), Json::List(_)) { body.set(name, report.get(name).clone()); }
+        }
+        let device = if report.has("device_id") { report.get("device_id") } else { self.config.get("device_id") };
+        if device.text().len() == 64 && device.text().bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
+            body.set("device_id", device.clone());
+        }
+        if let Json::Text(since) = report.get("restart").get("since") {
+            let mut status = Json::new();
+            status.set("since", Json::Text(since.chars().take(40).collect()));
+            body.set("restart", status);
+        }
+        if let Json::List(entries) = report.get("kept_sessions") {
+            let ids = entries.iter().filter(|id| safe(id.text())).take(256).cloned().collect();
+            body.set("kept_sessions", Json::List(ids));
         }
         self.repositories.report(&mut body);
         self.worktree_maintenance.report(&mut body);
@@ -169,13 +186,21 @@ impl Engine {
         Ok(())
     }
 
-    fn admit(&mut self, mut attempt: Json, now: u64, replay: bool) -> Result<(), String> {
+    fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        crate::cli::refresh_profiles(&self.config_path, &mut self.config);
+        let profile = crate::accounts::select(&self.config, &attempt, true);
+        if let Ok(name) = &profile {
+            if self.config.get("synthetic_accounts").flag() && (!name.is_empty() || attempt.has("profile")) {
+                attempt.set("profile", Json::string(name));
+            }
+        }
         if replay { attempt.remove("start_reserved"); }
         if !attempt.get("continue_thread").text().is_empty() {
             attempt.set("continuing", Json::Flag(true));
         }
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
-        for name in ["run_session", "run_notes"] {
+        for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
+            "usage_cache_write_1h", "run_timings", "run_timings_turn"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         let aid = attempt.get("id").text();
@@ -231,8 +256,10 @@ impl Engine {
         }
         w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
         w.claimed = now;
+        if w.attempt.get("start_reserved").flag() { w.admission.grant = Some(sent); }
         w.mark("claimed", now);
-        if let Err(reason) = workspace { w.fail(&reason); }
+        if let Err(reason) = profile { w.fail(&reason); }
+        else if let Err(reason) = workspace { w.fail(&reason); }
         self.workers.push(w);
         Ok(())
     }
@@ -302,7 +329,7 @@ impl Engine {
                     burst.set("sent_ms", Json::uint(r.sent));
                     self.lifecycle.apply(&burst);
                     if matches!(body.get("attempt"), Json::Object(_)) {
-                        self.admit(body.get("attempt").clone(), now, replay)?;
+                        self.admit(body.get("attempt").clone(), now, replay, r.sent)?;
                         self.wait = 250;
                         self.next_claim = now;
                     } else {
@@ -330,8 +357,8 @@ impl Engine {
                             w.control(body);
                         }
                     }
-                    "place" if reply.ok() && body.get("reserved").flag() => {
-                        w.attempt.set("start_reserved", Json::Flag(true));
+                    "place" if reply.ok() && body.get("reserved").flag() && !body.get("stop").flag() => {
+                        w.admission.grant = Some(r.sent);
                         w.next_start = now;
                     }
                     "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => w.interrupt(now),
@@ -341,6 +368,15 @@ impl Engine {
                         schedule(&mut self.requests, "waiting_legacy", aid, call, now);
                     }
                     "waiting" | "waiting_legacy" if !reply.ok() && !reply.retry() => w.fail("hub refused wait"),
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "start_wait" => {
+                        match w.admission.refused(now) {
+                            Some(due) => w.next_start = due,
+                            None => {
+                                w.interrupted = true;
+                                w.fail("start refused after five attempts");
+                            }
+                        }
+                    }
                     "started" if reply.ok() => {
                         let state = self.lifecycle.apply(&event("acknowledged", aid, now));
                         if !state.get("ok").flag() || state.get("stopped").flag() {
@@ -468,8 +504,9 @@ impl Engine {
                     } else { w.interrupt(now); }
                 }
                 w.drive_busy(now, permitted);
-                let held = self.health.held.filter(|_| !w.started && !w.attempt.get("harness_allocated").flag()
-                    && s.get("prepared_handle").number() == 0);
+                let prepared = s.get("prepared_handle").number();
+                let allocated = self.parked.iter().find(|p| p.handle == prepared);
+                let held = self.health.held.filter(|_| !w.started && allocated.is_none() && w.admission.body.is_empty());
                 if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     w.poll_material(&self.hub, now);
                 }
@@ -485,7 +522,11 @@ impl Engine {
                 if input_pending {
                     // Continue lease and upload work until control delivery settles.
                 } else if w.fallback.is_some() && permitted && !w.interrupted {
-                    if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                    // A fallback retains the acknowledged server place. Only
+                    // local pressure can delay a new allocation at this point.
+                    if !w.exited || self.health.held.is_none() {
+                        if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                    }
                 } else if w.completion.has("outcome") {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
@@ -508,7 +549,7 @@ impl Engine {
                     self.next_claim = now;
                 } else if permitted && !w.interrupted && !w.waiting_capacity() {
                     if wake { w.next_input = now; }
-                    drive(w, &self.hub, &mut self.requests, now, interval, s.get("prepared_handle").number(), held, &snapshot);
+                    drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot);
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
@@ -520,7 +561,7 @@ impl Engine {
             }
         }
         let before = self.workers.len();
-        for w in &self.workers {
+        for w in &mut self.workers {
             if w.exited && w.outbox.closed() {
                 self.events.forget(&w.aid);
                 w.mark("complete", now);
@@ -574,13 +615,13 @@ impl Engine {
 }
 
 fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64,
-    prepared: u64, held: Option<u64>, snapshot: &Option<Json>) {
+    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>) {
     let aid = w.aid.as_str();
     let pending = queue.iter().any(|r| r.aid == aid &&
         matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
     if let Some(pct) = held {
         if !pending && now >= w.next_start && w.attempt.has("start_reservation_seconds") {
-            w.attempt.remove("start_reserved");
+            w.admission.grant = None;
             let mut wait = Json::new();
             wait.set("waiting", Json::Text(format!("computer busy: memory {pct}%")));
             let call = hub.send(&format!("attempts/{aid}/start-place"), "", &wait.stringify());
@@ -593,17 +634,31 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if !w.started && now >= w.next_start &&
         !pending {
         w.next_start = now + 1000;
-        if w.attempt.has("start_reservation_seconds") && !w.attempt.get("start_reserved").flag() {
-            let call = hub.send(&format!("attempts/{aid}/start-place"), "", "{}");
+        if w.attempt.has("start_reservation_seconds") &&
+            !w.admission.valid(now, w.attempt.get("start_reservation_seconds").number()) {
+            let place = if allocated.is_some() { r#"{"harness_allocated":true}"# } else { "{}" };
+            let call = hub.send(&format!("attempts/{aid}/start-place"), "", place);
             schedule(queue, "place", aid, call, now);
         } else {
             // A retry of an ambiguous /started request owns its initial choice.
             // A child lost before this request may be resumed cold.
-            if prepared > 0 && w.prepared_handle.is_none() { w.prepared_handle = Some(prepared); }
-            let mut body = Json::new();
-            body.set("thread_id", w.attempt.get("thread_id").clone());
-            if let Some(data) = snapshot { body.set("load_snapshot", data.clone()); }
-            let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
+            if w.admission.body.is_empty() {
+                w.prepared_handle = allocated.map(|p| p.handle);
+                let mut thread = allocated.map(|p| p.host.session_id()).unwrap_or("").to_string();
+                if thread.is_empty() {
+                    if let Err(reason) = crate::state::continuity::restore(&w.attempt, &w.directory) {
+                        w.fail(&reason);
+                        return;
+                    }
+                    thread = crate::turn::session(&w.attempt, &w.directory);
+                    if thread.is_empty() { thread = w.attempt.get("thread_id").text().to_string(); }
+                }
+                if let Err(reason) = w.admission.prepare(&thread, allocated.is_some(), snapshot) {
+                    w.fail(&reason);
+                    return;
+                }
+            }
+            let call = hub.send(&format!("attempts/{aid}/started"), &w.admission.key(aid), &w.admission.body);
             schedule(queue, "started", aid, call, now);
         }
     } else if w.started && !w.voice.enabled() && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
@@ -632,7 +687,13 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     let sized = crate::cli::sizing::machine(&config);
     config.set("capacity", Json::uint(sized));
     let hub = Hub::new(config.get("url").text())?;
-    let assignments = Json::Null;
+    // Do not seal an interrupted attempt before the first maintenance read
+    // settles. The updater observes claimed/running throughout reconciliation.
+    // A failed read still permits replay. Admission waits for a valid list.
+    let initial = hub.blocking("runners/assignments", "");
+    let assignments = if initial.ok() && matches!(initial.body, Json::List(_)) {
+        initial.body
+    } else { Json::Null };
     let mut workers = Vec::new();
     for aid in recovery {
         let mut job = Json::new();
@@ -640,6 +701,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         workers.push(Worker::new(job, &directory, String::new(), true)?);
     }
     let mut runner = Engine {
+        config_path: path.to_string(),
         idle: crate::isolation::Idle::new(config.get("synthetic_idle_exit_secs")),
         empty_claim: false, slept: false,
         watches: crate::afterwatch::Watches::open(&config, &directory)?,
@@ -658,6 +720,8 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);
+    if matches!(runner.assignments, Json::List(_)) { runner.heartbeat(0); }
+    else { runner.beat = 1000; }
     let mut flush_since = None;
     loop {
         let now = origin.elapsed().as_millis() as u64;

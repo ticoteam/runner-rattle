@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from wire import validate_completion
 
 PROVIDERS = ("codex", "claude", "antigravity", "pi")
 TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
@@ -81,8 +82,13 @@ elif provider == "claude":
         steer = json.loads(sys.stdin.readline())
         assert steer["type"] == "user" and steer["priority"] == "next"
         assert "fixture update" in steer["message"]["content"][0]["text"]
+    usage = dict(input_tokens=5, output_tokens=1)
+    if prompt in ("first", "second"):
+        usage.update(input_tokens=2, cache_read_input_tokens=2, cache_creation_input_tokens=1,
+                     cache_creation=dict(ephemeral_1h_input_tokens=1))
+        emit(type="stream_event", event=dict(type="message_start", message=dict(id="sample", usage=usage)))
     emit(type="stream_event", event=dict(type="content_block_delta", delta=dict(type="text_delta", text=prompt)))
-    emit(type="result", result=prompt, usage=dict(input_tokens=5, output_tokens=1))
+    emit(type="result", result=prompt, usage=usage)
 elif provider == "codex":
     assert "app-server" in args
     rpc("initialize", userAgent="fixture")
@@ -238,6 +244,9 @@ class FakeHub(BaseHTTPRequestHandler):
                 prompt=prompt, config=dict(runtime=provider), lease_seconds=90, run_session=True)
             if provider == "codex" and prompt == "first":
                 attempt["config"]["fixture_elicitation"] = True
+            if provider == "claude" and prompt in ("first", "second"):
+                attempt.update(usage_requests=True, usage_request_main=prompt == "first",
+                               usage_cache_writes=prompt == "first", usage_cache_write_1h=True)
             if prompt in ("goal", "goal-repeat"):
                 attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])))
                 attempt["config"]["model"] = "fixture-goal"
@@ -330,6 +339,7 @@ def run(root, binary, hub):
     for i, (provider, prompt) in enumerate(TURNS):
         aid = f"p{i}"
         completion = hub.done[aid]
+        validate_completion(completion)
         if prompt == "stale-goal":
             check(aid in hub.goals and aid not in hub.begun, "stale controller launched")
             check(completion["outcome"] == "completed", "stale control unsettled")
@@ -358,8 +368,21 @@ def run(root, binary, hub):
         expected_thread = "session-imported" if prompt == "imported" else "session-" + provider
         if prompt in ("goal", "goal-repeat"):
             expected_thread = "session-goal"
-        check(completion.get("thread_id") == expected_thread, label + " session")
+        local, = [row["data"] for row in map(json.loads, (state / (aid + ".outbox")).read_text().splitlines())
+                  if row["op"] == "completion"]
+        check(local.get("thread_id") == expected_thread, label + " session")
         check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
+        usage = completion["usage"]
+        if provider == "claude" and prompt in ("first", "second"):
+            check(usage["input_tokens"] == (2 if prompt == "first" else 3) and usage["cached_tokens"] == 2
+                  and usage["output_tokens"] == 1, "uncached input")
+            check(usage["requests"] == ([[3, 2, 1, 1]] if prompt == "first" else [[3, 2, 1]]),
+                  "negotiated request tuple")
+            for field in ("cache_write_tokens", "cache_write_1h_tokens"):
+                check(usage.get(field) == (1 if prompt == "first" else None), "cache write negotiation")
+        else:
+            check(usage["input_tokens"] == 5 and usage["output_tokens"] == 1 and usage["cached_tokens"] == 0,
+                  label + " completion meter")
         check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
         kinds = [row["kind"] for row in events.values()]
         count = 2 if prompt in ("refused", "carry", "goal") else 1

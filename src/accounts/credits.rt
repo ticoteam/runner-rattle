@@ -123,13 +123,18 @@ fn window(value: &Json) -> Option<Json> {
 
 pub fn usage(data: &Json, now: u64) -> Json {
     let mut result = Json::new();
-    let Some(week) = window(data.get("seven_day")) else {
+    let Some(mut week) = window(data.get("seven_day")) else {
         result.set("state", Json::string("failed"));
         return result;
     };
+    let reported = stamp(now).unwrap_or_default();
+    week.set("reported_at", Json::string(&reported));
     result.set("weekly", week);
     result.set("state", Json::string("succeeded"));
-    if let Some(five) = window(data.get("five_hour")) { result.set("five_hour", five); }
+    if let Some(mut five) = window(data.get("five_hour")) {
+        five.set("reported_at", Json::Text(reported));
+        result.set("five_hour", five);
+    }
     let mut models = Vec::new();
     for item in data.get("limits").list() {
         let name = item.get("scope").get("model").get("display_name").text();

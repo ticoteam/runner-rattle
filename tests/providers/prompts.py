@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from wire import validate_completion
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
@@ -156,6 +157,7 @@ def run(root, binary, hub):
                 child.wait()
     for case in CASES:
         row = hub.done[case]
+        validate_completion(row)
         check(row["outcome"] == "completed" and (case in ("modern", "legacy") or row["text"] == "ok"),
               "prompt content " + case)
         held = case in ("again", "moved", "retired", "changed", "pi-again")

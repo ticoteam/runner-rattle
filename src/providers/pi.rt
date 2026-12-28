@@ -125,8 +125,47 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
     }
 }
 
+// Classify only the documented synthetic gateway shapes. Unexpected
+// metadata in a response must not be quoted back as a diagnostic.
+fn gateway_error(raw: &str) -> Option<Json> {
+    let (status, body) = raw.split_once(':')?;
+    let doc = Json::parse(body.trim())?;
+    let nested = doc.get("error").get("code").text();
+    let code = if nested.is_empty() { doc.get("code").text() } else { nested };
+    let label = match code {
+        "cap_reached" => "Gateway cap reached for the month",
+        "out_of_credit" => "Tico models are paused until company credit is added",
+        "rate_limited" => "The gateway asked the runner to wait",
+        "revoked_key" | "unknown_key" => "The gateway did not recognize the key",
+        "unknown_model" => "Select an available gateway model",
+        "unsupported_field" | "bad_request" | "upstream_refused" => "The gateway refused the request",
+        "no_route" => "The gateway has no route for this model",
+        "upstream_unavailable" => "The model is temporarily unavailable",
+        _ => return None,
+    };
+    let mut event = failure(&format!("{label} ({code})"));
+    match (status.trim(), code) {
+        ("429", "cap_reached" | "out_of_credit" | "rate_limited") => {
+            event.set("class", s("usage_limit"));
+            event.set("limit", Json::Flag(true));
+            event.set("code", s("api_error_429"));
+        }
+        ("401", "revoked_key" | "unknown_key") => {
+            event.set("class", s("permission_error"));
+            event.set("auth_rejected", Json::Flag(true));
+            event.set("code", s("api_error_401"));
+        }
+        _ => {}
+    }
+    Some(event)
+}
+
 fn end(h: &mut Host, out: &mut Vec<Json>) {
     if !h.error.is_empty() && !h.interrupted {
+        if let Some(event) = gateway_error(&h.error) {
+            finish(h, out, event);
+            return;
+        }
         let mut err = failure(&h.error);
         if h.error.contains("cap_reached") || h.error.contains("out_of_credit") {
             err.set("limit", Json::Flag(true));
@@ -160,7 +199,8 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             let name = f.get("toolName").text();
             emit(out, obj(vec![("kind", s("tool")), ("name", s(name)), ("tool", s(name)), ("phase", s(kind))]));
         }
-        "extension_ui_request" => send(out, obj(vec![("type", s("extension_ui_response")),
+        "extension_ui_request" if matches!(f.get("method").text(), "select" | "confirm" | "input" | "editor") =>
+            send(out, obj(vec![("type", s("extension_ui_response")),
             ("id", f.get("id").clone()), ("cancelled", Json::Flag(true))])),
         "error" => {
             let e = f.get("error");
@@ -210,7 +250,16 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "response" if f.get("id").text() == h.turn.as_str() => {
             if !f.get("success").flag() {
                 h.error = f.get("error").text().to_string();
+                if h.error.is_empty() { h.error = "pi refused the request".to_string(); }
                 end(h, out);
+            } else if h.prompt != "/compact" {
+                if f.get("data").get("disposition").text() == "handled" {
+                    end(h, out);
+                } else if !h.confirmed && !h.thread.is_empty() {
+                    h.session = h.thread.clone();
+                    h.confirmed = true;
+                    emit(out, item("thread_confirmed"));
+                }
             }
         }
         _ => {}

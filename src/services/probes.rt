@@ -71,7 +71,7 @@ pub fn report(config: &Json, closing: bool, active: bool) -> Json {
     let offered = work > 0 && config.get("fake_docker").flag() &&
         (capped || probe.get("cloud_fixture").flag());
     let residue = if active { Some(0) } else { leftovers(probe) };
-    out.set("residue", Json::uint(residue.unwrap_or(0)));
+    out.set("residue", Json::uint(residue.unwrap_or(0).min(100_000)));
     out.set("docker", Json::Flag(offered && residue == Some(0)));
     out.set("docker_bytes", if capped && offered { Json::uint(limit) } else { Json::Null });
     out

@@ -280,7 +280,9 @@ def managed_runner(root, work):
         try:
             assert hub.done.wait(15), (proc.poll(), hub.lists, hub.report)
             assert hub.outcome == "completed"
-            assert len(hub.report) == 1 and hub.report[0]["state"] == "ready"
+            assert len(hub.report) == 1 and hub.report[0]["state"] == "cloned"
+            assert set(hub.report[0]) <= {"full_name", "state", "last_fetch", "size_mb", "error"}
+            assert hub.report[0]["last_fetch"].endswith("+00:00")
             assert (root / "observed").read_text() == "repository-fixture/bases/demo__runner"
             assert not (work / "bases/ignore__missing").exists()
         finally:

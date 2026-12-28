@@ -5,6 +5,7 @@ use crate::turn::continuity;
 
 #[derive(Default)]
 pub struct Recovery {
+    pub meter: crate::providers::meter::Meter,
     pub cache: crate::turn::cache::Cache,
     pub compacting: bool,
     pub ready: bool,
@@ -18,7 +19,8 @@ pub struct Recovery {
 
 impl Worker {
     pub fn compact_first(&self) -> bool {
-        self.attempt.get("compact_first").flag() && self.attempt.get("resumed").flag() &&
+        crate::turn::sessions::compact_first(&self.attempt) && self.attempt.get("resumed").flag() &&
+            !self.attempt.get("message").get("refs").has("command") &&
             !self.attempt.get("continuing").flag() && self.attempt.get("continue_thread").text().is_empty() &&
             !self.attempt.get("fallback_side").flag() && !self.interrupted &&
             matches!(self.attempt.get("config").get("runtime").text(),

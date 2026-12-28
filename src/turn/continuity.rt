@@ -2,7 +2,7 @@
 use super::*;
 
 // SPDX-License-Identifier: Apache-2.0
-// Static interruption notice adapted from runner-rs/src/continuity.rs at
+// Static session notices adapted from runner-rs/src/continuity.rs at
 // ticoteam/tico c4cf6bd113. See LICENSE. Other state transitions are local.
 const INTERRUPTED: &str = "Your previous turn in this session was interrupted before it finished (a restart or a Stop), and it may already have done part of its work. Check what it did (\u{60}git status\u{60}, \u{60}git log\u{60}, \u{60}tico task show\u{60}) before repeating any step.";
 
@@ -15,9 +15,15 @@ pub fn revision(a: &Json, dir: &str, session: &str) -> Json {
 pub fn notice(a: &Json, dir: &str, session: &str) -> String {
     if session.is_empty() { return String::new(); }
     let saved = sessions::record(a, dir);
-    if session == text(&saved, "session") && saved.get("interrupted").flag() {
-        INTERRUPTED.to_string()
-    } else { String::new() }
+    if session != text(&saved, "session") { return String::new(); }
+    let mut notices = Vec::new();
+    if saved.get("interrupted").flag() { notices.push(INTERRUPTED); }
+    if sessions::side(a) {
+        notices.push("This side session is resumed for another fallback turn. Turns in this task's own session may have run since your last turn here. Review the replies below and check the task before continuing.");
+    } else if saved.get("side_ran").flag() {
+        notices.push("Since your last turn here, a turn ran in a separate side session (a fallback harness). Review its replies below and check the task before continuing.");
+    }
+    notices.join("\n\n")
 }
 
 pub fn report(a: &Json, dir: &str, session: &str) -> Json {
@@ -25,10 +31,10 @@ pub fn report(a: &Json, dir: &str, session: &str) -> Json {
     let mut row = Json::new();
     let resumed = !session.is_empty();
     row.set("kind", Json::string(if resumed { "resumed" } else { "new" }));
-    let reason = if resumed { "" } else if a.get("fallback_side").flag() { "fallback_side" }
+    let reason = if resumed { "" } else if a.get("fallback_side").flag() || sessions::side(a) { "fallback_side" }
         else if yes(a.get("fork_thread")) { "forked" } else if yes(a.get("fresh_session")) { "fresh" }
         else { present(text(&saved, "refused"), "none_saved") };
-    row.set("why", if reason.is_empty() { Json::Null } else { Json::string(reason) });
+    row.set("why", if reason.is_empty() { Json::Null } else { Json::Text(reason.chars().take(60).collect()) });
     row.set("detail", if reason == "resume_failed" {
         Json::string("the provider refused its transcript")
     } else { Json::Null });
@@ -61,6 +67,7 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     if outcome == "completed" && !revision.text().is_empty() {
         changes.set("revision", revision.clone());
     }
+    if outcome == "completed" && a.get("_side_ran").flag() { changes.set("side_ran", Json::Flag(false)); }
     let cursor = text(a.get("message"), "id");
     if outcome == "completed" && !cursor.is_empty() { changes.set("cursor", Json::string(cursor)); }
     if changes.fields().is_empty() && !sessions::record(a, dir).get("interrupted").flag() { return true; }

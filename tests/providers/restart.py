@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from wire import validate_completion
 
 ROOT = Path(__file__).resolve().parents[2]
 # case -> provider, number of attempts to resume, reason on completion
@@ -196,6 +197,7 @@ def run(root, binary, server):
         saved = dict(db.execute("SELECT bot,thread FROM sessions"))
     for case, (_, count, why) in CASES.items():
         row = server.done[case]
+        validate_completion(row)
         expected = ["resume"] * count
         if why in ("compacted", "compact_failed"):
             expected.append("compact")

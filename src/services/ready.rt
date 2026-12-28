@@ -5,6 +5,44 @@ fn runtime_valid(runtime: &str) -> bool {
     matches!(runtime, "codex" | "claude" | "antigravity" | "pi")
 }
 
+fn bounded(value: &str, max: usize) -> Json {
+    Json::Text(value.chars().take(max).collect())
+}
+
+fn auth_name(value: &str) -> &str {
+    match value {
+        "ready" | "missing" | "failed" | "rejected" => value,
+        _ => "unknown",
+    }
+}
+
+// Only the fields accepted by SlashCommand belong on the wire. Fixture
+// rows may also contain local command paths and provider-specific details.
+pub(super) fn controls(probe: &Json, out: &mut Json) {
+    if let Json::Flag(enabled) = probe.get("goals") { out.set("goals", Json::Flag(*enabled)); }
+    let Json::List(entries) = probe.get("commands") else { return };
+    let mut commands = Vec::new();
+    for item in entries {
+        let name = item.get("name").text();
+        if name.is_empty() || name.len() > 64 || !name.bytes().enumerate().all(|(i, c)|
+            c.is_ascii_digit() || c.is_ascii_lowercase() || (i > 0 && matches!(c, b'_' | b'-' | b':'))) { continue; }
+        let mut cmd = Json::new();
+        cmd.set("name", Json::string(name));
+        for (field, limit) in [("help", 300), ("args", 100)] {
+            if let Json::Text(text) = item.get(field) { cmd.set(field, bounded(text, limit)); }
+        }
+        if matches!(item.get("kind").text(), "tico" | "harness") {
+            cmd.set("kind", item.get("kind").clone());
+        }
+        if let Json::List(list) = item.get("sub") {
+            cmd.set("sub", Json::List(list.iter().filter(|item| matches!(item, Json::Text(_))).cloned().collect()));
+        }
+        commands.push(cmd);
+        if commands.len() == 30 { break; }
+    }
+    out.set("commands", Json::List(commands));
+}
+
 // Compare declarations only. No command text is ever executed.
 fn denied(repo: &str, warnings: &mut Vec<Json>) {
     let path = format!("{repo}/.claude/settings.json");
@@ -69,12 +107,15 @@ fn report(config: &Json, assignment: &Json) -> Json {
     let bot = assignment.get("bot").text();
     let spec = assignment.get("config");
     let runtime = spec.get("runtime").text();
-    let profile = assignment.get("profile").text();
+    let selected = crate::accounts::select(config, assignment, false);
+    let profile = match &selected {
+        Ok(name) => name.as_str(),
+        Err(_) => assignment.get("profile").text(),
+    };
     let installed = config.get("runtimes").get(runtime);
     let profiles = installed.get("profiles");
     let status = if profiles.has(profile) { profiles.get(profile) } else { installed };
-    let mut auth = status.get("authenticated").text();
-    if auth.is_empty() { auth = "unknown"; }
+    let mut auth = auth_name(status.get("authenticated").text());
     let mut row = Json::new();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
@@ -106,7 +147,7 @@ fn report(config: &Json, assignment: &Json) -> Json {
         problems.push(Json::string("Runtime executable is not on PATH"));
     } else if !assignment.get("subscriptions").get(runtime).text().is_empty() {
         if auth == "missing" { auth = "ready"; }
-    } else if !profile.is_empty() && !profiles.has(profile) {
+    } else if selected.is_err() || (!profile.is_empty() && !profiles.has(profile)) {
         problems.push(Json::string("Subscription profile is missing"));
     } else if !status.get("data_problem").text().is_empty() {
         row.set("data_problem", status.get("data_problem").clone());
@@ -130,7 +171,8 @@ fn report(config: &Json, assignment: &Json) -> Json {
     if !host.is_empty() && host != runtime {
         problems.push(Json::Text(format!("This runner does not run the {} harness", host)));
     }
-    row.set("runtime", Json::string(runtime));
+    row.set("runtime", bounded(runtime, 100));
+    if !host.is_empty() { row.set("harness", bounded(host, 100)); }
     let mut valid = runtime_valid(runtime);
     if present {
         if let Some(doc) = files::document(&repo) {
@@ -139,20 +181,22 @@ fn report(config: &Json, assignment: &Json) -> Json {
             access::decorate(&mut row, &doc, grants, &mut warnings);
         }
     }
-    row.set("model", Json::string(spec.get("model").text()));
-    row.set("profile", Json::string(profile));
+    row.set("model", bounded(spec.get("model").text(), 200));
+    row.set("profile", bounded(profile, 100));
     row.set("ready", Json::Flag(problems.is_empty()));
     row.set("sign_in", Json::string(if auth == "rejected" { "failed" } else { auth }));
-    row.set("repository", Json::Text(repo));
+    row.set("repository", bounded(&repo, 2000));
     row.set("repository_present", Json::Flag(present));
     row.set("configuration_valid", Json::Flag(valid));
-    row.set("repository_revision", Json::string(config.get("revisions").get(bot).text()));
+    row.set("repository_revision", bounded(config.get("revisions").get(bot).text(), 100));
     if config.get("published").has(bot) {
         row.set("published", Json::Flag(config.get("published").get(bot).flag()));
     }
-    for key in ["commands", "goals"] {
-        if installed.has(key) { row.set(key, installed.get(key).clone()); }
-    }
+    controls(installed, &mut row);
+    warnings.retain(|v| matches!(v, Json::Text(_)));
+    problems.retain(|v| matches!(v, Json::Text(_)));
+    warnings.truncate(20);
+    problems.truncate(20);
     row.set("warnings", Json::List(warnings));
     row.set("problems", Json::List(problems));
     row
@@ -164,12 +208,16 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         let probe = config.get("runtimes").get(name);
         let mut runtime = Json::new();
         runtime.set("installed", Json::Flag(probe.get("installed").flag()));
-        runtime.set("authenticated", Json::string(if probe.has("authenticated") {
-            probe.get("authenticated").text()
-        } else { "unknown" }));
-        for key in ["version", "detail", "models", "commands", "goals", "data_problem"] {
-            if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
+        runtime.set("authenticated", Json::string(auth_name(probe.get("authenticated").text())));
+        for (key, max) in [("version", 100), ("detail", 500), ("data_problem", 500)] {
+            if let Json::Text(text) = probe.get(key) { runtime.set(key, bounded(text, max)); }
         }
+        if let Json::List(models) = probe.get("models") {
+            let names = models.iter().filter(|m| !m.text().is_empty()).take(50)
+                .map(|m| bounded(m.text(), 200)).collect();
+            runtime.set("models", Json::List(names));
+        }
+        controls(probe, &mut runtime);
         if config.get("synthetic_accounts").flag() {
             for key in ["account", "weekly", "five_hour"] {
                 if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
@@ -178,6 +226,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
             let variable = key.get("name").text();
             let source = key.get("source").text();
             if probe.get("synthetic").flag() && variable.len() <= 64 && variable.ends_with("_API_KEY") &&
+                !variable.as_bytes()[0].is_ascii_digit() &&
                 variable.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') &&
                 matches!(source, "computer" | "terminal" | "shared") {
                 let mut hint = Json::new();
@@ -197,11 +246,30 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     }
     let mut doc = Json::new();
     doc.set("schema_version", Json::uint(1));
+    if config.get("synthetic_accounts").flag() && !config.get("default_profile").text().is_empty() {
+        doc.set("computer_profile", bounded(config.get("default_profile").text(), 80));
+    }
     doc.set("runtimes", runtime_rows);
     if config.has("harness_versions") { doc.set("harnesses", super::releases::report(config)); }
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
-    if config.has("compute") { doc.set("compute", config.get("compute").clone()); }
+    let compute = config.get("compute");
+    if matches!(compute.get("plain"), Json::Flag(_)) {
+        let mut clean = Json::new();
+        for key in ["plain", "closing", "docker"] {
+            if matches!(compute.get(key), Json::Flag(_)) { clean.set(key, compute.get(key).clone()); }
+        }
+        for key in ["work_bytes", "docker_bytes"] {
+            if matches!(compute.get(key), Json::Num(_)) {
+                clean.set(key, Json::uint(compute.get(key).number()));
+            } else if compute.has(key) {
+                clean.set(key, Json::Null);
+            }
+        }
+        if compute.has("residue") { clean.set("residue", Json::uint(compute.get("residue").number().min(100_000))); }
+        if let Json::Text(why) = compute.get("why") { clean.set("why", bounded(why, 200)); }
+        doc.set("compute", clean);
+    }
     for key in ["worktrees", "worktree_waits", "worktree_recovery"] {
         doc.set(key, Json::Flag(true));
     }

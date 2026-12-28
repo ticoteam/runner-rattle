@@ -96,7 +96,8 @@ def check(root, h):
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
             phase, answer = connection.execute("SELECT phase, completion FROM attempts WHERE id='job'").fetchone()
         assert phase == ("synced" if restart else "uploading")
-        assert json.loads(answer) == json.loads(h.posts[-1][1])
+        assert {k: v for k, v in json.loads(answer).items()
+                if k not in ("thread_id", "error")} == json.loads(h.posts[-1][1])
         assert json.loads(answer)["text"] == "onetwo"
         assert h.starts == 1 and not h.premature
     assert len(h.posts) >= 3 and len(set(h.posts)) == 1

@@ -90,6 +90,14 @@ def exercise(binary, supervisor):
                 assert hub.done.wait(18), (proc.poll(), hub.reports)
                 assert all(len(rows) == 1 and rows[0]["link_id"] == "approved" for rows in hub.reports)
                 assert any(rows[0]["state"] == "present" for rows in hub.reports)
+                for rows in hub.reports:
+                    row = rows[0]
+                    assert row.keys() <= {"state", "link_id", "branch", "record_updated", "checkout_state",
+                                          "dirty_files", "last_commit", "ahead", "error"}
+                    if row["state"] == "present":
+                        assert row["dirty_files"] == 0 and row["checkout_state"] == "ready"
+                    if row["state"] == "removed":
+                        assert "checkout_state" not in row
                 assert not (root / "projects/tasks/case/project").exists()
                 assert not (root / "projects/tasks/case/other").exists()
                 assert hub.cleanup["freed_bytes"] == 3 and not old.exists()

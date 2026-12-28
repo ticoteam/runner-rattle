@@ -33,10 +33,20 @@ pub fn key(a: &Json) -> String {
     "bot".to_string()
 }
 
+pub fn side(a: &Json) -> bool {
+    let cfg = a.get("config");
+    yes(cfg.get("task_model_fallback")) && !text(cfg, "model").is_empty() &&
+        key(a).starts_with("task:")
+}
+
+pub fn compact_first(a: &Json) -> bool {
+    yes(a.get("compact_first")) || yes(a.get("config").get("compact_first"))
+}
+
 pub fn reusable(a: &Json) -> bool {
     if personal(a) && owner(a).is_empty() { return false; }
     !relationship(a) && !page(a) && !yes(a.get("fresh_session")) &&
-        !yes(a.get("fork_thread")) && !yes(a.get("fallback_side")) &&
+        !yes(a.get("fork_thread")) && (!yes(a.get("fallback_side")) || side(a)) &&
         !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
 }
 
@@ -61,6 +71,10 @@ pub fn scope(a: &Json, logical: &str) -> String {
     let mut parts = Vec::new();
     for part in [text(a, "bot"), runtime, text(a, "profile"), room, logical, side] {
         parts.push(Json::string(part));
+    }
+    if !side.is_empty() {
+        let binding = crate::accounts::binding(a);
+        if !binding.is_empty() { parts.push(Json::Text(binding)); }
     }
     Json::List(parts).stringify()
 }
@@ -130,6 +144,7 @@ pub fn can_import(a: &Json, dir: &str) -> Result<bool, String> {
 }
 
 pub fn session(a: &Json, dir: &str) -> String {
+    if side(a) && compact_first(a) && text(a, "continue_thread").is_empty() { return String::new(); }
     let saved = record(a, dir);
     if !text(&saved, "refused").is_empty() { return String::new(); }
     text(&saved, "session").to_string()

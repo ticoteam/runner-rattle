@@ -99,8 +99,12 @@ impl Maintenance {
             if updated.len() <= 40 { result.set("record_updated", Json::string(updated)); }
         }
         if let Ok(row) = invoke("inspect") {
-            for key in ["state", "branch", "checkout_state", "setup_pending", "dirty", "operation_in_progress"] {
+            for key in ["state", "branch", "dirty_files"] {
                 if row.has(key) { result.set(key, row.get(key).clone()); }
+            }
+            if matches!(row.get("checkout_state").text(), "queued" | "attached_pending" | "initializing" |
+                "checkout_ready" | "setup_running" | "setup_failed" | "ready" | "legacy_present" | "unverified") {
+                result.set("checkout_state", row.get("checkout_state").clone());
             }
             if row.has("head") {
                 result.set("last_commit", row.get("head").clone());

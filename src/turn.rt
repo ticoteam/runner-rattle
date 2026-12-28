@@ -70,6 +70,9 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     config.set("runtime", Json::string(runtime));
     config.set("harness", Json::string(runtime));
     config.set("model", Json::string(model));
+    if key(a).starts_with("task:") && !yes(a.get("source_continuation")) {
+        config.set("task_model_fallback", Json::Flag(true));
+    }
     let effort = present(text(row, "reasoning_effort"), text(row, "effort"));
     if named && !effort.is_empty() { config.set("reasoning_effort", Json::string(effort)); }
     if named && yes(row.get("compact_at")) { config.set("compact_at", row.get("compact_at").clone()); }
@@ -84,6 +87,8 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     next.remove("session_id");
     next.remove("after");
     next.remove("resumed");
+    next.remove("_side_ran");
+    next.remove("session_notice");
     next.remove("fork_thread");
     Some(next)
 }

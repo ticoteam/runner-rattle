@@ -10,6 +10,36 @@ use crate::{json::Json, process};
 use report::{label, runtime};
 use work::Work;
 
+// An attempt confirms the computer-wide login contract independently.
+// For legacy requests preserve explicit selection, local bot binding, then
+// the default fixture. Never substitute a default for a missing request.
+pub fn select(config: &Json, request: &Json, turn: bool) -> Result<String, String> {
+    let explicit = request.get("profile").text();
+    if !config.get("synthetic_accounts").flag() { return Ok(explicit.to_string()); }
+    let confirmed = request.get("computer_logins_v1").flag() &&
+        (turn || config.get("features").get("computer_logins_v1").flag());
+    let bot = request.get("bot").text().trim_start_matches("bot:");
+    let local = config.get("bot_profiles").get(bot).text();
+    let manual = !confirmed && !explicit.is_empty();
+    let name = if manual { explicit } else if !confirmed && !local.is_empty() { local }
+        else { config.get("default_profile").text() };
+    let kind = request.get("config").get("runtime").text();
+    if manual && turn && !matches!(kind, "codex" | "claude") {
+        return Err("Subscription does not cover this runtime".to_string());
+    }
+    let dir = config.get("profiles").get(name).get("dir").text();
+    if !label(name) || dir != format!("profiles/{name}") {
+        if manual { return Err("Subscription profile is missing".to_string()); }
+        return Ok(String::new());
+    }
+    let row = config.get("runtimes").get(kind).get("profiles").get(name);
+    if manual && turn && (matches!(row.get("authenticated").text(), "missing" | "rejected") ||
+        matches!(row.get("signed_in"), Json::Flag(false))) {
+        return Err("Subscription is signed out".to_string());
+    }
+    Ok(name.to_string())
+}
+
 fn object(value: &Json) -> Json {
     if matches!(value, Json::Object(_)) { value.clone() } else { Json::new() }
 }
@@ -117,6 +147,7 @@ pub struct Accounts {
     pub plans: plans::Plans,
     rejected: Vec<(String, u64, u64)>,
     primary: String,
+    configured: Vec<String>,
 }
 
 impl Accounts {
@@ -220,6 +251,32 @@ impl Accounts {
     pub fn project(&mut self, config: &mut Json, now: u64) {
         self.initialize(config);
         if !self.enabled { return; }
+        self.primary = config.get("default_profile").text().to_string();
+        let names: Vec<String> = config.get("profiles").fields().iter()
+            .filter(|(name, spec)| label(name) && spec.get("dir").text() == format!("profiles/{name}"))
+            .map(|(name, _)| name.clone()).collect();
+        if self.configured != names {
+            for entry in &mut self.rows {
+                if self.configured.contains(&entry.profile) && !names.contains(&entry.profile) {
+                    entry.generation += 1;
+                    entry.removed = true;
+                    entry.signed = false;
+                    entry.usage = Json::Null;
+                    entry.account = Json::Null;
+                }
+            }
+            for name in &names {
+                if self.configured.contains(name) { continue; }
+                for kind in ["codex", "claude"] {
+                    if config.get("runtimes").has(kind) {
+                        let i = self.ensure(kind, name);
+                        self.rows[i].removed = false;
+                    }
+                }
+            }
+            self.configured = names;
+            self.changed = true;
+        }
         let mut runtimes = object(config.get("runtimes"));
         let mut profiles = Json::new();
         for row in &self.rows {
@@ -279,6 +336,13 @@ pub fn request(input: &Json) -> Json {
             "shutdown" => accounts.shutdown(&mut actions),
             "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
             "account" => actions.push(report::account(event.get("runtime").text(), event)),
+            "select" => {
+                let outcome = match select(&config, event, event.get("turn").flag()) {
+                    Ok(name) => Json::Text(name),
+                    Err(_) => Json::Null,
+                };
+                actions.push(outcome);
+            }
             "start" if accounts.enabled => {
                 let mut result = Json::new();
                 result.set("ok", Json::Flag(accounts.plans.acquire(event)));

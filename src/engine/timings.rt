@@ -1,0 +1,57 @@
+//! Wire facts are captured before sealing. Retries always use the same snapshot.
+use crate::json::Json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Timings {
+    wall: Option<Json>,
+    phases: Json,
+    warm: Option<bool>,
+    calls: Option<u64>,
+}
+
+impl Timings {
+    pub fn new() -> Timings {
+        Timings { wall: None, phases: Json::new(), warm: None, calls: None }
+    }
+
+    pub fn mark(&mut self, phase: &str, elapsed_ms: u64) {
+        let key = match phase {
+            "claimed" => {
+                if self.wall.is_none() {
+                    if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        self.wall = Some(Json::Num(format!("{}.{:03}", epoch.as_secs(), epoch.subsec_millis())));
+                    }
+                }
+                "claimed"
+            }
+            "started" => "acknowledged",
+            "completed" => "model_done",
+            "first_output" | "first_text" | "harness_spawned" | "first_delta_posted" => phase,
+            _ => return,
+        };
+        if !self.phases.has(key) { self.phases.set(key, Json::uint(elapsed_ms.min(1_000_000_000))); }
+    }
+
+    pub fn harness(&mut self, warm: bool) {
+        if self.warm.is_none() { self.warm = Some(warm); }
+    }
+
+    pub fn tokens(&mut self, event: &Json) {
+        if let Json::List(rows) = event.get("usage").get("requests") {
+            self.calls = Some(self.calls.unwrap_or(0).saturating_add(rows.len() as u64).min(1_000_000));
+        }
+    }
+
+    pub fn project(&self, attempt: &Json, completion: &mut Json) {
+        if !attempt.get("run_timings").flag() { return; }
+        let Some(wall) = &self.wall else { return };
+        let mut row = Json::new();
+        row.set("claimed_at", wall.clone());
+        row.set("phases", self.phases.clone());
+        if attempt.get("run_timings_turn").flag() {
+            if let Some(warm) = self.warm { row.set("warm", Json::Flag(warm)); }
+            if let Some(calls) = self.calls { row.set("model_calls", Json::uint(calls)); }
+        }
+        completion.set("timings", row);
+    }
+}

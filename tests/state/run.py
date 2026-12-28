@@ -34,6 +34,45 @@ def reader(reference):
 in_flight = reader(sys.argv[2])
 
 
+def definitions(filename):
+    data = subprocess.check_output(["git", "-C", sys.argv[2], "show",
+                                    PIN + ":contracts/runner/" + filename])
+    return json.loads(data)["$defs"]
+
+
+REQUEST = definitions("requests.json")
+ANSWER = definitions("wire.json")
+
+
+def closed(shape, obj):
+    assert set(shape["required"]) <= obj.keys() <= shape["properties"].keys()
+
+
+def wire_checks(hub):
+    for key, aid, op, body in hub.transfers:
+        if op == "events":
+            closed(REQUEST["EventBatch"], body)
+            batch = body["events"]
+            limits = REQUEST["EventBatch"]["properties"]["events"]
+            assert limits["minItems"] <= len(batch) <= limits["maxItems"]
+            first, last = batch[0]["seq"], batch[-1]["seq"]
+            assert key == f"events:{aid}:{first}:{last}"
+            assert [e["seq"] for e in batch] == list(range(first, last+1))
+            for event in batch:
+                closed(REQUEST["Event"], event)
+                assert type(event["seq"]) is int and event["seq"] >= 1
+                assert event["kind"] in REQUEST["Event"]["properties"]["kind"]["enum"]
+                assert isinstance(event["payload"], dict)
+        else:
+            assert key == f"complete:{aid}"
+            closed(REQUEST["Completion"], body)
+            assert body["outcome"] in REQUEST["Completion"]["properties"]["outcome"]["enum"]
+            assert type(body["last_seq"]) is int and body["last_seq"] >= 0
+            if "limited" in body:
+                assert isinstance(body["limited"], bool)
+    assert hub.transfers
+
+
 def reference_tables(reference):
     source = subprocess.check_output(["git", "-C", reference, "show",
                                       PIN + ":runner-rs/src/state.rs"], text=True)
@@ -65,7 +104,7 @@ class Hub(Endpoint):
         path = self.path[8:]
         hub = self.server
         if path == "runners/heartbeat":
-            return self.answer(dict(turns_at_once=1))
+            return self.answer(dict(turns_at_once=1, features=hub.features))
         if path == "jobs/claim" and not hub.claimed:
             hub.claimed = True
             return self.answer(dict(attempt=dict(id="active", bot="pi", prompt="synthetic",
@@ -73,6 +112,8 @@ class Hub(Endpoint):
                                                  config=dict(runtime="pi"), lease_seconds=90)))
         if path.startswith("attempts/"):
             _, aid, operation = path.split("/", 2)
+            if operation in ("events", "complete"):
+                hub.transfers.append((self.headers.get("Idempotency-Key"), aid, operation, body))
             if operation == "started":
                 hub.launches.append(aid)
                 hub.starting.set()
@@ -86,9 +127,16 @@ class Hub(Endpoint):
                 return
             if operation == "events":
                 hub.rows.setdefault(aid, []).extend(body["events"])
-                return self.answer(dict(ack_seq=body["events"][-1]["seq"]))
+                answer = dict(ack_seq=body["events"][-1]["seq"], historical=hub.lost.is_set())
+                closed(ANSWER["EventsAnswer"], answer)
+                return self.answer(answer)
             if operation == "complete":
                 hub.completed.setdefault(aid, []).append(body)
+                answer = dict(attempt_id=aid, outcome=body["outcome"], message=None)
+                if hub.lost.is_set():
+                    answer["filed"] = True
+                closed(ANSWER["CompleteAnswer"], answer)
+                return self.answer(answer)
         self.answer({})
 
 
@@ -160,7 +208,27 @@ def active(root, hub, case):
     completion, = hub.completed["active"]
     assert completion["outcome"] == ("completed" if case == "complete" else "interrupted")
     ack, result = select(directory, "SELECT ack,completion FROM attempts")[0]
-    assert result and json.loads(result) == completion and ack == completion["last_seq"]
+    stored = json.loads(result)
+    for key in ("thread_id", "error"):
+        stored.pop(key, None)
+    if stored.get("limited") is None:
+        stored.pop("limited", None)
+    assert stored == completion and ack == completion["last_seq"]
+    if hub.features["run_timings"]:
+        facts = completion["timings"]
+        closed(REQUEST["RunTimings"], facts)
+        assert 0 < facts["claimed_at"] <= time.time()
+        phases = facts["phases"]
+        assert phases["claimed"] == 0 and phases["model_done"] >= phases["acknowledged"]
+        assert len(phases) <= 40 and all(len(name) <= 40 and type(ms) is int and 0 <= ms <= 10**9
+                                         for name, ms in phases.items())
+        if hub.features["run_timings_turn"]:
+            assert facts["warm"] is False
+            assert phases["model_done"] >= phases["first_text"] >= phases["first_output"]
+        else:
+            assert "warm" not in facts and "model_calls" not in facts
+    else:
+        assert "timings" not in completion
     assert select(directory, "SELECT count(*) FROM events") == [(ack,)]
 
 
@@ -287,6 +355,8 @@ def exercise(root, hub, case):
                   token="synthetic", projects_dir="projects")
     (root / "runner.json").write_text(json.dumps(config))
     hub.claimed, hub.launches, hub.rows, hub.completed = False, [], {}, {}
+    hub.transfers = []
+    hub.features = dict(run_timings=case in ("complete", "loss"), run_timings_turn=case == "complete")
     hub.starting, hub.accept = threading.Event(), threading.Event()
     hub.lose, hub.lost = threading.Event(), threading.Event()
     hub.startup, hub.resume = threading.Event(), threading.Event()
@@ -297,6 +367,7 @@ def exercise(root, hub, case):
             imported(root, hub)
         else:
             active(root, hub, case)
+        wire_checks(hub)
         print("SQLite pinned updater reader and attempt state passed", case, flush=True)
     finally:
         hub.resume.set()

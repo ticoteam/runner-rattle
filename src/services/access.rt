@@ -79,7 +79,7 @@ fn mcp(block: &Json, env: &str) -> Option<Json> {
     clean.set("url", Json::string(url));
     clean.set("transport", Json::string(transport));
     let mut headers = Json::new();
-    if block.get("headers").fields().len() > 20 { return None; }
+    if block.get("headers").fields().len() > 10 { return None; }
     for (name, value) in block.get("headers").fields() {
         if name.is_empty() || name.len() > 64 || name.starts_with('-') ||
             !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
@@ -87,7 +87,7 @@ fn mcp(block: &Json, env: &str) -> Option<Json> {
             "connection" | "transfer-encoding" | "proxy-authorization" | "cookie") { return None; }
         let marker = format!("${{{}}}", env);
         let s = value.text();
-        if env.is_empty() || !(s == marker.as_str() || s == format!("Bearer {}", marker)) {
+        if env.is_empty() || s.len() > 500 || !(s == marker.as_str() || s == format!("Bearer {}", marker)) {
             return None;
         }
         headers.set(name, value.clone());
@@ -150,7 +150,7 @@ pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Js
                 if !supported(row.get("runtime").text(), spec.get("transport").text()) {
                     warnings.push(Json::Text(format!("{}: unsupported MCP transport", service)));
                 }
-                spec.set("status", Json::string("unknown"));
+                spec.set("status", Json::string("unchecked"));
                 item.set("mcp", spec);
             } else {
                 item.set("problem", Json::string("The MCP block is not valid"));

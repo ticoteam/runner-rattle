@@ -58,8 +58,10 @@ def run(root, binary, hub):
         folder = root / "projects" / ("bot-" + bot)
         folder.mkdir(parents=True)
         (folder / "AGENTS.md").write_text("rules for " + bot)
-    reports = dict(profiles=[dict(runtimes=dict(pi=dict(weekly=1, five_hour=2)))],
-                   worktrees=[dict(task="abc", backed_up=True)])
+    week = dict(used_percent=1, reported_at="2026-01-01T00:00:00Z")
+    short = dict(week, used_percent=2)
+    reports = dict(profiles=[dict(runtimes=dict(pi=dict(weekly=week, five_hour=short)))],
+                   worktrees=[dict(link_id="abc", state="present", backed_up="a" * 40)])
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="older", token="synthetic",
                projects_dir="projects", capacity=64, fixture_reports=reports)
     (root / "runner.json").write_text(json.dumps(cfg))
@@ -78,8 +80,8 @@ def run(root, binary, hub):
         for beat in (accepted, next_page):
             assert "compute_running" not in beat
             assert "isolated" not in beat["readiness"]
-            assert beat["profiles"] == [dict(runtimes=dict(pi=dict(five_hour=2)))]
-            assert beat["worktrees"] == [dict(task="abc")]
+            assert beat["profiles"] == [dict(runtimes=dict(pi=dict(five_hour=short)))]
+            assert beat["worktrees"] == [dict(link_id="abc", state="present")]
         assert len(split["agent_instructions"]) == 2
         assert split["agent_instructions"] == accepted["agent_instructions"]
         assert not set(accepted["agent_instructions"]).intersection(next_page["agent_instructions"])

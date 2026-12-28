@@ -95,6 +95,7 @@ def readiness(root):
     assert demo["mail_request"]["forward_to"] == ["test@example.test"]
     board, invalid = demo["tools"]
     assert board["scope"] == {"channels": ["one", "two"]} and board["held"]
+    assert board["mcp"]["status"] == "unchecked"
     assert board["can"] == ["read"] and "problem" in invalid
     assert demo["warnings"] and "ignored" not in json.dumps(view)
     (other / "bot.yaml").write_text("runtime: codex")
@@ -122,6 +123,17 @@ def versions(root):
     cli = view["readiness"]["harnesses"]["claude-code"]
     assert not cli["update_available"] and cli["authenticated"] == "failed" and cli["managed"]
     assert "held back" in cli["detail"]
+    probe = settings["runtimes"]["claude"]
+    probe["commands"] = [dict(name="?"), dict(name="ag", kind="invalid", hidden="drop", help="h" * 800,
+                                               sub=["two", 3]), *[dict(name=f"test-{n}") for n in range(100)]]
+    probe.update(goals="yes", models=[None, "", "m" * 300] * 60, detail="d" * 1000, version="v" * 120)
+    report = run(root, [], settings)["readiness"]
+    projected = report["runtimes"]["claude"]
+    assert len(projected["commands"]) == 30 and "goals" not in projected
+    assert projected["commands"][0] == dict(name="ag", help="h" * 300, sub=["two"])
+    assert projected["commands"] == report["harnesses"]["claude-code"]["commands"]
+    assert projected["models"] == ["m" * 200] * 50
+    assert len(projected["version"]) == 100 and len(projected["detail"]) == 500
 
 
 def extra_checks(root):

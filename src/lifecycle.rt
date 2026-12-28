@@ -73,8 +73,8 @@ impl Lifecycle {
         if self.drain.active(self.now) && body.has("update") {
             let mut status = body.get("update").clone();
             let running = self.attempts.iter().filter(|a| a.active && a.started && a.returning.is_empty()).count();
-            status.set("running", Json::uint(running as u64));
-            status.set("handed_back", Json::uint(self.drain.handed_back));
+            status.set("running", Json::uint((running as u64).min(256)));
+            status.set("handed_back", Json::uint(self.drain.handed_back.min(100_000)));
             body.set("update", status);
         }
     }

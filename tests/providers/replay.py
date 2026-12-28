@@ -675,6 +675,38 @@ def child_retry(program, scenario):
         compare(host.events[-1]["kind"], "turn_completed", "root cannot finish")
 
 
+def pi_protocol(program, case):
+    with fake(program, "pi", model="tico-demo") as host:
+        host.send("turn", prompt="demo")
+        key = host.frames[-1]["id"]
+        if case == "extension":
+            for method in ("confirm", "input", "editor", "select"):
+                host.incoming(dict(type="extension_ui_request", method=method, id=method))
+                compare(host.frames[-1], dict(type="extension_ui_response", id=method, cancelled=True),
+                        "interactive extension")
+            compare(host.incoming(dict(type="extension_ui_request", method="notify", id=11)), [],
+                    "notification treated as dialog")
+            return
+        if case == "handled":
+            host.incoming(dict(type="response", command="prompt", id=key, success=True,
+                               data=dict(disposition="handled")))
+            check(any(e["kind"] == "turn_completed" for e in host.events), "handled command did not settle")
+            return
+        if case == "refused":
+            host.incoming(dict(type="response", command="prompt", id=key, success=False))
+            check(any(e["kind"] == "turn_failed" and e["error"] for e in host.events), "empty refusal succeeded")
+            return
+        category = "429" if case in ("rate_limited", "cap_reached", "out_of_credit") else (
+            "401" if case in ("unknown_key", "revoked_key") else "400")
+        body = json.dumps(dict(error=dict(code=case, message="synthetic-detail")))
+        host.incoming(dict(type="error", error=dict(message=category + ": " + body)))
+        host.incoming(dict(type="agent_settled"))
+        event, = [e for e in host.events if e["kind"] == "turn_failed"]
+        check(case in event["error"] and "synthetic-detail" not in event["error"], "gateway message")
+        compare(event.get("code"), None if category == "400" else "api_error_" + category, "gateway code")
+        compare(event.get("limit"), category == "429", "gateway limit")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -693,6 +725,10 @@ def main(program, fixtures=None):
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
     cases += [("codex/child/" + k, child_retry, k) for k in ("deadline", "recovered", "completed")]
+    cases += [("pi/protocol/" + k, pi_protocol, k) for k in
+              ("extension", "handled", "refused", "rate_limited", "cap_reached", "out_of_credit",
+               "unknown_key", "revoked_key", "unknown_model", "no_route", "unsupported_field", "bad_request",
+               "upstream_refused", "upstream_unavailable")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

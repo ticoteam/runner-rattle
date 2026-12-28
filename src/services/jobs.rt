@@ -353,7 +353,7 @@ impl Jobs {
         for (id, stamp) in ids.into_iter().take(64) {
             let mut row = Json::new();
             row.set("id", Json::Text(id));
-            row.set("assigned_at", Json::Text(stamp));
+            row.set("assigned_at", Json::Text(stamp.chars().take(40).collect()));
             out.push(row);
         }
         Json::List(out)

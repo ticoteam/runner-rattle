@@ -111,16 +111,15 @@ pub fn report(config: &Json) -> Json {
         row.set("managed", Json::Flag(managed));
         row.set("source", Json::string(if managed { "tools" } else if present { "path" } else { "" }));
         row.set("pinned", Json::Flag(pinned));
-        row.set("pin", Json::string(if pinned { policy.get("pin").text() } else { "" }));
+        row.set("pin", Json::Text(if pinned { policy.get("pin").text().chars().take(100).collect() }
+            else { String::new() }));
         row.set("version", Json::Text(probe.get("version").text().chars().take(100).collect()));
         row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
         row.set("wanted", Json::Flag(policy.get("wanted").flag()));
         row.set("state", Json::string("idle"));
         row.set("detail", check.get("detail").clone());
         row.set("update_available", Json::Flag(managed && check.get("newer").flag() && !check.get("held").flag()));
-        for field in ["commands", "goals"] {
-            if probe.has(field) { row.set(field, probe.get(field).clone()); }
-        }
+        super::ready::controls(probe, &mut row);
         result.set(id, row);
     }
     result

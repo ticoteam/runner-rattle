@@ -149,6 +149,8 @@ impl Outbox {
         }
     }
 
+    pub fn shown(&self) -> bool { self.shown }
+
     pub fn last_seq(&self) -> u64 {
         self.ack + self.rows.len() as u64
     }
@@ -278,7 +280,13 @@ impl Outbox {
             return None;
         }
         if self.rows.is_empty() {
-            let body = self.completion.as_ref()?.clone();
+            // Keep local continuity and diagnostic fields in durable state.
+            // Only fields in the completion contract cross the HTTP boundary.
+            let mut completion = Json::parse(self.completion.as_ref()?)?;
+            completion.remove("thread_id");
+            completion.remove("error");
+            if matches!(completion.get("limited"), Json::Null) { completion.remove("limited"); }
+            let body = completion.stringify();
             self.flight = Some(Flight { began: now, count: 0 });
             return Some(Request {
                 path: format!("attempts/{}/complete", self.aid),

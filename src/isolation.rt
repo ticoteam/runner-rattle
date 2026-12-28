@@ -4,6 +4,7 @@ mod limits;
 mod adoption;
 mod leases;
 mod workspace;
+mod sweep;
 use crate::json::Json;
 
 fn number(value: &Json) -> Option<u64> {
@@ -93,6 +94,7 @@ pub fn request(input: &Json) -> Json {
         "adopt" => adoption::plan(input),
         "leases" => leases::plan(input),
         "share" | "scratch" => workspace::request(input),
+        "sweep" => sweep::request(input),
         _ => Json::op("unsupported"),
     }
 }

@@ -19,6 +19,7 @@ jobs:
           ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
           path: reference
           sparse-checkout: |
+            contracts/runner
             formal
             runner-rs
             runner_support

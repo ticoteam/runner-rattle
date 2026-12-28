@@ -23,6 +23,7 @@ impl Parked {
 pub struct Worker {
     pub aid: String,
     pub claimed: u64,
+    timings: super::timings::Timings,
     pub bot: String,
     pub lane: String,
     pub attempt: Json,
@@ -35,6 +36,7 @@ pub struct Worker {
     pub stopping: u64,
     pub next_start: u64,
     pub prepared_handle: Option<u64>,
+    pub admission: super::admission::Admission,
     pub next_input: u64,
     pub outbox: Outbox,
     pub upload: Option<Call>,
@@ -76,9 +78,11 @@ impl Worker {
         let material = super::material::Material::new(&attempt);
         let diagnostic = super::diagnostics::Capture::new(&attempt);
         Ok(Worker {
+            timings: super::timings::Timings::new(),
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             prepared_handle: None,
+            admission: super::admission::Admission::default(),
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
             recovery: super::resume::Recovery::default(),
@@ -87,7 +91,10 @@ impl Worker {
         })
     }
 
-    pub fn mark(&self, phase: &str, now: u64) {
+    pub fn mark(&mut self, phase: &str, now: u64) {
+        if self.attempt.get("run_timings").flag() {
+            self.timings.mark(phase, now.saturating_sub(self.claimed));
+        }
         if phase == "complete" {
             crate::flight::describe(&self.directory, &self.aid, &self.bot,
                 self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text());
@@ -98,8 +105,10 @@ impl Worker {
     pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {
         if let Some(call) = &mut self.upload {
             let Some(reply) = call.poll() else { return };
+            let shown = self.outbox.shown();
             self.outbox.reply(now, load, reply.status, &reply.body);
             self.upload = None;
+            if !shown && self.outbox.shown() { self.mark("first_delta_posted", now / 1000); }
         }
         if let Some(req) = self.outbox.next(now, load, self.sealed) {
             self.upload = Some(hub.send(&req.path, &req.key, &req.body));
@@ -111,6 +120,7 @@ impl Worker {
         self.mark("started", now);
         self.started = true;
         if self.voice.enabled() { return Ok(()); }
+        self.timings.harness(false);
         let mut open = self.attempt.get("config").clone();
         if !matches!(open, Json::Object(_)) { open = Json::new(); }
         let runtime = open.get("runtime").text().to_string();
@@ -138,7 +148,9 @@ impl Worker {
         open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
-        open.set("thread_id", Json::string(&id()?));
+        let thread = if self.admission.thread.is_empty() || !self.recovery.replacement.is_empty() ||
+            self.completion.has("fallback") { id()? } else { self.admission.thread.clone() };
+        open.set("thread_id", Json::Text(thread));
         open.set("home", Json::string(&self.directory));
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
@@ -150,6 +162,7 @@ impl Worker {
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
         crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
+        self.timings.harness(true);
         self.host = parked.host;
         self.child = parked.child;
         self.started = true;
@@ -237,6 +250,12 @@ impl Worker {
                     if matches!(kind.as_str(), "message" | "delta" | "tool") {
                         self.recovery.progressed = true;
                     }
+                    if matches!(kind.as_str(), "message" | "delta") {
+                        self.mark("first_output", now);
+                        if kind == "message" && !payload.get("text").text().trim().is_empty() {
+                            self.mark("first_text", now);
+                        }
+                    }
                     match kind.as_str() {
                         "tool" => self.tools_ran = true,
                         "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
@@ -273,12 +292,15 @@ impl Worker {
                             }
                         }
                         "tokens" => {
+                            self.timings.tokens(&payload);
                             if !self.recovery.compacting {
                                 self.recovery.cache.tokens = payload.get("total").number();
                             }
                             self.completion.set("tokens_in", payload.get("input").clone());
                             self.completion.set("tokens_out", payload.get("output").clone());
-                            self.completion.set("usage", payload.get("usage").clone());
+                            if let Some(report) = self.recovery.meter.add(payload.get("usage"), &self.attempt) {
+                                self.completion.set("usage", report);
+                            }
                         }
                         _ => {}
                     }
@@ -293,11 +315,31 @@ impl Worker {
                         action.set("watch_directory", Json::string(&self.directory));
                     }
                     process::exchange(&action)?;
-                    if action.get("op").text() == "spawn" { self.exited = false; }
+                    if action.get("op").text() == "spawn" {
+                        self.exited = false;
+                        self.mark("harness_spawned", now);
+                    }
                 }
             }
         }
-        if !self.outbox.append_batch(&rows, now * 1000) { return Err("journal append failed".to_string()); }
+        let mut events = Vec::new();
+        for (kind, mut payload) in rows {
+            if kind == "turn_completed" {
+                if payload.get("status").text() == "interrupted" {
+                    let mut note = Json::new();
+                    note.set("interruption_complete", Json::Flag(true));
+                    events.push(("diagnostic".to_string(), note));
+                }
+                continue;
+            }
+            if matches!(kind.as_str(), "delta" | "message" | "status" | "tokens" | "tool" |
+                "goal" | "diagnostic" | "error" | "turn_failed") {
+                if !self.voice.enabled() { payload.set("kind", Json::string(&kind)); }
+                let category = if kind == "turn_failed" { "error".to_string() } else { kind };
+                events.push((category, payload));
+            }
+        }
+        if !self.outbox.append_batch(&events, now * 1000) { return Err("journal append failed".to_string()); }
         if self.voice.enabled() {
             if exit { self.voice.exited(now, &mut self.completion); }
             return Ok(());
@@ -344,6 +386,18 @@ impl Worker {
             return Ok(());
         }
         let Some(next) = self.fallback.take() else { return Ok(()) };
+        if !self.recovery.restarting && !self.attempt.get("fallback_side").flag() &&
+            turn::sessions::side(&next) && !turn::sessions::side(&self.attempt) {
+            let prior = turn::session(&self.attempt, &self.directory);
+            if !prior.is_empty() {
+                let mut change = Json::new();
+                change.set("side_ran", Json::Flag(true));
+                if !turn::sessions::update(&self.attempt, &self.directory, &prior, &change) {
+                    return Err("primary thread unavailable".to_string());
+                }
+                crate::state::continuity::save(&self.attempt, &self.directory)?;
+            }
+        }
         self.attempt = next;
         self.capacity = super::capacity::Capacity::default();
         self.host = providers::Host::new();
@@ -366,6 +420,7 @@ impl Worker {
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
         if !self.completion.has("text") { self.completion.set("text", Json::string("")); }
+        self.timings.project(&self.attempt, &mut self.completion);
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;

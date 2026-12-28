@@ -8,6 +8,7 @@ mod codex;
 mod context;
 mod guards;
 mod mcp;
+pub mod meter;
 mod pi;
 mod permissions;
 mod usage;

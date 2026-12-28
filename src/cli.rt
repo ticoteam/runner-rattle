@@ -109,6 +109,31 @@ pub(crate) fn locked(path: &str, id: &str) -> ResultDoc {
     Ok(config)
 }
 
+fn profiles_from(config: &mut Json, fresh: &Json) {
+    for field in ["profiles", "bot_profiles", "default_profile"] {
+        if fresh.has(field) { config.set(field, fresh.get(field).clone()); }
+        else { config.remove(field); }
+    }
+}
+
+pub(crate) fn refresh_profiles(path: &str, config: &mut Json) {
+    if !config.get("synthetic_accounts").flag() { return; }
+    let Ok(fresh) = read(path) else { return };
+    if fresh.get("runner_id").text() == config.get("runner_id").text() && fresh.get("synthetic_accounts").flag() {
+        profiles_from(config, &fresh);
+    }
+}
+
+#[test]
+fn selective_profile_reload() {
+    let mut source = Json::parse(r#"{"capacity":10,"profiles":{},"default_profile":"old"}"#).unwrap();
+    let fresh = Json::parse(r#"{"profiles":{"new":{"dir":"profiles/new"}},"bot_profiles":{"bot":"new"},"capacity":0}"#).unwrap();
+    profiles_from(&mut source, &fresh);
+    assert_eq!(source.get("capacity").number(), 10);
+    assert!(source.get("profiles").has("new") && !source.has("default_profile"));
+    assert_eq!(source.get("bot_profiles").get("bot").text(), "new");
+}
+
 fn simulate(path: &str, args: &[String]) -> ResultDoc {
     if fs::symlink_metadata(path).is_ok() { return Err(usage("enroll")); }
     let code = read(flag(args, "--code-file"))?;

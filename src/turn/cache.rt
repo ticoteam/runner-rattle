@@ -51,7 +51,7 @@ impl Cache {
         a.set("_repo_rules_changed", Json::Flag(true));
         let full = super::prompt(&a);
         let mut old = Json::new();
-        if remember && !session.is_empty() && !yes(a.get("_side_ran")) && !yes(a.get("compact_first")) {
+        if remember && !session.is_empty() && !yes(a.get("_side_ran")) && !sessions::compact_first(&a) {
             let prior = sessions::record(&a, dir);
             let count = prior.get("context").number();
             if text(&prior, "session") == session && !prior.get("interrupted").flag() &&
@@ -115,8 +115,8 @@ impl Cache {
         let task = a.get("task");
         let tid = text(task, "id");
         let task_hash = fingerprint(&layout, &layout.task, tid);
-        let short = !standing.is_empty() && standing == text(&old, "standing");
-        let same_task = !task_hash.is_empty() && task_hash == text(&old, "task");
+        let short = !sessions::side(&a) && !standing.is_empty() && standing == text(&old, "standing");
+        let same_task = !sessions::side(&a) && !task_hash.is_empty() && task_hash == text(&old, "task");
         meta.set("standing", Json::Text(standing));
         meta.set("task", Json::Text(task_hash));
         self.metadata = Some(meta);

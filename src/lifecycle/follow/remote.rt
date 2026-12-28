@@ -241,11 +241,12 @@ impl Remote {
             _ if f.endpoint.unsaved => "could not save the update hold",
             _ => "",
         };
-        update.set("target", Json::string(target));
+        update.set("target", Json::Text(target.chars().take(100).collect()));
         update.set("state", Json::string(state));
         update.set("error", Json::string(reason));
         body.set("kind", Json::string(if f.docker { "docker" } else { "linux" }));
-        body.set("release", Json::string(if f.release.is_empty() { "dev" } else { &f.release }));
+        let release = if f.release.is_empty() { "dev" } else { &f.release };
+        body.set("release", Json::Text(release.chars().take(100).collect()));
         body.set("update", update);
     }
 }

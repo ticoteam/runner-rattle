@@ -1,0 +1,11 @@
+#![dialect(Rattle)]
+
+#[total]
+pub fn fresh(age: u64, reservation: u64) -> bool
+    ensures local { result ≡ true → age < 30000 }
+    ensures remote { result ≡ true → age < reservation }
+    ensures sufficient { age < 30000 → age < reservation → result ≡ true }
+{
+    if age >= 30000 { return false; }
+    age < reservation
+}

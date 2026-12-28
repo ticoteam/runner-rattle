@@ -133,8 +133,11 @@ pub fn inspect(base: &str, path: &str, branch_name: &str) -> Answer<Json> {
         if !file.is_empty() && !file.starts_with("H ") { dirty = true; }
     }
     let mut kept = false;
+    let mut dirty_files = 0u64;
+    let mut rename_source = false;
     let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
     for change in status.split('\0') {
+        if rename_source { rename_source = false; continue; }
         if change.is_empty() {
             continue;
         }
@@ -142,9 +145,13 @@ pub fn inspect(base: &str, path: &str, branch_name: &str) -> Answer<Json> {
             kept |= !rebuildable(name);
         } else {
             dirty = true;
+            dirty_files += 1;
+            // In -z mode a rename/copy has a second path but one status.
+            rename_source = change.bytes().take(2).any(|b| matches!(b, b'R' | b'C'));
         }
     }
     info.set("dirty", Json::Flag(dirty));
+    info.set("dirty_files", Json::uint(dirty_files));
     info.set("kept_ignored", Json::Flag(kept));
     let default = head(base, "HEAD")?;
     let unique = git(path, &["rev-list", "--count", "HEAD", "--not", &default])?;

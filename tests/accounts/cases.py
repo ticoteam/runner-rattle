@@ -25,8 +25,8 @@ login = dict(synthetic=True, runtime="codex", profile="demo", id="fixture", kind
 tick = {"op": "tick"}
 
 
-def run(*events):
-    text = json.dumps(dict(config=config, events=events)) + "\n"
+def run(*events, settings=config):
+    text = json.dumps(dict(config=settings, events=events)) + "\n"
     proc = subprocess.run([binary, "--accounts"], input=text, text=True, capture_output=True,
                           timeout=12, check=True)
     assert "omit-this" not in proc.stdout
@@ -112,6 +112,23 @@ def session():
                answer("result", dict(state="finishing"), child=child), tick)
     assert [p["name"] for p in rows[5]["profiles"]] == ["demo", "other"]
     assert [p["name"] for p in rows[7]["profiles"]] == ["demo"]
+
+
+def selections():
+    settings = dict(config, profiles={n: dict(dir="profiles/" + n) for n in ("demo", "other", "primary")},
+                    default_profile="primary", bot_profiles={"bot": "other"})
+    request = dict(op="select", bot="bot", config=dict(runtime="codex"))
+    modern = dict(request, profile="demo", computer_logins_v1=True)
+    cases = [request, modern, dict(modern, turn=True), dict(request, profile="absent"),
+             dict(request, profile="demo", turn=True), dict(request, profile="other", turn=True),
+             dict(request, profile="other", turn=True, config=dict(runtime="pi")),
+             dict(request, bot="unassigned")]
+    result = run(*cases, settings=settings)
+    assert [row["actions"][0] for row in result] == ["other", "demo", "primary", None,
+                                                     None, "other", None, "primary"]
+    settings["features"] = {"computer_logins_v1": True}
+    result = run(modern, request, settings=settings)
+    assert [row["actions"][0] for row in result] == ["primary", "other"]
 
 
 def plans():
@@ -237,6 +254,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.reply({})
         elif self.path.endswith("/runner-logins/fixture/report"):
+            if data["state"] == "finishing":
+                # Simulate an edit by a separate local fixture. Only profile
+                # keys may change for a running process.
+                saved = json.loads(self.server.registration.read_text())
+                saved["profiles"]["live"] = dict(dir="profiles/live")
+                saved["capacity"] = 250
+                self.server.registration.write_text(json.dumps(saved))
             self.reply({"state": data["state"]})
         elif self.path.endswith("/runner-claude-logins"):
             shown = data.get("live", [])
@@ -250,8 +274,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply({})
         if self.path.endswith("/runners/heartbeat"):
-            if any(row["name"] == "demo" and row["runtimes"]["codex"]["signed_in"]
-                   for row in data.get("profiles", [])):
+            profiles = {p["name"]: p["runtimes"]["codex"] for p in data.get("profiles", [])}
+            if profiles.get("demo", {}).get("signed_in") and "live" in profiles:
+                assert not profiles["live"]["signed_in"] and data["capacity"] != 250
                 done.set()
 
 
@@ -362,6 +387,7 @@ for line in sys.stdin:
         hub.doctor = True
         hub.headers_seen = []
         hub.release = root / "fake" / "release"
+        hub.registration = root / "runner.json"
         hub.observed = []
         hub.reports = []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
@@ -412,6 +438,7 @@ identity()
 claude_usage()
 session()
 plans()
+selections()
 stale_reads()
 refusals()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-accounts-", dir="/tmp") as tmp:

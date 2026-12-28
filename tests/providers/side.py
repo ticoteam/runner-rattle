@@ -1,0 +1,168 @@
+"""A task's primary and per-model fallback sessions stay independent."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from wire import validate_completion
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = ("initial", "first", "again", "other", "back", "compact", "current", "primary", "final")
+DOUBLES = r'''
+import os, sys, json
+from pathlib import Path
+case = os.environ["TICO_FIXTURE_CASE"]
+
+def send(**event):
+    print(json.dumps(event), flush=True)
+
+def receive():
+    return json.loads(sys.stdin.readline())
+
+if Path(__file__).stem == "codex":
+    send(id=receive()["id"], result={})
+    assert receive()["method"] == "initialized"
+    thread = receive()
+    assert thread["method"] == ("thread/start" if case == "initial" else "thread/resume")
+    if case != "initial":
+        assert thread["params"]["threadId"] == "original"
+    send(id=thread["id"], result=dict(thread=dict(id="original")))
+    start = receive()
+    if case == "compact":
+        assert start["method"] == "thread/compact/start"
+        send(id=start["id"], result={})
+        send(method="thread/compacted", params=dict(threadId="original"))
+        start = receive()
+    assert start["method"] == "turn/start"
+    text = start["params"]["input"][0]["text"]
+    assert "message-" + case in text
+    if case == "primary":
+        assert "a turn ran in a separate side session" in text and "checkpoint-data" in text
+    if case == "final":
+        assert "a turn ran in a separate side session" not in text
+    send(id=start["id"], result=dict(turn=dict(id=case)))
+    send(method="turn/started", params=dict(threadId="original", turn=dict(id=case)))
+    turn = dict(id=case, status="completed")
+    if case not in ("initial", "primary", "final"):
+        turn.update(status="failed", error=dict(message="Usage limit", codexErrorInfo="rateLimitExceeded"))
+    send(method="turn/completed", params=dict(threadId="original", turn=turn))
+else:
+    thread = sys.argv[sys.argv.index("--session-id") + 1]
+    assert thread != "original"
+    text = receive()["message"]
+    resumed = case in ("again", "back", "current")
+    assert "checkpoint-data" in text and "message-" + case in text
+    assert ("side session is resumed" in text) == resumed
+    assert ("pipeline-note" in text) != resumed
+    assert ("fresh fallback thread" in text) != resumed
+    send(type="session", id=thread)
+    send(type="message_end", message=dict(role="assistant", content=case, usage=dict(input=10, output=1)))
+    send(type="agent_settled")
+sys.stdin.read()
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data):
+        raw = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.reply([])
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hub = self.server
+        if self.path.endswith("/claim"):
+            if hub.index == len(CASES) or hub.index != len(hub.done):
+                self.reply({})
+                return
+            case = CASES[hub.index]
+            hub.index += 1
+            fallback = dict(harness="pi", model="model-b" if case == "other" else "model-a")
+            config = dict(runtime="codex", model="base", fallback=fallback, compact_first=case == "compact")
+            job = dict(id=case, bot="agent", config=config, run_session=True, run_notes=True,
+                       lease_seconds=90, fixture_environment=dict(TICO_FIXTURE_CASE=case),
+                       task=dict(id="job", title="Fixture", checkpoint="checkpoint-data"),
+                       conversation=dict(id="room", kind="task"), pipeline_notes=dict(pipeline="pipeline-note"),
+                       message=dict(id="now-" + case, body="message-" + case, from_actor="human:tester"),
+                       history=[dict(id="prior", body="earlier", from_actor="bot:agent")])
+            self.reply(dict(attempt=job))
+        elif self.path.endswith("/events"):
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        elif self.path.endswith("/complete"):
+            hub.done[self.path.split("/")[-2]] = data
+            self.reply({})
+            if len(hub.done) == len(CASES):
+                hub.end.set()
+        elif self.path.endswith("/heartbeat"):
+            self.reply(dict(turns_at_once=1))
+        else:
+            self.reply({})
+
+
+def run(root, binary, hub):
+    (root / "fake").mkdir()
+    for provider in ("codex", "pi"):
+        (root / "fake" / (provider + ".py")).write_text(DOUBLES)
+    config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="side", projects_dir="projects",
+                  token="synthetic", keep_warm=False, capacity=1)
+    (root / "runner.json").write_text(json.dumps(config))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert hub.end.wait(45), f"task session stopped at job {hub.index}"
+        child.terminate()
+        assert child.wait(timeout=10) == 0
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    saved = {}
+    state = root / "state-side"
+    for case in CASES:
+        row = hub.done[case]
+        validate_completion(row)
+        assert row["outcome"] == "completed", case
+        local, = [r["data"] for r in map(json.loads, (state / (case + ".outbox")).read_text().splitlines())
+                  if r["op"] == "completion"]
+        saved[case] = local["thread_id"]
+        if case in ("initial", "primary", "final"):
+            assert saved[case] == "original" and "fallback" not in row
+        else:
+            assert row["fallback"] == "pi" and row["text"] == case, case
+            fresh = case in ("first", "other", "compact")
+            assert row["session"]["kind"] == ("new" if fresh else "resumed"), case
+            assert row["session"]["why"] == ("fallback_side" if fresh else None), case
+            assert row["notes"]["pipeline"] == ("given" if fresh else "held"), case
+        print("PASS side session", case)
+    assert saved["first"] == saved["again"] == saved["back"]
+    assert saved["compact"] == saved["current"]
+    assert len({saved[k] for k in ("initial", "first", "other", "compact")}) == 4
+    with closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        kept = {r[0] for r in db.execute("SELECT thread FROM sessions WHERE bot='agent'")}
+        assert kept == {"original", saved["other"], saved["current"]}
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
+        hub.index, hub.done, hub.end = 0, {}, Event()
+        Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
+        finally:
+            hub.shutdown()

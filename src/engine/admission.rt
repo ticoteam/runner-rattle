@@ -1,0 +1,67 @@
+//! Start reservations are distinct from the attempt lease. A request that
+//! lost its response retains its original serialized body until resolved.
+mod rules;
+use crate::json::Json;
+
+#[derive(Default)]
+pub struct Admission {
+    pub thread: String,
+    pub body: String,
+    pub grant: Option<u64>,
+    refusals: u64,
+}
+
+impl Admission {
+    pub fn valid(&self, now: u64, seconds: u64) -> bool {
+        let Some(at) = self.grant else { return false };
+        let age = now.saturating_sub(at);
+        rules::fresh(age, seconds.saturating_mul(1000))
+    }
+
+    pub fn refused(&mut self, now: u64) -> Option<u64> {
+        self.grant = None;
+        self.refusals += 1;
+        if self.refusals >= 5 { return None; }
+        Some(now.saturating_add(1000 << (self.refusals - 1)))
+    }
+
+    pub fn key(&self, aid: &str) -> String {
+        if self.refusals == 0 { format!("started:{aid}") }
+        else { format!("started:{aid}:{}", self.refusals) }
+    }
+
+    pub fn prepare(&mut self, supplied: &str, allocated: bool, snapshot: &Option<Json>) -> Result<(), String> {
+        if !self.body.is_empty() { return Ok(()); }
+        self.thread = if supplied.trim().is_empty() { super::id()? } else { supplied.to_string() };
+        if self.thread.chars().count() > 200 { return Err("invalid provider thread length".to_string()); }
+        let mut data = Json::new();
+        data.set("thread_id", Json::string(&self.thread));
+        if allocated { data.set("harness_allocated", Json::Flag(true)); }
+        if let Some(value) = snapshot { data.set("load_snapshot", value.clone()); }
+        self.body = data.stringify();
+        Ok(())
+    }
+}
+
+#[test]
+fn grant_clock_and_explicit_refusals() {
+    let mut start = Admission::default();
+    start.grant = Some(500);
+    assert!(start.valid(30499, 180));
+    assert!(!start.valid(30500, 180));
+    assert!(!start.valid(1500, 1));
+    assert!(start.valid(1499, 1));
+    assert!(!start.valid(500, 0));
+    assert!(!start.valid(u64::MAX, u64::MAX));
+    assert!(start.prepare("thread", true, &None).is_ok());
+    let fixed = start.body.clone();
+    assert!(start.prepare("changed", false, &Some(Json::new())).is_ok());
+    assert_eq!(start.body, fixed);
+    assert_eq!(start.key("a"), "started:a");
+    for (i, delay) in [1000, 2000, 4000, 8000].iter().enumerate() {
+        assert_eq!(start.refused(10), Some(10 + delay));
+        assert!(start.grant.is_none());
+        assert_eq!(start.key("a"), format!("started:a:{}", i+1));
+    }
+    assert!(start.refused(10).is_none());
+}

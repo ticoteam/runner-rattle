@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as directory:
         original = child.stdout.readline()
         key, body = original.split(b" ", 1)
         assert key == b"events:crash:1:1"
-        assert json.loads(body) == {"events": [{"kind": "delta", "payload": "synthetic", "seq": 1}]}
+        assert json.loads(body) == {"events": [{"kind": "delta", "payload": {"text": "synthetic"}, "seq": 1}]}
         child.kill()
         assert child.wait(timeout=5) == -9
     finally:
