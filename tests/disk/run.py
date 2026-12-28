@@ -20,7 +20,7 @@ BASE = dict(total_bytes=100 * GB, free_bytes=GB, now=NOW, held=[], mounts=[], ke
 def check(root, op, **fields):
     req = dict(BASE, op=op)
     req.update(fields)
-    if op == "apply":
+    if op in ("apply", "migrated"):
         req.setdefault("recheck", dict(req))
     result = subprocess.run([BINARY, "--disk"], cwd=root, capture_output=True, text=True,
                             input=json.dumps(req) + "\n", timeout=12)
@@ -154,6 +154,32 @@ def daily(root):
     print("daily age, ordering and early stop passed")
 
 
-for scenario in [decide, ordinary, recheck, daily]:
+def migrated(root):
+    prep(root)
+    projects, caches = [], []
+    for n in range(14):
+        project = f"workspace/bot-departed.data/p{n}"
+        projects.append(project)
+        for leaf in (".git/HEAD", "package.json", "package-lock.json"):
+            make(root, f"{project}/{leaf}")
+        age = 2 * DAY + 14 - n
+        caches.append(make(root, f"{project}/node_modules/.package-lock.json", age=age))
+    config = dict(checked_projects=projects, shared=[str(projects[12])], free_bytes=90 * GB)
+    live = dict(BASE, **config)
+    live["held"] = [projects[13]]
+    report = check(root, "migrated", recheck=live, **config)
+    assert report["more"] and report["classes"][0]["count"] == 10
+    assert all(not path.exists() for path in caches[:10])
+    assert all(path.exists() for path in caches[10:])
+    report = check(root, "migrated", recheck=live, **config)
+    assert report["classes"][0]["count"] == 2
+    assert caches[12].exists() and caches[13].exists()
+    live["assigned"] = ["bot-departed"]
+    live["held"] = []
+    assert check(root, "migrated", recheck=live, **config)["freed_bytes"] == 0
+    print("departed project caches checked, oldest first in bounded passes")
+
+
+for scenario in [decide, ordinary, recheck, daily, migrated]:
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp:
         scenario(Path(temp))

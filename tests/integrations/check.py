@@ -1,9 +1,11 @@
 """Synthetic integration checks. All addresses are inert input strings."""
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 
 
 def check(ok, message):
@@ -15,7 +17,7 @@ def call(exe, entry, *requests):
     stdin = "".join(json.dumps(req) + "\n" for req in requests)
     with TemporaryDirectory() as root:
         result = subprocess.run([exe, entry], input=stdin, cwd=root, text=True, capture_output=True,
-                                timeout=10, env=dict(HOME=root))
+                                timeout=15, env=dict(HOME=root, TICO_SYNTHETIC="1"))
     check(result.returncode == 0, "integration process failed")
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     check(len(rows) == len(requests), "reply count")
@@ -147,10 +149,57 @@ def prepare():
     print("PASS MCP transport preparation")
 
 
+class FixtureRelay(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.calls.append((self.path, row))
+        status = {"gateway": 200, "browser_exit": 503, "tool": 302}[row["kind"]]
+        body = json.dumps({"chunks": ["hé", "llo"]}).encode()
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "/forbidden")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def relay_handoff():
+    with HTTPServer(("127.0.0.1", 0), FixtureRelay) as server:
+        server.calls = []
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for kind, fields in [
+                ("gateway", dict(method="POST", path="/chat/completions")),
+                ("tool", dict(method="GET", path="/api/v2/tool-proxy/demo")),
+                ("browser_exit", dict(port=443, shared=True, allowed=True)),
+            ]:
+                target = dict(op="call", generation=1, extra="marker", **fields)
+                actions = [dict(op="lend", generation=1), target, dict(op="release", generation=1), target]
+                response = integration("relay", kind=kind, isolated=True, actions=actions,
+                                       fixture_handoff=True, endpoint=f"http://127.0.0.1:{server.server_port}")
+                result = response["results"][1]
+                if kind == "gateway":
+                    check(result.get("bytes") == 6, "gateway handoff")
+                else:
+                    expected = "redirect_refused" if kind == "tool" else "upstream_failed"
+                    check(result.get("code") == expected, "relay response status")
+                check(response["results"][3].get("code") == "stale_lease", "released endpoint")
+        finally:
+            server.shutdown()
+        check(len(server.calls) == 3 and all(path == "/api/v2/fixture-relay" for path, _ in server.calls),
+              "network request beyond fixture boundary")
+        check("marker" not in json.dumps(server.calls), "unexpected handoff field")
+    print("PASS loopback fixture handoff, redirect and revocation")
+
+
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     browser()
     screen()
     search()
     relays()
+    relay_handoff()
     prepare()

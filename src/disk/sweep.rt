@@ -42,6 +42,7 @@ struct Scope {
     device: u64,
     now: u64,
     low: bool,
+    migrated: bool,
 }
 
 impl Scope {
@@ -81,6 +82,24 @@ impl Scope {
         match self.safe(path) {
             Some(info) => info.is_file() && info.nlink() == 1,
             None => false,
+        }
+    }
+
+    fn generated(&self, path: &str, snapshot: &Json) -> bool {
+        let Some((project, cache)) = path.rsplit_once('/') else { return false };
+        if !listed(snapshot.get("checked_projects"), project)
+            || !matches!(snapshot.get("shared"), Json::List(_))
+            || overlaps(snapshot.get("shared"), path)
+            || self.safe(&format!("{}/.git", project)).is_none()
+            || !self.regular(&format!("{}/package.json", project))
+            || !self.regular(&format!("{}/package-lock.json", project)) {
+            return false;
+        }
+        match cache {
+            "node_modules" => self.regular(&format!("{}/.package-lock.json", path)),
+            ".next" => self.regular(&format!("{}/BUILD_ID", path))
+                && self.regular(&format!("{}/build-manifest.json", path)),
+            _ => false,
         }
     }
 
@@ -159,9 +178,12 @@ impl Item {
         if self.class == "finished_task_cache" && folder_state(snapshot, &self.owner) != "closed" {
             return Err("task_active");
         }
-        if self.class == "orphaned_bot_data" && (!matches!(snapshot.get("assigned"), Json::List(_))
+        if matches!(self.class, "orphaned_bot_data" | "migrated_cache") && (!matches!(snapshot.get("assigned"), Json::List(_))
             || listed(snapshot.get("assigned"), &self.owner)) {
             return Err("assigned");
+        }
+        if self.class == "migrated_cache" && !scope.generated(&self.path, snapshot) {
+            return Err("unsaved_work");
         }
         let identity = scope.safe(&self.path).ok_or("unreadable")?;
         if self.inode != 0 && self.inode != identity.ino() {
@@ -215,7 +237,7 @@ impl Item {
         }
         let age = match self.class {
             "tmp" if scope.low => 14_400,
-            "tmp" | "orphaned_bot_data" => DAY,
+            "tmp" | "orphaned_bot_data" | "migrated_cache" => DAY,
             _ => 0,
         };
         if age > 0 && self.newest >= scope.now.saturating_sub(age) {
@@ -268,8 +290,37 @@ fn task_caches(scope: &Scope, req: &Json) -> Vec<Item> {
     out
 }
 
+fn migrated(scope: &Scope) -> Vec<Item> {
+    let mut result = Vec::new();
+    for name in scope.children("workspace").unwrap_or_default() {
+        let Some(stem) = name.strip_suffix(".data") else { continue };
+        if !stem.starts_with("bot-") && !stem.starts_with("emp-") {
+            continue;
+        }
+        let mut projects = vec![(format!("workspace/{}", name), 0)];
+        while let Some((folder, depth)) = projects.pop() {
+            for leaf in scope.children(&folder).unwrap_or_default() {
+                let path = format!("{}/{}", folder, leaf);
+                if !scope.safe(&path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                if leaf == "node_modules" || leaf == ".next" {
+                    result.push(Item::new("migrated_cache", path, stem));
+                } else if depth < 2 && !leaf.starts_with('.') && !protected(&leaf) {
+                    projects.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    result
+}
+
 fn discover(scope: &Scope, req: &Json) -> Vec<Vec<Item>> {
     let mut groups = Vec::new();
+    if scope.migrated {
+        groups.push(migrated(scope));
+        return groups;
+    }
     if scope.low {
         groups.push(task_caches(scope, req));
     }
@@ -320,7 +371,11 @@ fn plan(scope: &Scope, req: &Json, blocked: &mut Vec<Counter>) -> Vec<Item> {
             }
         }
         safe.sort_by(|a, b| {
-            if a.class == "tmp" { a.newest.cmp(&b.newest) } else { b.bytes.cmp(&a.bytes) }
+            if a.class == "tmp" || a.class == "migrated_cache" {
+                a.newest.cmp(&b.newest)
+            } else {
+                b.bytes.cmp(&a.bytes)
+            }
         });
         result.extend(safe);
     }
@@ -333,6 +388,7 @@ pub fn run(req: &Json, policy: &Json) -> Option<Json> {
     let scope = Scope {
         owner: metadata.uid(), device: metadata.dev(), now: req.get("now").number(),
         low: policy.get("mode").text() == "low",
+        migrated: policy.get("mode").text() == "migrated",
     };
     let mut blocked = Vec::new();
     let mut classes = Vec::new();
@@ -346,9 +402,14 @@ pub fn run(req: &Json, policy: &Json) -> Option<Json> {
         add(&mut planned, item.class, "", item.bytes);
     }
     out.set("planned", counters(planned, false));
-    if req.get("op").text() == "apply" {
+    if req.get("op").text() == "apply" || scope.migrated {
         let live = req.get("recheck");
+        let mut removed = 0;
         for mut item in todo {
+            if scope.migrated && removed >= 10 {
+                out.set("more", Json::Flag(true));
+                break;
+            }
             if before.saturating_add(freed) >= policy.get("target").number() {
                 break;
             }
@@ -361,6 +422,7 @@ pub fn run(req: &Json, policy: &Json) -> Option<Json> {
             } else {
                 add(&mut classes, item.class, "", was);
                 freed = freed.saturating_add(was);
+                removed += 1;
             }
         }
     }

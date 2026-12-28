@@ -1,0 +1,201 @@
+"""Two cold process launches on each fake CLI through supervisor.py and the hub."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+
+PROVIDERS = ("codex", "claude", "antigravity", "pi")
+TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
+SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
+
+# The child asserts all setup frames before producing a reply. A missing
+# resume flag or an unexpected request therefore fails its synthetic turn.
+CHILD = r'''
+import json, sys
+from pathlib import Path
+provider = Path(__file__).stem
+session = "session-" + provider
+args = sys.argv[1:]
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+def receive(method):
+    frame = json.loads(sys.stdin.readline())
+    assert frame["method"] == method and frame["jsonrpc"] == "2.0"
+    return frame
+
+def rpc(method, **fields):
+    request = receive(method)
+    emit(id=request["id"], result=fields)
+    return request["params"]
+
+def checked(prompt, resumed):
+    assert prompt == ("second" if resumed else "first")
+    return prompt
+
+if provider == "pi":
+    assert args[:2] == ["--mode", "rpc"]
+    resumed = args[args.index("--session-id") + 1] == session
+    request = json.loads(sys.stdin.readline())
+    assert request["type"] == "prompt"
+    prompt = checked(request["message"], resumed)
+    emit(type="session", id=session)
+    emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=prompt))
+    emit(type="message_end", message=dict(role="assistant", content=prompt, usage=dict(input=5, output=1)))
+    emit(type="agent_end")
+    emit(type="agent_settled")
+elif provider == "claude":
+    assert args[args.index("--input-format") + 1] == "stream-json"
+    resumed = "--resume" in args
+    if resumed:
+        assert args[args.index("--resume") + 1] == session
+    request = json.loads(sys.stdin.readline())
+    assert request["type"] == "user" and request["uuid"]
+    prompt = checked(request["message"]["content"][0]["text"], resumed)
+    emit(type="system", subtype="init", session_id=session)
+    emit(type="stream_event", event=dict(type="content_block_delta", delta=dict(type="text_delta", text=prompt)))
+    emit(type="result", result=prompt, usage=dict(input_tokens=5, output_tokens=1))
+elif provider == "codex":
+    assert "app-server" in args
+    rpc("initialize", userAgent="fixture")
+    receive("initialized")
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] in ("thread/start", "thread/resume")
+    resumed = request["method"] == "thread/resume"
+    if resumed:
+        assert request["params"]["threadId"] == session
+    emit(id=request["id"], result=dict(thread=dict(id=session)))
+    params = rpc("turn/start", turn=dict(id="sample-turn"))
+    assert params["threadId"] == session and params["summary"] == "auto"
+    prompt = checked(params["input"][0]["text"], resumed)
+    common = dict(threadId=session, turnId="sample-turn")
+    emit(method="turn/started", params=dict(threadId=session, turn=dict(id="sample-turn")))
+    emit(method="item/agentMessage/delta", params=dict(common, delta=prompt))
+    emit(method="item/completed", params=dict(common, item=dict(
+         id="sample-item", type="agentMessage", text=prompt, phase="final_answer")))
+    usage = dict(inputTokens=5, outputTokens=1, totalTokens=6)
+    emit(method="thread/tokenUsage/updated", params=dict(common, tokenUsage=dict(last=usage, total=usage)))
+    emit(method="turn/completed", params=dict(threadId=session, turn=dict(id="sample-turn", status="completed")))
+else:
+    assert provider == "antigravity" and "acp" in args
+    rpc("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+    rpc("authenticate")
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] in ("session/new", "session/resume")
+    resumed = request["method"] == "session/resume"
+    if resumed:
+        assert request["params"]["sessionId"] == session
+    emit(id=request["id"], result=dict(sessionId=session))
+    req = receive("session/prompt")
+    prompt = checked(req["params"]["prompt"][0]["text"], resumed)
+    assert req["params"]["sessionId"] == session
+    emit(method="session/update", params=dict(sessionId=session, update=dict(
+        sessionUpdate="agent_message_chunk", messageId="m", content=dict(type="text", text=prompt))))
+    emit(id=req["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=5, outputTokens=1)))
+
+sys.stdin.read()
+'''
+
+
+class FakeHub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def answer(self, value):
+        wire = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(wire)))
+        self.end_headers()
+        self.wfile.write(wire)
+
+    def do_GET(self):
+        self.answer([])
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hub = self.server
+        if self.path == "/api/v2/jobs/claim":
+            i = hub.started
+            if i >= len(TURNS) or i != len(hub.done):
+                self.answer({})
+                return
+            provider, prompt = TURNS[i]
+            hub.started += 1
+            self.answer(dict(attempt=dict(id=f"p{i}", bot="fixture-" + provider,
+                prompt=prompt, config=dict(runtime=provider), lease_seconds=90)))
+        elif self.path.endswith("/events"):
+            aid = self.path.split("/")[-2]
+            for row in data["events"]:
+                prior = hub.events.setdefault(aid, {}).setdefault(row["seq"], row)
+                if prior != row:
+                    hub.inconsistent = True
+            self.answer(dict(ack_seq=data["events"][-1]["seq"]))
+        elif self.path.endswith("/complete"):
+            aid = self.path.split("/")[-2]
+            hub.done[aid] = data
+            self.answer({})
+            if len(hub.done) == len(TURNS):
+                hub.end.set()
+        elif self.path.endswith("/heartbeat"):
+            self.answer(dict(turns_at_once=1))
+        else:
+            self.answer({})
+
+
+def check(value, label):
+    if not value:
+        raise AssertionError(label)
+
+
+def run(root, binary, hub):
+    (root / "fake").mkdir()
+    for provider in PROVIDERS:
+        (root / "fake" / (provider + ".py")).write_text(CHILD)
+    config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="fixture", capacity=1,
+                  projects_dir="projects", token="synthetic", keep_warm=False)
+    (root / "runner.json").write_text(json.dumps(config))
+    runner = subprocess.Popen([sys.executable, SUPERVISOR, "--root", root, "--binary", binary, "run"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        check(hub.end.wait(timeout=45), f"timed out with {len(hub.done)} completions")
+        runner.terminate()
+        output = runner.communicate(timeout=10)[0]
+        check(runner.returncode == 0 and json.loads(output)["finished"] == len(TURNS), "supervisor stop")
+    finally:
+        if runner.poll() is None:
+            runner.terminate()
+            try:
+                runner.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                runner.kill()
+                runner.wait()
+    check(not hub.inconsistent, "non-idempotent event")
+    for i, (provider, prompt) in enumerate(TURNS):
+        aid = f"p{i}"
+        completion = hub.done[aid]
+        events = hub.events[aid]
+        label = f"{provider} {prompt}"
+        check(completion.get("outcome") == "completed", label + " outcome")
+        check(completion.get("text") == prompt, label + " text")
+        check(completion.get("thread_id") == "session-" + provider, label + " session")
+        check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
+        check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
+        kinds = [row["kind"] for row in events.values()]
+        check(kinds.count("turn_completed") == 1 and kinds.index("delta") < kinds.index("message"),
+              label + " terminal order")
+        print("PASS supervisor", label)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), FakeHub) as hub:
+        hub.done, hub.events, hub.end = {}, {}, Event()
+        hub.started, hub.inconsistent = 0, False
+        Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
+        finally:
+            hub.shutdown()

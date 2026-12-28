@@ -136,12 +136,16 @@ pub fn request(req: &Json) -> Json {
         "folder" => Json::string(folder_state(req, req.get("folder").text())),
         "compact" => compact(req.get("report")),
         "threshold" => threshold(req),
-        "plan" | "apply" => {
+        "plan" | "apply" | "migrated" => {
             if !matches!(req.get("total_bytes"), Json::Num(_))
                 || !matches!(req.get("free_bytes"), Json::Num(_)) || req.get("now").number() == 0 {
                 return Json::op("missing_volume");
             }
-            let policy = threshold(req);
+            let mut policy = threshold(req);
+            if req.get("op").text() == "migrated" {
+                policy.set("mode", Json::string("migrated"));
+                policy.set("target", Json::uint(u64::MAX));
+            }
             if policy.get("mode").text() == "idle" {
                 return policy;
             }

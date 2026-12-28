@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tomllib
 
+from source_tokens import code
+
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 OUT = Path("inventory")
 ROOT = Path(sys.argv[1]).resolve()
@@ -108,46 +110,6 @@ def location(path, line=1, name=""):
                 candidate=source or None, test_candidate=test or None, checked_result="unknown",
                 status=("omitted-fresh-install" if group == "mail" else
                         "candidate-only" if source else "unmapped"))
-
-
-# Replace comments and literal contents with spaces without changing offsets.
-# This prevents a fixture string containing example Rust from becoming a test.
-TOKEN = re.compile(
-    r"""//|/\*|(?:br|cr|r)(#{0,255})"|"(?:\\.|[^"\\])*"|'(?:\\(?:x..|u\{[^}]+\}|.)|[^'\\\n])'""",
-    re.S,
-)
-NEST = re.compile(r"/\*|\*/")
-
-
-def code(text):
-    parts = []
-    cursor = 0
-    while hit := TOKEN.search(text, cursor):
-        parts.append(text[cursor:hit.start()])
-        end = hit.end()
-        if hit[0] == "//":
-            end = text.find("\n", end)
-            if end < 0:
-                end = len(text)
-        elif hit[0] == "/*":
-            depth = 1
-            for item in NEST.finditer(text, end):
-                depth += 1 if item[0] == "/*" else -1
-                if depth == 0:
-                    end = item.end()
-                    break
-            else:
-                raise ValueError("unterminated comment")
-        elif hit[1] is not None:
-            suffix = '"' + hit[1]
-            index = text.find(suffix, end)
-            if index < 0:
-                raise ValueError("unterminated raw string")
-            end = index + len(suffix)
-        parts.append(re.sub(r"[^\n]", " ", text[hit.start():end]))
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts)
 
 
 TEST = re.compile(r"#\s*\[\s*(?:[a-zA-Z_]\w*::)*test\b[^\]]*\]")
