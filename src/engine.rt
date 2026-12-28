@@ -100,6 +100,7 @@ struct Engine {
     places: bool,
     ready: bool,
     beat: u64,
+    working: Vec<Json>,
     next_claim: u64,
     wait: u64,
     stopping: bool,
@@ -116,7 +117,6 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64, sample: bool) {
-        self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
         self.repositories.catalog.bootstrap(&mut self.config, &self.assignments, now);
         self.repositories.backlog(&self.config, &self.assignments);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
@@ -139,7 +139,9 @@ impl Engine {
             status.set("since", Json::Text(since.chars().take(40).collect()));
             body.set("restart", status);
         }
-        if let Json::List(entries) = report.get("kept_sessions") {
+        if !self.working.is_empty() {
+            body.set("kept_sessions", Json::List(self.working.clone()));
+        } else if let Json::List(entries) = report.get("kept_sessions") {
             let ids = entries.iter().filter(|id| safe(id.text())).take(256).cloned().collect();
             body.set("kept_sessions", Json::List(ids));
         }
@@ -524,6 +526,9 @@ impl Engine {
             }
             "assignments" if reply.ok() && matches!(body, Json::List(_)) => {
                 self.assignments = body.clone();
+                // A fresh answer authorizes at most one cleanup batch. Cached
+                // heartbeat samples cannot renew that permission.
+                self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
                 self.assignment_wait = 1000;
                 if !self.stopping { self.heartbeat(now, false); }
             }
@@ -704,6 +709,7 @@ impl Engine {
                     let active: Vec<(&Json, &str)> = self.workers.iter()
                         .map(|w| (&w.attempt, w.cwd.as_str())).collect();
                     if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
+                        self.sync_due |= self.worktree_maintenance.needs_assignments();
                         self.beat = now;
                     }
                 }
@@ -763,6 +769,14 @@ impl Engine {
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
         let state = self.lifecycle.apply(&check);
+        // Report the sorted attempt owners of active background sessions.
+        // A change, including a successful end_kept, needs a fresh heartbeat.
+        let owners: Vec<Json> = state.get("working").list().iter().filter(|id| safe(id.text())).take(256).cloned().collect();
+        if self.working.len() != owners.len() ||
+            self.working.iter().enumerate().any(|(i, prior)| prior.text() != owners[i].text()) {
+            self.working = owners;
+            self.beat = now;
+        }
         self.services.account_keepers(state.get("parked"));
         self.parked.retain(|p| {
             let live = state.get("parked").list().iter().any(|s| s.get("handle").number() == p.handle);
@@ -1258,12 +1272,15 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         faults,
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         load: delivery::Load::new(), claim: None, lanes_after: 0, legacy_once: false, places: false,
-        ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
+        ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);
     runner.events.wants("sync", Some(15_000));
-    if matches!(runner.assignments, Json::List(_)) { runner.heartbeat(0, false); }
+    if matches!(runner.assignments, Json::List(_)) {
+        runner.worktree_maintenance.assigned(&runner.config, &runner.assignments, 0);
+        runner.heartbeat(0, false);
+    }
     else { runner.beat = 1000; }
     let mut flush_since = None;
     let mut timed_out = false;

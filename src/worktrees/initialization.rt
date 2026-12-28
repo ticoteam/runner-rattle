@@ -1,0 +1,76 @@
+//! Git may leave a completed checkout behind with a creation lock. A
+//! registration alone does not show that Git finished writing every file.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const INCOMPLETE: &str = "The task checkout never finished. Kept it for review";
+
+// Do this before Git status can refresh the index.
+pub(super) fn index(admin: &str) -> Answer<()> {
+    let name = format!("{admin}/index");
+    if !storage::exists(&name)? || storage::exists(&format!("{name}.lock"))? {
+        return Err(INCOMPLETE.to_string());
+    }
+    let info = fs::symlink_metadata(&name).map_err(|_| INCOMPLETE.to_string())?;
+    if !info.is_file() || info.nlink() != 1 || info.len() < 32 {
+        return Err(INCOMPLETE.to_string());
+    }
+    Ok(())
+}
+
+fn reason(lock: &str) -> Answer<(u64, u64)> {
+    let text = regular::text(lock, 128).map_err(|_| INCOMPLETE.to_string())?;
+    if !matches!(text.as_str(), "initializing" | "initializing\n") {
+        return Err("Worktree lock retained for review".to_string());
+    }
+    let info = fs::symlink_metadata(lock).map_err(|_| INCOMPLETE.to_string())?;
+    if !info.is_file() || info.nlink() != 1 { return Err(INCOMPLETE.to_string()); }
+    Ok((info.dev(), info.ino()))
+}
+
+fn component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 50 && value.as_bytes()[0].is_ascii_lowercase() &&
+        value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+// Both the workspace and the shared Git gate are held by the caller.
+pub(super) fn complete(config: &Json, base: &str, path: &str, marker: &str, row: &Json, admin: &str) -> Answer<()> {
+    index(admin)?;
+    let lock = format!("{admin}/locked");
+    if !storage::exists(&lock)? { return Ok(()); }
+    let identity = reason(&lock)?;
+    let bot = row.get("repo").text();
+    let task = row.get("task_id").text();
+    let branch = row.get("branch").text();
+    if !config.get("synthetic_repair_initializing").flag() || !config.get("synthetic_session_checkouts").flag() ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        config.get("projects_dir").text() != "projects" || !component(bot) || !component(task) ||
+        config.get("repos").get(bot).text() != base || base != format!("projects/bot-{bot}") ||
+        path != format!("projects/sessions/bot-{bot}/{task}") || branch != format!("rattle-session/{bot}/{task}") ||
+        row.get("link_id").text() != format!("session-{bot}-{task}") ||
+        row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+        row.get("expected_head").text() != row.get("checkout_target").text() ||
+        row.has("release_slot") || row.has("synthetic_recovery") || crate::services::pending_under(config, path) ||
+        regular::text(&format!("{admin}/commondir"), 64)?.trim() != "../.." ||
+        regular::text(&format!("{admin}/gitdir"), 4096)?.trim() != storage::canonical(&format!("{path}/.git"))? {
+        return Err(INCOMPLETE.to_string());
+    }
+    storage::exclusive("projects", marker, row.get("path").text())?;
+    let info = git::inspect(base, path, branch)?;
+    if info.get("head").text() != row.get("expected_head").text() || info.get("dirty").flag() ||
+        info.get("operation_in_progress").flag() || info.get("kept_ignored").flag() {
+        return Err(INCOMPLETE.to_string());
+    }
+    git::verify_files(path, marker)?;
+    git::no_ignored(path)?;
+    index(admin)?;
+    if git::metadata(base, path)? != admin || git::named(path)? != branch ||
+        git::head(path, "HEAD")? != row.get("expected_head").text() || reason(&lock)? != identity {
+        return Err(INCOMPLETE.to_string());
+    }
+    git::unlock(base, path)?;
+    if storage::exists(&lock)? { return Err(INCOMPLETE.to_string()); }
+    Ok(())
+}

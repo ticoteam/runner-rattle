@@ -8,6 +8,7 @@ mod kept;
 mod recovery;
 mod release;
 mod git;
+mod initialization;
 mod rooms;
 pub mod memory;
 pub mod notes;
@@ -119,10 +120,11 @@ pub fn assigned(config: &Json, bot: &str, task: &str) -> Answer<String> {
         return Err("Task checkout is not ready".to_string());
     }
     let path = storage::place(&root, &base, row.get("path").text())?;
-    git::metadata(&base, &path)?;
+    let admin = git::metadata(&base, &path)?;
     if git::named(&path)? != row.get("branch").text() {
         return Err("Task checkout changed branch".to_string());
     }
+    initialization::complete(config, &base, &path, &marker, &row, &admin)?;
     Ok(path)
 }
 
@@ -210,6 +212,7 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
     if crate::services::pending_under(&current, path) {
         return Err("Kept worktree pending file publication".to_string());
     }
+    initialization::complete(&current, base, path, marker, row, &git::metadata(base, path)?)?;
     git::remove(base, path, marker)
 }
 

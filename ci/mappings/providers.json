@@ -197,6 +197,7 @@
   "src/hosts/antigravity.rs:7259": ["tests/providers/replay.py","session"],
   "src/hosts/antigravity.rs:7293": ["tests/providers/acp.py","command prompt ends before reply, supervised"],
   "src/hosts/antigravity.rs:7313": ["tests/providers/replay.py","acp_work timeout while command remains active, no test of pool retention"],
+  "src/hosts/antigravity.rs:7342": ["tests/providers/acp.py","busy_owner reports a parked tool, end_kept retires its worker and helper, then resumes cold"],
   "src/hosts/antigravity.rs:7369": ["tests/providers/replay.py","acp_work interrupt requests ACP cancellation during the hold"],
   "src/hosts/antigravity.rs:7400": ["tests/providers/acp.py","schedule replies after prompt, extended hold via replay.py acp_work schedule"],
   "src/hosts/antigravity.rs:7426": ["tests/providers/replay.py","acp_child worker replies after prompt result"],

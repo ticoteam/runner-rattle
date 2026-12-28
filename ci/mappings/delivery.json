@@ -220,5 +220,8 @@
   "src/gittests.rs:3871": ["tests/worktrees/movement.py", "same-size edit, staged change, occupied destination, alias and extra deleted file all prevent catch-up"],
   "src/gittests.rs:3889": ["tests/worktrees/movement.py", "own staged deletion after fast-forward stays staged despite identical porcelain to external ref movement"],
   "src/execute/tests.rs:7074": ["tests/worktrees/checkout_locks.py", "a real cold-copy lock wait yields the reservation and renews, an injected add timeout returns one interrupted result without start or fallback"],
-  "src/execute/tests.rs:7366": ["tests/worktrees/checkout_locks.py", "terminating the supervisor while holding the task Git lock settles the claim without start or checkout creation"]
+  "src/execute/tests.rs:7366": ["tests/worktrees/checkout_locks.py", "terminating the supervisor while holding the task Git lock settles the claim without start or checkout creation"],
+  "src/gittests.rs:5461": ["tests/worktrees/initialization.py", "a stopped linked checkout with missing index, truncated file, mode edit and absent file never starts or gets removed"],
+  "src/gittests.rs:5490": ["tests/worktrees/initialization.py", "a verified complete initialization unlocks on admission or closed cleanup, preserving ignored drafts, index locks and custom lock reasons"],
+  "src/gittests.rs:5632": ["tests/worktrees/initialization.py", "a worktree lock FIFO causes bounded refusal and remains untouched. The pinned runner permits the turn"]
 }

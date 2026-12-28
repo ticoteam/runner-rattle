@@ -338,3 +338,5 @@ import capacity
 capacity.exercise(BINARY, HOST)
 import movement
 movement.exercise(BINARY, HOST)
+import initialization
+initialization.exercise(BINARY, HOST)

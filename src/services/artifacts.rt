@@ -81,7 +81,13 @@ fn eligible(path: &str) -> Result<(), &'static str> {
     let name = base.trim_end_matches('.').to_ascii_lowercase();
     let suffix = name.trim_start_matches('.').rsplit_once('.').map(|p| p.1).unwrap_or("");
     let compact: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if name.starts_with(".env") || matches!(suffix, "pem" | "key" | "p12" | "pfx" | "keystore" | "jks") ||
+    // A document can discuss an environment. A leading .env is
+    // reserved even with a document suffix.
+    let media = matches!(suffix, "html" | "md" | "pdf" | "txt" | "png" | "jpg" |
+        "jpeg" | "webp" | "svg" | "docx" | "pptx" | "mp4");
+    let env = !media && name.split(|c: char| c.is_whitespace() || matches!(c, '.' | '-' | '_'))
+        .any(|part| part == "env");
+    if env || name.starts_with(".env") || matches!(suffix, "pem" | "key" | "p12" | "pfx" | "keystore" | "jks") ||
         ["secret", "credential", "passwd", "password", "apikey", "privatekey",
          "idrsa", "ided25519", "netrc", "npmrc", "pypirc", "kubeconfig"].iter().any(|s| compact.contains(*s)) {
         return Err("credential-like name");

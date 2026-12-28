@@ -517,6 +517,129 @@ def wake(binary, woke):
         print("PASS ACP identity" if woke is None else f"PASS ACP wake {woke}")
 
 
+BUSY = r'''
+import fcntl, json, os, signal, sys, time
+from pathlib import Path
+
+root = Path(__file__).parent
+first = not (root / "processes").exists()
+name = "kept-owner" if first else "next-owner"
+with (root / "processes").open("a") as log:
+    print(name, file=log)
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def read(method):
+    frame = json.loads(sys.stdin.readline())
+    assert frame["method"] == method
+    return frame
+
+send(id=read("initialize")["id"], result=dict(agentCapabilities=dict(sessionCapabilities=dict(resume={}))))
+send(id=read("authenticate")["id"], result={})
+session = read("session/new" if first else "session/resume")
+if not first:
+    assert session["params"]["sessionId"] == "active"
+option = dict(id="model", type="select", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")])
+send(id=session["id"], result=dict(sessionId="active", configOptions=[option]))
+req = read("session/prompt")
+assert name in req["params"]["prompt"][0]["text"]
+send(method="session/update", params=dict(sessionId="active", update=dict(
+    sessionUpdate="agent_message_chunk", content=dict(type="text", text=name))))
+send(id=req["id"], result=dict(stopReason="end_turn"))
+if first:
+    while not (root / "allowed").exists():
+        time.sleep(.02)
+    # Both generated processes must exit to release this descriptor.
+    held = (root / "held").open("w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    if os.fork() == 0:
+        while True:
+            signal.pause()
+    send(method="session/update", params=dict(sessionId="active", update=dict(
+        sessionUpdate="tool_call", toolCallId="held", kind="execute", status="in_progress", title="Fixture")))
+sys.stdin.read()
+'''
+
+
+class BusyHub(Handler):
+    def do_POST(self):
+        import fcntl
+        hub = self.server
+        aid, op = self.path.split("/")[-2:]
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if op == "heartbeat":
+            if "kept_sessions" in data:
+                hub.reports.append(data["kept_sessions"])
+                return self.reply(dict(turns_at_once=1, end_kept=["kept-owner"]))
+            if hub.reports:
+                hub.removed = True
+            return self.reply(dict(turns_at_once=1))
+        if op == "claim" and hub.count < 2:
+            if hub.count:
+                if not hub.removed:
+                    return self.reply({})
+                with (hub.folder / "held").open("r") as held:
+                    try:
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return self.reply({})
+            name = ("kept-owner", "next-owner")[hub.count]
+            hub.count += 1
+            return self.reply(dict(attempt=dict(id=name, bot="synthetic", thread_id=hub.thread, prompt=name,
+                                                run_timings=True, run_timings_turn=True, lease_seconds=90,
+                                                config=dict(runtime="antigravity"))))
+        if op == "events":
+            hub.events.append(data)
+            return self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        if op == "started":
+            hub.starts.append(data)
+        if op == "complete":
+            hub.done[aid] = data
+            if aid == "kept-owner":
+                (hub.folder / "allowed").touch()
+        self.reply({})
+
+
+def busy_owner(binary):
+    import time
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), BusyHub) as hub:
+        root = Path(tmp)
+        hub.count, hub.done, hub.events, hub.starts = 0, {}, [], []
+        hub.removed, hub.reports, hub.thread = False, [], str(uuid4())
+        hub.folder = root / "fake"
+        hub.folder.mkdir()
+        (hub.folder / "antigravity.py").write_text(BUSY)
+        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="kept", projects_dir="projects",
+                   token="synthetic", keep_warm=True, capacity=1)
+        (root / "runner.json").write_text(json.dumps(cfg))
+        Thread(target=hub.serve_forever, daemon=True).start()
+        proc = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 25
+            while len(hub.done) != 2:
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    "ACP retirement", hub.count, len(hub.done), len(hub.reports), hub.removed)
+                time.sleep(.05)
+        finally:
+            proc.terminate()
+            hub.shutdown()
+            assert proc.wait(timeout=10) == 0
+        assert hub.removed and hub.reports == [["kept-owner"]]
+        assert (hub.folder / "processes").read_text().splitlines() == ["kept-owner", "next-owner"]
+        assert len(hub.starts) == 2
+        for body in hub.starts:
+            validate_start(body)
+        for batch in hub.events:
+            validate_events(batch)
+        for name, data in hub.done.items():
+            validate_completion(data)
+            assert data["outcome"] == "completed" and data["text"] == name
+            assert data["timings"]["warm"] is False
+        print("PASS ACP end_kept retires only the busy owner and child before cold resume")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.starts, hub.keys, hub.done, hub.events, hub.end, hub.index = {}, {}, {}, [], Event(), 0
@@ -528,3 +651,4 @@ if __name__ == "__main__":
             hub.shutdown()
     for woke in (False, True, None):
         wake(Path(sys.argv[1]).resolve(), woke)
+    busy_owner(Path(sys.argv[1]).resolve())

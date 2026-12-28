@@ -214,10 +214,14 @@ for line in sys.stdin:
     (folder / ".cache/ignore.md").write_text("not a candidate")
     accepted = {".gitignore": b"*.log", "Makefile": b"all:\n",
                 "fit.py": b"#!/usr/bin/env python3\n", "cities.csv": b"MZ,Maputo\n",
-                "captions.srt": b"subtitles", "sample.bin": b"fixture\x00"}
+                "captions.srt": b"subtitles", "sample.bin": b"fixture\x00",
+                "prod.env.md": b"fixture notes", "environment.csv": b"fixture,example"}
     for name, data in accepted.items():
         (folder / name).write_bytes(data)
         expected[f"formats/{name}"] = "done"
+    excluded_names = ["env.json", "sample_ENV.csv", "stage-env.jsonl", ".env.md", "stage env.xml"]
+    for name in excluded_names:
+        (folder / name).write_text("synthetic marker")
     for name, data in [("tool.exe.", b"skip"), ("run", b"#!fixture"),
                        ("fat", b"\xca\xfe\xba\xbf"), ("api_keys.csv", b"skip")]:
         (folder / name).write_bytes(data)
@@ -231,6 +235,7 @@ for line in sys.stdin:
         assert dict(db.execute("SELECT rel,reason FROM file_refused WHERE rel NOT LIKE 'reports/%'")) == {
             "release/omitted.md": "excluded by turn", "formats/tool.exe.": "program or unsupported type",
             "formats/run": "script", "formats/fat": "executable signature",
+            **{f"formats/{name}": "credential-like name" for name in excluded_names},
             "formats/api_keys.csv": "credential-like name", "formats/large.pdf": "larger than 25 MiB"}
 
     # The linked checkout's .git is a file. Only a valid two-way registration

@@ -10,6 +10,20 @@ from restart import Endpoint
 
 class Handler(Endpoint):
     def do_GET(self):
+        if self.path.startswith("/api/v2/runners/me/events?"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            # The initial ready event would itself request a full pass.
+            # Wait for the cached heartbeat retry first.
+            if self.server.wake.wait(14):
+                self.wfile.write(b'id: 1\nevent: ready\ndata: {"seq":1}\n\n'
+                                 b'id: 2\nevent: runner\ndata: {"kind":"assignments"}\n\n')
+                self.wfile.flush()
+                self.server.close_events.wait(14)
+            return
         if self.path.endswith("/runners/assignments"):
             self.server.reads += 1
             return self.answer([dict(bot=bot, burst_guest=bot=="guest", config=dict(runtime="pi"))
@@ -19,14 +33,17 @@ class Handler(Endpoint):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
         if self.path.endswith("/heartbeat"):
-            if self.server.reads == 1:
+            if not self.server.first.is_set():
                 self.server.first.set()
                 self.server.resume.wait(8)
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self.server.second.set()
+            if self.server.reads == 1:
+                self.server.retry.set()
+            else:
+                self.server.second.set()
         self.answer({})
 
 
@@ -65,9 +82,10 @@ def exercise(root, work, binary, git):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.first, hub.resume, hub.second = Event(), Event(), Event()
+        hub.retry, hub.wake, hub.close_events = Event(), Event(), Event()
         hub.reads = 0
         cfg = dict(runner_id="test", url=f"http://127.0.0.1:{hub.server_port}", projects_dir="projects",
-                   repos=paths, synthetic_backlog=settings)
+                   repos=paths, synthetic_backlog=settings, synthetic_events=True)
         (root / "runner.json").write_text(json.dumps(cfg))
         Thread(target=hub.serve_forever, daemon=True).start()
         proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[2] / "supervisor.py",
@@ -78,11 +96,15 @@ def exercise(root, work, binary, git):
             assert (sync / "AGENTS.md").read_text() == "local edit"
             git(sync, "commit", "-qam", "after startup")
             hub.resume.set()
+            assert hub.retry.wait(8) and hub.reads == 1, (proc.poll(), hub.reads)
+            assert latest("sync") == "first"
+            hub.wake.set()
             assert hub.second.wait(8) and hub.reads >= 2
             assert latest("sync") == "first" and latest("diverged") == "ahead"
             assert all(latest(bot) == "original" for bot in ("guest", "held", "unassigned"))
         finally:
             hub.resume.set()
+            hub.close_events.set()
             proc.terminate()
             assert proc.wait(timeout=10) == 0
             hub.shutdown()

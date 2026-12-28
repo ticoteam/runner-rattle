@@ -153,6 +153,7 @@ pub fn metadata(base: &str, path: &str) -> Answer<String> {
 
 pub fn inspect(base: &str, path: &str, branch_name: &str) -> Answer<Json> {
     let admin = metadata(base, path)?;
+    super::initialization::index(&admin)?;
     let current = named(path)?;
     if current != branch_name {
         return Err("Worktree branch differs from the task".to_string());
@@ -324,6 +325,21 @@ pub fn remove(base: &str, path: &str, marker: &str) -> Answer<()> {
     verify_files(path, marker)?;
     let destination = from_base(base, path);
     git(base, &["worktree", "remove", "--", &destination])?;
+    Ok(())
+}
+
+pub(super) fn no_ignored(path: &str) -> Answer<()> {
+    // Even ignored generated files must be absent before repairing a
+    // checkout whose completion was uncertain.
+    let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    if !status.is_empty() {
+        return Err("Worktree lock retained because there are local files".to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn unlock(base: &str, path: &str) -> Answer<()> {
+    git(base, &["worktree", "unlock", "--", &from_base(base, path)])?;
     Ok(())
 }
 

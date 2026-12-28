@@ -11,14 +11,14 @@ if [[ ${1:-} == library ]]; then
         source_step build/stage1/bootstrap build/frontend "$crate" interface
         source_step build/stage1/bootstrap build/frontend "$crate" codegen-interface
     done
+    touch build/frontend/ready
     exit 0
 fi
 case "$CACHE_STATE" in
     rattle-v1-x64-"$RATTLE"-reference)
         tool="$base/build/stage1/bootstrap"
         interfaces="$base/build/frontend"
-        mkdir -p "$interfaces"
-        python3 ci/resources.py interfaces bash ci/frontend.sh library
+        test -f "$interfaces/ready"
         ;;
     rattle-v1-x64-"$RATTLE"-prover)
         tool="$base/build/stage2/rattle"
@@ -32,4 +32,9 @@ for crate in core std; do
     args+=(--interface "$interfaces/$crate.interface" --codegen-interface "$interfaces/$crate.codegen-interface")
 done
 python3 ci/resources.py runner-interface "$tool" interface "${args[@]}" --output runner.rti src/main.rt
-python3 ci/resources.py runner-bodies "$tool" bodies "${args[@]}" --output runner.rtb src/main.rt
+if [[ $CACHE_STATE == *-reference ]]; then
+    # Stage 1 has neither the optimizer's bodies step nor a prover.
+    python3 ci/resources.py runner-object "$tool" object --baseline "${args[@]}" --output runner.rto src/main.rt
+else
+    python3 ci/resources.py runner-bodies "$tool" bodies "${args[@]}" --output runner.rtb src/main.rt
+fi

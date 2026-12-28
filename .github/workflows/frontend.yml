@@ -30,6 +30,25 @@ jobs:
           key: rattle-v1-x64-${{ env.RATTLE }}-prover
           restore-keys: rattle-v1-x64-${{ env.RATTLE }}-reference
           fail-on-cache-miss: true
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        if: endsWith(steps.bootstrap.outputs.cache-matched-key, '-reference')
+        id: interfaces
+        with:
+          path: toolchain/rattle/build/frontend
+          key: rattle-frontend-x64-v1-${{ env.RATTLE }}
+      - name: Prepare stage 1 library interfaces
+        if: endsWith(steps.bootstrap.outputs.cache-matched-key, '-reference') && steps.interfaces.outputs.cache-hit != 'true'
+        env:
+          CACHE_STATE: ${{ steps.bootstrap.outputs.cache-matched-key }}
+          MEASURE_FLAVOR: bootstrap-source-only
+        run: |
+          mkdir -p toolchain/rattle/build/frontend
+          python3 ci/resources.py interfaces bash ci/frontend.sh library
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: endsWith(steps.bootstrap.outputs.cache-matched-key, '-reference') && steps.interfaces.outputs.cache-hit != 'true'
+        with:
+          path: toolchain/rattle/build/frontend
+          key: ${{ steps.interfaces.outputs.cache-primary-key }}
       - name: Inspect the actual compiler and compile application sources
         env:
           CACHE_STATE: ${{ steps.bootstrap.outputs.cache-matched-key }}
