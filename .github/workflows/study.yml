@@ -16,9 +16,21 @@ jobs:
     with:
       kind: cold
       sample: ${{ matrix.sample }}
-  warm:
+  seed:
     needs: cold
     if: ${{ !cancelled() && github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Confirm one successful cold seed
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v2-${{ github.run_id }}-${{ github.run_attempt }}-5b4aea18445531a5493dec32e2b2fc0fa044c623
+          lookup-only: true
+          fail-on-cache-miss: true
+  warm:
+    needs: seed
+    if: ${{ !cancelled() && needs.seed.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

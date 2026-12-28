@@ -1,12 +1,16 @@
-"""Observe the hosted unit command. Never log process names, arguments or paths."""
+"""Observe one hosted measurement. Never log process names, arguments or paths."""
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 assert __debug__ and os.getenv("GITHUB_ACTIONS") == "true"
-dest = Path("measurements/unit-pressure.jsonl")
+stage = sys.argv[1] if len(sys.argv) > 1 else "unit"
+assert stage in {"unit", "debug", "tests", "edit", "proof", "optimized", "validation"}
+command = [sys.executable, "ci/study.py", stage] if len(sys.argv) > 1 else ["bash", "ci/checked.sh", "unit"]
+dest = Path(f"measurements/{stage}-pressure.jsonl")
 dest.parent.mkdir(exist_ok=True)
 start = time.monotonic()
 
@@ -22,13 +26,16 @@ def fields(path, keys):
 
 
 def snapshot(root):
-    sample = dict(elapsed_s=round(time.monotonic() - start, 2),
+    sample = dict(elapsed_s=round(time.monotonic() - start, 2), timestamp_ns=time.time_ns(),
+                  host_cpu=fields("/proc/stat", {"ctxt", "procs_running", "procs_blocked"}),
+                  disk_free_kib=os.statvfs(".").f_bavail * os.statvfs(".").f_frsize // 1024,
                   host_kib=fields("/proc/meminfo", {"MemAvailable", "SwapTotal", "SwapFree"}),
                   host_pages=fields("/proc/vmstat", {"pswpin", "pswpout", "pgmajfault", "oom_kill"}))
-    pressure = Path("/proc/pressure/memory")
-    if pressure.is_file():
-        sample["host_memory_pressure_us"] = {line.split()[0]: int(line.split("total=")[1])
-                                              for line in pressure.read_text().splitlines()}
+    for resource in ("cpu", "memory", "io"):
+        pressure = Path("/proc/pressure") / resource
+        if pressure.is_file():
+            sample[f"host_{resource}_pressure_us"] = {line.split()[0]: int(line.split("total=")[1])
+                                                     for line in pressure.read_text().splitlines()}
     table = {}
     for proc in Path("/proc").glob("[0-9]*/stat"):
         try:
@@ -63,19 +70,19 @@ def record(row):
     line = json.dumps(row, sort_keys=True)
     with dest.open("a") as stream:
         print(line, file=stream)
-    print("UNIT_SAMPLE", line, flush=True)
+    print(stage.upper() + "_SAMPLE", line, flush=True)
 
 
-with subprocess.Popen(["bash", "ci/checked.sh", "unit"]) as unit:
+with subprocess.Popen(command) as unit:
     while True:
         try:
             record(snapshot(unit.pid))
         except (OSError, IndexError, ValueError) as error:
             record(dict(unavailable=type(error).__name__))
         try:
-            status = unit.wait(timeout=60)
+            status = unit.wait(timeout=15 if len(sys.argv) > 1 else 60)
             break
         except subprocess.TimeoutExpired:
             pass
-record(dict(exit_code=status, elapsed_s=round(time.monotonic() - start, 2)))
+record(dict(exit_code=status, elapsed_s=round(time.monotonic() - start, 2), timestamp_ns=time.time_ns()))
 raise SystemExit(status if status >= 0 else 128 - status)

@@ -16,16 +16,22 @@ round_id = int(os.environ["STUDY_ROUND"])
 assert cache in ("cold", "warm", "runtime") and round_id in range(1, 6)
 dest = Path("measurements")
 dest.mkdir(exist_ok=True)
+parts = ("debug", "unit", "tests", "edit", "proof", "optimized", "validation")
+part = sys.argv[1] if len(sys.argv) == 2 else None
+assert part is None or (part in parts and cache in ("cold", "warm"))
+resume = part is not None and part != "debug"
 store = Path(os.environ["RUNNER_TEMP"]) / "study-cache"
 if cache == "warm":
     assert (store / "debug").is_dir() and (store / "proofs").is_dir()
     assert (store / "optimized").is_dir()
     seed = int((store / "seed").read_text())
     assert seed in range(1, 6)
-else:
+elif not resume:
     assert not store.exists()
+else:
+    assert int((store / "seed").read_text()) == round_id
 store.mkdir(exist_ok=True)
-if cache == "cold":
+if cache == "cold" and not resume:
     (store / "seed").write_text(str(round_id))
 repo = f"--repository_cache={store}/repo"
 flags = ["--jobs=3", "--sandbox_default_allow_network=false"]
@@ -76,30 +82,32 @@ def behavior_edit(expected):
             raise RuntimeError("Cannot restore the baseline fingerprint")
 
 
-def profile():
-    reaper = phase("compile-reaper", "bash", "ci/reaper.sh")
-    phase("fetch", *bazel, "fetch", repo, "//:runner_test", "//:optimized")
-    debug = build("clean-debug", "debug", "//:runner")
-    if debug:
-        binaries.append(inspect("bazel-bin/runner", "debug"))
-        build("noop", "debug", "//:runner")
-    phase("unit", *bazel, "test", *flags, repo, f"--disk_cache={store}/debug",
-          "--nocache_test_results", "--test_output=errors", "//:runner_test")
-    if debug:
-        if reaper:
-            phase("suite", "bash", "ci/test.sh", "bazel-bin/runner", "reference")
+def profile(step):
+    debug = next((b for b in binaries if b["mode"] == "debug"), None)
+    if step == "debug":
+        summary["reaper"] = phase("compile-reaper", "bash", "ci/reaper.sh")
+        phase("fetch", *bazel, "fetch", repo, "//:runner_test", "//:optimized")
+        if build("clean-debug", "debug", "//:runner"):
+            binaries.append(inspect("bazel-bin/runner", "debug"))
+            build("noop", "debug", "//:runner")
+    elif step == "unit":
+        phase("unit", *bazel, "test", *flags, repo, f"--disk_cache={store}/debug",
+              "--nocache_test_results", "--test_output=errors", "//:runner_test")
+    elif step == "tests" and debug and summary.get("reaper"):
+        phase("suite", "bash", "ci/test.sh", "bazel-bin/runner", "reference")
+    elif step == "edit" and debug:
         try:
-            behavior_edit(binaries[0]["build_id"])
+            behavior_edit(debug["build_id"])
         except (AssertionError, subprocess.CalledProcessError):
             failures.append(dict(phase="verify-behavior-edit", round=round_id))
-    if clean("proofs"):
+    elif step == "proof" and clean("proofs"):
         build("proofs", "proofs", "//:runner.tests")
-    if clean("optimized") and build("clean-optimized", "optimized", "//:optimized"):
+    elif step == "optimized" and clean("optimized") and build("clean-optimized", "optimized", "//:optimized"):
         binaries.append(inspect("bazel-bin/runner.optimized", "optimized"))
-        if reaper:
-            phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/runner.optimized", "reference")
-        if debug and binaries[0]["build_id"] != binaries[1]["build_id"]:
+        if debug and debug["build_id"] != binaries[-1]["build_id"]:
             failures.append(dict(phase="source-fingerprint", round=round_id))
+    elif step == "validation" and summary.get("reaper") and any(b["mode"] == "optimized" for b in binaries):
+        phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/runner.optimized", "reference")
 
 
 def runtime():
@@ -137,12 +145,22 @@ if __name__ == "__main__":
                    compiler_sha256=hashlib.file_digest(compiler.open("rb"), "sha256").hexdigest(),
                    bazel=Path(".bazelversion").read_text().strip(), flags=flags,
                    started_ns=time.time_ns(), binaries=binaries, failures=failures)
+    if resume:
+        previous = json.loads((dest / "summary.json").read_text())
+        for key in ("run", "revision", "app_revision", "kind", "round", "compiler_sha256", "flags", "seed"):
+            assert previous[key] == summary[key], key
+        assert previous["steps"] == list(parts[:parts.index(part)])
+        summary = previous
+        binaries, failures = summary["binaries"], summary["failures"]
+    prior = len(failures)
     try:
         if cache == "runtime":
             runtime()
         else:
-            profile()
-        if failures:
+            for step in ([part] if part else parts):
+                profile(step)
+                summary.setdefault("steps", []).append(step)
+        if failures[prior:] or (part == "validation" and failures):
             raise SystemExit("Study phases failed. Retaining partial measurements.")
     finally:
         summary.update(finished_ns=time.time_ns())
