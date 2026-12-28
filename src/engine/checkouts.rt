@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 
 #[derive(Default)]
 pub(super) struct Checkout {
+    private: Option<crate::worktrees::Receipt>,
     stamp: String,
     revision: String,
     unversioned: bool,
@@ -25,10 +26,14 @@ fn observe(cwd: &str) -> Result<String, String> {
 }
 
 impl Checkout {
-    pub(super) fn capture(config: &Json, cwd: &str) -> Result<Checkout, String> {
+    pub(super) fn capture(config: &Json, attempt: &Json, cwd: &str) -> Result<Checkout, String> {
         let root = config.get("projects_dir").text();
         let projects = if root.is_empty() { "projects" } else { root };
-        if cwd == projects || cwd.starts_with(".rattle-personal/") {
+        if cwd.starts_with(".rattle-personal/") {
+            let receipt = crate::worktrees::Receipt::capture(config, attempt, cwd)?;
+            return Ok(Checkout { private: Some(receipt), ..Checkout::default() });
+        }
+        if cwd == projects {
             return Ok(Checkout::default());
         }
         if cwd.starts_with("projects/bot-") && config.has("synthetic_task_fallbacks") &&
@@ -39,7 +44,7 @@ impl Checkout {
         let _gate = crate::repositories::guard(cwd)?;
         let stamp = observe(cwd)?;
         let revision = crate::worktrees::checkout_head(cwd, "HEAD")?;
-        Ok(Checkout { stamp, revision, waited: false, unversioned: false })
+        Ok(Checkout { stamp, revision, ..Checkout::default() })
     }
 
     pub(super) fn key(&self, cwd: &str) -> Json {
@@ -48,6 +53,7 @@ impl Checkout {
     }
 
     pub(super) fn verify(&mut self, cwd: &str) -> Result<(), String> {
+        if let Some(receipt) = &self.private { return receipt.verify(cwd); }
         if self.stamp.is_empty() { return Ok(()); }
         if self.unversioned {
             if self.stamp != crate::worktrees::plain_stamp(cwd)? { return Err(CHANGED.to_string()); }
@@ -66,6 +72,10 @@ impl Checkout {
             self.waited = false;
         }
         Ok(())
+    }
+
+    pub(super) fn owns_copy(&self, cwd: &str) -> bool {
+        self.private.as_ref().is_some_and(|receipt| receipt.verify(cwd).is_ok())
     }
 }
 

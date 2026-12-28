@@ -42,6 +42,7 @@ phase admission health python3 tests/health.py "$bin" || fail=1
 phase admission pressure python3 tests/pressure.py "$bin" || fail=1
 phase admission reserved python3 tests/reserved.py "$bin" || fail=1
 phase admission cutoff python3 tests/cutoff.py "$bin" || fail=1
+phase admission drain-cap python3 tests/drain_cap.py "$bin" || fail=1
 phase admission harness-pair python3 tests/harness_pair.py "$bin" || fail=1
 phase admission lazy python3 tests/lazy.py "$bin" || fail=1
 phase admission grants python3 tests/grants.py "$bin" || fail=1

@@ -4,6 +4,18 @@
 use crate::{integrations, json::Json};
 use super::{http, signal, spawn};
 
+struct Command {
+    row: Json,
+    deadline: u64,
+}
+
+struct Report {
+    action: Json,
+    profile: String,
+    due: u64,
+    tries: u64,
+}
+
 #[derive(Default)]
 pub struct Optional {
     supported: bool,
@@ -15,8 +27,8 @@ pub struct Optional {
     sessions: Vec<String>,
     turns: Vec<(String, String, u64)>,
     waiting: Vec<Json>,
-    commands: Vec<Json>,
-    reports: Vec<(Json, u64, u64)>,
+    commands: Vec<Command>,
+    reports: Vec<Report>,
     browser: integrations::Browser,
     began: u64,
     backoff: u64,
@@ -34,6 +46,22 @@ fn id(text: &str) -> bool {
 fn browser(config: &Json) -> bool {
     config.get("synthetic_browser").flag() &&
         matches!(config.get("synthetic_integrations").get("pages"), Json::List(_))
+}
+
+fn limited(row: &Json, now: u64) -> Command {
+    let seconds = match row.get("expires_in") {
+        Json::Num(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(30.0),
+        _ => 30.0,
+    };
+    let ms = (seconds.clamp(0.0, 30.0) * 1000.0) as u64;
+    let mut fields = Json::new();
+    for key in ["id", "profile", "verb"] { fields.set(key, row.get(key).clone()); }
+    let mut args = Json::new();
+    for key in ["keep", "url", "ref", "key", "name"] {
+        if row.get("args").has(key) { args.set(key, row.get("args").get(key).clone()); }
+    }
+    fields.set("args", args);
+    Command { row: fields, deadline: now.saturating_add(ms.saturating_sub(250)) }
 }
 
 impl Optional {
@@ -158,9 +186,9 @@ impl Optional {
         let body = e.get("body");
         let tag = e.get("tag").text();
         if tag == "report" {
-            if let Some(i) = self.reports.iter().position(|r| r.0.get("id").text() == child) {
-                if !ok && (status == 0 || status == 429 || status >= 500) && self.reports[i].2 < 3 {
-                    self.reports[i].1 = now.saturating_add(1_000);
+            if let Some(i) = self.reports.iter().position(|r| r.action.get("id").text() == child) {
+                if !ok && (status == 0 || status == 429 || status >= 500) && self.reports[i].tries < 3 {
+                    self.reports[i].due = now.saturating_add(1_000);
                 } else { self.reports.remove(i); }
             }
             return;
@@ -180,9 +208,17 @@ impl Optional {
                 self.waiting = body.get("sessions").list().iter().take(64).cloned().collect();
             }
             "commands" if ok => {
-                self.commands = body.get("commands").list().iter().take(64).cloned().collect();
+                let batch = body.get("commands").list();
+                for cmd in batch.iter().take(64) {
+                    let key = cmd.get("id").text();
+                    if !id(key) || self.commands.iter().any(|c| c.row.get("id").text() == key) { continue; }
+                    let child = format!("svc-optional-browser-{key}");
+                    if !self.reports.iter().any(|r| r.action.get("id").text() == child) {
+                        self.commands.push(limited(cmd, now));
+                    }
+                }
                 self.backoff = 1000;
-                if self.commands.is_empty() && now.saturating_sub(self.began) < 2000 {
+                if batch.is_empty() && now.saturating_sub(self.began) < 2000 {
                     self.due[2] = now.saturating_add(5_000);
                 }
             }
@@ -216,39 +252,57 @@ impl Optional {
         }
         if !closing && browser(config) {
             let pages = config.get("synthetic_integrations").get("pages").list();
-            for cmd in std::mem::take(&mut self.commands) {
-                let command = cmd.get("id").text();
+            // The previous command on this profile owns it until its report
+            // is settled. A retry must never stall another profile's work.
+            for entry in std::mem::take(&mut self.commands) {
+                let profile = entry.row.get("profile").text();
+                if self.reports.iter().any(|r| r.profile == profile) {
+                    self.commands.push(entry);
+                    continue;
+                }
+                let command = entry.row.get("id").text();
                 let child = format!("svc-optional-browser-{command}");
-                if !id(command) || self.reports.iter().any(|r| r.0.get("id").text() == child) { continue; }
-                let reply = self.browser.apply(&cmd, pages, now);
                 let mut body = Json::new();
-                body.set("ok", reply.get("ok").clone());
                 body.set("signed_in", Json::Null);
-                if !reply.get("ok").flag() {
-                    body.set("error", reply.get("code").clone());
-                    body.set("text", Json::string("Synthetic browser command unavailable"));
-                } else if reply.has("elements") {
-                    body.set("text", Json::Text(reply.get("elements").stringify()));
+                if now >= entry.deadline {
+                    body.set("ok", Json::Flag(false));
+                    body.set("error", Json::string("browser_timeout"));
+                    body.set("text", Json::string("Browser command expired"));
+                } else {
+                    let reply = self.browser.apply(&entry.row, pages, now);
+                    body.set("ok", reply.get("ok").clone());
+                    if !reply.get("ok").flag() {
+                        body.set("error", reply.get("code").clone());
+                        body.set("text", Json::string("Synthetic browser command unavailable"));
+                    } else if reply.has("elements") {
+                        body.set("text", Json::Text(reply.get("elements").stringify()));
+                    }
                 }
                 let key = format!("browser-report-{command}");
                 let path = format!("runner-browser-commands/{command}/report");
-                self.reports.push((http(&child, "report", &path, &key, body), now, 0));
+                let action = http(&child, "report", &path, &key, body);
+                self.reports.push(Report { action, profile: profile.to_string(), due: now, tries: 0 });
             }
             let count = self.browser.count(now);
             self.reported |= count != self.count;
             self.count = count;
-            if self.reports.is_empty() { self.poll(2, now, actions); }
+            if self.reports.len() + self.commands.len() <= 64 { self.poll(2, now, actions); }
         }
-        for (action, due, tries) in &mut self.reports {
-            if *due <= now {
-                actions.push(action.clone());
-                *due = u64::MAX;
-                *tries += 1;
+        for report in &mut self.reports {
+            if report.due <= now {
+                actions.push(report.action.clone());
+                report.due = u64::MAX;
+                report.tries += 1;
             }
         }
     }
 
     pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
         for child in &self.sessions { actions.push(signal(child, "KILL")); }
+        self.browser = integrations::Browser::default();
+        self.commands.clear();
+        self.reports.clear();
+        self.count = 0;
+        self.asking = [false; 3];
     }
 }

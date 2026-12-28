@@ -328,3 +328,5 @@ import personal
 personal.exercise(BINARY, HOST)
 import checkout_wait
 checkout_wait.exercise(BINARY)
+import copy_owners
+copy_owners.exercise(BINARY, HOST)

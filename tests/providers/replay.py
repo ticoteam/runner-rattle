@@ -1869,6 +1869,15 @@ def acp_events(program, case):
 
         claimed = "⚠ Individual quota reached. Resets in 30h0m0s."
         warning = "⚠ Weekly quota reached. Resets in 4m42s."
+        if case == "message":
+            chunk("first")
+            for text, key in ((" part", "one"), (" continues", "one"), ("second", "two"), (" part", "two")):
+                update("agent_message_chunk", messageId=key, content=dict(type="text", text=text))
+            host.ack("session/prompt", stopReason="end_turn")
+            compare([e["text"] for e in host.events if e["kind"] == "delta"],
+                    ["first", " part", " continues", "\n\nsecond", " part"], "message boundaries")
+            compare([e["text"] for e in host.events if e["kind"] == "message"], ["second part"], "latest reply")
+            return
         plain = {
             "quoted": ["Provider said: ", claimed, " But here is my answer."],
             "ordinary": ["⚠ The quota on this project looks low."],
@@ -1910,6 +1919,8 @@ def acp_events(program, case):
         replies = [e["text"] for e in host.events if e["kind"] == "message"]
         if case in plain or case == "tool":
             compare(replies, ["all done" if case == "tool" else "".join(plain[case])], "final message")
+            if case == "quoted":
+                compare([e["text"] for e in host.events if e["kind"] == "delta"], plain[case], "notice pieces")
             return
         compare(replies, [], "no answer on failure")
         failure, = [e for e in host.events if e["kind"] == "turn_failed"]
@@ -2384,7 +2395,7 @@ def main(program, fixtures=None):
               ("invoke", "start", "failed", "external", "execute", "foreign", "reported", "link", "roster",
                "full", "absent", "named", "list", "post")]
     cases += [("acp/events/" + k, acp_events, k) for k in
-              ("empty", "length", "requests", "tool", "update", "quoted", "noicon", "long", "ordinary", "notice",
+              ("empty", "length", "requests", "tool", "update", "message", "quoted", "noicon", "long", "ordinary", "notice",
                "warning", "structured", "outside", "suffix", "auth", "capacity")]
     cases += [("codex/child/" + k, child_retry, k) for k in ("deadline", "recovered", "completed")]
     cases += [("pi/protocol/" + k, pi_protocol, k) for k in

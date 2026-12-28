@@ -7,6 +7,8 @@
   "src/accounts.rs:739": ["tests/accounts/windows.py","account_read"],
   "src/accounts.rs:754": ["tests/accounts/windows.py","account_read"],
   "src/accounts.rs:810": ["tests/accounts/windows.py","account_read"],
+  "src/browser/host.rs:728": ["tests/services/optional.py","browser_slots opens two more profiles at capacity and checks distinct evictions"],
+  "src/browser/host.rs:836": ["tests/services/optional.py","browser_slots drops queued launches while stopping and clears page slots"],
   "src/browser_exit.rs:1737": ["tests/services/browser_exit.py","offline loopback probe fails before child creation"],
   "src/browser_exit.rs:1858": ["tests/services/browser_exit.py","omitted exit preserves the slot and explicit null removes it"],
   "src/browser_exit.rs:1882": ["tests/services/browser_exit.py","fresh heartbeat revokes a pending probe and retains a different bot"],

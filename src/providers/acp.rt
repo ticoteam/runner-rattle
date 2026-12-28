@@ -312,16 +312,21 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
             let id = u.get("messageId").text();
             let paragraph = h.acp_history.paragraph && !h.answer.is_empty();
             h.acp_history.paragraph = false;
-            let split = !paragraph && !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
+            let split = !paragraph && !h.answer.is_empty() && !id.is_empty() &&
+                !h.message_id.is_empty() && h.message_id.as_str() != id;
             if paragraph { h.answer.push_str("\n\n"); }
             if split { h.answer.clear(); }
             if !id.is_empty() { h.message_id = id.to_string(); }
-            let mut chunk = std::mem::take(&mut h.acp_history.notice);
-            chunk.push_str(text);
-            h.answer.push_str(&chunk);
-            if paragraph || split || h.acp_history.boundary { delta(out, "text", &format!("\n\n{}", chunk)); }
-            else { delta(out, "text", &chunk); }
+            let quoted = std::mem::take(&mut h.acp_history.notice);
+            let mut separate = paragraph || split || h.acp_history.boundary;
             h.acp_history.boundary = false;
+            for piece in [quoted.as_str(), text] {
+                if piece.is_empty() { continue; }
+                h.answer.push_str(piece);
+                if separate { delta(out, "text", &format!("\n\n{}", piece)); }
+                else { delta(out, "text", piece); }
+                separate = false;
+            }
         }
         "tool_call" | "tool_call_update" => {
             if !confirm(h, out) { return; }

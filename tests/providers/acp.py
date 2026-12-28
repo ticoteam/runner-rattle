@@ -15,11 +15,11 @@ from wire import validate_completion, validate_events, validate_start
 
 STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link")
 CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
-         "broken", "strictbroken", "afterbroken", "last", "command", "schedule", "closed") + STEPS
+         "broken", "strictbroken", "afterbroken", "last", "command", "schedule", "closed", "stream") + STEPS
 REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
          "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
 FAKE = r'''
-import json, os, sqlite3, sys
+import json, os, sqlite3, sys, time
 from contextlib import closing
 from pathlib import Path
 
@@ -77,6 +77,18 @@ assert ("earlier-history" in text) == replay
 assert "audience-limited" not in text
 assert "body-" + case in text and text.endswith("header-" + case)
 record("checked")
+if case == "stream":
+    def part(key, text):
+        emit(method="session/update", params=dict(sessionId=remote, update=dict(
+             sessionUpdate="agent_message_chunk", messageId=key, content=dict(type="text", text=text))))
+    part("first", "early")
+    while not (folder / "observed").exists():
+        time.sleep(.02)
+    part("first", " late")
+    part("next", "new")
+    part("next", " message")
+    emit(id=request["id"], result=dict(stopReason="end_turn"))
+    finish()
 if case == "closed":
     print("Error: RESOURCE_EXHAUSTED (code 429): Quota exhausted.", file=sys.stderr)
     stamp = dict(quotaResetDelay="10s", quotaResetTimeStamp="2027-01-01T01:00:00Z", private="fixture-withheld")
@@ -178,6 +190,11 @@ class Hub(Handler):
             return
         if op == "events":
             hub.events.append(data)
+            if aid == "stream":
+                hub.stream.extend(data["events"])
+                if any(event["kind"] == "delta" and event["payload"].get("text") == "early"
+                       for event in data["events"]):
+                    hub.observed.touch()
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
             return
         if op == "heartbeat":
@@ -202,6 +219,7 @@ def run(root, binary, hub):
     fake = root / "fake"
     fake.mkdir()
     (fake / "antigravity.py").write_text(FAKE)
+    hub.stream, hub.observed = [], fake / "observed"
     state = root / "state-acp"
     state.mkdir(mode=0o700)
     hub.records = state / "acp-threads"
@@ -262,6 +280,12 @@ def run(root, binary, hub):
             expected_calls += 1
         if case in ("command", "schedule"):
             assert row["text"] == "finished " + case and (row["tokens_in"], row["tokens_out"]) == (40, 5), case
+        if case == "stream":
+            chunks = [event["payload"] for event in hub.stream if event["kind"] == "delta"]
+            assert hub.observed.is_file() and chunks[0]["text"] == "early"
+            assert all(chunk["delta_kind"] == "text" for chunk in chunks)
+            assert "".join(chunk["text"] for chunk in chunks) == "early late\n\nnew message"
+            assert row["text"] == "new message"
         if case == "closed":
             assert row["failure"]["code"] == "api_error_429" and row["limited"]
             assert row["limit_resets_at"] == "2027-01-01T01:00:00Z" and "fixture-withheld" not in json.dumps(row)

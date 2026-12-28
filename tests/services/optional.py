@@ -79,6 +79,38 @@ def timing(root):
     assert replay(root, disabled, [display("a")]) == [[None]]
 
 
+def browser_slots(root):
+    browser = dict(config, synthetic_browser=True, synthetic_screen=False)
+    def new(i):
+        return dict(id=f"open{i}", profile=f"p{i}", verb="open", args=dict(url=page["url"]))
+    def ack(name):
+        return dict(answer("report", {}), id=f"svc-optional-browser-{name}")
+    initial = [new(i) for i in range(8)]
+    extra = [new(8), new(9)]
+    reads = [dict(id=f"read{i}", profile=f"p{i}", verb="read") for i in range(10)]
+    rows = replay(root, browser, [
+        tick(0), answer("commands", dict(commands=initial)), tick(1),
+        *[ack(entry["id"]) for entry in initial],
+        answer("commands", dict(commands=extra)), tick(2),
+        *[ack(entry["id"]) for entry in extra], dict(op="readiness"),
+        answer("commands", dict(commands=reads)), tick(3), dict(op="shutdown"), dict(op="readiness"),
+    ])
+    assert rows[-5][0]["browser"]["open"] == 8 and rows[-1][0]["browser"]["open"] == 0
+    results = [r["body"] for r in rows[-3] if r["tag"] == "report"]
+    assert len(results) == 10 and [r["ok"] for r in results] == [False] * 2 + [True] * 8
+    assert all(r["error"] == "session_lost" for r in results[:2])
+    rows = replay(root, browser, [
+        tick(0), answer("commands", dict(commands=[new(0), dict(reads[0], expires_in=.5)])), tick(1),
+        answer("commands", dict(commands=[new(0), new(1)])), tick(2), tick(250), ack("open0"), tick(251),
+        dict(op="close", closed=True), answer("commands", dict(commands=[new(2)])), tick(300),
+        dict(op="shutdown"), dict(op="readiness"),
+    ])
+    assert [r["key"] for r in rows[2] if r["tag"] == "report"] == ["browser-report-open0"]
+    assert [r["key"] for r in rows[4] if r["tag"] == "report"] == ["browser-report-open1"]
+    assert not rows[5] and rows[7][0]["body"]["error"] == "browser_timeout"
+    assert not rows[10] and rows[12][0]["browser"]["open"] == 0
+
+
 def display_slots(root):
     slots = [dict(display=":99", live_lock=True, fixture_owner="demo"),
              dict(display=":100", listening=True, fixture_owner="unknown"),
@@ -128,7 +160,8 @@ class Hub(BaseHTTPRequestHandler):
                 dict(id="read", verb="read", profile="test"),
                 dict(id="bad", verb="fill", profile="test", value="must-be-omitted"),
                 dict(id="late", verb="open", profile="test", expires_in=0),
-            ] if self.server.reads == 1 else []
+            ] if self.server.reads == 1 else (
+                [dict(id="cross", verb="read", profile="other")] if self.server.reads == 2 else [])
             self.reply(dict(commands=commands))
         else:
             self.reply([])
@@ -151,8 +184,16 @@ class Hub(BaseHTTPRequestHandler):
             name = self.path.split("/")[-2]
             self.server.reports.setdefault(name, []).append((self.headers["Idempotency-Key"], body))
             if name == "read" and len(self.server.reports[name]) == 1:
+                self.server.read_started.set()
+                assert self.server.crossed.wait(4)
+                assert "bad" not in self.server.reports and "late" not in self.server.reports
                 self.reply({}, 503)
                 return
+            if name == "cross":
+                assert self.server.read_started.wait(4)
+                self.server.crossed.set()
+            if name == "bad":
+                assert len(self.server.reports["read"]) == 2
         self.reply({})
 
 
@@ -183,6 +224,7 @@ for line in sys.stdin:
         print(json.dumps(dict(type="agent_settled")),flush=True)
 """)
     server.result, server.claimed = {}, False
+    server.read_started, server.crossed = threading.Event(), threading.Event()
     server.reports, server.reads, server.beats = {}, 0, []
     settings = dict(config, synthetic_browser=True, url=f"http://127.0.0.1:{server.server_port}")
     settings["synthetic_integrations"] = dict(config["synthetic_integrations"], mcp_probes=dict(board="sample"))
@@ -192,7 +234,8 @@ for line in sys.stdin:
     try:
         end = time.monotonic() + 12
         reports = server.reports
-        while not (server.result and len(reports.get("read", [])) == 2 and server.reads >= 2 and
+        while not (server.result and len(reports.get("read", [])) == 2 and "late" in reports and
+                   server.crossed.is_set() and server.reads >= 3 and
                    (root / "demo").is_file() and (root / "view").is_file() and any(
                        b["readiness"]["browser"]["open"] == 1 and "screen_v1" in b["capabilities"] and
                        b["readiness"]["bots"]["demo"]["tools"][0]["mcp"]["status"] == "reachable"
@@ -207,7 +250,9 @@ for line in sys.stdin:
         assert "must-be-omitted" not in json.dumps(reports)
         assert reports["first"] == [("browser-report-first", dict(ok=True, signed_in=None))]
         assert reports["bad"][0][1]["error"] == "credentials_disabled"
-        assert reports["late"][0][1]["error"] == "expired"
+        assert reports["late"][0][1]["error"] == "browser_timeout"
+        assert reports["cross"][0][1]["error"] == "session_lost"
+        assert list(reports).index("read") < list(reports).index("bad") < list(reports).index("late")
         first, second = reports["read"]
         assert first == second and first[0] == "browser-report-read"
         assert json.loads(first[1]["text"]) == [dict(role="link", ref="e1")]
@@ -220,6 +265,7 @@ for line in sys.stdin:
 with tempfile.TemporaryDirectory(prefix="runner-rattle-optional-", dir="/tmp") as tmp:
     folder = Path(tmp)
     timing(folder)
+    browser_slots(folder)
     display_slots(folder)
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
         thread = threading.Thread(target=hub.serve_forever, daemon=True)

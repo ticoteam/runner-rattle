@@ -57,6 +57,8 @@ pub struct Admission {
     pub lost_continuation: bool,
     pub returned: bool,
     pub yielding: bool,
+    pub held_for_review: bool,
+    pub extended_drain: bool,
     cold: bool,
     plan: bool,
     sharing: bool,

@@ -288,7 +288,7 @@ impl Engine {
             worktrees::for_turn(&self.config, &attempt)
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
             .and_then(|path| {
-                if !disposable { checkout = checkouts::Checkout::capture(&self.config, &path)?; }
+                if !relationship { checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?; }
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
@@ -720,6 +720,10 @@ impl Engine {
             let memory = w.attempt.get("config").get("memory_pass").flag() &&
                 worktrees::memory::active(&self.config, &w.bot, &w.aid, &w.cwd);
             if !w.sealed {
+                if w.started && !w.admission.extended_drain && (w.voice.enabled() || !w.can_continue()) {
+                    self.lifecycle.apply(&event("cannot_resume", &w.aid, now));
+                    w.admission.extended_drain = true;
+                }
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
                 let release = s.get("lost").flag() || s.get("stopped").flag() ||
                     !s.get("return_reason").text().is_empty() || self.stopping || w.interrupted;
@@ -872,7 +876,8 @@ impl Engine {
                         w.host.allow_late(self.config.get("synthetic_watch_grants"));
                     }
                     if memory {
-                        if let Some(text) = worktrees::memory::settle(&self.config, &w.bot, &w.aid) {
+                        let owned = w.checkout.owns_copy(&w.cwd);
+                        if let Some(text) = worktrees::memory::settle(&self.config, &w.bot, &w.aid, owned) {
                             let mut note = Json::new();
                             note.set("text", Json::Text(text));
                             if !w.admission.returned && !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
@@ -938,7 +943,7 @@ impl Engine {
                 w.cwd == format!("{}/tmp/relationship-runs/{}", self.directory, w.aid) {
                 worktrees::relationship::clear(&self.directory, &w.aid)?;
             }
-            if !memory && w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
+            if !memory && w.exited && w.outbox.closed() && w.checkout.owns_copy(&w.cwd) {
                 let room = worktrees::room(&w.attempt);
                 if crate::services::pending_under(&self.config, &w.cwd) {
                     self.services.defer_personal(&w.cwd, &w.bot, room, &w.aid);

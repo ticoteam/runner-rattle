@@ -567,25 +567,37 @@ impl Worker {
         self.completion.set("error", Json::string(reason));
     }
 
+    pub fn can_continue(&self) -> bool {
+        let a = &self.attempt;
+        let beside_saved = turn::sessions::release(a) && !a.get("_save_release").flag();
+        !self.completion.has("fallback") && !a.get("fallback_side").flag() &&
+            !turn::sessions::side(a) && !beside_saved && !a.get("one_off").flag() &&
+            (self.voice.enabled() || !turn::sessions::stateless_chat(a))
+    }
+
     pub fn hand_back(&mut self, now: u64, waiting: bool) -> Result<(), String> {
         if self.admission.returned || self.admission.yielding || self.completion.has("outcome") { return Ok(()); }
-        let resumable = !self.attempt.get("config").get("stateless").flag() &&
-            !self.attempt.get("fallback_side").flag() && !self.attempt.has("make_page") &&
-            !self.attempt.get("one_off").flag() && !self.attempt.get("personal").flag();
         let mut row = Json::new();
+        if !waiting && !self.can_continue() {
+            // Public diagnostic from the pinned runner's drain::HELD.
+            row.set("text", Json::string("Stopped at the computer's drain time limit; this turn cannot be resumed (its harness cannot resume an interrupted turn, it ran on a fallback whose thread is not kept, or its chat keeps no session), so the run is held for review instead of queued to continue"));
+            if !self.outbox.append("diagnostic", &row, now.saturating_mul(1000)) {
+                return Err("cannot record a held drain".to_string());
+            }
+            self.admission.held_for_review = true;
+            return Ok(());
+        }
         let detail = if waiting {
             row.set("planned_drain", Json::Flag(true));
             "Handed back before starting because the computer is draining; queued to continue"
-        } else if resumable {
-            "Paused at the computer's drain time limit; work and session saved, queued to continue"
         } else {
-            "Stopped at the computer's drain time limit. Held for review"
+            "Paused at the computer's drain time limit; work and session saved, queued to continue"
         };
         row.set("yielded", Json::string(detail));
         if !self.outbox.append("status", &row, now.saturating_mul(1000)) {
             return Err("cannot record planned hand-back".to_string());
         }
-        self.admission.yielding = waiting || resumable;
+        self.admission.yielding = true;
         Ok(())
     }
 
@@ -678,7 +690,12 @@ impl Worker {
             self.close();
             return Ok(event("exit", &self.aid, now));
         }
-        if self.admission.yielding {
+        if self.admission.held_for_review {
+            self.completion.set("outcome", Json::string("interrupted"));
+            for field in ["yielded", "limited", "retryable", "auth_rejected", "subscription_unavailable"] {
+                self.completion.remove(field);
+            }
+        } else if self.admission.yielding {
             self.completion.set("outcome", Json::string("interrupted"));
             self.completion.set("yielded", Json::Flag(true));
             self.completion.remove("text");

@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 
 const REFUSE: &str = "Cannot verify the generated memory pass checkout";
 
-fn paths(config: &Json, bot: &str, aid: &str) -> Answer<(String, String)> {
+pub(super) fn paths(config: &Json, bot: &str, aid: &str) -> Answer<(String, String)> {
     let runner = config.get("runner_id").text();
     if !storage::component(runner) || !storage::component(bot) || !storage::component(aid) ||
         runner.len() + bot.len() + aid.len() > 208 || aid.len() > 160 {
@@ -124,8 +124,9 @@ fn discard(config: &Json, bot: &str, aid: &str) -> Answer<bool> {
     Ok(changed)
 }
 
-pub fn settle(config: &Json, bot: &str, aid: &str) -> Option<String> {
-    match discard(config, bot, aid) {
+pub fn settle(config: &Json, bot: &str, aid: &str, owned: bool) -> Option<String> {
+    let result = if owned { discard(config, bot, aid) } else { Err(REFUSE.to_string()) };
+    match result {
         Ok(false) => None,
         Ok(true) => Some("Nightly memory tidy: this pass changed its private checkout. The copy was discarded without publishing.".to_string()),
         Err(_) => Some("Nightly memory tidy kept an unverified private checkout for review.".to_string()),

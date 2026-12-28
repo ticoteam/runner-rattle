@@ -4,6 +4,52 @@ use super::{Answer, Json, git, storage};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
+const CHANGED: &str = "Private checkout ownership changed before launch";
+
+pub struct Receipt {
+    marker: String,
+    owner: Json,
+}
+
+impl Receipt {
+    pub fn capture(config: &Json, attempt: &Json, cwd: &str) -> Answer<Receipt> {
+        let runner = config.get("runner_id").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        let aid = attempt.get("id").text();
+        let room = super::room(attempt);
+        let memory = attempt.get("config").get("memory_pass").flag() &&
+            !matches!(attempt.get("make_page").get("task"), Json::Object(_));
+        let (expected, marker) = if memory {
+            super::memory::paths(config, bot, aid)?
+        } else {
+            paths(&storage::workspace(config)?, runner, bot, room)?
+        };
+        let owner = storage::read(&marker)?.ok_or_else(|| CHANGED.to_string())?;
+        if expected != cwd || aid.is_empty() || owner.get("runner").text() != runner ||
+            owner.get("bot").text() != bot || owner.get("attempt").text() != aid ||
+            (memory && owner.get("path").text() != cwd) || (!memory && owner.get("room").text() != room) {
+            return Err(CHANGED.to_string());
+        }
+        let receipt = Receipt { marker, owner };
+        receipt.verify(cwd)?;
+        Ok(receipt)
+    }
+
+    pub fn verify(&self, cwd: &str) -> Answer<()> {
+        let row = storage::read(&self.marker)?.ok_or_else(|| CHANGED.to_string())?;
+        if row.stringify() != self.owner.stringify() || inode(cwd)? != self.owner.get("inode").text() ||
+            !same_admin(cwd, &self.owner)? {
+            return Err(CHANGED.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn same_admin(cwd: &str, owner: &Json) -> Answer<bool> {
+    if owner.has("admin") { return Ok(storage::identity(cwd)? == owner.get("admin").text()); }
+    Ok(!storage::exists(&format!("{cwd}/.git"))?)
+}
+
 fn paths(root: &str, runner: &str, bot: &str, room: &str) -> Answer<(String, String)> {
     if !storage::component(bot) || !storage::component(room) || !storage::component(runner)
         || runner.len() + bot.len() + room.len() > 220 {
@@ -46,7 +92,7 @@ fn clear(config: &Json, root: &str, runner: &str, bot: &str, room: &str, attempt
         return Err("Different attempt owns the personal checkout".to_string());
     }
     if storage::exists(&path)? {
-        if inode(&path)?.as_str() != row.get("inode").text() {
+        if inode(&path)?.as_str() != row.get("inode").text() || !same_admin(&path, &row)? {
             return Err("Kept replaced personal directory".to_string());
         }
         if crate::services::pending_under(config, &path) {
@@ -109,6 +155,12 @@ fn create(config: &Json, bot: &str, room: &str, attempt: &str, page: bool) -> An
             let _ = clear(config, &root, runner, bot, room, attempt);
             return Err(problem);
         }
+        if inode(&path)? != row.get("inode").text() ||
+            storage::read(&ledger)?.ok_or_else(|| CHANGED.to_string())?.stringify() != row.stringify() {
+            return Err(CHANGED.to_string());
+        }
+        row.set("admin", Json::Text(storage::identity(&path)?));
+        storage::store(&root, &ledger, &row)?;
     }
     Ok(path)
 }
