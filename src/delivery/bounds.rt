@@ -43,3 +43,17 @@ pub fn accepts(previous: u64, last: u64, answer: u64) -> bool
     if answer <= previous { return false; }
     answer <= last
 }
+
+// Let a finished turn make its first delivery attempt before replacement.
+// A durable retry can cross the process boundary.
+#[total]
+pub fn hold_update(saved: bool, terminal: bool, deferred: bool) -> bool
+    ensures saved_only { result ≡ true → saved ≡ true }
+    ensures unsettled { result ≡ true → terminal ≡ false }
+    ensures first { result ≡ true → deferred ≡ false }
+    ensures waiting { saved ≡ true → terminal ≡ false → deferred ≡ false → result ≡ true }
+{
+    if !saved { return false; }
+    if terminal { return false; }
+    !deferred
+}

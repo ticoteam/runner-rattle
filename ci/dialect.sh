@@ -20,6 +20,7 @@ if [[ ${DIALECT_LANE:-all} == wire ]]; then
     python3 ci/resources.py compile-wire rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
     failed=0
     python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$out/runner" "$PWD/reference" || failed=1
+    python3 ci/resources.py disk-traffic /usr/bin/python3 tests/disk/traffic.py "$out/runner" "$PWD/reference" || failed=1
     for size in 1 10 30; do
         python3 ci/resources.py "overlap-$size" python3 ci/overlap.py "$out/runner" "$size" 1 || failed=1
     done

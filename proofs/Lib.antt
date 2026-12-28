@@ -9,6 +9,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub delivery-bounds-window {𝓁} : needs.delivery-bounds-window-needs {𝓁}
 delivery-bounds-window = grind_qf
 
+pub delivery-bounds-hold_update {𝓁} : needs.delivery-bounds-hold_update-needs {𝓁}
+delivery-bounds-hold_update = grind_qf
+
 pub delivery-bounds-retry_floor {𝓁} : needs.delivery-bounds-retry_floor-needs {𝓁}
 delivery-bounds-retry_floor = grind_qf
 

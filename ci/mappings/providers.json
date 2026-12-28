@@ -248,6 +248,7 @@
   "src/hosts/claude.rs:6250": ["tests/providers/replay.py","claude_meter"],
   "src/hosts/claude.rs:6285": ["tests/providers/replay.py","claude_saved_cost split, oversized, out of reach, untrusted and garbled records"],
   "src/hosts/claude.rs:6356": ["tests/voice/check.py","resident confirms one Claude child with model, effort and style for both utterances"],
+  "src/hosts/claude.rs:6419": ["tests/providers/prompts.py","coststart and costagain compare cold Claude launch, init, final result and transcript size locally and in wire timings"],
   "src/hosts/claude.rs:6494": ["tests/providers/replay.py","claude_held"],
   "src/hosts/claude.rs:6518": ["tests/providers/replay.py","claude_held"],
   "src/hosts/claude.rs:7100": ["tests/providers/park.py","echo zero-error before replay"],

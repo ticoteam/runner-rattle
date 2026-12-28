@@ -1,0 +1,40 @@
+// A device identifier belongs to the fixture snapshot only. The runner sends
+// the first observed label on each device and a pair of byte counts.
+use super::Json;
+
+fn bytes(value: &Json) -> Option<u64> {
+    if let Json::Num(number) = value { number.parse::<u64>().ok() } else { None }
+}
+
+pub fn project(req: &Json, report: &mut Json) {
+    let samples = req.get("volume_samples").list();
+    if samples.is_empty() || samples.len() > 64 { return; }
+    let mut devices = Vec::new();
+    let mut result = Vec::new();
+    for name in ["workspace", "home", "tmp", "docker"] {
+        for sample in samples {
+            if sample.get("name").text() != name { continue; }
+            let Some(device) = bytes(sample.get("device")) else { continue };
+            if devices.contains(&device) { continue; }
+            let Some(before) = bytes(sample.get("free_before_bytes")) else { continue };
+            if name == "workspace" && before != req.get("free_bytes").number() { continue; }
+            // Selection uses the first snapshot. A missing final observation
+            // must not silently change which path was selected.
+            devices.push(device);
+            let Some(after) = bytes(sample.get("free_after_bytes")) else { break };
+            if name == "workspace" {
+                if after > req.get("total_bytes").number() { break; }
+                report.set("free_after_bytes", Json::uint(after));
+                let low = report.get("low_bytes").number();
+                report.set("still_low", Json::Flag(after < low));
+            }
+            let mut row = Json::new();
+            row.set("name", Json::string(name));
+            row.set("free_before_bytes", Json::uint(before));
+            row.set("free_after_bytes", Json::uint(after));
+            result.push(row);
+            break;
+        }
+    }
+    if !result.is_empty() { report.set("volumes", Json::List(result)); }
+}

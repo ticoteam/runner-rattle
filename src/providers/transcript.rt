@@ -20,6 +20,11 @@ fn open(h: &Host) -> Option<File> {
     session_file(h, sid)
 }
 
+pub(super) fn bytes(h: &Host) -> u64 {
+    if !enabled(h) { return 0; }
+    open(h).and_then(|file| file.metadata().ok()).map(|meta| meta.len()).unwrap_or(0)
+}
+
 fn session_file(h: &Host, sid: &str) -> Option<File> {
     let home = h.config.get("home").text();
     if !home.starts_with("state-") || !crate::engine::safe(home) || !acp_store::conversation(sid) {

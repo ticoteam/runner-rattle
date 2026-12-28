@@ -152,6 +152,7 @@ pub struct Outbox {
     ack: u64,
     persisted: u64,
     completion: Option<String>,
+    deferred_delivery: bool,
     synced: bool,
     historical: bool,
     flight: Option<Flight>,
@@ -165,6 +166,13 @@ pub struct Outbox {
     retry_at: u64,
     shown: bool,
     pub voice: bool,
+}
+
+#[test]
+fn replacement_waits_for_first_delivery() {
+    for mask in 0..8 {
+        assert_eq!(bounds::hold_update(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0), mask == 1);
+    }
 }
 
 impl Outbox {
@@ -182,6 +190,7 @@ impl Outbox {
             ack: 0,
             persisted: 0,
             completion: None,
+            deferred_delivery: false,
             synced: false,
             historical: false,
             flight: None,
@@ -205,6 +214,10 @@ impl Outbox {
 
     pub fn closed(&self) -> bool {
         self.synced || self.historical
+    }
+
+    pub fn hold_update(&self) -> bool {
+        bounds::hold_update(self.completion.is_some(), self.closed(), self.deferred_delivery)
     }
 
     pub fn failed(&self) -> bool {
@@ -466,6 +479,7 @@ impl Outbox {
             self.historical = self.save("historical", Json::Flag(true));
             return false;
         }
+        if self.completion.is_some() { self.deferred_delivery = true; }
         self.retry_at = now.saturating_add(SECOND);
         false
     }

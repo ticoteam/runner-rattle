@@ -18,6 +18,7 @@ phase core pipes python3 tests/pipes.py "$bin" || fail=1
 phase core reap python3 tests/reap/run.py "$bin" || fail=1
 if [[ ${DIALECT_LANE:-all} == all ]]; then
     python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$bin" "$ref" || fail=1
+    python3 ci/resources.py disk-traffic /usr/bin/python3 tests/disk/traffic.py "$bin" "$ref" || fail=1
 fi
 test "$("$bin" --build-id)" = "$(python3 ci/stamp.py)"
 test "$("$bin" --release)" = dev
@@ -44,6 +45,7 @@ phase admission pressure python3 tests/pressure.py "$bin" || fail=1
 phase admission reserved python3 tests/reserved.py "$bin" || fail=1
 phase admission cutoff python3 tests/cutoff.py "$bin" || fail=1
 phase admission drain-cap python3 tests/drain_cap.py "$bin" || fail=1
+phase admission silent-update python3 tests/silent_update.py "$bin" || fail=1
 phase admission harness-pair python3 tests/harness_pair.py "$bin" || fail=1
 phase admission lazy python3 tests/lazy.py "$bin" || fail=1
 phase admission grants python3 tests/grants.py "$bin" || fail=1

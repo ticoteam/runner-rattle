@@ -95,10 +95,28 @@ fn enabled(dir: &str) -> bool {
     !dir.is_empty() && std::env::var("TICO_FLIGHT_RECORDER").ok().as_deref() != Some("0")
 }
 
-pub fn describe(dir: &str, aid: &str, bot: &str, runtime: &str, outcome: &str) {
+#[derive(Default)]
+pub struct Facts {
+    pub transcript: Option<u64>,
+    pub warm: Option<bool>,
+    pub calls: Option<u64>,
+}
+
+impl Facts {
+    pub fn write(&self, row: &mut Json, include_turn: bool) {
+        if let Some(bytes) = self.transcript { row.set("transcript_bytes", Json::uint(bytes)); }
+        if include_turn {
+            if let Some(warm) = self.warm { row.set("warm", Json::Flag(warm)); }
+            if let Some(calls) = self.calls { row.set("model_calls", Json::uint(calls)); }
+        }
+    }
+}
+
+pub fn describe(dir: &str, aid: &str, bot: &str, runtime: &str, outcome: &str, facts: &Facts) {
     ACTIVE.with(|cell| {
         let mut active = cell.borrow_mut();
         let Some(t) = active.iter_mut().find(|t| t.aid == aid && t.dir == dir) else { return };
+        facts.write(&mut t.metadata, true);
         if !bot.is_empty() && bot.len() <= 100 && bot.bytes().all(|b|
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
             t.metadata.set("bot", Json::string(bot));

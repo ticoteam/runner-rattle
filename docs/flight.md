@@ -11,6 +11,12 @@ From 11:31 to 11:35 UTC on 2026-12-28, the provider worker implemented local fli
 
 The recorder accepts cumulative elapsed milliseconds since claim on one scheduler thread. Repeated phases retain the first timestamp except for the last Claude result. Started maps to acknowledged, completed maps to model_done, and complete writes the row. Git records keep allowlisted verbs alone. The summary can read copied process samples and reports the maximum observed RSS and aggregate drops. It suppresses machine paths, raw errors and freeform record fields. Its clock is UTC.
 
+## Claude timing records
+
+At 17:02 UTC on 2026-12-28 I connected the synthetic Claude lifecycle to the recorder. A successful cold launch adds `claude_spawned`. The first accepted initialization and last accepted result supply `claude_init` and `claude_result`. The host samples the size of its private synthetic transcript before sending a prompt, including on reuse. An absent or inaccessible file gives zero. The record stores only the byte count.
+
+The local turn row includes the first harness's warm flag and the total number of listed requests when known. The hub receives phases and the Claude transcript size under `run_timings`, with the warm flag and model call count gated separately by `run_timings_turn`. The cold cost cases in [prompts.py](../tests/providers/prompts.py) compare both records. [park.py](../tests/providers/park.py) checks a warm turn without another spawn. A deterministic unit case in [timings.rt](../src/engine/timings.rt) covers repeat initialization and final result ordering. These checks address synthetic files and scheduler marks. The timestamps reflect when the runner processed the corresponding action or event.
+
 ## Supervised diagnostics
 
 At 12:21 UTC I added the synthetic diagnostic queue. [Diagnostic run 52294077479](https://github.com/ticoteam/runner-rattle/actions/runs/52294077479) exercised two jobs on one fake Pi child, successful and failed tool output, two exact masks, credential-shaped test labels, a 503 then successful retry of one stored revision, and a terminal 404 for failed tools. Only failure metadata and opaque exit reasons go to ordinary event and completion routes. The dedicated diagnostics endpoint gets scrubbed tails when `features.run_diagnostics` is enabled. Retention allows twenty failed tools per attempt. The command cap is 1000 characters. Each tool output tail retains at most 40 lines and 4096 bytes. Run `python3 tests/flight/diagnostics.py BINARY` under trusted CI.

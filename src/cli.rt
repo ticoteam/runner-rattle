@@ -153,7 +153,7 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     }
     let hub = Hub::new(url)?;
     let mut reply = hub.blocking("runners/enroll", &body.stringify());
-    let detail = reply.body.get("error").get("detail").text();
+    let detail = crate::hub::wire::detail(reply.status, &reply.body);
     if reply.status == 422 && body.has("device_id") && detail.contains("body.device_id")
         && detail.to_ascii_lowercase().contains("extra") {
         body.remove("device_id");

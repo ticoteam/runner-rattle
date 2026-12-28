@@ -14,13 +14,12 @@ pub(super) fn words(kind: &str, payload: &Json) -> bool {
 pub struct Timings {
     wall: Option<Json>,
     phases: Json,
-    warm: Option<bool>,
-    calls: Option<u64>,
+    pub(super) facts: crate::flight::Facts,
 }
 
 impl Timings {
     pub fn new() -> Timings {
-        Timings { wall: None, phases: Json::new(), warm: None, calls: None }
+        Timings { wall: None, phases: Json::new(), facts: crate::flight::Facts::default() }
     }
 
     pub fn mark(&mut self, phase: &str, elapsed_ms: u64) {
@@ -35,19 +34,23 @@ impl Timings {
             }
             "started" => "acknowledged",
             "completed" => "model_done",
-            "first_output" | "first_text" | "harness_spawned" | "first_delta_posted" => phase,
+            "first_output" | "first_text" | "harness_spawned" | "first_delta_posted" |
+            "claude_init" | "claude_spawned" | "claude_result" => phase,
             _ => return,
         };
-        if !self.phases.has(key) { self.phases.set(key, Json::uint(elapsed_ms.min(1_000_000_000))); }
+        if key == "claude_result" || !self.phases.has(key) {
+            self.phases.set(key, Json::uint(elapsed_ms.min(1_000_000_000)));
+        }
     }
 
     pub fn harness(&mut self, warm: bool) {
-        if self.warm.is_none() { self.warm = Some(warm); }
+        if self.facts.warm.is_none() { self.facts.warm = Some(warm); }
     }
 
     pub fn tokens(&mut self, event: &Json) {
         if let Json::List(rows) = event.get("usage").get("requests") {
-            self.calls = Some(self.calls.unwrap_or(0).saturating_add(rows.len() as u64).min(1_000_000));
+            let prior = self.facts.calls.unwrap_or(0);
+            self.facts.calls = Some(prior.saturating_add(rows.len() as u64).min(1_000_000));
         }
     }
 
@@ -57,10 +60,7 @@ impl Timings {
         let mut row = Json::new();
         row.set("claimed_at", wall.clone());
         row.set("phases", self.phases.clone());
-        if attempt.get("run_timings_turn").flag() {
-            if let Some(warm) = self.warm { row.set("warm", Json::Flag(warm)); }
-            if let Some(calls) = self.calls { row.set("model_calls", Json::uint(calls)); }
-        }
+        self.facts.write(&mut row, attempt.get("run_timings_turn").flag());
         completion.set("timings", row);
     }
 }
@@ -77,10 +77,41 @@ fn first_words_and_listed_calls() {
     let mut record = Timings::new();
     row.set("input", Json::uint(18));
     record.tokens(&row);
-    assert!(record.calls.is_none());
+    assert!(record.facts.calls.is_none());
     let mut usage = Json::new();
     usage.set("requests", Json::List(vec![Json::new(), Json::new(), Json::new()]));
     row.set("usage", usage);
     record.tokens(&row);
-    assert_eq!(record.calls, Some(3));
+    assert_eq!(record.facts.calls, Some(3));
+}
+
+#[test]
+fn claude_uses_the_last_result_and_first_launch() {
+    let mut record = Timings::new();
+    record.mark("claimed", 0);
+    record.mark("claude_spawned", 20);
+    record.mark("claude_init", 25);
+    record.mark("claude_result", 80);
+    record.mark("claude_spawned", 85);
+    record.mark("claude_init", 95);
+    record.mark("claude_result", 130);
+    record.harness(false);
+    record.harness(true);
+    record.facts.transcript = Some(1234);
+    let mut attempt = Json::new();
+    let mut done = Json::new();
+    record.project(&attempt, &mut done);
+    assert!(!done.has("timings"));
+    attempt.set("run_timings", Json::Flag(true));
+    record.project(&attempt, &mut done);
+    let timings = done.get("timings");
+    let phases = timings.get("phases");
+    assert_eq!(phases.get("claude_spawned").number(), 20);
+    assert_eq!(phases.get("claude_init").number(), 25);
+    assert_eq!(phases.get("claude_result").number(), 130);
+    assert_eq!(timings.get("transcript_bytes").number(), 1234);
+    assert!(!timings.has("warm"));
+    attempt.set("run_timings_turn", Json::Flag(true));
+    record.project(&attempt, &mut done);
+    assert!(matches!(done.get("timings").get("warm"), Json::Flag(false)));
 }

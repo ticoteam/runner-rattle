@@ -1,6 +1,8 @@
 //! Readers for fields consumed by the runner. An unknown optional field is
 //! ignored. A known field of the wrong type is a protocol error.
 use crate::json::Json;
+mod error;
+pub(crate) use error::detail;
 mod policy;
 pub use policy::retry;
 
@@ -65,10 +67,8 @@ pub fn check(input: &Json) -> Json {
     let mut channel = input.get("endpoint").text();
     if channel == "runner_events" { channel = if body.has("release") { "ready" } else { "runner" }; }
     let mut out = Json::new();
-    if status >= 400 {
-        out.set("code", body.get("error").get("code").clone());
-        out.set("detail", body.get("error").get("detail").clone());
-        out.set("retryable", Json::Flag(retry(status)));
+    if status >= 400 || matches!(input.get("status"), Json::Num(code) if code == "0") {
+        return error::refusal(status, body, input.get("operation_id").text());
     } else if !readable(channel, body) {
         out.set("code", Json::string("protocol"));
         out.set("retryable", Json::Flag(false));

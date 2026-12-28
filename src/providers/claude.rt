@@ -67,6 +67,8 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     }
     let uuid = id(h, req);
     h.echo.begin(&uuid);
+    // Spawn and prompt actions reach the supervisor after this snapshot.
+    h.echo.transcript_bytes = transcript::bytes(h);
     match h.goal.get("action").text() {
         "" | "continue" => send_user(out, &uuid, &h.prompt, false),
         "pause" | "clear" => send_user(out, &uuid, "/goal clear", false),
@@ -211,6 +213,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let task = f.get("task_id").text();
     match f.get("subtype").text() {
         "init" => {
+            h.echo.flight_phase = Some("claude_init");
             let session = f.get("session_id").text();
             // Each init is observable, even a repeat. A later id cannot
             // replace the first confirmed one on the same process.
@@ -420,6 +423,7 @@ fn background_running(h: &Host) -> bool {
 }
 
 fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    h.echo.flight_phase = Some("claude_result");
     h.echo.result(h.elapsed_ms, f.get("is_error").flag());
     if !f.get("is_error").flag() { working(h); }
     h.claude_limit_at = None;

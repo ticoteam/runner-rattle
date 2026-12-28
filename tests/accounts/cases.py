@@ -452,6 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(dict(error=dict(detail="body.label: Extra input")), 422)
             elif data["label"] == "legacy" and "device_id" in data:
                 self.reply(dict(error=dict(detail="body.device_id: Extra input")), 422)
+            elif data["label"] == "structured" and "device_id" in data:
+                self.reply(dict(error=dict(detail=dict(field="body.device_id", reason="Extra input"))), 422)
             else:
                 self.reply(dict(runner_id="registration", token="synthetic", synthetic_accounts=True))
         elif self.path.endswith("/jobs/claim"):
@@ -516,7 +518,7 @@ def registration(root, cmd, url):
         if ok:
             return json.loads(result.stdout)
 
-    for label in ["invalid", "legacy", "modern"]:
+    for label in ["invalid", "legacy", "structured", "modern"]:
         args = ("enroll", "--code-file", "fixture.json", "--label", label, "--projects", "bots",
                 "--environment", "test", "--url", url)
         call(label, *args, ok=label != "invalid")
@@ -529,7 +531,8 @@ def registration(root, cmd, url):
         assert row["environment"] == "test" and path.stat().st_mode & 0o777 == 0o600
         call(label, *args, ok=False)
     assert [(b["label"], "device_id" in b) for path, b in frames if path.endswith("/enroll")] == [
-        ("invalid", True), ("legacy", True), ("legacy", False), ("modern", True)]
+        ("invalid", True), ("legacy", True), ("legacy", False),
+        ("structured", True), ("structured", False), ("modern", True)]
     for name in ["a--b", "UP", "-bad", "x" * 81, "bad.", "a_b"]:
         call("modern", "profile", "add", name, ok=False)
     assert call("modern", "profile", "add", "--share-operator", "dev-1")["share_operator"]
@@ -587,7 +590,7 @@ def headers(records):
                 key = uuid.UUID(fields["Idempotency-Key"])
                 assert key.version == 4 and key not in keys
                 keys.add(key)
-    assert len(keys) == 4
+    assert len(keys) == 6
 
 
 def exercise(root):

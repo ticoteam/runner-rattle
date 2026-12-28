@@ -564,6 +564,9 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
     out.set("freed_bytes", Json::uint(freed));
     out.set("still_low", Json::Flag(after < policy.get("low_bytes").number()));
     out.set("classes", counters(classes, false));
+    if req.get("op").text() == "apply" {
+        super::volumes::project(req, &mut out);
+    }
     if !blocked.is_empty() {
         out.set("blocked", counters(blocked, true));
     }

@@ -3,6 +3,7 @@
 mod sweep;
 mod git;
 mod maintenance;
+mod volumes;
 pub use maintenance::Maintenance;
 use crate::json::Json;
 

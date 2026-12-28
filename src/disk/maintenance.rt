@@ -48,6 +48,9 @@ impl Maintenance {
                     summary.set(field, Json::List(entries.iter().take(10).cloned().collect()));
                 }
             }
+            if let Json::List(entries) = report.get("volumes") {
+                summary.set("volumes", Json::List(entries.iter().take(4).cloned().collect()));
+            }
             readiness.set("disk_cleanup", summary);
         }
     }

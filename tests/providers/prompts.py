@@ -225,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
             if case.startswith("silent") or case == "answered":
                 claim["bot"] = "bot-" + case
             if case.startswith("cost"):
-                claim.update(bot="bot-cost", thread_id="cost-demo", run_notes=False)
+                claim.update(bot="bot-cost", thread_id="cost-demo", run_notes=False, run_timings=True)
                 claim["config"]["synthetic_claude_transcript"] = True
             if case.startswith("task"):
                 claim.update(bot="stateless", thread_id="stateless-thread", run_notes=False, run_session=True)
@@ -315,6 +315,19 @@ def run(root, binary, hub):
         check(row.get("notes") == (None if omitted else expected), "note report " + case)
         print("PASS prompt reuse", case)
     state = root / "state-reuse"
+    flight = {row["attempt"]: row for row in map(json.loads, (state / "flight.ndjson").read_text().splitlines())
+              if row["kind"] == "runner.turn"}
+    length = (state / "fixture-claude-cost-demo.ndjson").stat().st_size
+    check(length > 0, "saved receipt")
+    for case, size in (("coststart", 0), ("costagain", length)):
+        timings = hub.done[case]["timings"]
+        check("warm" not in timings and "model_calls" not in timings, "separate timing feature")
+        check(flight[case]["warm"] is False, "cold launch fact")
+        check(flight[case]["transcript_bytes"] == timings["transcript_bytes"] == size, "size at launch")
+        names = ("claude_spawned", "claude_init", "claude_result")
+        times = [timings["phases"][key] for key in names]
+        check(times == sorted(times) == [flight[case]["phases"][key] for key in names], "Claude lifecycle marks")
+        check(times[-1] <= timings["phases"]["model_done"], "Claude finish after result")
     with closing(sqlite3.connect(state / "runner.sqlite")) as db:
         metadata = dict(db.execute("SELECT thread,digest FROM session_repo_rules"))
     check(len(metadata["standing:stored-claude"]) == 64 and metadata["context:stored-pi"] == "1001",

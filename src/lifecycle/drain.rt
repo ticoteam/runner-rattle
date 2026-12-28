@@ -12,6 +12,16 @@ pub struct Drain {
     pub handed_back: u64,
 }
 
+#[test]
+fn update_limits_without_an_override() {
+    let mut drain = Drain::default();
+    drain.update(true, 10_000);
+    for (resumes, cap) in [(true, 300_000u64), (false, 1_200_000u64)] {
+        assert!(!drain.capped(10_000 + cap - 1, None, resumes));
+        assert!(drain.capped(10_000 + cap, None, resumes));
+    }
+}
+
 impl Drain {
     pub fn confirm(&mut self, event: &Json, now: u64) {
         let lease = event.get("burst_lease");

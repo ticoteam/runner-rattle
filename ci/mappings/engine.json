@@ -33,6 +33,7 @@
   "src/execute/tests.rs:7460": ["tests/drain_cap.py", "held primary switches to Claude and acts before a simulated updater caps its open inputs call"],
   "src/execute/tests.rs:7475": ["tests/drain_cap.py", "stateless chat stops without a continuation and reports held for review"],
   "src/execute/tests.rs:7482": ["tests/drain_cap.py", "fresh run alongside a saved session leaves the old thread intact, unlike a first release"],
+  "src/execute/tests.rs:7608": ["tests/silent_update.py", "silent QA across simulated replacement or update failure with a lost reply and 49 queued peers, accelerated limits"],
   "src/execute/tests.rs:409": ["src/turn/sessions.rt", "task_scoped_stateless_turns_are_reusable covers both bot and task modes"],
   "src/execute/tests.rs:1020": ["tests/turn_users.py", "empty synthetic pool records a nonretryable error before starting a provider"],
   "src/execute/tests.rs:1045": ["tests/turn_users.py", "one busy label, two waits returning the grant, renew and retry without completion"],

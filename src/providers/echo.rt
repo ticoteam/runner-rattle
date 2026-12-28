@@ -14,10 +14,20 @@ pub(super) struct Echo {
     followups: Vec<(String, bool)>,
     awaiting: Option<u64>,
     answered: bool,
+    pub(super) flight_phase: Option<&'static str>,
+    pub(super) transcript_bytes: u64,
     pub(super) stop_id: String,
 }
 
 impl Host {
+    pub(crate) fn take_claude_phase(&mut self) -> Option<&'static str> {
+        self.echo.flight_phase.take()
+    }
+
+    pub(crate) fn claude_transcript_bytes(&self) -> Option<u64> {
+        if self.provider == "claude" { Some(self.echo.transcript_bytes) } else { None }
+    }
+
     // A generated helper left behind by one turn must not receive a later
     // turn's label. Unknown child ownership is a reason to resume cold.
     pub(crate) fn quiet_child(&self, child: &str) -> bool {

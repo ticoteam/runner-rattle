@@ -541,8 +541,8 @@ impl Engine {
             }
             "heartbeat" => {
                 self.empty_claim = false;
-                let detail = body.get("error").get("detail").text();
-                if !self.stopping && self.negotiation.retry(reply.status, detail, now, &mut self.page) {
+                let detail = crate::hub::wire::detail(reply.status, body);
+                if !self.stopping && self.negotiation.retry(reply.status, &detail, now, &mut self.page) {
                     self.post_heartbeat(now);
                 } else { self.beat = now + 1000; }
             }
@@ -571,7 +571,7 @@ impl Engine {
                 let replay = original.as_ref().is_some_and(|c| c.since != r.sent);
                 let freed = original.as_ref().is_some_and(|c| c.freed);
                 if reply.status == 422 && original.is_some_and(|c| c.lanes) {
-                    if body.get("error").get("detail").text().contains("start_places") {
+                    if crate::hub::wire::detail(reply.status, body).contains("start_places") {
                         self.places = false;
                         self.lifecycle.apply(&event("rollback_places", "", now));
                         self.legacy_once = true;
@@ -802,6 +802,7 @@ impl Engine {
         check.set("job_hold", Json::Flag(self.services.holds_restart()));
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
+        check.set("first_delivery", Json::Flag(self.workers.iter().any(|w| w.sealed && w.outbox.hold_update())));
         let state = self.lifecycle.apply(&check);
         // Report the sorted attempt owners of active background sessions.
         // A change, including a successful end_kept, needs a fresh heartbeat.

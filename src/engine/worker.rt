@@ -150,7 +150,8 @@ impl Worker {
         }
         if phase == "complete" {
             crate::flight::describe(&self.directory, &self.aid, &self.bot,
-                self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text());
+                self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text(),
+                &self.timings.facts);
         }
         crate::flight::record(&self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
     }
@@ -366,6 +367,7 @@ impl Worker {
             self.recovery.cache.delivered = true;
         }
         if self.host.task_declined() { self.goal.declined(); }
+        if let Some(phase) = self.host.take_claude_phase() { self.mark(phase, now); }
         let mut rows = Vec::new();
         for mut action in actions {
             match action.get("op").text() {
@@ -373,6 +375,11 @@ impl Worker {
                     let mut payload = action.get("frame").clone();
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
+                    if kind == "status" && payload.get("state").text() == "active" {
+                        if let Some(bytes) = self.host.claude_transcript_bytes() {
+                            self.timings.facts.transcript = Some(bytes);
+                        }
+                    }
                     if kind == "turn_failed" && self.host.child_turn(payload.get("thread_id").text()) {
                         rows.push((kind, payload));
                         continue;
@@ -567,6 +574,7 @@ impl Worker {
                         self.exited = false;
                         self.scope.launched(&self.aid, response.get("pid").number());
                         self.mark("harness_spawned", now);
+                        if action.get("provider").text() == "claude" { self.mark("claude_spawned", now); }
                     }
                 }
             }

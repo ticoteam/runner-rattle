@@ -561,6 +561,10 @@ def run(root, binary, hub):
             warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8",
                             "claude2", "claude7", "claude13", "claude15", "claude19", "claude22", "claude24")
             assert row["timings"]["warm"] == warm, "warm " + case
+            if case == "claude2":
+                phases = row["timings"]["phases"]
+                assert "claude_spawned" not in phases and phases["claude_init"] <= phases["claude_result"]
+                assert row["timings"]["transcript_bytes"] > 0
             if case == "pi3":
                 usage = row["usage"]
                 assert (usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"]) == (6000, 165000, 2800)

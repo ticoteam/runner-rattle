@@ -296,7 +296,7 @@ impl Lifecycle {
                 self.processes = event.get("processes").number();
                 self.pending = event.get("pending_claim").flag();
                 if !self.drain.stopping() && !self.job_hold {
-                    let busy = self.busy();
+                    let busy = self.busy() || event.get("first_delivery").flag();
                     update_block = self.follower.check(now, busy);
                 }
             } else {
