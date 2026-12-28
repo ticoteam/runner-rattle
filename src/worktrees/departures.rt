@@ -1,0 +1,124 @@
+//! Small idle batches of closed, locally registered synthetic sessions.
+//! Each batch consumes a fresh assignment answer. Unknown held paths, stale
+//! answers and shared base repositories always exclude removal.
+use super::{Json, review, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const POLICY: &str = "synthetic_session_departures";
+const BATCH: usize = 10;
+
+#[derive(Default)]
+pub(super) struct Departures {
+    until: u64,
+    due: u64,
+    protected: Vec<String>,
+    assigned: Vec<String>,
+}
+
+fn changed(config: &Json, bot: &str, task: &str, now: u64, used: &[String]) -> Option<u64> {
+    if !config.get("closed_tasks").get(task).flag() { return None; }
+    let base = config.get("repos").get(bot).text();
+    if !base.starts_with("projects/") || storage::relative(base).is_err() { return None; }
+    let identity = storage::identity(base).ok()?;
+    if used.contains(&identity) { return None; }
+    let marker = storage::marker("projects", task, bot).ok()?;
+    let row = storage::read(&marker).ok()??;
+    let relative = format!("sessions/bot-{bot}/{task}");
+    if row.get("checkout_state").text() != "ready" || row.get("path").text() != relative ||
+        row.get("expected_base").text() != identity || row.get("link_id").text() != format!("session-{bot}-{task}") {
+        return None;
+    }
+    let path = format!("projects/{relative}");
+    for held in config.get(POLICY).get("held").list() {
+        let dir = held.text();
+        if dir == path || dir.starts_with(&format!("{path}/")) || path.starts_with(&format!("{dir}/")) {
+            return None;
+        }
+    }
+    let pointer = regular::text(&format!("{path}/.git"), regular::SMALL).ok()?;
+    let prefix = format!("gitdir: {}/.git/worktrees/", storage::canonical(base).ok()?);
+    let name = pointer.trim().strip_prefix(&prefix)?;
+    if !storage::component(name) { return None; }
+    let admin = format!("{base}/.git/worktrees/{name}");
+    let mut most_recent = 0;
+    let volume = fs::metadata("projects").ok()?.dev();
+    for file in [&path, &format!("{admin}/index"), &format!("{admin}/logs/HEAD")] {
+        if !storage::exists(file).ok()? { return None; }
+        let meta = fs::symlink_metadata(file).ok()?;
+        if meta.dev() != volume || (file == &path && !meta.is_dir()) ||
+            (file != &path && (!meta.is_file() || meta.nlink() != 1)) {
+            return None;
+        }
+        most_recent = most_recent.max(meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs());
+    }
+    if most_recent == 0 || now.saturating_sub(most_recent) < 86400 { return None; }
+    Some(most_recent)
+}
+
+impl Departures {
+    pub(super) fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
+        self.until = 0;
+        self.protected.clear();
+        self.assigned.clear();
+        let policy = config.get(POLICY);
+        if !config.get("synthetic_session_checkouts").flag() || !policy.get("apply").flag() ||
+            now < self.due || !matches!(rows, Json::List(_)) || rows.list().len() > 256 ||
+            !matches!(policy.get("held"), Json::List(_)) || policy.get("held").list().len() > 256 ||
+            policy.get("held").list().iter().any(|p| storage::relative(p.text()).is_err()) ||
+            !review::valid(config.get("runner_id").text()) || config.get("projects_dir").text() != "projects" ||
+            std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+            !fs::symlink_metadata(".").is_ok_and(|m| m.is_dir() && m.mode() & 0o077 == 0) {
+            return;
+        }
+        let Ok(sandbox) = storage::canonical(".") else { return };
+        if !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') { return; }
+        for row in rows.list() {
+            let bot = row.get("bot").text();
+            let base = config.get("repos").get(bot).text();
+            if !review::valid(bot) || !base.starts_with("projects/") || storage::relative(base).is_err() { return; }
+            let Ok(id) = storage::identity(base) else { return };
+            self.protected.push(id);
+            self.assigned.push(bot.to_string());
+        }
+        self.until = now.saturating_add(2000);
+    }
+
+    pub(super) fn ready(&self, now: u64) -> bool { now < self.until }
+
+    pub(super) fn batch(&mut self, config: &Json, now: u64) -> bool {
+        self.until = 0;
+        for (bot, old) in self.assigned.iter().zip(&self.protected) {
+            let base = config.get("repos").get(bot).text();
+            if storage::relative(base).is_err() || storage::identity(base).ok().as_ref() != Some(old) {
+                return false;
+            }
+        }
+        let Some(folders) = review::discover() else { return false };
+        let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
+        let mut candidates = Vec::new();
+        for (bot, task) in folders {
+            if self.assigned.contains(&bot) { continue; }
+            if let Some(age) = changed(config, &bot, &task, clock.as_secs(), &self.protected) {
+                candidates.push((age, bot, task));
+            }
+        }
+        candidates.sort();
+        let mut removed = Vec::new();
+        for (age, bot, task) in candidates.into_iter().take(20) {
+            if changed(config, &bot, &task, clock.as_secs(), &self.protected) != Some(age) { continue; }
+            if review::remove(config, &bot, &task, POLICY) {
+                removed.push(Json::Text(format!("{bot}/{task}")));
+                if removed.len() == BATCH { break; }
+            }
+        }
+        let more = removed.len() == BATCH;
+        if !more { self.due = now.saturating_add(3_600_000); }
+        let report = format!("state-{}/departures.json", config.get("runner_id").text());
+        let data = Json::List(removed).stringify();
+        let _ = regular::write(&report, data.as_bytes(), 8192, false);
+        more
+    }
+}

@@ -63,6 +63,7 @@ phase storage outage python3 tests/outage.py "$bin" || fail=1
 phase storage pending python3 tests/pending.py "$bin" || fail=1
 phase storage state python3 tests/state/run.py "$bin" "$ref" || fail=1
 phase storage voice python3 tests/voice/check.py "$bin" || fail=1
+phase admission voice-hints python3 tests/voice/hints.py "$bin" || fail=1
 phase storage disk python3 tests/disk/run.py "$bin" || fail=1
 # Validate deterministic event counts without mixing diagnostic timing with Rattle results.
 phase core pacing-sanity bash tests/delivery/run.sh "$bin" sim >/dev/null || fail=1

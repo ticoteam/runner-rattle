@@ -186,6 +186,10 @@ At 15:08 UTC I added bounded Pi steering receipts. A supervised prompt that sett
 
 Two supervised claims check the two queue outcomes, the actual follow-up text, the order of events and a single acknowledgement in both HTTP and SQLite. Eleven direct cases exercise deadlines, stop, stale responses and malformed replies. No live providers are used.
 
+Hosted D35 and D36 core passed the Pi effort, usage and private settings cases. At 15:13 UTC I added five supervised prompt claims and a direct automatic compaction replay. The newest completed Pi request determines remaining context, including cache reads and writes. A progress counter never replaces it. A successful automatic compaction invalidates the prior prompt even if a later compaction fails. With unknown context the runner sends the full prompt.
+
+Four further warm lifecycle claims exercise a process exit and a provider failure. Each ends its own turn and forces the next to resume the retained synthetic session in a fresh private directory. These claims do not measure idle eviction.
+
 ### Remaining gaps
 
 The host only models synthetic settings. Unverified areas include binary version discovery and replacement, live identity and credential handling, MCP grant rotation, dynamic model catalogs and gateway configuration, process isolation and transcript fingerprint checks, full crash cleanup, resource limits, recovery classification for complex shell syntax, compaction race ordering and stale RPCs lacking IDs. Request usage covers replayed cache reporting. Loading real prior balances, reconciling interleaved subagent requests and the third-provider stop under a live failure remain open. Auth and quota handling cover selected structured errors, with incomplete retry, reset and capacity heuristics. The supervisor must prevent stale children from feeding a newer allocation. The guard contracts alone do not establish overall protocol safety or liveness.

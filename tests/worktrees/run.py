@@ -301,3 +301,5 @@ import lanes
 lanes.exercise(BINARY, HOST)
 import review
 review.exercise(BINARY, HOST)
+import departures
+departures.exercise(BINARY, HOST)

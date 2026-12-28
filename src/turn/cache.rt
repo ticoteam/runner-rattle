@@ -38,6 +38,20 @@ pub struct Cache {
 }
 
 impl Cache {
+    pub fn observe_tokens(&mut self, attempt: &Json, payload: &Json) {
+        if text(attempt.get("config"), "runtime") == "pi" {
+            // A Pi message_update reports progress, not the size of the
+            // completed context. Only message_end adds settled usage,
+            // including the cached input omitted from the visible counter.
+            let usage = payload.get("usage");
+            if usage.has("input") && usage.has("output") {
+                self.tokens = usage.get("input").number().saturating_add(usage.get("output").number());
+            }
+        } else {
+            self.tokens = payload.get("total").number();
+        }
+    }
+
     pub fn prepare(&mut self, original: &Json, dir: &str, session: &str) -> String {
         *self = Cache::default();
         let refs = original.get("message").get("refs");

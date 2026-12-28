@@ -11,7 +11,7 @@ import time
 assert __debug__
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
-runtime = dict(runtime="pi", api_key_env="DEMO_API_KEY")
+runtime = dict(runtime="pi", model="tico-medium-1.1", api_key_env="DEMO_API_KEY")
 bots = ["demo", "sibling"]
 
 
@@ -60,6 +60,7 @@ def exercise(root, hub):
     (root / "fake").mkdir()
     (root / "fake/pi.py").write_text("""
 import json, sys
+assert sys.argv[sys.argv.index("--provider") + 1] == "tico"
 for line in sys.stdin:
     if json.loads(line).get("type") == "prompt":
         detail = json.dumps(dict(error=dict(code="unknown_key", message="only-a-marker")))
@@ -76,15 +77,19 @@ for line in sys.stdin:
                              stdout=subprocess.DEVNULL)
     try:
         end = time.monotonic() + 15
-        while len(hub.ends) < 2 or hub.reports[-1]["bots"]["demo"]["ready"]:
-            assert time.monotonic() < end, "missing synthetic rejection feedback"
+        while len(hub.ends) < 2:
+            assert child.poll() is None and time.monotonic() < end, ("missing completion", hub.next, len(hub.ends))
+            time.sleep(.05)
+        assert "auth_rejected" not in hub.ends["ordinary"]
+        assert hub.ends["verify"].get("auth_rejected") == dict(
+            runtime="pi", reason="Account verification required"), "missing verified gateway rejection"
+        while hub.reports[-1]["bots"]["demo"]["ready"]:
+            assert child.poll() is None and time.monotonic() < end, ("missing readiness update", len(hub.reports))
             time.sleep(.05)
         first, last = hub.reports[0], hub.reports[-1]
         assert all(first["bots"][name]["ready"] for name in bots)
         assert last["bots"]["sibling"]["ready"] and last["bots"]["demo"]["sign_in"] == "failed"
         assert last["runtimes"]["pi"]["authenticated"] == "ready"
-        assert "auth_rejected" not in hub.ends["ordinary"]
-        assert hub.ends["verify"]["auth_rejected"] == dict(runtime="pi", reason="Account verification required")
         assert "only-a-marker" not in json.dumps([hub.ends, hub.reports])
     finally:
         child.terminate()

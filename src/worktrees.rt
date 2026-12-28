@@ -8,6 +8,7 @@ mod git;
 mod rooms;
 pub mod relationship;
 mod maintenance;
+mod departures;
 mod review;
 mod turns;
 mod rules;

@@ -52,7 +52,7 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 23 plan_switch_resume_v1 | Off | Cross-plan managed continuation remains open. |
 | 24 voice_sessions_v1 | Default | Managed question and interruption sequences in voice/check.py. |
 | 25 push_hints_v1 | Event stream and sync_bots | Event scheduling and local fetch fixtures. Managed end-to-end stale-push race remains open. |
-| 26 voice_session_resume_v1 | Off | A restarted resident call is unverified. |
+| 26 voice_session_resume_v1 | Default from D38 | [Managed D36](https://github.com/ticoteam/runner-rattle/actions/runs/52322210650/job/161819567834) checks controller restart, idle exit, missing rollout, fresh primer and job isolation in voice/check.py. Abrupt controller death remains separate. |
 | 27 voice_inputs_v1 | Event stream | Targeted call hints in events.rt, managed polling in voice/check.py. Joint wakeup needs evidence. |
 | 28 relay_hints_v1 | Event stream | Event-driven polling in services/harness.py and relay timing fixtures. |
 | 29 model_exit_v1 | Off | No general exit forwarding. |

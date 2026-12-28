@@ -340,8 +340,8 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         }
         "compaction_end" => {
             let detail = f.get("errorMessage").text();
-            h.compacted = matches!(f.get("result"), Json::Object(_)) || detail.contains("Already compacted");
             if h.prompt == "/compact" && f.get("reason").text() == "manual" {
+                h.compacted = matches!(f.get("result"), Json::Object(_)) || detail.contains("Already compacted");
                 if h.compacted { meter(out, f.get("result").get("usage"), true, false); }
                 else if f.get("aborted").flag() { h.interrupted = true; }
                 else {
@@ -349,6 +349,9 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
                         else { detail.to_string() };
                 }
                 end(h, out);
+            } else if crate::turn::yes(f.get("result")) {
+                // A later aborted or failed attempt cannot undo an earlier compaction.
+                h.compacted = true;
             }
         }
         "agent_settled" => {

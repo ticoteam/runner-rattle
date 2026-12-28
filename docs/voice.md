@@ -13,3 +13,7 @@ The D34 extension scopes Codex warm sessions by call, job and logical room in th
 Remaining gaps include restoring a Codex call after a runner crash, exact context readings for all Claude cache layouts, full per-request accounting, call-specific billing policy, concurrent call routing and reconnect races when a provider becomes unresponsive. Scheduled tests use a clock watchdog only for blocked processes. No latency target is implied.
 
 [Diagnostic run 52291543735](https://github.com/ticoteam/runner-rattle/actions/runs/52291543735) passed all seven voice cases on the shared syntax subset. This result does not establish a checked Rattle build.
+
+[D36 storage](https://github.com/ticoteam/runner-rattle/actions/runs/52322210650/job/161819567834) passed all 14 voice cases, including the new controller restart, different job, idle yield, resume, replacement, fresh session and interrupted primer cases. The provider counts 100 input tokens per request including 25 cached. The completion reports 75 uncached and 25 cached per request, 150 and 50 for the two questions on resume. The earlier D34 and D35 fake supplied only 75 total with the same expectations. The D36 storage job as a whole failed a separate Pi rejection test.
+
+D38 adds [voice/hints.py](../tests/voice/hints.py). The fixture sends one wrong call and one wrong attempt before a matched stream notification, then withholds the next hint to exercise backup polling.

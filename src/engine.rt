@@ -109,6 +109,7 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64) {
+        self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
         self.repositories.catalog.bootstrap(&mut self.config, &self.assignments, now);
         self.repositories.backlog(&self.config, &self.assignments);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
@@ -242,6 +243,12 @@ impl Engine {
         crate::state::claim(&self.directory, &attempt)?;
         if !disposable && self.workers.is_empty() && self.parked.is_empty() {
             self.repositories.catalog.refresh(&self.config, &self.assignments, &attempt, &self.hub);
+            // A claim and an SSE push may be readable on the same pass.
+            // Drain queued invalidations before choosing a staged revision.
+            if self.config.get("synthetic_turn_fetch").flag() && self.config.get("sync_bots").flag() {
+                self.events.poll(now);
+                self.services.pushed(self.events.pushed());
+            }
         }
         if !disposable && self.workers.is_empty() && self.parked.is_empty() &&
             self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
@@ -416,6 +423,7 @@ impl Engine {
                 if !self.stopping { self.heartbeat(now); }
             }
             "assignments" => {
+                self.worktree_maintenance.assigned(&self.config, &Json::Null, now);
                 // The first successful read establishes which bots exist.
                 // A transient failure must not look like an empty assignment.
                 self.empty_claim = false;

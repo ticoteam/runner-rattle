@@ -87,7 +87,7 @@
   "src/fetch_fresh.rs:825": ["tests/services/placement.py","chat starts on a recent fetch and stages privately at idle"],
   "src/fetch_fresh.rs:898": ["src/services/fetch.rt","turn_and_chat_fetch_windows invalidates failed freshness"],
   "src/fetch_fresh.rs:971": ["src/services/fetch.rt","turn_and_chat_fetch_windows separates task from chat reuse"],
-  "src/fetch_fresh.rs:1047": ["src/services/fetch.rt","repeated_push_invalidates_each_fetch"],
+  "src/fetch_fresh.rs:1047": ["tests/services/placement.py","second loopback push while a local background fetch result is held"],
   "src/files_publish.rs:904": ["tests/services/artifacts.py","exercise rejects links, programs and empty files"],
   "src/files_publish.rs:1007": ["tests/worktrees/run.py","hold cleanup on unreadable ledgers or malformed and pending SQLite rows"],
   "src/files_publish.rs:1022": ["tests/services/artifacts.py","exercise queues changed bytes once, deduplicates refusals and recovers a scan"],

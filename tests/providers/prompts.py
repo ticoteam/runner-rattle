@@ -13,7 +13,8 @@ from wire import validate_completion
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
          "near", "unknown", "older", "lost", "afterlost", "shortagain", "failed",
-         "command", "afterfailed", "pi-first", "pi-again", "modern", "legacy",
+         "command", "afterfailed", "pi-first", "pi-again", "pi-large", "pi-shrunk",
+         "pi-reset", "pi-unknown", "pi-still", "modern", "legacy",
          "declined", "postfailed", "silentexit")
 CODEX = ("modern", "legacy", "declined", "postfailed")
 FIXTURE = r'''
@@ -79,11 +80,12 @@ if not pi:
     send(type="system", subtype="init", session_id=session)
 else:
     send(type="session", id=session)
-short = case in ("again", "moved", "retired", "boundary", "older", "shortagain", "failed", "pi-again")
+short = case in ("again", "moved", "retired", "boundary", "older", "shortagain", "failed",
+                 "pi-again", "pi-shrunk", "pi-still")
 assert ("standing context of this conversation is unchanged" in text) == short
 assert ("pipeline-data" not in text) == (short or case == "changed")
 assert ("task show job" in text) == (short or case == "changed")
-assert ("stage-data" in text) == (case in ("first", "pi-first"))
+assert ("stage-data" in text) == (case == "first" or (pi and not short))
 assert ("new-stage" in text) == (case == "moved")
 assert ("stage notes you were given" in text) == (case == "retired")
 assert ("repo-rules" not in text) == (short or case == "changed")
@@ -101,7 +103,22 @@ tokens = 170000 if case == "changed" else 0 if case == "near" else 1000
 if case == "failed":
     send(type="result", is_error=True, result="synthetic failure")
 elif pi:
-    send(type="message_end", message=dict(role="assistant", content="ok", usage=dict(input=tokens, output=1)))
+    usage = dict(input=tokens, output=1)
+    if case == "pi-again":
+        usage.update(cacheRead=140000, cacheWrite=12000)
+    if case == "pi-large":
+        send(type="message_end", message=dict(role="assistant", content="earlier", usage=dict(input=170000)))
+    if case == "pi-shrunk":
+        send(type="compaction_end", reason="threshold", result=dict(tokensBefore=180000))
+        send(type="compaction_end", reason="threshold", aborted=True)
+    if case == "pi-reset":
+        usage = None
+        send(type="message_update", usage=dict(input=3000))
+    if case == "pi-unknown":
+        send(type="compaction_end", reason="threshold", errorMessage="Summary unavailable")
+    send(type="message_end", message=dict(role="assistant", content="ok", usage=usage))
+    if case == "pi-large":
+        send(type="message_update", usage=dict(input=170000))
     send(type="agent_settled")
 else:
     send(type="result", result="ok", usage=dict(input_tokens=tokens, output_tokens=1 if tokens else 0))
@@ -137,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
             if case in CODEX:
                 runtime = "codex"
             notes = dict(pipeline="pipeline-data")
-            if case in ("first", "again", "pi-first", "pi-again"):
+            if case in ("first", "again") or runtime == "pi":
                 notes["stage"] = "stage-data"
             elif case == "moved":
                 notes["stage"] = "new-stage"
@@ -212,10 +229,11 @@ def run(root, binary, hub):
                   "prompt content " + case)
         if case == "lost":
             check(row["session"]["why"] == "not_found", "missing session replacement")
-        held = case in ("again", "moved", "retired", "changed", "shortagain", "failed", "pi-again")
+        held = case in ("again", "moved", "retired", "changed", "shortagain", "failed",
+                        "pi-again", "pi-shrunk", "pi-still")
         expected = dict(pipeline="held" if held else "given")
-        if case in ("first", "again", "moved", "pi-first", "pi-again"):
-            expected["stage"] = "held" if case in ("again", "pi-again") else "given"
+        if case in ("first", "again", "moved") or case.startswith("pi-"):
+            expected["stage"] = "held" if held and case != "moved" else "given"
         if case == "retired":
             expected["stage"] = "retracted"
         omitted = case in ("older", "command", "declined", "silentexit")

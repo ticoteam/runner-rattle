@@ -17,7 +17,7 @@ pub(super) struct Review {
     pending: Option<Call>,
 }
 
-fn valid(s: &str) -> bool {
+pub(super) fn valid(s: &str) -> bool {
     storage::component(s) && s.len() <= 100 &&
         s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
@@ -36,7 +36,7 @@ fn directories(path: &str) -> Option<Vec<String>> {
     Some(found)
 }
 
-fn discover() -> Option<Vec<(String, String)>> {
+pub(super) fn discover() -> Option<Vec<(String, String)>> {
     let mut keys = Vec::new();
     for folder in directories("projects/sessions")? {
         let Some(bot) = folder.strip_prefix("bot-") else { continue };
@@ -67,18 +67,18 @@ fn rank(row: &Json, policy: &Json) -> Option<(u8, u64)> {
     Some((if owner == format!("bot:{bot}") { 2 } else { 1 }, last))
 }
 
-fn remove(config: &Json, bot: &str, task: &str) -> bool {
+pub(super) fn remove(config: &Json, bot: &str, task: &str, policy: &str) -> bool {
     if !config.get("closed_tasks").get(task).flag() || !config.get("repos").has(bot) { return false; }
     let Ok(settings) = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
         else { return false };
     let Some(mut local) = Json::parse(&settings) else { return false };
-    let live = local.get("synthetic_session_review");
+    let live = local.get(policy);
     if !local.get("synthetic_session_checkouts").flag() || !live.get("apply").flag() ||
-        !live.get("low_disk").flag() || !local.get("closed_tasks").get(task).flag() ||
-        live.stringify() != config.get("synthetic_session_review").stringify() ||
+        (policy == "synthetic_session_review" && !live.get("low_disk").flag()) ||
+        !local.get("closed_tasks").get(task).flag() || live.stringify() != config.get(policy).stringify() ||
         local.get("runner_id").text() != config.get("runner_id").text() ||
         local.get("projects_dir").text() != "projects" ||
-        local.get("repos").get(bot).text() != config.get("repos").get(bot).text() {
+        local.get("repos").stringify() != config.get("repos").stringify() {
         return false;
     }
     let mut spec = Json::new();
@@ -175,7 +175,7 @@ impl Review {
                 if class == 0 && budget > 0 && policy.get("apply").flag() &&
                     config.get("closed_tasks").get(task).flag() {
                     budget -= 1;
-                    if remove(config, bot, task) { removed.push(Json::Text(name)); }
+                    if remove(config, bot, task, "synthetic_session_review") { removed.push(Json::Text(name)); }
                 }
             }
             report.set("eligible", Json::List(planned));

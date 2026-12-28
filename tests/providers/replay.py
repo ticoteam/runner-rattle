@@ -368,6 +368,18 @@ def pi_controls(program, case):
             terminal = [event for event in host.events if event["kind"] == "turn_completed"]
             compare([e["compacted"] for e in terminal], [True], "manual compaction")
             compare(host.events[-3]["total"], 8, "compaction usage")
+        elif case == "automatic":
+            for success in (True, False):
+                if not success:
+                    host.send("turn", prompt="second")
+                if success:
+                    host.incoming(dict(type="compaction_end", reason="threshold", result=dict(tokensBefore=180000)))
+                host.incoming(dict(type="compaction_end", reason="threshold", aborted=True))
+                host.incoming(dict(type="compaction_end", reason="overflow", errorMessage="Summary failed"))
+                host.incoming(dict(type="agent_settled"))
+            terminal = [e for e in host.events if e["kind"] == "turn_completed"]
+            compare([e.get("compacted") for e in terminal], [True, None], "automatic compaction recorded once")
+            compare([e["status"] for e in terminal], ["completed", "completed"], "compaction failure is advisory")
         elif case == "clear_timeout":
             host.send("interrupt", elapsed_ms=300)
             compare(host.send("tick", elapsed_ms=2299), [], "early abort")
@@ -2123,7 +2135,7 @@ def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
     cases += [("codex/" + k, codex_retry, k) for k in ("recovery", "deadline", "quota", "capacity")]
-    cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
+    cases += [("pi/" + k, pi_controls, k) for k in ("compact", "automatic", "clear_timeout", "queue")]
     cases += [("pi/stream/" + k, pi_stream, k) for k in
               ("partial", "empty", "tool", "trailing", "usage", "late_abort", "stop")]
     cases += [("pi/files/" + k, pi_files, k) for k in ("router", "gateway", "invalid", "remote", "link")]

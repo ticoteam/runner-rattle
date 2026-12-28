@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,25 @@ class Hub(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        if self.path.endswith("/runners/assignments"):
+        if self.path.startswith("/api/v2/runners/me/events?"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'id: 1\nevent: ready\ndata: {"seq":1}\n\n')
+            self.wfile.flush()
+            self.server.stream.set()
+            serial = 1
+            while True:
+                item = self.server.events.get(timeout=20)
+                if item is None:
+                    return
+                event, sent = item
+                serial += 1
+                message = json.dumps(dict(kind=event, bots=["demo"]))
+                self.wfile.write(f"id: {serial}\nevent: runner\ndata: {message}\n\n".encode())
+                self.wfile.flush()
+                sent.set()
+        elif self.path.endswith("/runners/assignments"):
             self.reply([dict(runner_id="sim", state="active", bot="demo", config=dict(runtime="pi"))])
         else:
             self.reply([])
@@ -56,6 +75,7 @@ class Hub(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             self.server.bots.append(data["readiness"]["bots"]["demo"])
+            self.server.offers.append(data["capabilities"])
         if self.path.endswith("/jobs/claim"):
             attempt, self.server.requested = self.server.requested, None
             self.reply(dict(attempt=attempt))
@@ -68,7 +88,7 @@ class Hub(BaseHTTPRequestHandler):
         self.reply({})
 
 
-def exercise(root, hub):
+def exercise(root, hub, race):
     source = root / "source"
     source.mkdir()
     git(source, "init", "-q", "-b", "main")
@@ -91,23 +111,53 @@ for line in sys.stdin:
 """)
     config = dict(runner_id="sim", projects_dir="projects", repos=dict(demo="projects/bot-demo"),
                   sync_bots=True, synthetic_turn_fetch=True, bot_sources=dict(demo="source"),
-                  capacity=1, url=f"http://127.0.0.1:{hub.server_port}")
+                  capacity=1, synthetic_events=race, url=f"http://127.0.0.1:{hub.server_port}")
     (root / "runner.json").write_text(json.dumps(config))
-    hub.ends, hub.bots, hub.requested = {}, [], None
+    hub.ends, hub.bots, hub.requested, hub.offers = {}, [], None, []
+    hub.stream, hub.events = threading.Event(), queue.Queue()
+    def notify(event):
+        sent = threading.Event()
+        hub.events.put((event, sent))
+        assert sent.wait(5)
+
     def turn(name, generation, expected):
         hub.requested = dict(id=name, generation=generation, bot="demo", prompt="fixture",
                              message=dict(from_actor="human:test"), config=dict(runtime="pi"),
                              lease_seconds=60)
+        if race:
+            notify("work")
         wait(lambda: name in hub.ends)
         assert hub.ends[name]["outcome"] == "completed" and hub.ends[name]["text"] == expected
         assert not (here / ".git/FETCH_HEAD").exists()
         time.sleep(.15)
-    worker = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
+    host = Path(__file__).with_name("during_push.py") if race else supervisor
+    worker = subprocess.Popen([sys.executable, host, "--root", root, "--binary", binary, "run"],
                               stdout=subprocess.DEVNULL)
     try:
+        if race:
+            assert hub.stream.wait(8)
         turn("first", 1, "two")
         assert git(here, "rev-parse", "HEAD") == two
+        assert ("push_hints_v1" in hub.offers[0]) == race
         three = write(source, "three")
+        if race:
+            assert (root / "fetched").read_text().splitlines() == ["fetch"]
+            (root / "arm").touch()
+            notify("pushed")
+            wait(lambda: (root / "paused").exists())
+            assert git(here, "rev-parse", "refs/rattle/fetched") == three
+            assert git(here, "rev-parse", "HEAD") == two
+            four = write(source, "four")
+            notify("pushed")
+            (root / "release").touch()
+            wait(lambda: len((root / "fetched").read_text().splitlines()) >= 3)
+            assert git(here, "rev-parse", "refs/rattle/fetched") == four
+            assert git(here, "rev-parse", "HEAD") == two
+            assert not (here / ".git/FETCH_HEAD").exists()
+            assert (root / "fetched").read_text().splitlines() == ["fetch"] * 3
+            turn("fresh", 1, "four")
+            assert git(here, "rev-parse", "HEAD") == four
+            return
         turn("chat", 1, "two")
         wait(lambda: git(here, "rev-parse", "refs/rattle/fetched") == three)
         assert git(here, "rev-parse", "HEAD") == two
@@ -122,18 +172,21 @@ for line in sys.stdin:
         wait(lambda: any("kept" in note for note in hub.bots[-1]["warnings"]))
         assert git(here, "rev-parse", "HEAD") == local
     finally:
+        (root / "release").touch()
         worker.terminate()
         worker.wait(timeout=10)
-    assert worker.returncode == 0
+        hub.events.put(None)
+        assert worker.returncode == 0
 
 
-with tempfile.TemporaryDirectory(prefix="runner-rattle-placement-", dir="/tmp") as tmp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(Path(tmp), server)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
-print("Managed placement, chat staging, refresh and local divergence preservation passed")
+for race in (False, True):
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-placement-", dir="/tmp") as tmp:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                exercise(Path(tmp), server, race)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+print("Managed placement, staged refresh, push during fetch and local divergence preservation passed")

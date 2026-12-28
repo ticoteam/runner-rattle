@@ -5,6 +5,7 @@ use crate::hub::{Call, Hub};
 
 pub struct Maintenance {
     review: super::review::Review,
+    departures: super::departures::Departures,
     listing: Option<Call>,
     next: u64,
     actions: Vec<Json>,
@@ -31,7 +32,8 @@ fn protects(active: &[(&Json, &str)], task: &str, path: &str) -> bool {
 
 impl Maintenance {
     pub fn new() -> Maintenance {
-        Maintenance { review: super::review::Review::default(), listing: None, next: 0, actions: Vec::new(), report: Json::Null,
+        Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
+            listing: None, next: 0, actions: Vec::new(), report: Json::Null,
             attempts: Json::new(), backups: Json::new(), deferred: false }
     }
 
@@ -40,6 +42,10 @@ impl Maintenance {
     }
 
     pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() || self.review.pending() }
+
+    pub fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
+        self.departures.assigned(config, rows, now);
+    }
 
     pub fn accept(&mut self, config: &Json, body: &Json) {
         let links = config.get("synthetic_worktree_links");
@@ -169,6 +175,7 @@ impl Maintenance {
     }
 
     pub fn due(&self, config: &Json, now: u64, idle: bool) -> bool {
+        if idle && self.departures.ready(now) { return true; }
         if self.review.due(config) && (idle || self.review.pending()) { return true; }
         (now >= self.next || (idle && self.deferred)) &&
             !config.get("synthetic_worktree_links").fields().is_empty() &&
@@ -176,6 +183,9 @@ impl Maintenance {
     }
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
+        if active.is_empty() && self.departures.ready(now) && !self.pending() {
+            return self.departures.batch(config, now);
+        }
         if self.review.due(config) {
             self.review.tick(config, hub, active.is_empty());
             if config.get("synthetic_worktree_links").fields().is_empty() || now < self.next ||

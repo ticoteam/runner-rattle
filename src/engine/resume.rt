@@ -66,7 +66,7 @@ impl Worker {
             self.completion.has("outcome") || !self.host.is_active() { return Ok(()); }
         let runtime = self.attempt.get("config").get("runtime").text();
         if runtime == "pi" && frame.get("type").text() == "compaction_end" &&
-            matches!(frame.get("result"), Json::Object(_)) {
+            crate::turn::yes(frame.get("result")) {
             self.recovery.cache.compacted = true;
         }
         if !matches!(runtime, "claude" | "claude-code" | "claude_code") ||

@@ -19,7 +19,7 @@ pub use context::pretty;
 
 fn text<'a>(v: &'a Json, name: &str) -> &'a str { v.get(name).text() }
 
-fn yes(value: &Json) -> bool {
+pub(crate) fn yes(value: &Json) -> bool {
     match value {
         Json::Null => false,
         Json::Flag(flag) => *flag,

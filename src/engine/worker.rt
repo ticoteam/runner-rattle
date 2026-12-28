@@ -440,7 +440,7 @@ impl Worker {
                         "tokens" => {
                             self.timings.tokens(&payload);
                             if !self.recovery.compacting {
-                                self.recovery.cache.tokens = payload.get("total").number();
+                                self.recovery.cache.observe_tokens(&self.attempt, &payload);
                             }
                             self.completion.set("tokens_in", payload.get("input").clone());
                             self.completion.set("tokens_out", payload.get("output").clone());
