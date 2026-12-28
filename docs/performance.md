@@ -280,6 +280,20 @@ Both controls passed on 5b4aea1 under driver 4c25a22 with the unedited seed from
 
 In both modes Bazel reported 54 disk hits on restore and 58 action hits on the no-op. Each edit had 52 action hits, two internal actions and five sandboxed actions. The five remaining actions took minutes. Timing one worker per mode cannot establish how much of the difference comes from cache policy, command order or variation between machines.
 
+### Executable identity
+
+The [independent build ID check](../tests/build_id.py) reads the tracked
+application, proofs, specs, lemmas, harnesses, build rules, stamp tool and
+three process helpers from the development checkout. It frames each sorted
+path with its byte length and content, then compares the first 16 hexadecimal
+digits from the system SHA-256 utility with the executable's response.
+It also checks the stamp generator on a disposable copy, changing five
+inputs separately and verifying that a documentation edit leaves the ID
+unchanged. This follows the [reference test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/main.rs#L697)
+with a Rattle-specific manifest. Compiler, flags, machine and executable
+digest remain separate provenance fields. The additional check postdates
+the frozen studies and awaits execution.
+
 ### Frozen development baseline, cold builds
 
 These results use 5b4aea1 and the pinned fixed-point compiler. The

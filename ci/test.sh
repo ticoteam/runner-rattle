@@ -16,6 +16,7 @@ phase() {
 phase core fixture-syntax python3 -m compileall -q -j 1 -f ci tests sqlite_bridge.py supervisor.py || fail=1
 phase core pipes python3 tests/pipes.py "$bin" || fail=1
 phase core reap python3 tests/reap/run.py "$bin" || fail=1
+phase core build-id python3 tests/build_id.py "$bin" || fail=1
 if [[ ${DIALECT_LANE:-all} == all ]]; then
     python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$bin" "$ref" || fail=1
     python3 ci/resources.py disk-traffic /usr/bin/python3 tests/disk/traffic.py "$bin" "$ref" || fail=1
