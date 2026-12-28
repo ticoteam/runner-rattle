@@ -197,6 +197,7 @@ impl Review {
             let mut removed = Vec::new();
             let mut budget = 10;
             let mut bytes = 0u64;
+            let mut decisions = Vec::new();
             for ((class, _), row) in eligible {
                 if self.pressure.as_ref().is_some_and(|b| removed.len() >= b.limit()) { break; }
                 let bot = row.get("bot").text();
@@ -211,12 +212,15 @@ impl Review {
                     policy.get("apply").flag() && policy.get("open_heads").has(&name) &&
                     self.assigned.iter().any(|b| b == bot) {
                     budget -= 1;
-                    if let Some(size) = idle::release(config, bot, task, self.pressure.as_ref()) {
+                    let mut stage = "review";
+                    if let Some(size) = idle::release(config, bot, task, self.pressure.as_ref(), &mut stage) {
                         bytes = bytes.saturating_add(size);
                         removed.push(Json::Text(name));
                     }
+                    if self.pressure.is_some() { decisions.push(Json::string(stage)); }
                 }
             }
+            if self.pressure.is_some() { report.set("decisions", Json::List(decisions)); }
             if self.pressure.is_some() && !removed.is_empty() { self.tally = Some((removed.len(), bytes)); }
             report.set("eligible", Json::List(planned));
             report.set("removed", Json::List(removed));

@@ -147,3 +147,9 @@ Rows are reference compiler, compiler with prover and development compiler. The 
 | Runner object with tests | 50.857 | 50.849 | 249396 | 0 |
 
 This uses the baseline code generator with one compiler thread. Stage 1 lacks a prover. These phases exclude linking, execution, proof checking and optimized builds. They are outside the comparison rounds.
+
+## Fixed-point compiler and silent update
+
+[The fourth bootstrap job](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220/job/161891575072) restored a 131,970,072 byte development cache and recursively compared stages 4 and 5. Their outputs matched. SHA-256 of the resulting compiler was `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`. The job ran from 17:03:30 to 17:10:20 UTC. The command took 382.29 wall s, 631.78 user s and 43.12 system s, averaging 1.766 cores with peak process RSS 445,344 KiB. Exit was zero. All four bootstrap jobs spanned 5 h 51 min 19 s, including the gaps between jobs. The bootstrap cost is separate from builds using the saved compiler.
+
+[Diagnostic 77990a0](https://github.com/ticoteam/runner-rattle/actions/runs/52343495541/job/161892581843) used an accelerated planned drain on the synthetic loopback fixture. The resumable QA turn reached completion at 1.030 s against a 1 s limit. Replacement ran its continuation and 49 peers for 51 starts in total. The stateless QA turn took 4.029 s against a 4 s limit. After a simulated update failure, the original runner finished all 49 peers for 50 starts in total. Each case observed two requests with identical completion key and bytes, exactly one launch per attempt and synchronized SQLite state. The test leaves a 200 ms settling interval for an outstanding claim and holds the completion reply for 400 ms before dropping it. These are single diagnostic examples. No release, real installer or original runner was used.

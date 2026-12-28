@@ -70,6 +70,7 @@ pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
     a.remove("_paid_labels");
     a.remove("_payer_unavailable");
     a.remove("_model_route");
+    a.remove("_model_http");
     a.remove("_attempt_shell");
     let required = a.get("attempt_credential_required").flag();
     let mut supplied = a.get("attempt_credential").clone();
@@ -96,6 +97,9 @@ pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
             a.set("_paid_labels", Json::List(vec![label]));
             a.set("_managed_plans", Json::Flag(true));
             a.set("_model_route", requests);
+            if config.get("synthetic_model_http").flag() {
+                a.set("_model_http", Json::Flag(true));
+            }
             return Some(true);
         }
         a.remove("subscriptions");

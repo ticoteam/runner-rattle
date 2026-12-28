@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:7877": ["tests/services/exit_turn.py", "offline in-turn synthetic Claude messages request after tool, successful auxiliary call and durable yield without stopping the goal. No external tunnel"],
   "src/model_exit/tests.rs:373": ["src/services/model_exits.rt", "exact_claude_beta_query exercises fixed Claude targets through the synthetic HTTP decoder"],
   "src/model_exit/tests.rs:416": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener rejects a mixed-case content encoding"],
   "src/model_exit/tests.rs:534": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener checks bound loopback host, path, method, label and request framing"],

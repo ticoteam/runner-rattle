@@ -2,6 +2,7 @@
 //! contains only an operation label, size and ordering metadata. No
 //! arbitrary request body, provider destination or credential is accepted.
 use super::{Call, Hub, Json};
+mod local;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CAP: u64 = 32 << 20;
@@ -102,6 +103,8 @@ impl ResultOrder {
 }
 
 pub(crate) struct Probe {
+    routes: Vec<Json>,
+    listener: Option<local::Listener>,
     queue: Vec<Json>,
     pending: Vec<Pending>,
     result: ResultOrder,
@@ -111,7 +114,9 @@ pub(crate) struct Probe {
 
 impl Probe {
     pub fn new(a: &Json) -> Self {
-        Self { queue: a.get("_model_route").list().to_vec(), pending: Vec::new(),
+        let mut queue = a.get("_model_route").list().to_vec();
+        let routes = if a.get("_model_http").flag() { std::mem::take(&mut queue) } else { Vec::new() };
+        Self { routes, listener: None, queue, pending: Vec::new(),
             result: ResultOrder::default(), started: 0, deadline: 0 }
     }
 
@@ -157,11 +162,22 @@ impl Probe {
         }
     }
 
-    pub fn project(&self, env: &mut Json) {
+    pub fn serve(&mut self, hub: &Hub, permitted: bool) {
+        if !permitted { self.listener = None; return; }
+        if let Some(listener) = &mut self.listener { listener.poll(hub, &self.routes, &mut self.result); }
+    }
+
+    pub fn project(&mut self, env: &mut Json, open: &mut Json) -> Result<(), String> {
         env.remove("TICO_FIXTURE_MODEL_EXIT");
+        env.remove("TICO_FIXTURE_EXIT_PORT");
+        env.remove("TICO_FIXTURE_EXIT_LABEL");
+        if !self.routes.is_empty() {
+            self.listener = Some(local::Listener::start(env, open)?);
+        }
         if !self.result.label.is_empty() {
             env.set("TICO_FIXTURE_MODEL_EXIT", Json::string(self.result.label));
         }
+        Ok(())
     }
 
     pub fn interrupted(&self) -> bool { self.result.label == "interrupted" }

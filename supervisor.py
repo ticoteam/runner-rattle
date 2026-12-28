@@ -715,6 +715,14 @@ class Processes:
                 return dict(error="provider file absent before allocation")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] == "tool" and req.get("env"):
+                argv = req["args"]
+                if (cwd != self.root or not re.fullmatch(r"svc-runtime-[0-9]+", key)
+                        or len(argv) != 3 or argv[:2] != ["probe", "antigravity"]
+                        or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", argv[2]) or argv[2] in (".", "..")
+                        or req["env"] != {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}):
+                    raise ValueError("invalid synthetic probe environment")
+                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             if req["provider"] == "login" and req.get("cwd") not in ("", ".", None):
                 # The scheduler selects a generated home. Never resolve an
                 # alias to another fixture's directory for a profile job.

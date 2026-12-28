@@ -4,6 +4,10 @@ use crate::json::Json;
 mod actions;
 mod catalog;
 
+// Only this literal switch may reach a simulated version check. Manifest
+// settings are inert data, including on the replay path.
+pub(super) const NO_AGY_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
 #[derive(Default)]
 pub struct Harness {
     pub owner: actions::Owner,

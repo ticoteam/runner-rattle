@@ -187,6 +187,9 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
         return Err("Task reopened or bot is running".to_string());
     }
     if !storage::exists(path)? {
+        if !config.get("_pressure_retry").text().is_empty() {
+            return Err("Pressure cleanup requires a present worktree".to_string());
+        }
         return Ok(());
     }
     let branch = row.get("branch").text();
@@ -211,6 +214,19 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
     }
     if crate::services::pending_under(&current, path) {
         return Err("Kept worktree pending file publication".to_string());
+    }
+    let pressure = config.get("_pressure_retry").text();
+    if !pressure.is_empty() {
+        let link = row.get("link_id").text();
+        if !current.get("synthetic_disk").flag() || !current.get("synthetic_urgent_cleanup").flag() ||
+            !current.get("closed_tasks").get(task).flag() ||
+            current.get("synthetic_worktree_links").get(link).stringify() !=
+                config.get("synthetic_worktree_links").get(link).stringify() ||
+            row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+            !crate::disk::same_request(pressure) {
+            return Err("Pressure cleanup approval changed".to_string());
+        }
+        git::no_ignored(path)?;
     }
     initialization::complete(&current, base, path, marker, row, &git::metadata(base, path)?)?;
     git::remove(base, path, marker)

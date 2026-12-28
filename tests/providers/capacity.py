@@ -49,12 +49,26 @@ for line in sys.stdin:
         send(id=req["id"], result=dict(turn=dict(id=t)))
         send(method="turn/started", params=dict(threadId=session, turn=dict(id=t)))
         if first == "initial":
+            failure = dict(message="Model overloaded", codexErrorInfo="overloaded")
             if n == 1:
                 item = dict(id="once", type="commandExecution", command="synthetic example", status="completed")
                 send(method="item/completed", params=dict(threadId=session, turnId=t, item=item))
+                pending = dict(id="unresolved", type="commandExecution", command="fixture", processId="gone")
+                send(method="item/started", params=dict(threadId=session, turnId=t, item=pending))
+                # An error without a provider-side retry ends the turn
+                # before turn/completed. Settle its command before retrying.
+                send(method="error", params=dict(threadId=session, turnId=t, willRetry=False, error=failure))
+                query = json.loads(sys.stdin.readline())
+                assert query["method"] == "thread/backgroundTerminals/list"
+                assert query["params"] == dict(threadId=session)
+                send(id=query["id"], result=dict(data=[]))
+                continue
             else:
                 assert prompt == ""
-            turn = dict(id=t, status="failed", error=dict(message="Model overloaded", codexErrorInfo="overloaded"))
+            if n == 2:
+                # The job-1 completion is late and must not finish job-2.
+                send(method="turn/completed", params=dict(threadId=session, turn=dict(id="job-1", status="completed")))
+            turn = dict(id=t, status="failed", error=failure)
         else:
             turn = dict(id=t, status="completed")
         send(method="turn/completed", params=dict(threadId=session, turn=turn))
@@ -175,7 +189,11 @@ def exercise(root, hub):
     assert done["initial"]["continues"] and not done["initial"].get("limited")
     assert not any(row.get("continues") for k, row in done.items() if k != "initial")
     events = hub.events["initial"]
-    assert [e["kind"] for e in events] == ["status", "tool", "error"] + ["status", "error"] * 5
+    assert [e["kind"] for e in events] == ["status", "tool", "tool", "tool", "error"] + ["status", "error"] * 5
+    tools = [e["payload"] for e in events if e["kind"] == "tool"]
+    assert [(row["turn_id"], row["item_id"], row["status"]) for row in tools] == [
+        ("job-1", "once", "completed"), ("job-1", "unresolved", "started"),
+        ("job-1", "unresolved", "interrupted")]
     errors = [e["payload"] for e in events if e["kind"] == "error"]
     assert [e["error"] for e in errors[:5]] == [f"Model overloaded, retrying ({i}/5)" for i in range(1, 6)]
     assert errors[-1]["kind"] == "turn_failed" and "overloaded" in errors[-1]["error"]

@@ -15,7 +15,18 @@ from lanes import git
 from restart import Endpoint, PI
 
 
+class Observed(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def handle_error(self, request, client_address):
+        self.errors.append(sys.exc_info()[0].__name__)
+
+
 class Racing(Endpoint):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(12)
+
     def do_GET(self):
         if self.path.endswith("/runners/assignments"):
             return self.answer([dict(bot="qa", config=dict(runtime="pi"))])
@@ -46,6 +57,8 @@ class Racing(Endpoint):
                 # The scheduler may already have discarded the stale call.
                 if not first:
                     raise
+                hub.cancelled.append("stale")
+                return
             finally:
                 if first:
                     hub.sent.set()
@@ -59,12 +72,17 @@ class Racing(Endpoint):
             return self.answer(dict(ack_seq=data["events"][-1]["seq"]))
         if self.path.endswith("/complete"):
             hub.completed = data["outcome"] == "completed"
-        self.answer({})
+        try:
+            self.answer({})
+        except (BrokenPipeError, ConnectionResetError):
+            if not (hub.stopping.is_set() and self.path.endswith("/jobs/claim")):
+                raise
+            hub.cancelled.append("shutdown")
 
 
 def exercise(binary, supervisor):
     with (tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp,
-          ThreadingHTTPServer(("127.0.0.1", 0), Racing) as hub):
+          Observed(("127.0.0.1", 0), Racing) as hub):
         root = hub.root = Path(tmp)
         hub.now = int(time.time())
         base = root / "projects/bot-qa"
@@ -97,6 +115,7 @@ def exercise(binary, supervisor):
         settings.write_text(json.dumps(cfg))
         report = root / "state-race/session-review.json"
         hub.reviewed, hub.completed, hub.after = 0, False, False
+        hub.errors, hub.cancelled, hub.stopping = [], [], threading.Event()
         hub.discovery, hub.provider, hub.sent = [threading.Event() for _ in range(3)]
         hub.claimed, hub.gate_free = threading.Event(), threading.Event()
         threading.Thread(target=hub.serve_forever, daemon=True).start()
@@ -130,7 +149,10 @@ def exercise(binary, supervisor):
                 hub.gate_free.set()
                 hub.provider.set()
                 (root / "append").touch()
+                hub.stopping.set()
                 runner.terminate()
                 assert runner.wait(timeout=12) == 0
                 hub.shutdown()
+    assert not hub.errors, hub.errors
+    assert hub.cancelled.count("stale") <= 1 and hub.cancelled.count("shutdown") <= 1
     print("main-lane claim during review invalidates stale session answer, recent task retained")

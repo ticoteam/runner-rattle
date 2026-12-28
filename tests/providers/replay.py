@@ -800,6 +800,16 @@ def codex_terminals(program, case):
             compare((row["thread_id"], row["turn_id"]), ("t", "a"), "held turn")
             check("synthetic-marker" not in json.dumps(row), "private command in terminal event")
         compare(host.incoming(dict(id=request["id"], result=dict(data=[]))), [], "late terminal response")
+        if case == "failed":
+            host.send("turn", prompt="again")
+            compare(host.frames[-1]["method"], "turn/start", "same host after a settled error")
+            host.ack("turn/start", turn=dict(id="b"))
+            compare(host.incoming(dict(method="turn/completed", params=dict(
+                threadId="t", turn=dict(id="a", status="completed")))), [], "prior completion after retry")
+            host.incoming(dict(method="turn/completed", params=dict(threadId="t", turn=dict(id="b", status="completed"))))
+            compare(host.frames[-1]["method"], "turn/start", "no open commands left")
+            compare(host.events[-1]["turn_id"], "b", "fresh completion")
+            compare(len(host.args), 1, "no new process")
 
 
 def codex_compact(program, case):

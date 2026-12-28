@@ -752,6 +752,7 @@ impl Engine {
                     }
                 }
                 if self.workers.is_empty() && self.disk_maintenance.tick(&self.config, now) {
+                    self.worktree_maintenance.expedite(self.disk_maintenance.urgent(&self.config));
                     self.beat = now;
                 }
             }
@@ -974,6 +975,9 @@ impl Engine {
                         }
                     }
                     if w.material.plans.ready() { w.poll_material(&self.hub, now, &self.services.exits); }
+                }
+                if w.started {
+                    w.material.model.serve(&self.hub, permitted && !w.interrupted && !w.completion.has("outcome"));
                 }
                 let call_id = crate::events::voice_call(&w.attempt);
                 let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);

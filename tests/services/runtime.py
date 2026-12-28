@@ -58,6 +58,7 @@ def exercise(root, server, legacy):
             raise AssertionError("runtime probes did not produce a heartbeat")
         assert server.asked
         assert "account" not in rows["codex"]
+        assert rows["antigravity"]["version"] == "1.5.16"
         assert rows["claude"]["account"]["email"] == "demo@example.test"
         assert "claude-fable-5-1" in rows["claude"]["models"]
         assert "claude-fable-5-2" not in rows["claude"]["models"]
@@ -81,15 +82,19 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-runtime-", dir="/tmp") as
     root = Path(directory)
     (root / "fake").mkdir()
     (root / "fake/tool.py").write_text("""
-import sys,json
+import sys,json,os
 op,kind,label=sys.argv[1:]
 assert label == "demo"
+assert "TMPDIR" not in os.environ
+if kind != "antigravity":
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
 with open("calls.txt", "a") as calls:
     calls.write(op + " " + kind + "\\n")
 reply = dict(synthetic=True, private="private-marker", version="1.2.3", installed=True, authenticated="ready")
 if kind == "codex":
     reply["account_read"] = dict(result=dict(account=None,requiresOpenaiAuth=True))
 elif kind == "antigravity":
+    reply["version"] = "1.5.16" if os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true" else "updating"
     reply["models_output"] = "Demo models\\ngemini-demo-high Demo (High)\\ngemini-demo-low Demo (Low)"
 elif op == "initialize":
     reply["response"] = dict(request_id="tico-models",subtype="success",response=dict(models=[

@@ -6,7 +6,7 @@ mod gateway;
 pub struct Material {
     gateway: gateway::Gate,
     exit: crate::services::exits::Probe,
-    model: crate::services::model_exits::Probe,
+    pub(super) model: crate::services::model_exits::Probe,
     pub plans: crate::accounts::activation::Gate,
     done: bool,
     deadline: u64,
@@ -125,7 +125,7 @@ impl Worker {
         let mut env = environment::projected(&self.attempt);
         self.scope.project(&self.aid, &mut env);
         self.material.exit.project(&mut env);
-        self.material.model.project(&mut env);
+        self.material.model.project(&mut env, open)?;
         self.material.plans.process(&self.directory, &mut env)?;
         let page = matches!(self.attempt.get("make_page").get("task"), Json::Object(_));
         if !page && self.lane.starts_with("entity:") {

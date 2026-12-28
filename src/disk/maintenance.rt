@@ -31,7 +31,7 @@ impl SessionBudget {
     pub fn limit(&self) -> usize { self.readings.len() }
 
     pub fn current(&self) -> bool {
-        !self.request.is_empty() && sweep::fixture_request().is_some_and(|req| req.stringify() == self.request)
+        super::same_request(&self.request)
     }
 }
 
@@ -41,11 +41,17 @@ pub struct Maintenance {
     daily: u64,
     last: Json,
     budget: SessionBudget,
+    urgent: Option<String>,
 }
 
 impl Maintenance {
     pub fn new() -> Maintenance {
-        Maintenance { next: 0, low: 0, daily: 0, last: Json::Null, budget: SessionBudget::default() }
+        Maintenance { next: 0, low: 0, daily: 0, last: Json::Null, budget: SessionBudget::default(), urgent: None }
+    }
+
+    pub fn urgent(&mut self, config: &Json) -> Option<String> {
+        if !config.get("synthetic_urgent_cleanup").flag() { return None; }
+        self.urgent.take()
     }
 
     pub fn session_budget(&self, config: &Json) -> Option<&SessionBudget> {
@@ -100,6 +106,10 @@ impl Maintenance {
         report.set("at", Json::Text(at));
         let changed = report.stringify() != self.last.stringify();
         self.budget = SessionBudget::from_request(&original, &report);
+        self.urgent = if config.get("synthetic_urgent_cleanup").flag() && original.get("op").text() == "apply" &&
+            report.get("mode").text() == "low" && !config.get("synthetic_worktree_links").fields().is_empty() {
+            Some(original.stringify())
+        } else { None };
         self.last = report;
         changed
     }

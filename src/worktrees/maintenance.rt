@@ -2,6 +2,7 @@
 // links. Every operation takes the same workspace and Git gates as the CLI.
 use super::{Json, command_mode, storage};
 use crate::hub::{Call, Hub};
+mod urgent;
 
 pub struct Maintenance {
     review: super::review::Review,
@@ -13,6 +14,7 @@ pub struct Maintenance {
     attempts: Json,
     backups: Json,
     deferred: bool,
+    pressure: Option<urgent::Retry>,
 }
 
 // A worker may be using a task's checkout through its session root, its
@@ -34,7 +36,7 @@ impl Maintenance {
     pub fn new() -> Maintenance {
         Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
             listing: None, next: 0, actions: Vec::new(), report: Json::Null,
-            attempts: Json::new(), backups: Json::new(), deferred: false }
+            attempts: Json::new(), backups: Json::new(), deferred: false, pressure: None }
     }
 
     pub fn loading(&self) -> bool {
@@ -48,6 +50,15 @@ impl Maintenance {
     }
 
     pub fn take_idle_tally(&mut self) -> Option<(usize, u64)> { self.review.take_idle_tally() }
+
+    pub fn expedite(&mut self, snapshot: Option<String>) {
+        if let Some(request) = snapshot {
+            self.pressure = Some(urgent::Retry::new(request, self.listing.is_some()));
+            self.next = 0;
+        } else {
+            self.pressure = None;
+        }
+    }
 
     pub fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
         self.departures.assigned(config, rows, now);
@@ -78,7 +89,7 @@ impl Maintenance {
         }
     }
 
-    fn one(&mut self, config: &Json, listed: &Json, now: u64, idle: bool) -> Option<Json> {
+    fn one(&mut self, config: &Json, listed: &Json, now: u64, idle: bool, snapshot: Option<&str>) -> Option<Json> {
         let id = listed.get("id").text();
         let spec = config.get("synthetic_worktree_links").get(id);
         let task = listed.get("task_id").text();
@@ -98,10 +109,15 @@ impl Maintenance {
         let mut worktrees = Json::new();
         worktrees.set(repo, policy);
         local.set("worktrees", worktrees);
+        let expedite = snapshot.is_some();
+        local.set("_pressure_retry", Json::string(snapshot.unwrap_or("")));
         let details = listed.get("detail");
         let closed = matches!(listed.get("task_status").text(), "closed" | "done" | "declined")
             || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag();
-        let pending = self.actions.iter().find(|a| a.get("link_id").text() == id);
+        let mut urgent_action = Json::new();
+        urgent_action.set("action", Json::string("remove"));
+        let pending = self.actions.iter().find(|a| a.get("link_id").text() == id)
+            .or(if expedite { Some(&urgent_action) } else { None });
         let release_requested = !closed && details.get("release_requested").flag();
         let release = release_requested && idle && listed.get("task_status").text() == "open" &&
             spec.get("allow_release").flag() && pending.is_some_and(|action| action.get("release").flag());
@@ -120,7 +136,7 @@ impl Maintenance {
             let explicit = !generation.is_empty() && generation != retry.get("generation").text();
             let valid = generation.is_empty() || (op == "remove" && details.get("delete_requested").flag()
                 && generation == details.get("cleanup_retry_generation").text());
-            if !op.is_empty() && valid && (explicit || now >= retry.get("due").number()) {
+            if !op.is_empty() && valid && (explicit || expedite || now >= retry.get("due").number()) {
                 if let Err(reason) = invoke(op) {
                     let count = if explicit { 1 } else { retry.get("count").number().saturating_add(1) };
                     let mut fail = Json::new();
@@ -220,6 +236,13 @@ impl Maintenance {
         self.listing = None;
         self.deferred = false;
         self.next = now.saturating_add(10_000);
+        let mut retry = self.pressure.take();
+        if let Some(pass) = &mut retry {
+            if !pass.ready(&self.actions, active.is_empty()) {
+                self.pressure = retry.take();
+                self.deferred = true;
+            }
+        }
         if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
         let mut reports = Vec::new();
         let mut held = Vec::new();
@@ -240,9 +263,11 @@ impl Maintenance {
                     continue;
                 }
             }
-            if let Some(row) = self.one(config, link, now, active.is_empty()) { reports.push(row); }
+            let urgent = retry.as_ref().filter(|pass| pass.allows(config, link,
+                reply.body.get("worktrees").list(), &self.actions)).map(|pass| pass.snapshot());
+            if let Some(row) = self.one(config, link, now, active.is_empty(), urgent) { reports.push(row); }
         }
-        self.deferred = !held.is_empty();
+        self.deferred = self.deferred || !held.is_empty();
         self.actions = held;
         let rows = Json::List(reports);
         let changed = rows.stringify() != self.report.stringify();

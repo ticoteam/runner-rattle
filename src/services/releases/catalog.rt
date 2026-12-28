@@ -217,9 +217,14 @@ fn declaration(file: &str, data: &Json, probes: &Json) -> Result<Json, &'static 
     row.set("providers", data.get("providers").clone());
     row.set("catch_all", Json::Flag(data.get("catch_all").flag()));
     row.set("terminal", Json::Flag(data.get("login.terminal").flag()));
+    let mut login_counts = Json::new();
+    for key in ["files", "seed", "keychain"] {
+        login_counts.set(key, Json::uint(data.get(&format!("login.{key}")).list().len() as u64));
+    }
+    row.set("login_counts", login_counts);
     row.set("method", Json::string(method));
     row.set("read_only", Json::Flag(data.get("install.read_only").flag()));
-    row.set("auto_update_disabled", Json::Flag(data.get("env.AGY_CLI_DISABLE_AUTO_UPDATE").text() == "true"));
+    row.set("auto_update_disabled", Json::Flag(data.get(&format!("env.{}", super::NO_AGY_UPDATE)).text() == "true"));
     row.set("capabilities", capabilities(data).ok_or("capabilities")?);
     let minimum = data.get("version.minimum").text();
     if data.has("version.minimum") && !matches!(data.get("version.minimum"), Json::Text(_)) ||

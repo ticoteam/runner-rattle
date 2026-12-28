@@ -46,6 +46,17 @@ add({"codex.toml": codex.replace('policy = "latest"', 'policy = "pinned"')}, "up
 add({"antigravity.toml": agy.replace("read_only = true", 'read_only = "yes"')}, "install.read_only")
 add({"antigravity.toml": agy + "\n" + ("#" * 65536)}, "syntax")
 add({"antigravity.toml": agy.replace("[env]", "[env]\n[env]")}, "syntax")
+# Only alter the declared fake names. Nothing in these strings becomes a path.
+file_row = next(line for line in codex.splitlines() if line.startswith("files = "))
+original = json.loads(file_row.split("=", 1)[1])
+for path in ("/fixture", "../fixture", "sub/../../fixture", "sub//fixture", "sub/", ""):
+    files = json.dumps(original + [path])
+    add({"codex.toml": codex.replace(file_row, "files = " + files)}, "login")
+for seed in ("/fixture", "../fixture", "undeclared"):
+    add({"codex.toml": codex.replace(file_row, file_row + "\nseed = " + json.dumps([seed]))}, "login")
+add({"codex.toml": codex.replace(file_row, "files = []")}, "login")
+extra = "files = " + json.dumps(original + ["sub/fixture"]) + '\nseed = ["sub/fixture"]\nkeychain = ["fake"]'
+add({**sources, "codex.toml": codex.replace(file_row, extra)})
 with tempfile.TemporaryDirectory(prefix="runner-rattle-catalog-", dir="/tmp") as root:
     result = subprocess.run([binary, "--services"], cwd=root, env=dict(HOME=root, TICO_SYNTHETIC="1"),
                             input=json.dumps(dict(config={}, assignments=[], events=events)) + "\n",
@@ -76,6 +87,9 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-catalog-", dir="/tmp") as
         assert x["capabilities"]["goal_runs_across_turns"] and p["capabilities"]["compaction"]
         if i == 0:
             assert "0.140.0" in x["compatibility"]["detail"] and c["compatibility"]["detail"] == ""
-        else:
+        elif i == 1:
             assert x["providers"] == c["providers"] and x["compatibility"]["held"]
+        else:
+            assert x["login_counts"] == dict(files=2, seed=1, keychain=1)
+            assert c["login_counts"]["keychain"] == 1
 print("Pinned harness declarations, runtime ownership and version decisions passed")

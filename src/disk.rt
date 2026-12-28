@@ -10,6 +10,10 @@ use crate::json::Json;
 const GB: u64 = 1_073_741_824;
 const DAY: u64 = 86_400;
 
+pub(crate) fn same_request(snapshot: &str) -> bool {
+    !snapshot.is_empty() && sweep::fixture_request().is_some_and(|req| req.stringify() == snapshot)
+}
+
 pub fn low_mark(total: u64) -> u64 {
     (total / 100 * 15).max(10 * GB).min(total / 4).min(40 * GB)
 }

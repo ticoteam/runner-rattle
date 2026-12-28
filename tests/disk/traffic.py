@@ -61,7 +61,13 @@ def run(root, request, config, session=""):
         proc = subprocess.Popen([sys.executable, "supervisor.py", "--root", root,
                                  "--binary", BINARY, "run"], stdout=subprocess.DEVNULL)
         try:
-            assert hub.ready.wait(15), (proc.poll(), len(hub.beats))
+            if not hub.ready.wait(15):
+                result = root / ("state-" + session) / "session-review.json"
+                review = json.loads(result.read_text()) if result.is_file() else {}
+                totals = [b["readiness"].get("disk_cleanup", {}).get("freed_bytes") for b in hub.beats]
+                raise AssertionError((session, proc.poll(), totals, hub.reviews, review.get("folders"),
+                                      len(review.get("eligible", [])), len(review.get("removed", [])),
+                                      review.get("decisions", [])))
             if session == "revised":
                 deadline = time.monotonic() + 10
                 result = root / "state-revised/session-review.json"
@@ -143,6 +149,12 @@ def sessions():
         low = 100*GB // 100 * 15
         target = low + 5*GB
         for mode in ("enough", "revised", "low"):
+            # A stale request must fail before even a read-only Git status
+            # command can refresh either checkout's index.
+            for key in keys:
+                path = sessions / key
+                admin = Path((path / ".git").read_text().strip().removeprefix("gitdir: "))
+                assert all(f.stat().st_mtime == 1000 for f in (path, admin / "index", admin / "logs/HEAD")), mode
             after = target if mode == "enough" else target-4096
             volume = dict(op="apply", total_bytes=100*GB, free_bytes=GB, now=int(time.time()),
                           held=[], mounts=[], keep=[], assigned=[], worktrees=[],
@@ -168,3 +180,5 @@ def sessions():
 if __name__ == "__main__":
     exercise()
     sessions()
+    import urgent
+    urgent.exercise(BINARY, REQUEST, HEARTBEAT)

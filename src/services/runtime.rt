@@ -196,8 +196,14 @@ impl Probes {
                 p.due = now.saturating_add(INTERVAL);
             }
             let op = if p.listing { "initialize" } else { "probe" };
-            actions.push(spawn(&p.id, "tool", ".", vec![Json::string(op),
-                Json::string(&p.runtime), Json::string(&p.label)]));
+            let mut action = spawn(&p.id, "tool", ".", vec![Json::string(op),
+                Json::string(&p.runtime), Json::string(&p.label)]);
+            if !p.listing && p.runtime == "antigravity" {
+                let mut env = Json::new();
+                env.set(super::releases::NO_AGY_UPDATE, Json::string("true"));
+                action.set("env", env);
+            }
+            actions.push(action);
         }
     }
 

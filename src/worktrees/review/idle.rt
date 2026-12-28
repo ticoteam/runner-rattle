@@ -34,7 +34,9 @@ fn authorized(config: &Json, bot: &str, task: &str, path: &str) -> Option<()> {
     Some(())
 }
 
-pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&crate::disk::SessionBudget>) -> Option<u64> {
+pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&crate::disk::SessionBudget>,
+    stage: &mut &'static str) -> Option<u64> {
+    *stage = "ownership";
     let base = config.get("repos").get(bot).text();
     let head = config.get(POLICY).get("open_heads").get(&format!("{bot}/{task}")).text();
     let relative = format!("sessions/bot-{bot}/{task}");
@@ -47,6 +49,11 @@ pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&cr
         return None;
     }
     authorized(config, bot, task, &path)?;
+    // Refuse stale evidence before Git status can refresh an old index.
+    // This preserves the idle observation for a later, independent pass.
+    *stage = "snapshot";
+    if config.get(POLICY).get("disk_budget").flag() && !pressure?.current() { return None; }
+    *stage = "registration";
     let _registry = storage::lock("projects").ok()?;
     let _gate = crate::repositories::guard(base).ok()?;
     let marker = storage::marker("projects", task, bot).ok()?;
@@ -62,6 +69,7 @@ pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&cr
         git::head(base, "HEAD").ok()? != head { return None; }
     let admin = git::metadata(base, &path).ok()?;
     if storage::exists(&format!("{admin}/locked")).ok()? { return None; }
+    *stage = "recency";
     let now = SystemTime::now();
     for name in [&path, &format!("{admin}/logs/HEAD"), &format!("{admin}/index")] {
         if !storage::exists(name).ok()? ||
@@ -69,9 +77,11 @@ pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&cr
             return None;
         }
     }
+    *stage = "history";
     let info = git::inspect(base, &path, &branch).ok()?;
     if info.get("dirty").flag() || info.get("operation_in_progress").flag() ||
         info.get("head").text() != head || info.get("unpushed").number() != 0 { return None; }
+    *stage = "contents";
     let bytes = git::verified_size(&path, &marker).ok()?;
     git::no_ignored(&path).ok()?;
     authorized(config, bot, task, &path)?;
@@ -79,14 +89,17 @@ pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&cr
         git::head(base, "HEAD").ok()? != head || storage::exists(&format!("{admin}/locked")).ok()? {
         return None;
     }
+    *stage = "approval";
     // A crash between the registration write and Git removal leaves the
     // existing folder unavailable for automatic reuse and intact for review.
     if config.get(POLICY).get("disk_budget").flag() && !pressure?.current() { return None; }
     row.set("idle_target", Json::string(head));
     crate::worktrees::state(&mut row, "initializing");
     storage::store("projects", &marker, &row).ok()?;
+    *stage = "release";
     git::remove(base, &path, &marker).ok()?;
     if storage::exists(&path).ok()? || storage::exists(&admin).ok()? ||
         git::head(base, &format!("refs/heads/{branch}")).ok()? != head { return None; }
+    *stage = "released";
     Some(bytes)
 }
