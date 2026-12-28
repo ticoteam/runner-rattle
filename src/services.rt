@@ -10,6 +10,7 @@ mod inbox;
 mod jobs;
 mod probes;
 mod ready;
+mod releases;
 mod side;
 mod watch;
 
@@ -254,6 +255,7 @@ pub fn request(input: &Json) -> Json {
             }
             "accepted" => publish(&mut published, &page),
             "mcp" => actions.push(mcp_for_run(&settings, e.get("assignment"))),
+            "release" => actions.push(releases::inspect(e)),
             "probe" => {
                 if e.has("job_probe") { settings.set("job_probe", e.get("job_probe").clone()); }
                 actions.push(state.jobs.compute(&settings));

@@ -1,0 +1,127 @@
+//! Local, declarative compatibility checks for four synthetic CLI probes.
+//! The service never retrieves, installs or updates a program.
+use crate::json::Json;
+
+fn release(value: &str) -> Option<Vec<u64>> {
+    let mut parts = Vec::new();
+    for component in value.split('.') {
+        if !component.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        parts.push(component.parse::<u64>().ok()?);
+    }
+    if parts.len() == 3 { Some(parts) } else { None }
+}
+
+fn installed(value: &str) -> Vec<u64> {
+    let head = value.split(|c| c == '-' || c == '+').next().unwrap_or("");
+    head.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse::<u64>().ok()).collect()
+}
+
+fn excludes(rules: &Json, version: &[u64]) -> Option<bool> {
+    if !matches!(rules, Json::Null | Json::List(_)) { return None; }
+    let mut blocked = false;
+    for rule in rules.list() {
+        let text = rule.text().trim();
+        if text.is_empty() { return None; }
+        let mut applies = !version.is_empty();
+        for part in text.split_whitespace() {
+            let digits = part.trim_start_matches(|c| matches!(c, '<' | '>' | '='));
+            let boundary = release(digits)?;
+            let limit = boundary.as_slice();
+            applies &= match &part[..part.len() - digits.len()] {
+                "" | "=" => version == limit,
+                ">" => version > limit,
+                ">=" => version >= limit,
+                "<" => version < limit,
+                "<=" => version <= limit,
+                _ => return None,
+            };
+        }
+        blocked |= applies;
+    }
+    Some(blocked)
+}
+
+fn defaults(name: &str) -> (&'static str, &'static str, &'static str) {
+    match name {
+        "claude" => ("claude-code", "Claude Code", "2.1.74"),
+        "codex" => ("codex", "Codex", "0.140.0"),
+        "antigravity" => ("antigravity", "Antigravity", "1.5.15"),
+        "pi" => ("pi", "pi (multi-provider)", ""),
+        _ => ("", "", ""),
+    }
+}
+
+fn evaluation(kind: &str, probe: &Json, policy: &Json) -> Option<Json> {
+    let (_, label, default) = defaults(kind);
+    if label.is_empty() { return None; }
+    let lower = match policy.get("minimum") {
+        Json::Null => default,
+        Json::Text(s) => s.as_str(),
+        _ => return None,
+    };
+    let floor = if lower.is_empty() { Vec::new() } else { release(lower)? };
+    let current = installed(probe.get("version").text());
+    let latest = installed(policy.get("latest").text());
+    let blocked = policy.get("broken");
+    let held = excludes(blocked, &latest)? && latest > current && policy.get("policy").text() != "pinned";
+    let mut out = Json::new();
+    let problem = if !current.is_empty() && current < floor {
+        format!("{label} is older than the supported minimum {lower}")
+    } else if excludes(blocked, &current)? {
+        format!("{label} is a known-broken release")
+    } else if held { format!("A known-broken {label} release is being held back") }
+    else { String::new() };
+    out.set("detail", Json::Text(problem));
+    out.set("held", Json::Flag(held));
+    out.set("newer", Json::Flag(!current.is_empty() && latest > current));
+    let mut best = Vec::new();
+    for offered in policy.get("listed").list().iter().take(4096) {
+        let Some(key) = release(offered.text()) else { continue };
+        if key < latest && key >= floor && key > best && !excludes(blocked, &key)? {
+            best = key;
+            out.set("fallback", offered.clone());
+        }
+    }
+    Some(out)
+}
+
+pub fn inspect(input: &Json) -> Json {
+    evaluation(input.get("runtime").text(), input, input).unwrap_or(Json::Null)
+}
+
+pub fn report(config: &Json) -> Json {
+    let mut result = Json::new();
+    for (kind, policy) in config.get("harness_versions").fields() {
+        let (id, label, _) = defaults(kind);
+        let probe = config.get("runtimes").get(kind);
+        let Some(check) = evaluation(kind, probe, policy) else { continue };
+        let present = probe.get("installed").flag();
+        let managed = present && policy.get("managed").flag();
+        let pinned = policy.get("policy").text() == "pinned";
+        let auth = if !present { "missing" } else {
+            match probe.get("authenticated").text() {
+                "ready" => "ready", "missing" => "missing", "failed" | "rejected" => "failed", _ => "unknown",
+            }
+        };
+        let mut row = Json::new();
+        row.set("name", Json::string(label));
+        row.set("runtime", Json::string(kind));
+        row.set("installed", Json::Flag(present));
+        row.set("authenticated", Json::string(auth));
+        row.set("managed", Json::Flag(managed));
+        row.set("source", Json::string(if managed { "tools" } else if present { "path" } else { "" }));
+        row.set("pinned", Json::Flag(pinned));
+        row.set("pin", Json::string(if pinned { policy.get("pin").text() } else { "" }));
+        row.set("version", Json::Text(probe.get("version").text().chars().take(100).collect()));
+        row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
+        row.set("wanted", Json::Flag(policy.get("wanted").flag()));
+        row.set("state", Json::string("idle"));
+        row.set("detail", check.get("detail").clone());
+        row.set("update_available", Json::Flag(managed && check.get("newer").flag() && !check.get("held").flag()));
+        for field in ["commands", "goals"] {
+            if probe.has(field) { row.set(field, probe.get(field).clone()); }
+        }
+        result.set(id, row);
+    }
+    result
+}

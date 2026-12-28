@@ -11,13 +11,15 @@ import time
 assert __debug__
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
-from restart import PI, Endpoint
+from restart import PI, Endpoint, crash
 
 BINARY = Path(sys.argv[1]).resolve()
 MASK = "synthetic-fixture-4462"
 CLAUDE = r"""
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(os.environ['HOME'])
+with (root/'started').open('a') as launches:
+    launches.write("started\n")
 store = root / os.environ['TICO_FIXTURE_WATCH_DIR']
 aid = os.environ['TICO_FIXTURE_WATCH_ID']
 assert json.loads(sys.stdin.readline())['type'] == 'user'
@@ -99,10 +101,10 @@ def exercise(root, hub, mode):
         (state / "watch-watch-old.txt").write_text(MASK)
         (state / "watch-watch.status").write_text("claude 98\n98 -9\n99 3\n")
     (root / "append").touch()
-    proc = subprocess.Popen([sys.executable, TESTS.parent / "supervisor.py", "--root", root,
-                             "--binary", BINARY, "run"], stdout=subprocess.DEVNULL)
+    command = [sys.executable, TESTS.parent / "supervisor.py", "--root", root, "--binary", BINARY, "run"]
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL)
     try:
-        if mode in ("normal", "limit", "late"):
+        if mode in ("normal", "limit", "late", "crash"):
             assert hub.completed.wait(8), (mode, proc.poll())
             if mode == "late":
                 (root / "late").touch()
@@ -111,6 +113,11 @@ def exercise(root, hub, mode):
                 if mode == "normal":
                     assert not hub.done.is_set()
                     (root / "release").touch()
+                if mode == "crash":
+                    assert not hub.posts
+                    crash(proc, BINARY)
+                    assert journal.is_file()
+                    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL)
         assert hub.done.wait(10), (mode, proc.poll())
         until = time.monotonic() + 4
         while journal.exists():
@@ -130,6 +137,9 @@ def exercise(root, hub, mode):
                 assert commands[0]["exit"] == 3 and "withheld" in commands[0]["tail"]
                 if mode == "legacy":
                     assert commands[0]["description"] == "A background command"
+            elif mode == "crash":
+                assert len(commands) == 2 and (root / "started").read_text().splitlines() == ["started"]
+                assert all("withheld" in c["tail"] and c["exit"] == -9 for c in commands)
             else:
                 assert len(commands) == 2 and [c["ci_watch"] for c in commands] == [True, False]
                 for item in commands:
@@ -143,7 +153,7 @@ def exercise(root, hub, mode):
     print("background notification fixture passed", mode, flush=True)
 
 
-for case in ("normal", "limit", "legacy", "restored", "late"):
+for case in ("normal", "limit", "legacy", "restored", "late", "crash"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(directory), server, case)

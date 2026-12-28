@@ -22,6 +22,8 @@ impl Maintenance {
         self.listing.is_some() && (!self.actions.is_empty() || matches!(self.report, Json::Null))
     }
 
+    pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() }
+
     pub fn accept(&mut self, config: &Json, body: &Json) {
         let links = config.get("synthetic_worktree_links");
         for action in body.get("worktree_actions").list() {

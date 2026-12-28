@@ -1,0 +1,19 @@
+{
+  "src/idle_load.rs:353": ["tests/health.py", "idle basename punctuation"],
+  "src/idle_load.rs:369": ["tests/health.py", "idle threshold equality"],
+  "src/idle_load.rs:381": ["tests/health.py", "idle per-name maxima and exclusions"],
+  "src/idle_load.rs:393": ["tests/health.py", "idle short age"],
+  "src/idle_load.rs:401": ["tests/health.py", "idle container CPU and GiB"],
+  "src/idle_load.rs:411": ["tests/health.py", "idle intervening empty sample"],
+  "src/idle_load.rs:434": ["tests/health.py", "idle cap and sort order"],
+  "src/idle_load.rs:447": ["tests/health.py", "idle timestamp and supervised post"],
+  "src/perf.rs:728": ["tests/health.py", "rates first sample and process-free snapshot"],
+  "src/perf.rs:744": ["tests/health.py", "rates disabled and unsupported"],
+  "src/perf.rs:755": ["tests/health.py", "rates swap field suppression"],
+  "src/perf.rs:774": ["tests/health.py", "rates comm basename"],
+  "src/perf.rs:794": ["tests/health.py", "rates proc stat and meminfo"],
+  "src/execute/tests.rs:793": ["tests/health.py", "supervised release and re-reserve after memory recovers"],
+  "src/execute/tests.rs:877": ["tests/health.py", "admission macOS exemption"],
+  "src/execute/tests.rs:892": ["tests/health.py", "admission PSI hysteresis"],
+  "src/execute/tests.rs:933": ["tests/health.py", "supervised fallback after memory-specific 422"]
+}

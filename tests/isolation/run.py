@@ -1,7 +1,16 @@
-"""Check policy values only. No user switches, browser launches or OS changes."""
+"""Synthetic policy inputs and loopback idle exit. No privilege changes."""
+from http.server import ThreadingHTTPServer
 import json
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+
+TESTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TESTS))
+from restart import Endpoint
 
 
 def request(op, **fields):
@@ -79,6 +88,48 @@ def adoption():
     assert result == dict(adopted=[1, 2, 3, 9], refused=[4, 5, 6, 7, 8], pending=[])
 
 
-for check in (sandbox, identity, leases, adoption):
+class IdleHub(Endpoint):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/heartbeat"):
+            return self.answer(dict(turns_at_once=1))
+        if self.path.endswith("/claim"):
+            hub = self.server
+            hub.claims.append(self.headers.get("Idempotency-Key"))
+            if len(hub.claims) == 2:
+                # The first empty response starts the timer. Hold this fresh
+                # claim beyond that deadline, then force a retry with its key.
+                time.sleep(1.15)
+                self.send_response(503)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            if len(hub.claims) == 3:
+                hub.recovered = time.monotonic()
+        self.answer({})
+
+
+def engine_idle():
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as fixture, \
+            ThreadingHTTPServer(("127.0.0.1", 0), IdleHub) as hub:
+        root = Path(fixture)
+        hub.claims = []
+        hub.recovered = None
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="test",
+                      token="synthetic", projects_dir="projects", synthetic_idle_exit_secs=1)
+        (root / "runner.json").write_text(json.dumps(config))
+        try:
+            out = subprocess.check_output([sys.executable, TESTS.parent / "supervisor.py",
+                "--root", root, "--binary", Path(sys.argv[1]).resolve(), "run"], timeout=15)
+            assert json.loads(out) == dict(finished=0, slept=True)
+            assert hub.recovered and time.monotonic() - hub.recovered >= .99
+            assert hub.claims[1] and hub.claims[1] == hub.claims[2] != hub.claims[0]
+        finally:
+            hub.shutdown()
+
+
+for check in (sandbox, identity, leases, adoption, engine_idle):
     check()
     print("synthetic isolation policy passed", check.__name__, flush=True)

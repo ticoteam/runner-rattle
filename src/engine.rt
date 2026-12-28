@@ -86,6 +86,9 @@ struct Engine {
     next_claim: u64,
     wait: u64,
     stopping: bool,
+    idle: crate::isolation::Idle,
+    empty_claim: bool,
+    slept: bool,
     live: u64,
     finished: u64,
 }
@@ -265,6 +268,7 @@ impl Engine {
                 self.ready = true;
             }
             "heartbeat" => {
+                self.empty_claim = false;
                 let detail = body.get("error").get("detail").text();
                 if !self.stopping && self.negotiation.retry(reply.status, detail, now, &mut self.page) {
                     self.post_heartbeat(now);
@@ -272,6 +276,7 @@ impl Engine {
             }
             "assignments" if reply.ok() => self.assignments = body.clone(),
             "claim" => {
+                self.empty_claim = false;
                 self.next_claim = now + self.wait;
                 if reply.retry() { return Ok(()); }
                 let replay = self.claim.take().is_some_and(|c| c.since != r.sent);
@@ -289,6 +294,7 @@ impl Engine {
                         self.wait = 250;
                         self.next_claim = now;
                     } else {
+                        self.empty_claim = true;
                         self.wait = (self.wait * 2).min(2000);
                         self.next_claim = now.saturating_add(self.events.empty_claim(now, self.wait));
                     }
@@ -405,6 +411,20 @@ impl Engine {
         if state.get("restart_ready").flag() && !self.stopping && !holds {
             self.stopping = true;
             self.services.shutdown();
+        }
+        // A successful empty response starts the interval. A fresh poll can
+        // overlap the interval, but sleep must wait for its response. Failed
+        // claims (including ambiguous reservations) reset the interval.
+        let busy = self.stopping || state.get("draining").flag() || !self.empty_claim ||
+            !self.workers.is_empty() || self.watches.watching() || self.services.busy() || holds;
+        let settling = self.claim.is_some() || self.has("heartbeat", "") ||
+            self.has("assignments", "") || self.repositories.pending() || self.worktree_maintenance.pending();
+        if self.idle.due(now, busy, settling) {
+            self.slept = true;
+            self.stopping = true;
+            self.lifecycle.apply(&event("shutdown", "", now));
+            self.services.shutdown();
+            for p in self.parked.drain(..) { p.stop(); }
         }
         for a in state.get("renew_due").list() {
             let aid = a.text();
@@ -601,6 +621,8 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         workers.push(Worker::new(job, &directory, String::new(), true)?);
     }
     let mut runner = Engine {
+        idle: crate::isolation::Idle::new(config.get("synthetic_idle_exit_secs")),
+        empty_claim: false, slept: false,
         watches: crate::afterwatch::Watches::open(&config, &directory)?,
         health: crate::health::Health::default(),
         events: crate::events::Events::new(&config),
@@ -624,6 +646,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         runner.poll(now)?;
     }
     let mut summary = Json::new();
+    if runner.slept { summary.set("slept", Json::Flag(true)); }
     summary.set("finished", Json::uint(runner.finished));
     Ok(summary)
 }

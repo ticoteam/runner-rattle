@@ -198,6 +198,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     let mut doc = Json::new();
     doc.set("schema_version", Json::uint(1));
     doc.set("runtimes", runtime_rows);
+    if config.has("harness_versions") { doc.set("harnesses", super::releases::report(config)); }
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
     if config.has("compute") { doc.set("compute", config.get("compute").clone()); }

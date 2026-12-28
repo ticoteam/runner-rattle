@@ -77,6 +77,8 @@ fn signal(aid: &str, action: &str) -> Result<(), String> {
 }
 
 impl Watches {
+    pub fn watching(&self) -> bool { !self.items.is_empty() || !self.late.is_empty() }
+
     pub fn open(config: &Json, dir: &str) -> Result<Watches, String> {
         let enabled = config.get("synthetic_afterwatch").flag();
         let mut values = Vec::new();

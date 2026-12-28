@@ -112,6 +112,17 @@ elif provider == "codex":
     assert set_goal == (prompt == "goal")
     common = dict(threadId=session, turnId="sample-turn")
     emit(method="turn/started", params=dict(threadId=session, turn=dict(id="sample-turn")))
+    if prompt == "first":
+        emit(id="r1", method="item/permissions/requestApproval", params=common)
+        refusal = json.loads(sys.stdin.readline())
+        assert refusal["id"] == "r1" and refusal["result"] == dict(permissions={}, scope="turn")
+        emit(id="r2", method="fixture/unsupported", params=common)
+        unknown = json.loads(sys.stdin.readline())
+        assert unknown["id"] == "r2" and unknown["error"]["code"] == -32601
+        emit(id="r3", method="mcpServer/elicitation/request",
+             params=dict(common, serverName="fixture_demo", mode="form", requestedSchema=dict(properties={})))
+        answer = json.loads(sys.stdin.readline())
+        assert answer["id"] == "r3" and answer["result"] == dict(action="accept", content={})
     if prompt == "goal":
         emit(method="turn/completed", params=dict(threadId=session, turn=dict(id="sample-turn", status="completed")))
         common["turnId"] = "continued"
@@ -168,6 +179,14 @@ else:
     req = receive("session/prompt")
     prompt = checked(req["params"]["prompt"][0]["text"], resumed)
     assert req["params"]["sessionId"] == session
+    if prompt == "first":
+        options = [dict(kind="allow_always", optionId="always"), dict(kind="allow_once", optionId="once")]
+        for current in ("other", session):
+            emit(id="question", method="session/request_permission",
+                 params=dict(sessionId=current, options=options, toolCall=dict(toolCallId="synthetic")))
+            answer = json.loads(sys.stdin.readline())
+            expected = dict(outcome="selected", optionId="once") if current == session else dict(outcome="cancelled")
+            assert answer["id"] == "question" and answer["result"]["outcome"] == expected
     if prompt == "steer":
         steer = receive("session/prompt")
         assert steer["params"]["sessionId"] == session
@@ -217,6 +236,8 @@ class FakeHub(BaseHTTPRequestHandler):
                 suffix = "-goal"
             attempt = dict(id=f"p{i}", bot="fixture-" + provider + suffix,
                 prompt=prompt, config=dict(runtime=provider), lease_seconds=90, run_session=True)
+            if provider == "codex" and prompt == "first":
+                attempt["config"]["fixture_elicitation"] = True
             if prompt in ("goal", "goal-repeat"):
                 attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])))
                 attempt["config"]["model"] = "fixture-goal"

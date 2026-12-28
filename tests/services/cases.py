@@ -104,6 +104,26 @@ def readiness(root):
     print("Services readiness, access, mail and legacy manifest cases passed")
 
 
+def versions(root):
+    policy = dict(minimum="2.1.74", broken=[">=2.1.200  <2.1.204", "2.1.199"],
+                  managed=True, latest="2.1.203",
+                  listed=["2.1.205", "2.1.198", "2.1.199", "2.1.198-beta", "2.1.70", "2.1.201"])
+    request = event("release", runtime="claude", **policy)
+    versions = ["2.1.73", "2.1.74", "2.1.199", "2.1.200", "2.1.203", "2.1.204"]
+    events = [dict(request, version=v) for v in versions]
+    events.extend(dict(request, broken=[rule]) for rule in ["", "~2.1.0", ">=2.1.0-beta", "2.1", "2.x.0"])
+    settings = dict(config, runtimes=dict(claude=dict(installed=True, version="2.1.198", authenticated="rejected")),
+                    harness_versions=dict(claude=policy))
+    view = run(root, events, settings)
+    rows = [state["actions"][0] for state in view["states"]]
+    assert "older" in rows[0]["detail"] and rows[1]["held"] and rows[1]["fallback"] == "2.1.198"
+    assert all("known-broken" in row["detail"] for row in rows[2:5])
+    assert not rows[5]["detail"] and all(row is None for row in rows[6:])
+    cli = view["readiness"]["harnesses"]["claude-code"]
+    assert not cli["update_available"] and cli["authenticated"] == "failed" and cli["managed"]
+    assert "held back" in cli["detail"]
+
+
 def extra_checks(root):
     repo = root / "bots" / "bot-reviewed"
     (repo / ".claude").mkdir(parents=True)
@@ -556,6 +576,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     root = Path(directory)
     repository = fixture(root)
     readiness(root)
+    versions(root)
     extra_checks(root)
     declarations(root, repository)
     watchers(root)

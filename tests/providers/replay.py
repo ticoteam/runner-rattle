@@ -548,6 +548,96 @@ def claude_meter(program, case):
                 "cache write split")
 
 
+def permissions(program, provider):
+    with fake(program, provider, fixture_elicitation=True) as host:
+        host.send("turn", prompt="hello")
+        host.ack("initialize")
+
+        def ask(method, **params):
+            key = "client-" + str(len(host.frames))
+            host.incoming(dict(id=key, method=method, params=params))
+            row = host.frames[-1]
+            compare(row.get("id"), key, "client correlation")
+            return row
+
+        if provider == "antigravity":
+            host.ack("authenticate")
+            host.ack("session/new", sessionId="saved")
+            active = host.frames[-1]["id"]
+            request = "session/request_permission"
+            head = dict(sessionId="saved", toolCall=dict(toolCallId="test"))
+            permanent = dict(kind="allow_always", optionId="always")
+            once = dict(kind="allow_once", optionId="once")
+            for options in ([permanent], [dict(once, optionId="")], [dict(kind="reject_once")]):
+                compare(ask(request, **head, options=options)["result"]["outcome"], dict(outcome="cancelled"),
+                        "permanent or invalid option")
+            prompt = dict(head, toolCall=dict(toolCallId="interaction_question", title="Choose"))
+            result = ask(request, **prompt, options=[once])["result"]["outcome"]
+            compare(result, dict(outcome="cancelled"), "question chosen")
+            check("Choose" in host.events[-1]["text"], "missing question")
+            compare(ask("fs/read_text_file")["error"]["code"], -32601, "unsupported client")
+            host.incoming(dict(id=active, result=dict(stopReason="end_turn")))
+            compare(ask(request, **head, options=[once])["result"]["outcome"], dict(outcome="cancelled"),
+                    "permission after prompt")
+            return
+        host.ack("thread/start", thread=dict(id="saved"))
+        host.ack("turn/start", turn=dict(id="running"))
+        for kind in ("commandExecution", "fileChange"):
+            compare(ask(f"item/{kind}/requestApproval")["result"], dict(decision="decline"), "command denied")
+        for method in ("execCommandApproval", "applyPatchApproval"):
+            check(ask(method)["result"]["decision"]["denied"]["rejection"], "legacy refusal")
+        compare(ask("item/tool/requestUserInput")["result"], dict(answers={}), "decline input")
+        compare(ask("item/tool/call")["result"]["success"], False, "dynamic tools disabled")
+        compare(ask("item/unsupported")["error"]["code"], -32601, "unknown method")
+        control = "mcpServer/elicitation/request"
+        head = dict(threadId="saved", turnId="running", serverName="fixture_demo", mode="form")
+        fields = dict(decision=dict(type="string", enum=["allow_for_session", "allow_once", "deny"]),
+                      remember=dict(type="boolean"))
+        form = dict(head, requestedSchema=dict(properties=fields, required=["decision", "remember"]))
+        compare(ask(control, **form)["result"], dict(action="accept", content=dict(
+            decision="allow_once", remember=False)), "one-shot")
+        bad = dict(type="string", enum=["always", "deny"], default="always")
+        for options in [dict(mode="url"), dict(threadId="other"), dict(turnId="stale"),
+                        dict(_meta=dict(persist=True)), dict(serverName="other"),
+                        dict(requestedSchema=dict(properties=dict(x=bad), required=["x"])),
+                        dict(requestedSchema=dict(properties={}, required=["missing"]))]:
+            compare(ask(control, **dict(form, **options))["result"], dict(action="cancel"), "unsupported form")
+
+
+def acp_config(program, case):
+    with fake(program, "antigravity", model="demo", effort="medium", session_id="saved", keep=True) as host:
+        host.send("turn", prompt="first")
+        caps = (dict(loadSession=True) if case == "load" else {}
+                if case == "unsupported" else dict(sessionCapabilities=dict(resume={})))
+        host.ack("initialize", agentCapabilities=caps)
+        host.ack("authenticate")
+        if case != "unsupported":
+            host.ack("session/load" if case == "load" else "session/resume", sessionId="saved")
+            compare(host.frames[-1]["params"]["configId"], "model", "model request")
+            model = dict(id="model", currentValue="other" if case == "wrong" else "demo",
+                         options=[dict(value="demo")])
+            effort = dict(id="thinking_level", category="thought_level", currentValue="low",
+                          options=[dict(value="low"), dict(value="medium")])
+            if case == "refused":
+                host.incoming(dict(id=host.frames[-1]["id"], error=dict(message="refused")))
+            else:
+                options = [model] if case == "missing" else [model, effort]
+                host.ack("session/set_config_option", configOptions=options)
+            if case in ("load", "resume", "bare"):
+                compare(host.frames[-1]["params"]["value"], "medium", "effort request")
+                effort["currentValue"] = "medium"
+                host.ack("session/set_config_option", configOptions=[] if case == "bare" else options)
+            if case in ("load", "resume"):
+                host.ack("session/prompt", stopReason="end_turn")
+                before = len(host.frames)
+                host.send("turn", prompt="second")
+                compare([f["method"] for f in host.frames[before:]], ["session/prompt"], "confirmed configuration")
+                return
+        check(all(f.get("method") != "session/prompt" for f in host.frames), "unconfirmed settings prompted")
+        check(any(e["kind"] == "turn_failed" for e in host.events) and host.signals == ["TERM"],
+              "unconfirmed settings retained")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -562,6 +652,9 @@ def main(program, fixtures=None):
               ("", "0.170.2", "0.171.0", "1.0.0")]
     cases += [("claude/meter/" + k, claude_meter, k) for k in
               ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
+    cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
+    cases += [("acp/config/" + k, acp_config, k) for k in
+              ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

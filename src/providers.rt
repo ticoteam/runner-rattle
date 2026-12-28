@@ -38,6 +38,9 @@ pub struct Host {
     acp_init: Json,
     acp_options: Json,
     acp_step: u8,
+    acp_bare: bool,
+    acp_key: String,
+    acp_choice: String,
     acp_wait: Vec<u64>,
     acp_answer: Json,
     acp_usage: Json,
@@ -67,7 +70,12 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn session_id(&self) -> &str { self.session.as_str() }
+    pub fn session_id(&self) -> &str {
+        if self.provider == "antigravity" && !self.confirmed && self.config.get("session_id").text().is_empty() {
+            return "";
+        }
+        self.session.as_str()
+    }
     pub fn resume_rpc(&self) -> bool {
         matches!(self.waiting.as_str(), "thread/resume" | "session/resume" | "session/load")
     }
@@ -115,6 +123,7 @@ impl Host {
             goal: Json::Null, goal_active: false, codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
+            acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(),
             pi_queue: Vec::new(), pi_clear: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,

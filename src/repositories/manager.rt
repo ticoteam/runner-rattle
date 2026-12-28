@@ -20,6 +20,8 @@ impl Manager {
         self.call.is_some() && matches!(self.rows, Json::Null)
     }
 
+    pub fn pending(&self) -> bool { self.call.is_some() }
+
     pub fn report(&self, body: &mut Json) {
         if matches!(self.rows, Json::List(_)) { body.set("repositories", self.rows.clone()); }
     }

@@ -44,10 +44,21 @@ fn configure(h: &mut Host, out: &mut Vec<Json>) {
         h.acp_step += 1;
         let desired = if model { h.config.get("model").text() } else { h.effort.as_str() };
         if desired.is_empty() || desired == "default" { continue; }
+        if h.acp_bare && h.acp_options.list().is_empty() {
+            let id = if model { "model" } else { "thinking_level" };
+            h.acp_key = id.to_string();
+            h.acp_choice = desired.to_string();
+            let args = obj(vec![("configId", s(id)), ("sessionId", s(&h.session)), ("value", s(desired))]);
+            h.call(out, "session/set_config_option", args);
+            return;
+        }
+        let mut found = false;
         for opt in h.acp_options.list() {
             let id = opt.get("id").text();
-            let relevant = if model { id == "model" } else { opt.get("category").text() == "thought_level" };
+            let relevant = if model { id == "model" }
+                else { opt.get("category").text() == "thought_level" || id == "thinking_level" };
             if !relevant { continue; }
+            found = true;
             let legacy = format!("{}-{}", desired, h.effort);
             let mut choice = String::new();
             for value in opt.get("options").list() {
@@ -61,9 +72,19 @@ fn configure(h: &mut Host, out: &mut Vec<Json>) {
                 h.stop(out, true);
                 return;
             }
+            if h.acp_bare && choice.is_empty() {
+                failed(h, out, "Antigravity did not offer the requested configuration");
+                return;
+            }
             if choice.is_empty() || choice == opt.get("currentValue").text() { continue; }
+            h.acp_key = id.to_string();
+            h.acp_choice = choice.clone();
             let args = obj(vec![("configId", s(id)), ("sessionId", s(&h.session)), ("value", s(&choice))]);
             h.call(out, "session/set_config_option", args);
+            return;
+        }
+        if h.acp_bare && !found {
+            failed(h, out, "Antigravity did not confirm the requested configuration");
             return;
         }
     }
@@ -163,6 +184,7 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     match u.get("sessionUpdate").text() {
         "agent_thought_chunk" if !text.is_empty() => delta(out, "thought", text),
         "agent_message_chunk" if !text.is_empty() => {
+            h.confirmed = true;
             let id = u.get("messageId").text();
             let split = !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
             if split { h.answer.clear(); }
@@ -172,6 +194,7 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
             else { delta(out, "text", text); }
         }
         "tool_call" => {
+            h.confirmed = true;
             let id = u.get("toolCallId").text();
             if h.first(id.to_string()) {
                 emit(out, obj(vec![("kind", s("tool")), ("tool", u.get("kind").clone()),
@@ -205,6 +228,7 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
         _ => "",
     };
     if !error.is_empty() { failed(h, out, error); return; }
+    if !h.interrupted { h.confirmed = true; }
     if !h.questions.is_empty() {
         if !h.answer.is_empty() { h.answer.push_str("\n\n"); }
         h.answer.push_str(&h.questions);
@@ -284,10 +308,22 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
             if !result.get("sessionId").text().is_empty() { h.session = result.get("sessionId").text().to_string(); }
             if h.session.is_empty() { failed(h, out, "Missing ACP session identifier"); return; }
             h.acp_options = result.get("configOptions").clone();
+            h.acp_bare = h.waiting != "session/new" && h.acp_options.list().is_empty();
             h.acp_step = 0;
             configure(h, out);
         }
         "session/set_config_option" => {
+            if h.acp_bare {
+                let options = result.get("configOptions").list();
+                let confirmed = options.iter().any(|option| {
+                    option.get("id").text() == h.acp_key.as_str() &&
+                        option.get("currentValue").text() == h.acp_choice.as_str()
+                });
+                if !confirmed {
+                    failed(h, out, "Antigravity did not confirm the requested configuration");
+                    return;
+                }
+            }
             if !null(result.get("configOptions")) { h.acp_options = result.get("configOptions").clone(); }
             configure(h, out);
         }
