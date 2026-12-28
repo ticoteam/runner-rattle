@@ -50,12 +50,24 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     } else {
         args.set("expectedTurnId", s(&h.turn));
         args.set("clientUserMessageId", req.get("uuid").clone());
+        h.steer_ids.set(&h.next_control.to_string(), req.get("uuid").clone());
         args.set("input", input(req.get("prompt").text()));
         send(out, rpc("turn/steer", args, h.next_control));
     }
 }
 
 fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    let key = frame.get("id").number().to_string();
+    if h.steer_ids.has(&key) && h.active {
+        let msg = frame.get("error").get("message").text();
+        if msg.contains("no active turn to steer") || msg.contains("expected active turn id") ||
+            msg.contains("cannot steer a compact turn") {
+            h.refused.push(h.steer_ids.get(&key).text().to_string());
+        } else if !null(frame.get("error")) {
+            reject(out, "provider could not confirm input delivery");
+        }
+        return;
+    }
     if frame.get("id").number() != h.rpc || !h.active || h.waiting.is_empty() { return; }
     let result = frame.get("result");
     if !null(frame.get("error")) {
@@ -91,7 +103,7 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         }
         "turn/start" => {
             let id = result.get("turn").get("id").text();
-            if !id.is_empty() { h.turn = id.to_string(); }
+            if !id.is_empty() { h.turn = id.to_string(); h.accepted_turn = true; }
             h.waiting.clear();
         }
         "thread/compact/start" => {
@@ -228,6 +240,12 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
     let kind = info.get("type").text();
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
+    if kind == "userMessage" && thread == h.thread.as_str() && turn == h.turn.as_str() {
+        let mid = info.get("clientId").text();
+        if !mid.is_empty() && h.steer_ids.fields().iter().any(|(_, v)| v.text() == mid) && !h.steer_read(mid) {
+            h.recorded.push(mid.to_string());
+        }
+    }
     if matches!(kind, "userMessage" | "reasoning" | "contextCompaction" | "plan" | "") { return; }
     if kind == "agentMessage" {
         if ended {
@@ -344,6 +362,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         }
         "turn/started" if !h.children.has(thread) => {
             h.active = true;
+            h.accepted_turn = true;
             h.thread = thread.to_string();
             h.turn = p.get("turn").get("id").text().to_string();
             let mut event = status("active");

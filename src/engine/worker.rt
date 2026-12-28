@@ -2,7 +2,7 @@ use crate::{process, providers, turn};
 use crate::delivery::{Load, Outbox};
 use crate::hub::{Call, Hub};
 use crate::json::Json;
-use super::{event, id, safe, schedule, Pending};
+use super::{event, id};
 
 pub struct Parked {
     pub child: String,
@@ -40,7 +40,7 @@ pub struct Worker {
     pub completion: Json,
     pub directory: String,
     pub interrupted: bool,
-    pub seen: Vec<String>,
+    pub inputs: super::inputs::Inputs,
     pub fallback: Option<Json>,
     pub tools_ran: bool,
     pub keep: bool,
@@ -60,11 +60,12 @@ impl Worker {
             lane = if task.is_empty() { "main".to_string() } else { format!("task:{task}") };
         }
         let child = format!("turn-{aid}");
+        let inputs = super::inputs::Inputs::open(directory, &aid)?;
         Ok(Worker {
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
-            directory: directory.to_string(), interrupted: false, seen: Vec::new(),
+            directory: directory.to_string(), interrupted: false, inputs,
             fallback: None, tools_ran: false, keep: false,
         })
     }
@@ -210,24 +211,6 @@ impl Worker {
         self.stopping = now + 5000;
         if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
             self.fail("interruption requested");
-        }
-    }
-
-    pub fn control(&mut self, body: &Json, now: u64, hub: &Hub, requests: &mut Vec<Pending>) {
-        if self.sealed || self.interrupted { return; }
-        for msg in body.get("messages").list() {
-            let mid = msg.get("id").text();
-            if !safe(mid) { continue; }
-            if !self.seen.iter().any(|s| s == mid) {
-                let mut steer = Json::op("steer");
-                steer.set("prompt", Json::Text(turn::input(msg, false)));
-                steer.set("uuid", Json::string(mid));
-                if self.handle(&steer, now).is_err() { continue; }
-                self.seen.push(mid.to_string());
-            }
-            let aid = &self.aid;
-            let call = hub.send(&format!("attempts/{aid}/inputs/{mid}/ack"), &format!("input-ack:{aid}:{mid}"), "{}");
-            schedule(requests, "ack", aid, call, now);
         }
     }
 

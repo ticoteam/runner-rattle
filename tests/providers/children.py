@@ -9,6 +9,8 @@ from threading import Event, Thread
 
 PROVIDERS = ("codex", "claude", "antigravity", "pi")
 TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
+TURNS += [(p, "steer") for p in PROVIDERS]
+TURNS += [("codex", case) for case in ("drop", "refused", "carry")]
 SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
 
 # The child asserts all setup frames before producing a reply. A missing
@@ -34,7 +36,10 @@ def rpc(method, **fields):
     return request["params"]
 
 def checked(prompt, resumed):
-    assert prompt == ("second" if resumed else "first")
+    if prompt in ("first", "second"):
+        assert prompt == ("second" if resumed else "first")
+    else:
+        assert prompt in ("steer", "drop", "refused", "carry") and not resumed
     return prompt
 
 if provider == "pi":
@@ -44,6 +49,9 @@ if provider == "pi":
     assert request["type"] == "prompt"
     prompt = checked(request["message"], resumed)
     emit(type="session", id=session)
+    if prompt == "steer":
+        steer = json.loads(sys.stdin.readline())
+        assert steer["type"] == "steer" and "fixture update" in steer["message"]
     emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=prompt))
     emit(type="message_end", message=dict(role="assistant", content=prompt, usage=dict(input=5, output=1)))
     emit(type="agent_end")
@@ -57,6 +65,10 @@ elif provider == "claude":
     assert request["type"] == "user" and request["uuid"]
     prompt = checked(request["message"]["content"][0]["text"], resumed)
     emit(type="system", subtype="init", session_id=session)
+    if prompt == "steer":
+        steer = json.loads(sys.stdin.readline())
+        assert steer["type"] == "user" and steer["priority"] == "next"
+        assert "fixture update" in steer["message"]["content"][0]["text"]
     emit(type="stream_event", event=dict(type="content_block_delta", delta=dict(type="text_delta", text=prompt)))
     emit(type="result", result=prompt, usage=dict(input_tokens=5, output_tokens=1))
 elif provider == "codex":
@@ -74,12 +86,40 @@ elif provider == "codex":
     prompt = checked(params["input"][0]["text"], resumed)
     common = dict(threadId=session, turnId="sample-turn")
     emit(method="turn/started", params=dict(threadId=session, turn=dict(id="sample-turn")))
+    if prompt not in ("first", "second"):
+        steer = receive("turn/steer")
+        assert steer["params"]["clientUserMessageId"] == "m1"
+        assert steer["params"]["expectedTurnId"] == "sample-turn"
+        assert "fixture update" in steer["params"]["input"][0]["text"]
+        if prompt == "refused":
+            emit(id=steer["id"], error=dict(message="no active turn to steer"))
+        else:
+            emit(id=steer["id"], result={})
+        record = dict(type="userMessage", clientId="m1")
+        emit(method="thread/started", params=dict(thread=dict(id="child", parentThreadId=session)))
+        emit(method="item/started", params=dict(threadId="child", turnId="nested", item=record))
+        if prompt == "drop":
+            emit(method="turn/completed", params=dict(threadId=session,
+                 turn=dict(id="sample-turn", status="interrupted")))
+            sys.stdin.read()
+            sys.exit(0)
+        elif prompt in ("refused", "carry"):
+            emit(method="turn/completed", params=dict(threadId=session,
+                 turn=dict(id="sample-turn", status="completed")))
+            more = rpc("turn/start", turn=dict(id="continued"))
+            text = more["input"][0]["text"]
+            assert text.count("fixture update") == 1 and text.index("fixture update") < text.index("second update")
+            assert "just as your previous reply finished" in text
+            common["turnId"] = "continued"
+            emit(method="turn/started", params=dict(threadId=session, turn=dict(id="continued")))
+        else:
+            emit(method="item/completed", params=dict(common, item=record))
     emit(method="item/agentMessage/delta", params=dict(common, delta=prompt))
     emit(method="item/completed", params=dict(common, item=dict(
          id="sample-item", type="agentMessage", text=prompt, phase="final_answer")))
     usage = dict(inputTokens=5, outputTokens=1, totalTokens=6)
     emit(method="thread/tokenUsage/updated", params=dict(common, tokenUsage=dict(last=usage, total=usage)))
-    emit(method="turn/completed", params=dict(threadId=session, turn=dict(id="sample-turn", status="completed")))
+    emit(method="turn/completed", params=dict(threadId=session, turn=dict(id=common["turnId"], status="completed")))
 else:
     assert provider == "antigravity" and "acp" in args
     rpc("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
@@ -93,6 +133,11 @@ else:
     req = receive("session/prompt")
     prompt = checked(req["params"]["prompt"][0]["text"], resumed)
     assert req["params"]["sessionId"] == session
+    if prompt == "steer":
+        steer = receive("session/prompt")
+        assert steer["params"]["sessionId"] == session
+        assert "fixture update" in steer["params"]["prompt"][0]["text"]
+        emit(id=steer["id"], result={})
     emit(method="session/update", params=dict(sessionId=session, update=dict(
         sessionUpdate="agent_message_chunk", messageId="m", content=dict(type="text", text=prompt))))
     emit(id=req["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=5, outputTokens=1)))
@@ -105,9 +150,9 @@ class FakeHub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def answer(self, value):
+    def answer(self, value, status=200):
         wire = json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Length", str(len(wire)))
         self.end_headers()
         self.wfile.write(wire)
@@ -125,8 +170,28 @@ class FakeHub(BaseHTTPRequestHandler):
                 return
             provider, prompt = TURNS[i]
             hub.started += 1
-            self.answer(dict(attempt=dict(id=f"p{i}", bot="fixture-" + provider,
+            suffix = "" if prompt in ("first", "second") else "-" + prompt
+            self.answer(dict(attempt=dict(id=f"p{i}", bot="fixture-" + provider + suffix,
                 prompt=prompt, config=dict(runtime=provider), lease_seconds=90)))
+        elif self.path.endswith("/inputs"):
+            aid = self.path.split("/")[-2]
+            _, case = TURNS[int(aid[1:])]
+            messages = []
+            if case not in ("first", "second"):
+                m1 = dict(id="m1", body="fixture update", from_actor="human:sample")
+                messages = [m1, m1]
+                if case in ("carry", "refused"):
+                    messages.append(dict(id="m2", body="second update", from_actor="human:sample"))
+            self.answer(dict(messages=messages))
+        elif self.path.endswith("/ack"):
+            aid, _, mid, _ = self.path.split("/")[-4:]
+            provider, _ = TURNS[int(aid[1:])]
+            if self.headers.get("Idempotency-Key") != f"input-ack:{aid}:{mid}":
+                hub.inconsistent = True
+            acks = hub.acks.setdefault(aid, [])
+            acks.append(mid)
+            status = 404 if provider == "pi" else 503 if provider == "claude" and len(acks) == 1 else 200
+            self.answer({}, status)
         elif self.path.endswith("/events"):
             aid = self.path.split("/")[-2]
             for row in data["events"]:
@@ -179,20 +244,32 @@ def run(root, binary, hub):
         completion = hub.done[aid]
         events = hub.events[aid]
         label = f"{provider} {prompt}"
+        expected = []
+        if prompt == "steer":
+            expected = ["m1", "m1"] if provider == "claude" else ["m1"]
+        if prompt in ("carry", "refused"):
+            expected = ["m1", "m2"]
+        check(hub.acks.get(aid, []) == expected, label + " acknowledgements")
+        if prompt == "drop":
+            check(completion.get("outcome") == "interrupted" and completion.get("undelivered") == ["m1"],
+                  "unread input delivered on stop")
+            print("PASS supervisor", label)
+            continue
         check(completion.get("outcome") == "completed", label + " outcome")
         check(completion.get("text") == prompt, label + " text")
         check(completion.get("thread_id") == "session-" + provider, label + " session")
         check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
         check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
         kinds = [row["kind"] for row in events.values()]
-        check(kinds.count("turn_completed") == 1 and kinds.index("delta") < kinds.index("message"),
+        count = 2 if prompt in ("refused", "carry") else 1
+        check(kinds.count("turn_completed") == count and kinds.index("delta") < kinds.index("message"),
               label + " terminal order")
         print("PASS supervisor", label)
 
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), FakeHub) as hub:
-        hub.done, hub.events, hub.end = {}, {}, Event()
+        hub.done, hub.events, hub.end, hub.acks = {}, {}, Event(), {}
         hub.started, hub.inconsistent = 0, False
         Thread(target=hub.serve_forever, daemon=True).start()
         try:

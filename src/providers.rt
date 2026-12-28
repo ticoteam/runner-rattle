@@ -23,6 +23,10 @@ pub struct Host {
     confirmed: bool,
     rpc: u64,
     next_control: u64,
+    steer_ids: Json,
+    recorded: Vec<String>,
+    refused: Vec<String>,
+    accepted_turn: bool,
     acp_init: Json,
     acp_options: Json,
     acp_step: u8,
@@ -50,11 +54,34 @@ pub struct Host {
 impl Host {
     pub fn session_id(&self) -> &str { self.session.as_str() }
 
+    pub fn supports_steer(&self) -> bool {
+        if !self.active || self.closing || self.interrupted || self.prompt == "/compact" { return false; }
+        if self.config.has("steer") && !self.config.get("steer").flag() { return false; }
+        match self.provider.as_str() {
+            "codex" => self.accepted_turn,
+            "antigravity" => self.waiting == "session/prompt",
+            "claude" => !self.config.has("echo") || self.config.get("echo").flag(),
+            "pi" => true,
+            _ => false,
+        }
+    }
+
+    pub fn accepted(&self) -> bool { self.provider != "codex" || self.accepted_turn }
+
+    pub fn steer_read(&self, mid: &str) -> bool {
+        self.provider != "codex" || self.recorded.iter().any(|seen| seen == mid)
+    }
+
+    pub fn refused(&self, mid: &str) -> bool {
+        self.refused.iter().any(|seen| seen == mid)
+    }
+
     pub fn new() -> Host {
         Host {
             provider: String::new(), config: Json::Null, session: String::new(),
             thread: String::new(), effort: String::new(), running: false,
             closing: false, interrupted: false, active: false, confirmed: false,
+            steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
@@ -69,6 +96,10 @@ impl Host {
         self.active = true;
         self.interrupted = false;
         self.compacted = false;
+        self.steer_ids = Json::new();
+        self.recorded.clear();
+        self.refused.clear();
+        self.accepted_turn = false;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
         self.elapsed_ms = 0;

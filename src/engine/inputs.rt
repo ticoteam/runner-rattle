@@ -1,0 +1,215 @@
+//! An input goes to the child at most once before the host records it.
+//! Persist just its id and phase. The hub owns undelivered message bodies.
+use super::{id, safe, Hub, Call, Json, Worker};
+use crate::turn;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+const UNCERTAIN: &str = "Input delivery is uncertain. Stopped to prevent duplicate delivery.";
+const IO_ERROR: &str = "Input journal unavailable";
+
+pub struct Inputs {
+    path: String,
+    directory: String,
+    phases: Json,
+    messages: Json,
+    ack: Option<Call>,
+    ack_id: String,
+    retry_at: u64,
+    retries: u8,
+    prior_answer: String,
+    prior_input: u64,
+    prior_output: u64,
+    failed: bool,
+}
+
+impl Inputs {
+    pub fn open(directory: &str, aid: &str) -> Result<Inputs, String> {
+        if !safe(aid) { return Err(IO_ERROR.to_string()); }
+        let path = format!("{directory}/inputs-{aid}.ndjson");
+        let mut phases = Json::new();
+        match OpenOptions::new().read(true).custom_flags(0x20000).open(path.as_str()) {
+            Ok(mut file) => {
+                let mut data = String::new();
+                file.read_to_string(&mut data).map_err(|_| IO_ERROR.to_string())?;
+                if !data.is_empty() && !data.ends_with('\n') { return Err(UNCERTAIN.to_string()); }
+                for line in data.lines() {
+                    let item = Json::parse(line).ok_or(IO_ERROR.to_string())?;
+                    let mid = item.get("id").text();
+                    let phase = item.get("phase").text();
+                    if !safe(mid) || !matches!(phase, "dispatching" | "steered" | "carried" |
+                        "followup" | "applied" | "acked") { return Err(IO_ERROR.to_string()); }
+                    phases.set(mid, Json::string(phase));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(IO_ERROR.to_string()),
+        }
+        Ok(Inputs {
+            path, phases, directory: directory.to_string(), messages: Json::new(),
+            ack: None, ack_id: String::new(), retry_at: 0, retries: 0, failed: false,
+            prior_answer: String::new(), prior_input: 0, prior_output: 0,
+        })
+    }
+
+    fn mark(&mut self, mid: &str, phase: &str) -> Result<(), String> {
+        if self.phases.get(mid).text() == phase { return Ok(()); }
+        let mut row = Json::new();
+        row.set("id", Json::string(mid));
+        row.set("phase", Json::string(phase));
+        let data = format!("{}\n", row.stringify());
+        let mut file = OpenOptions::new().create(true).append(true).mode(0o600)
+            .custom_flags(0x20000).open(self.path.as_str()).map_err(|_| IO_ERROR.to_string())?;
+        file.write_all(data.as_bytes()).and_then(|_| file.sync_all())
+            .and_then(|_| File::open(self.directory.as_str())?.sync_all()).map_err(|_| IO_ERROR.to_string())?;
+        self.phases.set(mid, Json::string(phase));
+        Ok(())
+    }
+
+    fn ids(&self, phase: &str) -> Vec<String> {
+        self.phases.fields().iter().filter(|(_, p)| p.text() == phase).map(|(k, _)| k.clone()).collect()
+    }
+
+    fn acknowledge(&mut self, aid: &str, now: u64, hub: &Hub) -> Result<bool, String> {
+        if let Some(pending) = &mut self.ack {
+            let Some(reply) = pending.poll() else { return Ok(true) };
+            self.ack = None;
+            if reply.ok() || reply.status == 404 {
+                let mid = self.ack_id.clone();
+                self.mark(&mid, "acked")?;
+                self.retries = 0;
+            } else if reply.retry() && self.retries < 2 {
+                self.retries += 1;
+                self.retry_at = now + 100 * self.retries as u64;
+                return Ok(true);
+            } else { return Err("Input acknowledgement refused".to_string()); }
+        }
+        let applied = self.ids("applied");
+        let Some(mid) = applied.first() else { return Ok(false) };
+        if now >= self.retry_at {
+            self.ack_id = mid.clone();
+            self.ack = Some(hub.send(&format!("attempts/{aid}/inputs/{mid}/ack"),
+                &format!("input-ack:{aid}:{mid}"), "{}"));
+        }
+        Ok(true)
+    }
+}
+
+impl Worker {
+    pub fn control(&mut self, body: &Json) {
+        if self.sealed || self.interrupted { return; }
+        for msg in body.get("messages").list() {
+            let mid = msg.get("id").text();
+            if !safe(mid) || self.inputs.messages.has(mid) { continue; }
+            self.inputs.messages.set(mid, msg.clone());
+        }
+    }
+
+    // Returns true only while a terminal result waits for a durable delivery
+    // decision. During an ordinary turn polling and child output continue.
+    pub fn settle_inputs(&mut self, now: u64, hub: &Hub, permitted: bool) -> bool {
+        if self.inputs.failed || !self.started { return false; }
+        if self.inputs.messages.fields().is_empty() && self.inputs.phases.fields().is_empty() { return false; }
+        match self.advance_inputs(now, hub, permitted && !self.interrupted) {
+            Ok(hold) => hold,
+            Err(reason) => {
+                self.inputs.failed = true;
+                self.fail(&reason);
+                false
+            }
+        }
+    }
+
+    fn advance_inputs(&mut self, now: u64, hub: &Hub, permitted: bool) -> Result<bool, String> {
+        let ended = self.completion.has("outcome");
+        let mut unconfirmed = false;
+        if !self.inputs.ids("dispatching").is_empty() { return Err(UNCERTAIN.to_string()); }
+        for mid in self.inputs.ids("followup") {
+            if self.host.accepted() {
+                self.inputs.mark(&mid, "applied")?;
+            } else if ended {
+                self.inputs.mark(&mid, "carried")?;
+                unconfirmed = true;
+            }
+        }
+        for mid in self.inputs.ids("steered") {
+            if self.host.steer_read(&mid) { self.inputs.mark(&mid, "applied")?; }
+            else if ended || self.host.refused(&mid) { self.inputs.mark(&mid, "carried")?; }
+        }
+        let mut carry = !self.inputs.ids("carried").is_empty();
+        let waiting: Vec<String> = self.inputs.messages.fields().iter()
+            .filter(|(mid, _)| !self.inputs.phases.has(mid)).map(|(k, _)| k.clone()).collect();
+        for mid in waiting {
+            if carry || ended || !permitted {
+                self.inputs.mark(&mid, "carried")?;
+                carry = true;
+                continue;
+            }
+            // Serialize Codex RPCs so a refusal also fences later inputs.
+            if !self.host.supports_steer() || !self.inputs.ids("steered").is_empty() { break; }
+            let mut req = Json::op("steer");
+            req.set("uuid", Json::string(&mid));
+            req.set("prompt", Json::Text(turn::input(self.inputs.messages.get(&mid), false)));
+            self.inputs.mark(&mid, "dispatching")?;
+            self.handle(&req, now).map_err(|_| UNCERTAIN.to_string())?;
+            let phase = if self.host.steer_read(&mid) { "applied" } else { "steered" };
+            self.inputs.mark(&mid, phase)?;
+        }
+
+        let pending = if permitted {
+            self.inputs.acknowledge(&self.aid, now, hub)?
+        } else {
+            self.inputs.ack = None;
+            false
+        };
+        if !ended { return Ok(false); }
+        if pending && !unconfirmed { return Ok(true); }
+        let carried = self.inputs.ids("carried");
+        if !carried.is_empty() {
+            if permitted && !unconfirmed && self.completion.get("outcome").text() == "completed" &&
+                !self.exited && carried.iter().all(|mid| self.inputs.messages.has(mid)) {
+                self.followup(now, &carried)?;
+                return Ok(true);
+            }
+            let ids = carried.iter().map(|v| Json::string(v)).collect();
+            self.completion.set("undelivered", Json::List(ids));
+        }
+        if !self.inputs.prior_answer.is_empty() {
+            let text = self.completion.get("text").text();
+            let combined = if text.is_empty() { self.inputs.prior_answer.clone() }
+                else { format!("{}\n\n{}", self.inputs.prior_answer, text) };
+            self.completion.set("text", Json::Text(combined));
+            self.inputs.prior_answer.clear();
+        }
+        for (k, prior) in [("tokens_in", self.inputs.prior_input), ("tokens_out", self.inputs.prior_output)] {
+            if prior > 0 {
+                self.completion.set(k, Json::uint(prior.saturating_add(self.completion.get(k).number())));
+            }
+        }
+        self.inputs.prior_input = 0;
+        self.inputs.prior_output = 0;
+        Ok(false)
+    }
+
+    fn followup(&mut self, now: u64, carried: &[String]) -> Result<(), String> {
+        let mut messages = Vec::new();
+        let mut req = Json::op("turn");
+        req.set("uuid", Json::string(&id()?));
+        req.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
+        for mid in carried {
+            messages.push(turn::input(self.inputs.messages.get(mid), true));
+            self.inputs.mark(mid, "dispatching")?;
+        }
+        req.set("prompt", Json::Text(messages.join("\n\n")));
+        let text = self.completion.get("text").text();
+        if !self.inputs.prior_answer.is_empty() && !text.is_empty() { self.inputs.prior_answer.push_str("\n\n"); }
+        self.inputs.prior_answer.push_str(text);
+        self.inputs.prior_input = self.inputs.prior_input.saturating_add(self.completion.get("tokens_in").number());
+        self.inputs.prior_output = self.inputs.prior_output.saturating_add(self.completion.get("tokens_out").number());
+        for key in ["outcome", "text", "tokens_in", "tokens_out", "usage"] { self.completion.remove(key); }
+        self.handle(&req, now).map_err(|_| UNCERTAIN.to_string())?;
+        for mid in carried { self.inputs.mark(mid, "followup")?; }
+        Ok(())
+    }
+}

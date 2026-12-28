@@ -1,6 +1,7 @@
 //! One scheduler owns the admission, lease and upload state. HTTP requests
 //! progress independently of the child stream and of other attempts.
 mod worker;
+mod inputs;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
 use crate::lifecycle::Lifecycle;
@@ -236,7 +237,7 @@ impl Engine {
                     "inputs" if reply.ok() => {
                         let current = self.lifecycle.apply(&event("observe", aid, now));
                         if !current.get("lost").flag() && !current.get("stopped").flag() {
-                            w.control(body, now, &self.hub, &mut self.requests);
+                            w.control(body);
                         }
                     }
                     "place" if reply.ok() && body.get("reserved").flag() => {
@@ -315,7 +316,11 @@ impl Engine {
                 if w.started && !w.interrupted && !w.completion.has("outcome") {
                     w.tick(now)?;
                 }
-                if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
+                let input_pending = w.settle_inputs(now, &self.hub, !s.get("lost").flag() &&
+                    !s.get("stopped").flag() && !self.stopping && !state.get("draining").flag());
+                if input_pending {
+                    // Continue lease and upload work until control delivery settles.
+                } else if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
                     if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
                 } else if w.completion.has("outcome") {
                     let park = w.keep && !w.exited && !s.get("lost").flag() && !self.stopping &&
@@ -337,6 +342,7 @@ impl Engine {
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
             w.upload(&self.hub, &mut self.load, now * 1000);
+            if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
             if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
                 worktrees::clear_personal(&self.config, &w.bot,
                     worktrees::room(&w.attempt), &w.aid)?;
@@ -395,7 +401,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
             let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
             schedule(queue, "started", aid, call, now);
         }
-    } else if w.started && !w.interrupted && now >= w.next_input &&
+    } else if w.started && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
         !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {
         let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
         schedule(queue, "inputs", aid, call, now);
