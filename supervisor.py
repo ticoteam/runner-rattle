@@ -51,6 +51,12 @@ def disk_blobs(root, cwd, args):
             marker.stat().st_size > 64 or marker.read_bytes() != b"disposable-disk-fixture-v1" or
             not (cwd / ".git").is_dir() or (cwd / ".git").is_symlink()):
         return False
+    return regular_blobs(cwd, args)
+
+
+def regular_blobs(cwd, args):
+    if args[:3] != ["hash-object", "--no-filters", "--"] or not 4 <= len(args) <= 67:
+        return False
     total = 0
     for name in args[3:]:
         if (not isinstance(name, str) or len(name) > 1024 or "\\" in name or
@@ -64,6 +70,63 @@ def disk_blobs(root, cwd, args):
         if stat.st_uid != os.getuid() or stat.st_nlink != 1 or stat.st_size > 1 << 20 or total > 8 << 20:
             return False
     return True
+
+
+def registered_task(root, cwd, args, record):
+    """Restrict two operations to the named disposable worktree registration."""
+    projects = root / "projects"
+    registry = projects / ".rattle-worktrees"
+    if not isinstance(record, str):
+        return False
+    marker = root / record
+    if (marker.parent != registry or marker.suffix != ".json" or below(root, marker) != marker or
+            not marker.is_file() or marker.stat().st_nlink != 1 or marker.stat().st_size > 65536):
+        return False
+    data = json.loads(marker.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("path"), str):
+        return False
+    original = projects / data["path"]
+    if (not original.is_relative_to(projects) or original == projects or below(projects, original) != original or
+            original.is_relative_to(registry) or original.is_relative_to(projects / "repos")):
+        return False
+    allowed = [original]
+    slot = data.get("release_slot")
+    if slot:
+        if not isinstance(slot, str) or not re.fullmatch(r"[A-Za-z0-9._~-]{1,40}-[0-9]{8}T[0-9]{6}Z(?:-[2-9])?", slot):
+            return False
+        parked = original.parent / ".left-behind" / slot / "checkout"
+        if below(projects, parked) != parked:
+            return False
+        allowed.append(parked)
+    moving = args[:3] == ["worktree", "move", "--"]
+    if moving:
+        if len(args) != 5 or len(allowed) != 2:
+            return False
+        source, destination = [below(projects, cwd / arg) for arg in args[3:]]
+        if ({source, destination} != set(allowed) or destination.exists() or destination.is_symlink() or
+                not destination.parent.is_dir()):
+            return False
+    else:
+        source = cwd
+        if source not in allowed or not regular_blobs(source, args):
+            return False
+    pointer = source / ".git"
+    if (not pointer.is_file() or pointer.is_symlink() or pointer.stat().st_nlink != 1 or
+            pointer.stat().st_size > 4096):
+        return False
+    line = pointer.read_text().strip()
+    if not line.startswith("gitdir: "):
+        return False
+    admin = Path(line[8:])
+    if not admin.is_absolute() or below(projects, admin) != admin or admin.parent.name != "worktrees":
+        return False
+    common = admin.parent.parent
+    backlink = admin / "gitdir"
+    if (common.name != ".git" or (moving and common.parent != cwd) or backlink.is_symlink() or
+            not backlink.is_file() or backlink.stat().st_size > 4096 or backlink.read_text().strip() != str(pointer)):
+        return False
+    info = common.stat()
+    return data.get("expected_base") == f"{info.st_dev}-{info.st_ino}"
 
 
 def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
@@ -400,9 +463,10 @@ class Processes:
                             or repo != below(self.root, cwd / args[5])):
                         raise ValueError("invalid synthetic fetch")
                     args[5] = str(repo)
-            elif args and args[0] == "hash-object":
-                if not disk_blobs(self.root, cwd, args):
-                    raise ValueError("invalid disk object comparison")
+            elif args[:2] == ["worktree", "move"] or (args and args[0] == "hash-object"):
+                if not (disk_blobs(self.root, cwd, args) or
+                        registered_task(self.root, cwd, args, req.get("worktree_marker"))):
+                    raise ValueError("invalid generated checkout operation")
             elif args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
                 if not cwd.is_relative_to(self.root / "disk-fixture"):
                     raise ValueError("invalid disk fixture")

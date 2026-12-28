@@ -1,6 +1,6 @@
 // Opt-in loopback worktree actions. The hub can request only locally approved
 // links. Every operation takes the same workspace and Git gates as the CLI.
-use super::{Json, command, storage};
+use super::{Json, command_mode, storage};
 use crate::hub::{Call, Hub};
 
 pub struct Maintenance {
@@ -84,15 +84,19 @@ impl Maintenance {
         let mut worktrees = Json::new();
         worktrees.set(repo, policy);
         local.set("worktrees", worktrees);
-        let invoke = |op: &str| command(&local, &[op.to_string(), repo.to_string()]);
         let details = listed.get("detail");
         let closed = matches!(listed.get("task_status").text(), "closed" | "done" | "declined")
             || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag();
-        if let Some(action) = self.actions.iter().find(|a| a.get("link_id").text() == id) {
+        let pending = self.actions.iter().find(|a| a.get("link_id").text() == id);
+        let release_requested = !closed && details.get("release_requested").flag();
+        let release = release_requested && idle && listed.get("task_status").text() == "open" &&
+            spec.get("allow_release").flag() && pending.is_some_and(|action| action.get("release").flag());
+        let invoke = |op: &str| command_mode(&local, &[op.to_string(), repo.to_string()], release && op == "remove");
+        if let Some(action) = pending {
             let op = match action.get("action").text() {
                 "prepare" if idle && !closed => "add",
                 "restore" if idle && !closed => "restore",
-                "remove" if closed => "remove",
+                "remove" if closed || release => "remove",
                 _ => "",
             };
             let retry = self.attempts.get(id);
@@ -143,7 +147,7 @@ impl Maintenance {
                 result.set("backed_up", Json::string(copy));
             }
             let open_review = matches!(listed.get("prs_finished"), Json::Flag(false));
-            if idle && config.get("synthetic_backup").flag() && (!closed || open_review)
+            if idle && !release_requested && config.get("synthetic_backup").flag() && (!closed || open_review)
                 && row.get("state").text() == "present"
                 && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
                 && now >= self.backups.get(id).number() {
@@ -210,7 +214,7 @@ impl Maintenance {
                 let root = config.get("projects_dir").text();
                 let root = if root.is_empty() { "projects" } else { root };
                 let path = format!("{root}/{}", spec.get("path").text());
-                if !action.is_some_and(|a| a.get("action").text() == "remove") ||
+                if !action.is_some_and(|a| a.get("action").text() == "remove" && !a.get("release").flag()) ||
                     protects(active, spec.get("task_id").text(), &path) {
                     if let Some(action) = action { held.push(action.clone()); }
                     if let Some(previous) = self.report.list().iter().find(|row| row.get("link_id").text() == id) {

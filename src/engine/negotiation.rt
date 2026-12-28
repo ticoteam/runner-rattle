@@ -54,7 +54,7 @@ pub fn capabilities(config: &Json, assignments: &Json) -> Json {
             "voice_session_resume_v1" | "make_page" => true,
             "model_sign_out_v1" | "model_remove_v1" | "model_connect_v1" |
             "claude_login_v1" | "plan_usage_v1" => accounts,
-            "model_subscriptions_v1" | "model_subscription_activation_v1" =>
+            "model_subscriptions_v1" | "model_subscription_activation_v1" | "plan_switch_resume_v1" =>
                 accounts && config.get("synthetic_plans").flag(),
             "computer_logins_v1" => crate::services::computer_logins(config, assignments),
             "compute_jobs_v1" => config.get("fake_docker").flag() &&

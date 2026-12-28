@@ -172,7 +172,7 @@ def step(root, hub, runtime, aid, plan, session):
         p.terminate()
         assert p.wait(timeout=10) == 0
     assert hub.reads == int(bool(plan) and aid != "disabled") and hub.beats, aid
-    assert "model_subscriptions_v1" in hub.beats[0], aid
+    assert {"model_subscriptions_v1", "plan_switch_resume_v1"} <= set(hub.beats[0]), aid
     if runtime == "antigravity":
         homes = list((root / "state-switch").glob("acp-plan-*"))
         if aid == "replace":

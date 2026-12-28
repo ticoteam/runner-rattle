@@ -4,6 +4,7 @@
 mod storage;
 mod kept;
 mod recovery;
+mod release;
 mod git;
 mod rooms;
 pub mod relationship;
@@ -168,7 +169,7 @@ fn removing(config: &Json, task: &str) -> bool {
         && !config.get("task_busy").flag()
 }
 
-fn remove(config: &Json, base: &str, path: &str, row: &Json) -> Answer<()> {
+fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
     let task = row.get("task_id").text();
     if !removing(config, task) {
         return Err("Task reopened or bot is running".to_string());
@@ -199,7 +200,7 @@ fn remove(config: &Json, base: &str, path: &str, row: &Json) -> Answer<()> {
     if crate::services::pending_under(&current, path) {
         return Err("Kept worktree pending file publication".to_string());
     }
-    git::remove(base, path)
+    git::remove(base, path, marker)
 }
 
 fn report(mut row: Json, full: &str, details: &Json) -> Json {
@@ -211,6 +212,10 @@ fn report(mut row: Json, full: &str, details: &Json) -> Json {
 }
 
 pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
+    command_mode(config, args, false)
+}
+
+fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json> {
     if args.len() < 2 {
         return Err("Expected worktree operation and repository or path".to_string());
     }
@@ -308,10 +313,21 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         return Ok(report(row, &path, &git::inspect(&base, &path, &branch)?));
     }
     if op == "remove" {
-        remove(config, &base, &path, &row)?;
+        if releasing {
+            release::park(config, &root, &base, &path, &marker, &mut row)?;
+        } else {
+            remove(config, &base, &path, &marker, &row)?;
+        }
         state(&mut row, "removed");
         storage::store(&root, &marker, &row)?;
         return Ok(report(row, &path, &Json::new()));
+    }
+    if row.has("release_slot") {
+        if op != "restore" { return Err("Released worktree requires restore".to_string()); }
+        release::resume(config, &root, &base, &path, &marker, &mut row)?;
+        state(&mut row, "ready");
+        storage::store(&root, &marker, &row)?;
+        return Ok(report(row, &path, &git::inspect(&base, &path, &branch)?));
     }
     let preserve = op == "restore" && row.get("checkout_state").text() == "removed" &&
         ((present && spec.get("keep_obstruction").flag()) || row.has("retention_slot"));

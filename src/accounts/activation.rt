@@ -24,12 +24,17 @@ fn delivery(row: &Json) -> bool {
 
 pub fn prepare(config: &Json, a: &mut Json) -> bool {
     a.remove("_managed_plans");
-    let requests = a.get("subscriptions").list();
-    if requests.is_empty() || !requests.iter().any(|r| r.get("synthetic").flag()) { return true; }
+    let managed = config.get("synthetic_plans").flag();
+    let supplied = a.get("subscriptions");
+    if matches!(supplied, Json::Null) { return true; }
+    let requests = supplied.list();
+    if requests.is_empty() && matches!(supplied, Json::List(_)) { return true; }
+    if !managed && !requests.iter().any(|r| r.get("synthetic").flag()) { return true; }
     let valid = config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
         (config.get("synthetic_acp_plans").flag() ||
             !requests.iter().any(|r| r.get("runtime").text() == "antigravity")) &&
-        !a.has("attempt_credential") && !a.has("synthetic_subscription") && requests.len() <= 2 &&
+        !a.has("attempt_credential") && !a.has("synthetic_subscription") &&
+        !requests.is_empty() && requests.len() <= 2 &&
         requests.iter().all(metadata) && (requests.len() == 1 ||
             (requests[0].get("runtime").text() != requests[1].get("runtime").text() &&
              requests[0].get("id").text() != requests[1].get("id").text()));

@@ -303,3 +303,5 @@ import review
 review.exercise(BINARY, HOST)
 import departures
 departures.exercise(BINARY, HOST)
+import release
+release.exercise(BINARY, HOST)

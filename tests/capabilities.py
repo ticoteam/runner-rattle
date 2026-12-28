@@ -49,7 +49,7 @@ voice_sessions_v1 voice_session_resume_v1 antigravity_acp_v1""".split())
 optional = set("""model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 inbox_rewrites_v1
 inbox_rewrites_v2 push_hints_v1 voice_inputs_v1 relay_hints_v1 burst_preparation_v1 compute_jobs_v1
 browser_v1 plan_usage_v1 computer_logins_v1 compute_jobs_v2 burst_lease_v1""".split())
-managed = {"model_subscriptions_v1", "model_subscription_activation_v1"}
+managed = {"model_subscriptions_v1", "model_subscription_activation_v1", "plan_switch_resume_v1"}
 enabled = base | optional | managed
 settings = dict(synthetic_accounts=True, synthetic_plans=True, features=dict(computer_logins_v1=True),
                 synthetic_events=True, sync_bots=True, synthetic_inbox=True, burst_managed=True,

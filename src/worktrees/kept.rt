@@ -25,7 +25,7 @@ fn stem(name: &str) -> String {
     format!("{shortened}~{digest:08x}")
 }
 
-fn valid(slot: &str, name: &str) -> bool {
+pub(super) fn valid(slot: &str, name: &str) -> bool {
     let Some(suffix) = slot.strip_prefix(&format!("{}-", stem(name))) else { return false };
     let bytes = suffix.as_bytes();
     if bytes.len() != 16 && (bytes.len() != 18 || bytes[16] != b'-' || !(b'2'..=b'9').contains(&bytes[17])) {
@@ -43,7 +43,7 @@ fn valid(slot: &str, name: &str) -> bool {
     true
 }
 
-fn reserve(holder: &str, name: &str) -> Answer<String> {
+pub(super) fn reserve(holder: &str, name: &str) -> Answer<String> {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| REFUSED.to_string())?.as_secs();
     let utc = crate::accounts::stamp(seconds).ok_or_else(|| REFUSED.to_string())?;
     let date = utc.trim_end_matches("+00:00").replace('-', "").replace(':', "");

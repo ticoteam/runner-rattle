@@ -1,0 +1,139 @@
+//! A release of an open fixture task retains the complete linked checkout.
+//! No reset, prune, force, removal or ref publication is involved.
+use super::{Answer, Json, git, kept, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const KEEP: &str = "Kept worktree because its release could not be verified";
+
+fn authorized(config: &Json, base: &str, path: &str, row: &Json) -> Answer<()> {
+    let current = regular::text("runner.json", regular::CONTENT)?;
+    let fresh = Json::parse(&current).ok_or_else(|| KEEP.to_string())?;
+    let id = row.get("link_id").text();
+    let key = row.get("repo").text();
+    let task = row.get("task_id").text();
+    let spec = fresh.get("synthetic_worktree_links").get(id);
+    let sandbox = storage::canonical(".")?;
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') ||
+        !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) ||
+        !base.starts_with("projects/repos/") || !path.starts_with("projects/tasks/") ||
+        !spec.get("allow_release").flag() ||
+        spec.stringify() != config.get("synthetic_worktree_links").get(id).stringify() ||
+        fresh.get("projects_dir").text() != "projects" || fresh.get("repos").get(key).text() != base ||
+        fresh.get("runner_id").text() != config.get("runner_id").text() ||
+        fresh.get("task_closed").flag() || fresh.get("closed_tasks").get(task).flag() ||
+        fresh.get("task_busy").flag() || spec.get("repo").text() != key ||
+        spec.get("task_id").text() != task || spec.get("bot").text() != config.get("bot").text() ||
+        spec.get("path").text() != row.get("path").text() ||
+        spec.get("branch").text() != row.get("branch").text() ||
+        crate::services::pending_under(&fresh, path) {
+        return Err(KEEP.to_string());
+    }
+    Ok(())
+}
+
+fn identity(path: &str) -> Answer<String> {
+    if !storage::exists(path)? { return Err(KEEP.to_string()); }
+    let info = fs::symlink_metadata(path).map_err(|_| KEEP.to_string())?;
+    if !info.is_dir() { return Err(KEEP.to_string()); }
+    Ok(format!("{}-{}", info.dev(), info.ino()))
+}
+
+fn clean(base: &str, path: &str, marker: &str, row: &Json) -> Answer<String> {
+    let branch = row.get("branch").text();
+    let details = git::inspect(base, path, branch)?;
+    if details.get("operation_in_progress").flag() || details.get("dirty").flag() ||
+        details.get("kept_ignored").flag() || details.get("unpushed").number() != 0 ||
+        git::named(base)? == branch {
+        return Err(KEEP.to_string());
+    }
+    git::verify_files(path, marker)?;
+    Ok(details.get("head").text().to_string())
+}
+
+fn slot(root: &str, base: &str, marker: &str, row: &Json) -> Answer<String> {
+    let (parent, name) = row.get("path").text().rsplit_once('/').ok_or_else(|| KEEP.to_string())?;
+    let leaf = row.get("release_slot").text();
+    if !kept::valid(leaf, name) || git::rebuildable(parent) { return Err(KEEP.to_string()); }
+    let rel = format!("{parent}/.left-behind");
+    storage::exclusive(root, marker, &rel)?;
+    let holder = storage::place(root, base, &rel)?;
+    let parked = format!("{holder}/{leaf}/checkout");
+    storage::exists(&parked)?;
+    Ok(parked)
+}
+
+fn clear(row: &mut Json) {
+    row.remove("release_slot");
+    row.remove("release_identity");
+    row.remove("release_head");
+}
+
+fn unchanged(base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
+    if identity(path)? != row.get("release_identity").text() ||
+        clean(base, path, marker, row)? != row.get("release_head").text() {
+        return Err(KEEP.to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn park(config: &Json, root: &str, base: &str, path: &str, marker: &str, row: &mut Json) -> Answer<()> {
+    authorized(config, base, path, row)?;
+    if row.has("release_slot") {
+        let retained = slot(root, base, marker, row)?;
+        if !storage::exists(path)? {
+            return unchanged(base, &retained, marker, row);
+        }
+        if storage::exists(&retained)? { return Err(KEEP.to_string()); }
+        unchanged(base, path, marker, row)?;
+        clear(row);
+    }
+    if row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() {
+        return Err(KEEP.to_string());
+    }
+    let revision = clean(base, path, marker, row)?;
+    let original = identity(path)?;
+    let (parent, name) = row.get("path").text().rsplit_once('/').ok_or_else(|| KEEP.to_string())?;
+    if git::rebuildable(parent) { return Err(KEEP.to_string()); }
+    let rel = format!("{parent}/.left-behind");
+    storage::exclusive(root, marker, &rel)?;
+    let holder = storage::place(root, base, &rel)?;
+    if !storage::exists(&holder)? { fs::create_dir(&holder).map_err(|_| KEEP.to_string())?; }
+    if storage::exists(&format!("{holder}/.git"))? { return Err(KEEP.to_string()); }
+    let reserved = kept::reserve(&holder, name)?;
+    row.set("release_slot", Json::Text(reserved));
+    row.set("release_identity", Json::Text(original));
+    row.set("release_head", Json::Text(revision));
+    storage::store(root, marker, row)?;
+    let retained = slot(root, base, marker, row)?;
+    authorized(config, base, path, row)?;
+    unchanged(base, path, marker, row)?;
+    git::relocate(base, marker, path, &retained)?;
+    if unchanged(base, &retained, marker, row).is_err() || authorized(config, base, path, row).is_err() {
+        // Leave both paths intact on ambiguity. The reservation remains
+        // readable in the registry even after an interrupted move.
+        if !storage::exists(path)? && identity(&retained)? == row.get("release_identity").text() &&
+            git::relocate(base, marker, &retained, path).is_ok() {
+            clear(row);
+            storage::store(root, marker, row)?;
+        }
+        return Err(KEEP.to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn resume(config: &Json, root: &str, base: &str, path: &str, marker: &str, row: &mut Json) -> Answer<()> {
+    authorized(config, base, path, row)?;
+    let retained = slot(root, base, marker, row)?;
+    if !storage::exists(path)? {
+        unchanged(base, &retained, marker, row)?;
+        authorized(config, base, path, row)?;
+        git::relocate(base, marker, &retained, path)?;
+    }
+    if storage::exists(&retained)? { return Err(KEEP.to_string()); }
+    unchanged(base, path, marker, row)?;
+    clear(row);
+    Ok(())
+}

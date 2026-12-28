@@ -15,7 +15,8 @@ primary = dict(synthetic=True, runtime="codex", id="blue")
 candidate = dict(synthetic=True, runtime="claude", id="green")
 direct = dict(primary, kind="codex_login", revision=2)
 next_plan = dict(candidate, kind="claude_login", revision=4)
-offers = ["model_subscriptions_v1", "model_subscription_activation_v1"]
+offers = ["model_subscriptions_v1", "model_subscription_activation_v1", "plan_switch_resume_v1"]
+invalid_claims = ("off", "invalid", "unlisted", "partial", "object", "wrong-runtime")
 live = {row["runtime"]: dict(subscription=row["id"], revision=row["revision"])
         for row in [direct, next_plan]}
 
@@ -60,6 +61,8 @@ class Hub(BaseHTTPRequestHandler):
                 accepted["subscriptions"] = [dict(next_plan, synthetic=False)]
             elif hub.case == "ambiguous":
                 accepted["subscriptions"] = [next_plan, next_plan]
+            elif hub.case == "both":
+                accepted["subscriptions"] = [direct, next_plan]
             elif hub.case == "denied":
                 return self.reply({}, 403)
             return self.reply(accepted)
@@ -146,6 +149,14 @@ def exercise(root, hub, case):
         job["subscriptions"] = [dict(candidate, activate=True)]
     if case == "invalid":
         job["subscriptions"][1]["id"] = "../unused"
+    if case == "unlisted":
+        job["subscriptions"] = [dict(runtime="codex", id="blue")]
+    if case == "partial":
+        job["subscriptions"] = [primary, dict(candidate, synthetic=False)]
+    if case == "wrong-runtime":
+        job["subscriptions"][1]["runtime"] = "claude&other=unused"
+    if case == "object":
+        job["subscriptions"] = {"codex": "blue"}
     if case == "rejected":
         job["subscriptions"] = [primary]
         job.pop("fallback_models")
@@ -175,18 +186,18 @@ def exercise(root, hub, case):
         assert hub.beats[1] == [name for name in hub.beats[0] if name != offers[1]]
         assert all(offers[0] in beat and offers[1] not in beat for beat in hub.beats[1:])
     started = (root / "started").read_text().splitlines() if (root / "started").exists() else []
-    expected = [] if case in ("off", "invalid", "stale", "premature", "held") else ["codex"]
-    if case in ("auto", "held", "named"):
+    expected = [] if case in (*invalid_claims, "stale", "premature", "held") else ["codex"]
+    if case in ("auto", "held", "named", "both"):
         expected.append("claude")
     assert started == expected, case
     assert hub.live == [[live[kind]] for kind in expected], case
-    calls = [] if case in ("off", "invalid", "held") else ["direct"]
-    if case not in ("off", "invalid", "stale", "premature", "unused", "named", "rejected"):
+    calls = [] if case in (*invalid_claims, "held") else ["direct"]
+    if case not in (*invalid_claims, "stale", "premature", "unused", "named", "rejected"):
         calls.append("activate")
     assert hub.fetch == calls, case
-    success = case in ("auto", "held", "named", "unused", "rejected")
+    success = case in ("auto", "held", "named", "unused", "rejected", "both")
     assert hub.done["outcome"] == ("completed" if success else "failed"), case
-    if case in ("auto", "named"):
+    if case in ("auto", "named", "both"):
         assert hub.done["fallback"] == "claude", case
     if case in ("unused", "rejected"):
         assert hub.done["usage"]["billing"] == "subscription", case
@@ -198,7 +209,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        for situation in ("auto", "unused", "named", "held", "off", "rejected", "invalid", "stale", "premature",
+        for situation in ("auto", "unused", "named", "held", *invalid_claims, "rejected", "both", "stale", "premature",
                           "rollback", "denied", "mismatch", "different", "ambiguous", "unmarked"):
             with tempfile.TemporaryDirectory(prefix="runner-rattle-activation-", dir="/tmp") as tmp:
                 exercise(Path(tmp), server, situation)

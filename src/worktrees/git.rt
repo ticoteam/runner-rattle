@@ -212,7 +212,50 @@ pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bo
     Ok(())
 }
 
-pub fn remove(base: &str, path: &str) -> Answer<()> {
+fn registered_command(cwd: &str, marker: &str, args: Vec<Json>) -> Answer<String> {
+    let mut command = Json::op("git");
+    command.set("worktree_marker", Json::string(marker));
+    command.set("cwd", Json::string(cwd));
+    command.set("args", Json::List(args));
+    Ok(process::exchange(&command)?.get("text").text().to_string())
+}
+
+pub(super) fn relocate(base: &str, marker: &str, source: &str, destination: &str) -> Answer<()> {
+    if !storage::exists(source)? || storage::exists(destination)? {
+        return Err("Release location changed".to_string());
+    }
+    registered_command(base, marker, vec![Json::string("worktree"), Json::string("move"), Json::string("--"),
+        Json::Text(from_base(base, source)), Json::Text(from_base(base, destination))])?;
+    Ok(())
+}
+
+// Check tracked bytes directly. Git status can trust cached size and time.
+// Refuse special modes, unmerged entries or oversized synthetic checkouts.
+fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
+    let err = "Cannot confirm all tracked worktree contents";
+    let listing = git(path, &["ls-files", "--stage", "-z"])?;
+    let mut expected = String::new();
+    let mut args = vec![Json::string("hash-object"), Json::string("--no-filters"), Json::string("--")];
+    for entry in listing.split('\0') {
+        if entry.is_empty() { continue; }
+        let (metadata, file) = entry.split_once('\t').ok_or_else(|| err.to_string())?;
+        let fields: Vec<&str> = metadata.split(' ').collect();
+        if fields.len() != 3 || !matches!(fields[0], "100644" | "100755") || fields[2] != "0" ||
+            !matches!(fields[1].len(), 40 | 64) || !fields[1].bytes().all(|b| b.is_ascii_hexdigit()) ||
+            args.len() >= 67 || storage::relative(file).is_err() {
+            return Err(err.to_string());
+        }
+        expected.push_str(fields[1]);
+        expected.push('\n');
+        args.push(Json::string(file));
+    }
+    if args.len() > 3 && registered_command(path, marker, args)? != expected {
+        return Err("Worktree has modified tracked files".to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn verify_files(path: &str, marker: &str) -> Answer<()> {
     // Git ignores whole generated directories. An unrelated checkout inside
     // one must survive. A scan failure is enough reason to defer removal.
     let mut todo = vec![path.to_string()];
@@ -234,6 +277,9 @@ pub fn remove(base: &str, path: &str) -> Answer<()> {
                 }
                 continue;
             }
+            if name.eq_ignore_ascii_case(".rattle-preserve") {
+                return Err("Kept an explicitly protected worktree".to_string());
+            }
             let kind = entry.file_type().map_err(|_| err.to_string())?;
             if kind.is_dir() {
                 todo.push(format!("{}/{}", folder, name));
@@ -242,6 +288,11 @@ pub fn remove(base: &str, path: &str) -> Answer<()> {
             }
         }
     }
+    verify_tracked(path, marker)
+}
+
+pub fn remove(base: &str, path: &str, marker: &str) -> Answer<()> {
+    verify_files(path, marker)?;
     let destination = from_base(base, path);
     git(base, &["worktree", "remove", "--", &destination])?;
     Ok(())
