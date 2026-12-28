@@ -1,0 +1,68 @@
+name: Checked Rattle
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['src/**', 'proofs/**', 'specs/**', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/bazel.sh', 'ci/checked.sh']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  graph:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    outputs:
+      compiler: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - run: bash ci/bazel.sh
+      - name: Resolve checked rules and test harness
+        run: bazel query 'deps(//:runner_test) + deps(//:optimized)' --output=label_kind | wc -l
+        shell: bash
+      - name: Check compiler availability
+        id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: echo '::warning::Compiler unavailable. Graph only. All Rattle builds, tests and proofs skipped.'
+  checked:
+    needs: graph
+    if: needs.graph.outputs.compiler == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            runner-rs
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - run: bash ci/bazel.sh
+      - run: bash ci/checked.sh
