@@ -22,14 +22,22 @@ def emit(**args):
     print(json.dumps(args), flush=True)
 def mark(name):
     (root / name).write_text(str(time.monotonic()))
+def launch(runtime):
+    with (root / "processes").open("a") as f:
+        print(runtime, os.getpid(), file=f, flush=True)
 '''
 
 PI = PREAMBLE + r'''
+launch("pi")
 mark("primary")
 for line in sys.stdin:
     if json.loads(line)["type"] != "prompt":
         continue
-    if (root / "fallback").exists():
+    if (root / "held-pi").exists():
+        time.sleep(1.55)
+        mark("under-pressure")
+        emit(type="message_end", message=dict(role="assistant", content="success"))
+    elif (root / "fallback").exists():
         time.sleep(1.55)
         mark("limit")
         emit(type="message_end", message=dict(role="assistant", stopReason="error", errorMessage="usage limit"))
@@ -39,6 +47,7 @@ for line in sys.stdin:
 '''
 
 CLAUDE = PREAMBLE + r'''
+launch("claude")
 mark("secondary")
 for line in sys.stdin:
     if json.loads(line)["type"] == "user":
@@ -46,6 +55,7 @@ for line in sys.stdin:
 '''
 
 CODEX = PREAMBLE + r'''
+launch("codex")
 mark("primary")
 for line in sys.stdin:
     row = json.loads(line)
@@ -93,12 +103,17 @@ def exercise(case, root, h):
     h.case, h.claimed, h.calls, h.done, h.delayed = case, False, [], Event(), False
     runtime = "codex" if case == "allocated" else "pi"
     config = dict(runtime=runtime, harness=runtime, model="synthetic")
+    if case.startswith("held-"):
+        config.update(runtime="claude", harness="claude", primary_held="2099-01-01T00:00:00Z",
+                      fallback=dict(harness=case[5:], model="synthetic-fallback"))
+        (root / case).touch()
     if case == "fallback":
         config["fallback"] = dict(harness="claude", model="synthetic")
         (root / "fallback").touch()
     h.claim = dict(id=case, bot="demo", config=config, lease_seconds=90, message=dict(body="test"))
     if case != "legacy":
-        h.claim.update(start_reserved=case != "pending", start_reservation_seconds=180)
+        h.claim.update(start_reserved=case != "pending" and not case.startswith("held-"),
+                       start_reservation_seconds=180)
 
     # Only the health sampler sees these changing readings. Lease renewal,
     # admission and provider activity all use real elapsed time.
@@ -141,7 +156,19 @@ def exercise(case, root, h):
             assert waits[:2] == ["computer busy: memory 98%", "computer busy: memory 82%"], waits
             assert not places[0][1] and not places[-1][1] and places[-1][0] >= 3.6
             assert stamp("primary") >= at >= 3.6
-        if case == "allocated":
+        if case.startswith("held-"):
+            [(actual, pid)] = [line.split() for line in (root / "processes").read_text().splitlines()]
+            assert actual == case[5:] and int(pid) > 0
+            assert done["primary_held"] and done["fallback"] == actual
+            assert places and all("waiting" not in row and t <= at for t, row in places)
+            if actual == "pi":
+                # Pi starts its process on the first prompt, after /started.
+                assert "harness_allocated" not in started and stamp("primary") >= at
+                assert any(stamp("primary") < t < stamp("under-pressure") for t, _ in calls("renew"))
+                assert done["text"] == "success"
+            else:
+                assert stamp("primary") < at and any(row.get("harness_allocated") for _, row in places)
+        if case in ("allocated", "held-codex"):
             assert started["harness_allocated"] and started["thread_id"] == "prepared"
             assert started["load_snapshot"]["mem_pct"] >= 82 and stamp("prompt") >= at
             assert all("waiting" not in row for _, row in places)
@@ -154,7 +181,7 @@ def exercise(case, root, h):
           "renewals", len(calls("renew")), "elapsed", round(end, 3), flush=True)
 
 
-for case in ("legacy", "pending", "allocated", "fallback"):
+for case in ("legacy", "pending", "allocated", "fallback", "held-pi", "held-codex"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
             exercise(case, Path(tmp), hub)

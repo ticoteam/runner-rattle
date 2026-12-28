@@ -275,7 +275,7 @@ def run(root, binary, hub):
     for case in CASES:
         row = hub.done[case]
         validate_completion(row)
-        if case in ("failed", "declined", "postfailed") or case.startswith("silent"):
+        if case in ("failed", "declined", "postfailed", "answered") or case.startswith("silent"):
             check(row["outcome"] == "failed", "failure outcome " + case)
         else:
             check(row["outcome"] == "completed" and (case in CODEX or row["text"] == "ok"),
@@ -289,6 +289,12 @@ def run(root, binary, hub):
                   "task session kind " + case)
         events = hub.events.get(case, [])
         check("fixture-private-stderr" not in json.dumps([events, row]), "private stderr in event")
+        if case == "answered":
+            error, = [e["payload"] for e in events if e["kind"] == "error"]
+            check(error["error"] == "ok" and "exit_code" not in error and not error.get("process_exit"),
+                  "answered result supersedes startup warning")
+            check(not any(e["kind"] == "message" and e["payload"].get("final") for e in events),
+                  "answered failure has no final message")
         if case.startswith("silent"):
             errors = [e["payload"] for e in events if e["kind"] == "error"]
             expected_reason = {"silentexit": "exit code 1", "silentroot": "user other than root",

@@ -279,8 +279,9 @@ def run(root, binary, server):
             events = server.events[case]
             check(not any(event["kind"] == "message" and event["payload"].get("final") for event in events),
                   "failure published a final answer")
-            check(any(event["kind"] == "error" and "exit code 7" in event["payload"].get("error", "")
-                      for event in events), "missing child exit status")
+            error, = [event["payload"] for event in events if event["kind"] == "error"]
+            check(error["error"] == "done" and "exit_code" not in error and not error.get("process_exit"),
+                  "failed answer should retain the provider's description")
         trace = root / "fake" / (case + ".actions")
         check(trace.exists() and trace.read_text().splitlines() == expected, "session actions " + case)
         status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted", "eofcrash": "failed",

@@ -4,6 +4,7 @@ use super::{Answer, Json, git, kept, storage};
 use crate::bot_files::regular;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+mod rebased;
 
 const KEEP: &str = "Kept worktree because its release could not be verified";
 
@@ -20,6 +21,7 @@ fn authorized(config: &Json, base: &str, path: &str, row: &Json) -> Answer<()> {
         !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) ||
         !base.starts_with("projects/repos/") || !path.starts_with("projects/tasks/") ||
         !spec.get("allow_release").flag() ||
+        (row.has("release_equivalent") && spec.get("reviewed_rebase").stringify() != row.get("release_equivalent").stringify()) ||
         spec.stringify() != config.get("synthetic_worktree_links").get(id).stringify() ||
         fresh.get("projects_dir").text() != "projects" || fresh.get("repos").get(key).text() != base ||
         fresh.get("runner_id").text() != config.get("runner_id").text() ||
@@ -45,7 +47,8 @@ fn clean(base: &str, path: &str, marker: &str, row: &Json) -> Answer<String> {
     let branch = row.get("branch").text();
     let details = git::inspect(base, path, branch)?;
     if details.get("operation_in_progress").flag() || details.get("dirty").flag() ||
-        details.get("kept_ignored").flag() || details.get("unpushed").number() != 0 ||
+        details.get("kept_ignored").flag() ||
+        (details.get("unpushed").number() != 0 && !rebased::reviewed(base, path, row, &details)?) ||
         git::named(base)? == branch {
         return Err(KEEP.to_string());
     }
@@ -66,6 +69,7 @@ fn slot(root: &str, base: &str, marker: &str, row: &Json) -> Answer<String> {
 }
 
 fn clear(row: &mut Json) {
+    row.remove("release_equivalent");
     row.remove("release_slot");
     row.remove("release_identity");
     row.remove("release_head");
@@ -92,6 +96,11 @@ pub(super) fn park(config: &Json, root: &str, base: &str, path: &str, marker: &s
     }
     if row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() {
         return Err(KEEP.to_string());
+    }
+    row.remove("release_equivalent");
+    let reviewed = config.get("synthetic_worktree_links").get(row.get("link_id").text()).get("reviewed_rebase");
+    if config.get("_reviewed_release").flag() && matches!(reviewed, Json::Object(_)) {
+        row.set("release_equivalent", reviewed.clone());
     }
     let revision = clean(base, path, marker, row)?;
     let original = identity(path)?;

@@ -95,7 +95,7 @@ pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
             h.echo.awaiting = None;
             h.error = "Claude did not read a follow-up message within 120 s. It was not applied".to_string();
             h.stop(out, true);
-            claude::exited(h, out, false);
+            claude::exited(h, out, None);
             return;
         }
     }

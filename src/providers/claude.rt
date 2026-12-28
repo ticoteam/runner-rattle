@@ -345,7 +345,7 @@ pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
             h.claude_limit_at = Some(h.elapsed_ms);
         } else if h.elapsed_ms.saturating_sub(started) >= 20000 {
             h.stop(out, true);
-            exited(h, out, false);
+            exited(h, out, None);
         }
     }
 }
@@ -444,7 +444,7 @@ fn release(h: &mut Host, out: &mut Vec<Json>) {
     if !h.echo.answered() || background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
     if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {
-        exited(h, out, false);
+        exited(h, out, None);
     } else { h.stop(out, false); }
 }
 
@@ -467,25 +467,36 @@ pub(super) fn startup_failure(code: &Json, stderr: &str) -> Option<&'static str>
     None
 }
 
-pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
+pub fn exited(h: &mut Host, out: &mut Vec<Json>, failed_exit: Option<&Json>) {
     h.goal_log.poll(h.elapsed_ms, true, out);
     usage::settle(h, out);
     if h.interrupted { complete(h, out); return; }
-    if !nonzero && h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
+    if let (Some(code), Some(last)) = (failed_exit, h.pending.last()) {
+        // A non-kept turn also needs a clean exit. Prefer the provider's
+        // description to any startup warning that was printed on stderr.
+        let details: Vec<&str> = last.get("errors").list().iter().map(|e| e.text())
+            .filter(|e| !e.is_empty()).collect();
+        if !details.is_empty() { h.error = details.join("; "); }
+        if h.error.is_empty() { h.error = last.get("result").text().to_string(); }
+        if h.error.is_empty() { h.error = last.get("subtype").text().to_string(); }
+        if h.error.is_empty() { h.error = crate::flight::diagnostics::reason(code); }
+    } else if failed_exit.is_none() && h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
         h.error = "Claude exited before reading a follow-up message. It was not applied".to_string();
     }
     if !h.error.is_empty() {
         let mut event = failure(&h.error);
         event.set("auth_retry", Json::Flag(false));
         failure::claude(h, &mut event);
-        if nonzero && !h.pending.is_empty() && h.error.starts_with("No conversation found with session ID") {
+        if failed_exit.is_some() && !h.pending.is_empty() && h.error.starts_with("No conversation found with session ID") {
             event.set("missing_session", Json::Flag(true));
         }
+        if let Some(code) = failed_exit {
+            if matches!(code, Json::Num(value) if value.starts_with('-')) {
+                event.set("exit_code", code.clone());
+                event.set("process_exit", Json::Flag(true));
+            }
+        }
         finish(h, out, event);
-    } else if nonzero {
-        // The caller reports a sanitized process failure. A success
-        // frame alone does not establish a clean non-kept exit.
-        return;
     } else if let Some(last) = h.pending.last() {
         h.steer_ids = Json::new();
         if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }

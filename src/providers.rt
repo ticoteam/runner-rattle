@@ -560,7 +560,7 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         let stopped = matches!(eof, Some(claude::Closed::Terminating(_) | claude::Closed::Killed)) &&
             matches!(code, Json::Num(value) if matches!(value.as_str(), "-15" | "-9")) &&
             h.pending.last().is_some_and(|row| !row.get("is_error").flag());
-        claude::exited(h, out, nonzero && !stopped);
+        claude::exited(h, out, if nonzero && !stopped { Some(code) } else { None });
     }
     if h.provider == "antigravity" && h.acp_history.work.holding { acp::spent(h, out); }
     if !h.active { return; }

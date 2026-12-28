@@ -1679,7 +1679,9 @@ def claude_exit(program, case):
         if case == "missing":
             check(terminal.get("missing_session"), "missing session lost on stop")
         elif not ok:
-            compare(terminal["exit_code"], code, "signed exit code")
+            compare(terminal["error"], "answer", "result supplies failure detail")
+            compare(terminal.get("exit_code"), code if code < 0 else None, "signed exit code")
+            compare(terminal.get("process_exit", False), code < 0, "signal with result")
         compare(host.send("tick", elapsed_ms=40000), [], "late kill after exit")
 
 

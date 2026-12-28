@@ -98,6 +98,8 @@ impl Maintenance {
         let release_requested = !closed && details.get("release_requested").flag();
         let release = release_requested && idle && listed.get("task_status").text() == "open" &&
             spec.get("allow_release").flag() && pending.is_some_and(|action| action.get("release").flag());
+        local.set("_reviewed_release", Json::Flag(release && listed.get("prs_finished").flag() &&
+            listed.get("default_branch").text() == "main"));
         let invoke = |op: &str| command_mode(&local, &[op.to_string(), repo.to_string()], release && op == "remove");
         if let Some(action) = pending {
             let op = match action.get("action").text() {
