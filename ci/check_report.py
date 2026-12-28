@@ -78,3 +78,50 @@ with tempfile.TemporaryDirectory() as directory:
             continue
         raise AssertionError("accepted invalid group")
 print("Synthetic report controls passed. No measurements from these fixtures.")
+
+
+def dependency_checks():
+    """Exercise only the scheduling decisions. No sampled output is produced."""
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(
+            os.environ, RUNNER_TEMP=scratch, CACHE_STATE="cold", STUDY_ROUND="1"):
+        os.chdir(scratch)
+        import study
+        order = []
+
+        def inject(label, *args, **kwargs):
+            order.append(label)
+            return 42 if label in refusals else 0
+
+        def edit(_):
+            order.append("edit")
+
+        def sample(path, mode):
+            return {"mode": mode, "build_id": "control"}
+
+        with patch.object(study, "run", inject), patch.object(study, "inspect", sample), \
+                patch.object(study, "behavior_edit", edit):
+            for refusals, included, excluded in (
+                ({"unit", "suite", "proofs"}, {"suite", "edit", "optimized-suite"}, set()),
+                ({"clean-debug"}, {"unit", "proofs", "optimized-suite"}, {"suite", "edit", "noop"}),
+                ({"clean-optimized"}, {"suite", "unit", "edit", "proofs"}, {"optimized-suite"}),
+                ({"compile-reaper"}, {"clean-debug", "proofs", "clean-optimized"}, {"suite", "optimized-suite"}),
+            ):
+                order.clear()
+                study.failures.clear()
+                study.binaries.clear()
+                study.profile()
+                assert included <= set(order) and excluded.isdisjoint(order)
+                assert {f["phase"] for f in study.failures} == refusals
+            refusals = {"runtime-suite", "overlap-1", "http-10-fixed"}
+            order.clear()
+            study.failures.clear()
+            study.runtime()
+            assert order.count("idle") == order.count("overlap-30") == order.count("http-30-adaptive") == 5
+            assert len(study.failures) == 11 and all(f["status"] == 42 for f in study.failures)
+            assert all(f["round"] in range(1, 6) for f in study.failures)
+        print("Study scheduling preserved independent phases and retained injected failures.")
+
+
+dependency_checks()

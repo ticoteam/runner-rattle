@@ -26,16 +26,19 @@ repo = f"--repository_cache={store}/repo"
 flags = ["--jobs=3", "--sandbox_default_allow_network=false"]
 bazel = ["bazel", "--batch"]
 os.environ["MEASURE_FLAVOR"] = "checked-study"
+failures = []
+binaries = []
 
 
 def phase(label, *args, stdout=None):
     status = run(label, list(args), stdout=stdout)
     if status:
-        raise SystemExit(status)
+        failures.append(dict(phase=label, status=status, round=int(os.environ["STUDY_ROUND"])))
+    return status == 0
 
 
 def build(label, group, target):
-    phase(label, *bazel, "build", *flags, repo, f"--disk_cache={store}/{group}", target)
+    return phase(label, *bazel, "build", *flags, repo, f"--disk_cache={store}/{group}", target)
 
 
 def inspect(path, mode):
@@ -46,7 +49,7 @@ def inspect(path, mode):
 
 
 def clean(group):
-    phase(f"clean-before-{group}", *bazel, "clean")
+    return phase(f"clean-before-{group}", *bazel, "clean")
 
 
 def behavior_edit(expected):
@@ -56,44 +59,56 @@ def behavior_edit(expected):
     assert contents.count(target) == 1
     try:
         file.write_text(contents.replace(target, target.replace('"dev"', '"dev-probe"')))
-        phase("edit-stamp", sys.executable, "ci/stamp.py")
+        if not phase("edit-stamp", sys.executable, "ci/stamp.py"):
+            return
         # No warm worker can reuse a previous round's edited variant.
-        phase("incremental-edit", *bazel, "build", *flags, repo, "//:runner")
-        assert subprocess.check_output(["bazel-bin/runner", "--release"]).strip() == b"dev-probe"
-        assert inspect("bazel-bin/runner", "edited")["build_id"] != expected
+        if phase("incremental-edit", *bazel, "build", *flags, repo, "//:runner"):
+            assert subprocess.check_output(["bazel-bin/runner", "--release"]).strip() == b"dev-probe"
+            assert inspect("bazel-bin/runner", "edited")["build_id"] != expected
     finally:
         file.write_text(contents)
-        phase("restore-stamp", sys.executable, "ci/stamp.py")
+        if not phase("restore-stamp", sys.executable, "ci/stamp.py"):
+            raise RuntimeError("Cannot restore the baseline fingerprint")
 
 
 def profile():
-    phase("compile-reaper", "bash", "ci/reaper.sh")
+    reaper = phase("compile-reaper", "bash", "ci/reaper.sh")
     phase("fetch", *bazel, "fetch", repo, "//:runner_test", "//:optimized")
-    build("clean-debug", "debug", "//:runner")
-    debug = inspect("bazel-bin/runner", "debug")
-    build("noop", "debug", "//:runner")
+    debug = build("clean-debug", "debug", "//:runner")
+    if debug:
+        binaries.append(inspect("bazel-bin/runner", "debug"))
+        build("noop", "debug", "//:runner")
     phase("unit", *bazel, "test", *flags, repo, f"--disk_cache={store}/debug",
           "--nocache_test_results", "--test_output=errors", "//:runner_test")
-    phase("suite", "bash", "ci/test.sh", "bazel-bin/runner", "reference")
-    behavior_edit(debug["build_id"])
-    clean("proofs")
-    build("proofs", "proofs", "//:runner.tests")
-    clean("optimized")
-    build("clean-optimized", "optimized", "//:optimized")
-    opt = inspect("bazel-bin/runner.optimized", "optimized")
-    assert debug["build_id"] == opt["build_id"]
-    phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/runner.optimized", "reference")
-    return [debug, opt]
+    if debug:
+        if reaper:
+            phase("suite", "bash", "ci/test.sh", "bazel-bin/runner", "reference")
+        try:
+            behavior_edit(binaries[0]["build_id"])
+        except (AssertionError, subprocess.CalledProcessError):
+            failures.append(dict(phase="verify-behavior-edit", round=round_id))
+    if clean("proofs"):
+        build("proofs", "proofs", "//:runner.tests")
+    if clean("optimized") and build("clean-optimized", "optimized", "//:optimized"):
+        binaries.append(inspect("bazel-bin/runner.optimized", "optimized"))
+        if reaper:
+            phase("optimized-suite", "bash", "ci/test.sh", "bazel-bin/runner.optimized", "reference")
+        if debug and binaries[0]["build_id"] != binaries[1]["build_id"]:
+            failures.append(dict(phase="source-fingerprint", round=round_id))
 
 
 def runtime():
-    phase("compile-reaper", "bash", "ci/reaper.sh")
-    build("runtime-build", "runtime", "//:optimized")
+    reaper = phase("compile-reaper", "bash", "ci/reaper.sh")
+    if not build("runtime-build", "runtime", "//:optimized"):
+        return
     path = "bazel-bin/runner.optimized"
-    phase("runtime-suite", "bash", "ci/test.sh", path, "reference")
-    data = inspect(path, "optimized")
+    binaries.append(inspect(path, "optimized"))
+    if reaper:
+        phase("runtime-suite", "bash", "ci/test.sh", path, "reference")
     with (dest / "pacer.jsonl").open("w") as out:
         phase("modeled", "bash", "tests/delivery/run.sh", path, "both", "5", stdout=out)
+    if not reaper:
+        return
     for n in range(1, 6):
         os.environ["STUDY_ROUND"] = str(n)
         for size in (1, 10, 30):
@@ -105,19 +120,24 @@ def runtime():
             for policy in policies:
                 phase(f"http-{size}-{policy}" if size else "idle", sys.executable, "ci/paced.py",
                       path, str(size), policy, str(n))
-    return [data]
 
 
-compiler = Path("toolchain/rattle/build/rattle")
-summary = dict(kind=cache, round=round_id, revision=os.environ["GITHUB_SHA"],
-               run=os.environ["GITHUB_RUN_ID"], system=platform.machine(), jobs=3,
-               compiler_revision=subprocess.check_output(["git", "-C", "toolchain", "rev-parse", "HEAD"],
-                                                         text=True).strip(),
-               compiler_sha256=hashlib.file_digest(compiler.open("rb"), "sha256").hexdigest(),
-               bazel=Path(".bazelversion").read_text().strip(), flags=flags,
-               started_ns=time.time_ns(), binaries=[])
-try:
-    summary["binaries"] = runtime() if cache == "runtime" else profile()
-finally:
-    summary.update(finished_ns=time.time_ns())
-    (dest / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+if __name__ == "__main__":
+    compiler = Path("toolchain/rattle/build/rattle")
+    summary = dict(kind=cache, round=round_id, revision=os.environ["GITHUB_SHA"],
+                   run=os.environ["GITHUB_RUN_ID"], system=platform.machine(), jobs=3,
+                   compiler_revision=subprocess.check_output(["git", "-C", "toolchain", "rev-parse", "HEAD"],
+                                                             text=True).strip(),
+                   compiler_sha256=hashlib.file_digest(compiler.open("rb"), "sha256").hexdigest(),
+                   bazel=Path(".bazelversion").read_text().strip(), flags=flags,
+                   started_ns=time.time_ns(), binaries=binaries, failures=failures)
+    try:
+        if cache == "runtime":
+            runtime()
+        else:
+            profile()
+        if failures:
+            raise SystemExit("Study phases failed. Retaining partial measurements.")
+    finally:
+        summary.update(finished_ns=time.time_ns())
+        (dest / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

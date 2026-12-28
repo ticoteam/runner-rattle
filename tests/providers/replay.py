@@ -1648,7 +1648,8 @@ def claude_windows(program, case):
         host.send("turn", prompt="main")
         for _ in range(2):
             host.incoming(dict(type="rate_limit_event", rate_limit_info=info))
-        readings = [dict(kind="rate_limits", window_minutes=minutes, used_percent=percent,
+        readings = [dict(kind="rate_limits", window_minutes=minutes,
+                         used_percent=None if percent is None else float(percent),
                          resets_at=stamp, status=status) for minutes, percent, stamp, status in expected]
         compare([e for e in host.events if e["kind"] == "rate_limits"], readings, "usage windows and deduplication")
 
@@ -2219,7 +2220,7 @@ def acp_events(program, case):
         compare(failure["limit"], case != "auth", "failure quota")
         offsets = {"notice": 30 * 3600, "warning": 282, "structured": 5}
         if case in offsets:
-            compare(datetime.fromisoformat(failure["resets_at"]).timestamp(), now + offsets[case], "reset delay")
+            compare(datetime.fromisoformat(failure["resets_at"]).timestamp(), float(now + offsets[case]), "reset delay")
         else:
             check("resets_at" not in failure, "invalid reset delay")
         if case in ("notice", "warning"):

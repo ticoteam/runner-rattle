@@ -164,3 +164,14 @@ Both failed attempts restored the fixed-point compiler and started without a Baz
 | [eceadaa](https://github.com/ticoteam/runner-rattle/actions/runs/52345441288/job/161899577170) | 652.63 | 2291.63 + 70.95 | 3.62 | 9,139,324 | 95,496 / 13,071,304 | 492,792 / 922,530 | 1 |
 
 [997fb80](https://github.com/ticoteam/runner-rattle/actions/runs/52348209480/job/161909179768) passed the checked test-crate build step from 17:32:51 to 17:46:12 UTC. Those 801 seconds are GitHub step duration. They exclude application builds, test execution and the benchmark. The first standard-library action cache appeared at 17:45:24 UTC with 1,561,977,442 compressed bytes. A successful save says nothing about the next job's action hit rate.
+
+### Handling incomplete samples
+
+From D100, independent measurements continue after a failed command. The debug
+and optimized suites require their own build and the reaper. Neither requires
+a successful unit or proof phase. An edited build must restore the baseline
+fingerprint before later builds. A missing reaper prevents subprocess workloads.
+The phase file retains exit codes, the summary lists failures, and the worker
+still fails. A failed worker cannot contribute to a complete comparison.
+The report controls inject failing exit codes in a separate temporary directory
+to check scheduling. Those controls contribute no timings to a study.
