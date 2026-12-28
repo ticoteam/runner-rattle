@@ -94,16 +94,19 @@ impl Maintenance {
             let valid = generation.is_empty() || (op == "remove" && details.get("delete_requested").flag()
                 && generation == details.get("cleanup_retry_generation").text());
             if !op.is_empty() && valid && (explicit || now >= retry.get("due").number()) {
-                if invoke(op).is_ok() {
-                    self.attempts.remove(id);
-                } else {
+                if let Err(reason) = invoke(op) {
                     let count = if explicit { 1 } else { retry.get("count").number().saturating_add(1) };
                     let mut fail = Json::new();
                     let delay = (300_000u64 << (count-1).min(7)).min(21_600_000);
                     fail.set("due", Json::uint(now.saturating_add(delay)));
                     fail.set("count", Json::uint(count));
                     fail.set("generation", Json::string(generation));
+                    if op == "restore" && reason == "Expected a linked Git worktree" {
+                        fail.set("occupied", Json::Flag(true));
+                    }
                     self.attempts.set(id, fail);
+                } else {
+                    self.attempts.remove(id);
                 }
             }
         }
@@ -114,7 +117,8 @@ impl Maintenance {
         if let Json::Text(updated) = listed.get("updated") {
             if updated.len() <= 40 { result.set("record_updated", Json::string(updated)); }
         }
-        if let Ok(row) = invoke("inspect") {
+        let inspection = invoke("inspect");
+        if let Ok(row) = &inspection {
             for key in ["state", "branch", "dirty_files"] {
                 if row.has(key) { result.set(key, row.get(key).clone()); }
             }
@@ -131,7 +135,9 @@ impl Maintenance {
                 copy.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
                 result.set("backed_up", Json::string(copy));
             }
-            if idle && config.get("synthetic_backup").flag() && !closed && row.get("state").text() == "present"
+            let open_review = matches!(listed.get("prs_finished"), Json::Flag(false));
+            if idle && config.get("synthetic_backup").flag() && (!closed || open_review)
+                && row.get("state").text() == "present"
                 && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
                 && now >= self.backups.get(id).number() {
                 let delay = if let Ok(backup) = invoke("backup") {
@@ -144,7 +150,18 @@ impl Maintenance {
                 self.backups.set(id, Json::uint(now.saturating_add(delay)));
             }
         }
-        if self.attempts.has(id) {
+        // Report only fixed descriptions. A fresh inspection is more useful
+        // than an old failure unless the restore explains that exact refusal.
+        if self.attempts.get(id).get("occupied").flag() {
+            result.set("error", Json::string("Restore refused because the path is occupied by another folder"));
+        } else if let Err(reason) = inspection {
+            if reason == "Expected a linked Git worktree" {
+                result.set("error", Json::string("Tracked path is not a Git worktree"));
+            } else if reason != "No registered task worktree" {
+                result.set("error", Json::string("Cannot verify the tracked worktree"));
+            }
+        }
+        if !result.has("error") && self.attempts.has(id) {
             result.set("error", Json::string("Worktree action failed, history kept"));
         }
         Some(result)

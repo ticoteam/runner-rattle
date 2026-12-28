@@ -22,11 +22,12 @@ config = dict(runner_id="sim", synthetic_accounts=True, fixture_epoch_s=17600000
 
 
 def replay():
-    own = dict(id="login-turn", config=dict(runtime="codex"))
+    own = dict(id="login-turn", config=dict(runtime="codex"), _billing=dict(codex="subscription"))
     full = dict(op="window", attempt=job, window_minutes=10080, used_percent=77)
     events = [
         dict(op="window", attempt=own, window_minutes=300, used_percent=12.5, plan_type="pro"),
         dict(op="window", attempt=own, window_minutes=300, used_percent=101),
+        dict(op="window", attempt=dict(own, _billing={}), window_minutes=300, used_percent=25),
         full, dict(op="readiness"),
         dict(op="beat", subscription_usage_sources=True),
         dict(op="window", attempt=job, scope="model", used_percent=99),
@@ -47,6 +48,29 @@ def replay():
     assert complete["claude"]["model_weekly"]["used_percent"] == 99
     assert complete["claude"]["weekly"]["attempt_id"] == "hold"
     assert "account" not in last["codex"] and "five_hour" not in last["codex"]
+
+
+def limited():
+    first = "2025-10-09T09:53:20+00:00"
+    last = "2025-10-09T12:53:20+00:00"
+    attempt = dict(job, limit_resets_at=True)
+    spent = dict(op="window", attempt=attempt, status="rejected", resets_at=last)
+    check = dict(op="limit", attempt=attempt, completion=dict(limited=True))
+    events = [
+        dict(spent, scope="model"), check,
+        dict(spent, window_minutes=300, resets_at=first), check,
+        dict(spent, window_minutes=10080, used_percent=100, status="allowed"), check,
+        dict(check, completion=dict(limited=True, limit_resets_at="provider")),
+        dict(check, attempt=job),
+        dict(check, attempt=dict(attempt, synthetic_subscription=dict(plan, id="other"))),
+        dict(spent, window_minutes=10080, resets_at="2026-02-01T00:00:00Z"),
+        dict(check, at_ms=3600001),
+    ]
+    rows = subprocess.run([binary, "--accounts"], text=True,
+                          input=json.dumps(dict(config=config, events=events)) + "\n",
+                          capture_output=True, check=True, timeout=10)
+    resets = [r["actions"][0].get("limit_resets_at") for r in json.loads(rows.stdout)["states"] if r["actions"]]
+    assert resets == [None, first, last, "provider", None, None, None]
 
 
 class Hub(BaseHTTPRequestHandler):
@@ -126,6 +150,7 @@ for line in sys.stdin:
 
 
 replay()
+limited()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-usage-", dir="/tmp") as temp:
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)

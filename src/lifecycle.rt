@@ -13,6 +13,8 @@ fn control_truth_table() {
     }
 }
 mod keeper;
+mod preparation;
+pub use preparation::Preparation;
 mod renew;
 mod version;
 
@@ -40,6 +42,7 @@ pub struct Lifecycle {
     follower: Follower,
     remote: Remote,
     renewer: renew::Renewer,
+    preparing: Option<preparation::Timer>,
     processes: u64,
     pending: bool,
     job_hold: bool,
@@ -53,6 +56,7 @@ impl Lifecycle {
             keeper: Keeper::new(number_or(config, "keep_limit", 8)),
             drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
             renewer: renew::Renewer::default(),
+            preparing: None,
             processes: 0, pending: false, job_hold: false,
         }
     }
@@ -131,7 +135,7 @@ impl Lifecycle {
                 self.pending = false;
                 self.drain.confirm(event, self.now);
                 self.attempts.push(Attempt::new(event, self.now));
-                self.renewer.add(aid, self.now);
+                self.renewer.add(aid, self.now, self.preparing.take());
             }
             "end_ran" | "background" => {
                 self.keeper.by_owner(aid, op == "end_ran", event.get("busy").flag());
@@ -192,6 +196,19 @@ impl Lifecycle {
         out.set("restart_ready", Json::Flag(restarting && !self.busy() && !self.job_hold));
         self.follower.observe(out);
         self.keeper.observe(out);
+    }
+
+    pub fn register(&mut self, claim: &Json, managed: bool) -> Result<Option<Preparation>, String> {
+        let mut watch = None;
+        if managed {
+            let (local, timer) = preparation::pair();
+            self.preparing = Some(timer);
+            watch = Some(local);
+        }
+        let applied = self.apply(claim);
+        self.preparing = None;
+        if !applied.get("ok").flag() { return Err("lease refused".to_string()); }
+        Ok(watch)
     }
 
     pub fn apply(&mut self, event: &Json) -> Json {

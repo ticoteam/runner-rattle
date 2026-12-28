@@ -239,7 +239,22 @@ impl Worker {
         let command = turn::command(&self.attempt);
         begin.set("command", Json::Flag(command));
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
-        let prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id());
+        let mut prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id());
+        if matches!(self.attempt.get("config").get("runtime").text(), "antigravity" | "agy") &&
+            self.attempt.get("resumed").flag() {
+            let strict = self.attempt.get("continuing").flag() || !self.attempt.get("continue_thread").text().is_empty();
+            begin.set("require_existing", Json::Flag(strict));
+            if !strict && !command {
+                let mut replacement = self.attempt.clone();
+                replacement.set("_replaced", Json::Flag(true));
+                for key in ["_side_ran", "resumed", "seen_notes"] { replacement.remove(key); }
+                replacement.set("session_notice", Json::string(
+                    "New session: your previous session here was not on this computer. Review the recent conversation above."));
+                let text = turn::prompt(&replacement);
+                if self.host.acp_refresh() { prompt = text.clone(); }
+                begin.set("acp_replacement", Json::Text(text));
+            }
+        }
         if !self.host.session_id().is_empty() && self.recovery.cache.metadata.is_some() {
             let prior = turn::sessions::record(&self.attempt, &self.directory);
             if prior.get("context").number() > 0 {
@@ -257,7 +272,7 @@ impl Worker {
             begin.set("turn_text", Json::string(&self.recovery.cache.turn_text));
         }
         if !self.watch_note.is_empty() && !command {
-            let prompt = format!("{}\n\n{}", self.watch_note, begin.get("prompt").text());
+            let prompt = turn::before_header(&self.attempt, begin.get("prompt").text().to_string(), &self.watch_note);
             begin.set("prompt", Json::Text(prompt));
         }
         self.recovery.cache.sending(&self.attempt, begin.get("prompt").text());

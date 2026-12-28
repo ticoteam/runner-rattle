@@ -155,8 +155,21 @@ pub fn prompt(attempt: &Json) -> String {
     let body = if !attempt.has("message") && attempt.has("prompt") {
         text(attempt, "prompt").to_string()
     } else { context::render(attempt) };
-    let notice = text(attempt, "session_notice");
-    if notice.is_empty() { body } else { format!("{}\n\n{}", notice, body) }
+    before_header(attempt, body, text(attempt, "session_notice"))
+}
+
+// Keep the run header as the final section in a rendered message. The
+// plain prompt entrypoint also accepts fixtures with no message structure.
+pub fn before_header(attempt: &Json, body: String, notice: &str) -> String {
+    if notice.is_empty() { return body; }
+    if !attempt.has("message") { return format!("{notice}\n\n{body}"); }
+    let header = text(attempt, "run_header");
+    if !header.trim().is_empty() {
+        if let Some(prefix) = body.strip_suffix(header).and_then(|s| s.strip_suffix("\n\n")) {
+            return format!("{prefix}\n\n{notice}\n\n{header}");
+        }
+    }
+    format!("{body}\n\n{notice}")
 }
 
 pub fn input(message: &Json, late: bool) -> String {

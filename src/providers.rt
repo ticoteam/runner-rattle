@@ -60,6 +60,7 @@ pub struct Host {
     acp_answer: Json,
     acp_usage: Json,
     acp_loaded: bool,
+    acp_history: acp_store::History,
     pi_queue: Vec<String>,
     pi_clear: Option<u64>,
     waiting: String,
@@ -158,6 +159,9 @@ impl Host {
     // A spawn, a queued stdin write or a prepared thread alone is not a receipt.
     pub fn took_prompt(&self) -> bool { self.accepted_turn }
 
+    pub fn acp_replaced(&self) -> bool { self.acp_history.replaced && self.confirmed }
+    pub fn acp_refresh(&self) -> bool { self.acp_history.owed }
+
     pub fn steer_read(&self, mid: &str) -> bool {
         !matches!(self.provider.as_str(), "codex" | "pi") || self.recorded.iter().any(|seen| seen == mid)
     }
@@ -182,6 +186,7 @@ impl Host {
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
+            acp_history: acp_store::History::default(),
             pi_queue: Vec::new(), pi_clear: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
@@ -209,6 +214,11 @@ impl Host {
         self.task_declined = false;
         self.goal_active = self.goal.has("action") && !matches!(self.goal.get("action").text(), "pause" | "clear");
         self.acp_wait.clear();
+        self.acp_history.replaced = false;
+        self.acp_history.since = None;
+        self.acp_history.busy.clear();
+        self.acp_history.prompt = req.get("acp_replacement").text().to_string();
+        self.acp_history.required = req.get("require_existing").flag();
         self.acp_answer = Json::Null;
         self.acp_usage = Json::new();
         self.pi_queue.clear();
@@ -262,6 +272,9 @@ impl Host {
 
     fn call(&mut self, out: &mut Vec<Json>, method: &str, params: Json) {
         if self.prestart && self.setup_since.is_some() { self.setup_since = Some(self.elapsed_ms); }
+        if self.provider == "antigravity" {
+            self.acp_history.since = if self.elapsed_ms == 0 { None } else { Some(self.elapsed_ms) };
+        }
         self.rpc += 1;
         self.waiting = method.to_string();
         send(out, rpc(method, params, self.rpc));
@@ -535,6 +548,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
             }
             if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
+            if h.active && h.provider == "antigravity" { acp::tick(h, &mut out); }
             if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
         }
         "interrupt" | "steer" | "background" => control(h, req, &mut out),
@@ -561,7 +575,7 @@ pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
-        !(h.active && h.goal_log.enabled()) { return Vec::new(); }
+        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity")) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

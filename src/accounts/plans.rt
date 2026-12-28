@@ -64,6 +64,17 @@ impl Plans {
         moved
     }
 
+    // A refusal forces a fresh read for this revision only. A late reply
+    // must leave holders that have already moved forward alone.
+    pub fn acknowledged(&mut self, id: &str, expected: u64, revision: Option<u64>) {
+        for row in &mut self.rows {
+            if row.id == id && row.revision == expected &&
+                matches!(row.kind.as_str(), "claude_login" | "codex_login") {
+                row.revision = revision.filter(|v| *v >= expected).unwrap_or(0);
+            }
+        }
+    }
+
     pub fn release(&mut self, aid: &str, park: bool, now: u64) {
         if park {
             if let Some(held) = self.rows.iter_mut().find(|r| r.aid == aid) {

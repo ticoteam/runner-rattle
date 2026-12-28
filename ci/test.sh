@@ -22,6 +22,7 @@ test "$("$bin" --version)" = "tico-runner 0.5.4"
 phase core delivery bash tests/delivery/test.sh "$bin" || fail=1
 phase core models bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
 phase core providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
+phase core acp python3 tests/providers/acp.py "$bin" || fail=1
 phase core children python3 tests/providers/children.py "$bin" || fail=1
 phase core resume python3 tests/providers/restart.py "$bin" || fail=1
 phase core threads python3 tests/providers/threads.py "$bin" || fail=1
@@ -34,6 +35,9 @@ phase core afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
 phase admission isolation python3 tests/isolation/run.py "$bin" || fail=1
 phase admission health python3 tests/health.py "$bin" || fail=1
 phase admission cold python3 tests/cold.py "$bin" || fail=1
+for case in fast slow refusal stop expired; do
+    phase admission "preparation-$case" python3 tests/lifecycle/grace.py "$bin" "$case" || fail=1
+done
 phase admission capacity python3 tests/providers/capacity.py "$bin" || fail=1
 phase core turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 phase storage worktrees python3 tests/worktrees/run.py "$bin" || fail=1

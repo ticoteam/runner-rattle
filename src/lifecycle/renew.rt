@@ -14,6 +14,7 @@ struct Registration {
     due: u64,
     sent: u64,
     call: Option<Call>,
+    timer: Option<super::preparation::Timer>,
 }
 
 enum Command {
@@ -60,6 +61,9 @@ fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Ren
         }
         for row in &mut rows {
             let elapsed = row.origin.elapsed().as_millis() as u64;
+            if let Some(timer) = &mut row.timer {
+                if timer.done(&hub, &row.aid, elapsed) { row.timer = None; }
+            }
             if elapsed < row.due { continue; }
             if row.call.is_none() {
                 row.sent = row.registered.saturating_add(elapsed);
@@ -107,14 +111,14 @@ impl Renewer {
         Some(Pipe { commands, replies })
     }
 
-    pub fn add(&mut self, aid: &str, now: u64) {
+    pub fn add(&mut self, aid: &str, now: u64, timer: Option<super::preparation::Timer>) {
         if self.url.is_empty() { return; }
         if self.pipe.is_none() { self.pipe = self.open(); }
         let Some(pipe) = &self.pipe else { return };
         self.next += 1;
         let row = Registration {
             aid: aid.to_string(), serial: self.next, origin: Instant::now(), registered: now,
-            due: self.every, sent: 0, call: None,
+            due: self.every, sent: 0, call: None, timer,
         };
         if pipe.commands.send(Command::Add(row)).is_ok() {
             self.live.push((aid.to_string(), self.next));
@@ -160,9 +164,9 @@ fn stale_renewal_after_re_registration() {
     let mut renewer = Renewer::default();
     renewer.url = "http://127.0.0.1:14567".to_string();
     renewer.pipe = Some(Pipe { commands, replies });
-    renewer.add("one", 100);
+    renewer.add("one", 100, None);
     renewer.remove("one");
-    renewer.add("one", 200);
+    renewer.add("one", 200, None);
     assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));
     assert!(matches!(pending.try_recv(), Ok(Command::Drop(1))));
     assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));

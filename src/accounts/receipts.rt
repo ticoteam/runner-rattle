@@ -1,0 +1,84 @@
+//! A supervised recheck saves an interrupted outcome before launch and a
+//! verified result before upload. Only synthetic labels cross a restart.
+use super::{Json, label, report};
+use crate::bot_files::regular;
+
+const MAX_BYTES: u64 = 65_536;
+const MAX_PENDING: usize = 128;
+
+#[derive(Default)]
+pub struct Receipts {
+    file: String,
+    rows: Vec<Json>,
+    blocked: bool,
+}
+
+pub fn revision(value: &Json) -> Option<u64> {
+    if let Json::Num(n) = value { n.parse::<u64>().ok() } else { None }
+}
+
+pub fn valid(row: &Json) -> bool {
+    row.get("synthetic").flag() && !row.has("value") &&
+        matches!(row.get("provider").text(), "" | "claude" | "codex") &&
+        revision(row.get("revision")).is_some() &&
+        ["lease", "subscription"].iter().all(|k| label(row.get(k).text()) && report::ordinary(row.get(k).text()))
+}
+
+fn parse(data: &str) -> Option<Vec<Json>> {
+    let Json::List(rows) = Json::parse(data)? else { return None };
+    if rows.len() > MAX_PENDING { return None; }
+    for (i, row) in rows.iter().enumerate() {
+        if !valid(row) || row.fields().len() != 6 ||
+            !matches!(row.get("provider").text(), "claude" | "codex") ||
+            !matches!(row.get("state").text(), "succeeded" | "failed") ||
+            rows[..i].iter().any(|older| older.get("lease").text() == row.get("lease").text()) {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+impl Receipts {
+    pub fn open(&mut self, directory: &str) -> Vec<Json> {
+        if directory.is_empty() { return Vec::new(); }
+        self.file = format!("{directory}/_plan_reports.json");
+        match std::fs::symlink_metadata(&self.file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            _ => {}
+        }
+        if let Some(rows) = regular::text(&self.file, MAX_BYTES).ok().and_then(|text| parse(&text)) {
+            self.rows = rows.clone();
+            rows
+        } else {
+            self.blocked = true;
+            Vec::new()
+        }
+    }
+
+    pub fn update(&mut self, lease: &str, replacement: Option<Json>) -> bool {
+        if self.blocked { return false; }
+        let mut next = self.rows.clone();
+        next.retain(|r| r.get("lease").text() != lease);
+        if let Some(row) = replacement {
+            if !valid(&row) || row.get("lease").text() != lease || next.len() >= MAX_PENDING { return false; }
+            next.push(row);
+        }
+        if !self.file.is_empty() {
+            let data = Json::List(next.clone()).stringify();
+            if regular::write(&self.file, data.as_bytes(), MAX_BYTES, false).is_err() { return false; }
+        }
+        self.rows = next;
+        true
+    }
+}
+
+#[test]
+fn only_known_fixture_fields_survive_a_restart() {
+    let row = r#"{"synthetic":true,"provider":"codex","lease":"a","subscription":"s","revision":3,"state":"failed"}"#;
+    assert!(parse(&format!("[{row}]")).is_some());
+    assert!(parse(&format!("[{row},{row}]")).is_none());
+    for broken in [row.replace("\"a\"", "\"../a\""), row.replace(":3", ":3.5"),
+        row.replace(":3", ":3,\"other\":1"), row.replace("failed", "unchecked")] {
+        assert!(parse(&format!("[{broken}]")).is_none());
+    }
+}

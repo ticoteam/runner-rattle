@@ -113,6 +113,13 @@ impl Worker {
 
     pub fn finish_session(&mut self) -> Result<(), String> {
         self.finish_hold();
+        if self.host.acp_replaced() && self.completion.has("session") {
+            let mut session = self.completion.get("session").clone();
+            session.set("kind", Json::string("new"));
+            session.set("why", Json::string("not_found"));
+            session.set("detail", Json::Null);
+            self.completion.set("session", session);
+        }
         let cache = &self.recovery.cache;
         let profile = self.attempt.get("_selected_profile").text();
         if !profile.is_empty() && self.started && (self.completion.has("thread_id") || self.completion.has("usage")) {

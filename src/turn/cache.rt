@@ -82,13 +82,12 @@ impl Cache {
                 let mut fixed = Vec::new();
                 let mut current = Vec::new();
                 let notice = text(&a, "session_notice");
-                if !notice.is_empty() { current.push(notice.to_string()); }
                 for (i, line) in plan.parts.iter().enumerate() {
                     if plan.instructions.contains(&i) { fixed.push(line.clone()); }
                     else { current.push(line.clone()); }
                 }
                 self.instructions = fixed.join("\n\n");
-                self.turn_text = current.join("\n\n");
+                self.turn_text = super::before_header(&a, current.join("\n\n"), notice);
             }
             return full;
         }
@@ -129,10 +128,7 @@ impl Cache {
             } else { parts.push(body.clone()); }
         }
         if !held.is_empty() { self.restore = format!("{}\n\n{}", RESTORE, held.join("\n\n")); }
-        if !text(&a, "session_notice").is_empty() {
-            parts.insert(0, text(&a, "session_notice").to_string());
-        }
-        parts.join("\n\n")
+        super::before_header(&a, parts.join("\n\n"), text(&a, "session_notice"))
     }
 
     // The report reflects the final text. Fingerprints above decide what

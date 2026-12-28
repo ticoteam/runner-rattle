@@ -155,6 +155,7 @@
   "src/profiles.rs:1266": ["tests/accounts/windows.py","replay valid login and subscription context"],
   "src/profiles.rs:1301": ["tests/accounts/windows.py","replay metadata permission combinations"],
   "src/profiles.rs:1315": ["tests/accounts/windows.py","exercise model week negotiated separately from plan usage"],
+  "src/profiles.rs:1351": ["tests/accounts/windows.py","limited"],
   "src/profiles.rs:1416": ["tests/accounts/cases.py","stale_reads"],
   "src/profiles.rs:1464": ["tests/accounts/cases.py","session"],
   "src/profiles.rs:1534": ["tests/accounts/cases.py","registration"],

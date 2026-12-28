@@ -5,6 +5,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
+#[derive(Default)]
+pub(super) struct History {
+    pub prompt: String,
+    pub required: bool,
+    pub replaced: bool,
+    pub owed: bool,
+    pub since: Option<u64>,
+    pub busy: Vec<String>,
+    receipt: String,
+}
+
 fn local(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, c)| {
         if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
@@ -57,16 +68,55 @@ pub fn load(h: &mut Host) -> Result<(), String> {
         let remote = data.get("conversation_id").text();
         if !conversation(remote) { return Err("Invalid ACP conversation".to_string()); }
         h.session = remote.to_string();
+        h.acp_history.owed = data.get("needs_history").flag();
+        h.acp_history.receipt = body;
     }
     h.acp_loaded = true;
     Ok(())
 }
 
-pub fn save(h: &Host) -> bool {
-    if !h.config.get("supervised").flag() || h.confirmed || !h.config.get("session_id").text().is_empty() {
+// Compare the receipt read at prepare against the one at commit. Two
+// concurrent replacements must not overwrite each other's confirmation.
+fn replace(h: &mut Host, owed: bool) -> bool {
+    let Some((directory, path)) = location(h) else { return false };
+    if directory.try_lock().is_err() { return false; }
+    let Ok(mut prior) = OpenOptions::new().read(true).custom_flags(0x20800).open(path.as_str())
+        else { return false };
+    let Ok(meta) = prior.metadata() else { return false };
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 4096 { return false; }
+    let mut old = String::new();
+    if prior.read_to_string(&mut old).is_err() || old != h.acp_history.receipt { return false; }
+    let mut record = tag("conversation_id", &h.session);
+    if owed { record.set("needs_history", Json::Flag(true)); }
+    let body = record.stringify();
+    let Ok(nonce) = crate::engine::id() else { return false };
+    let temp = format!("{path}.{nonce}.part");
+    let Ok(mut file) = OpenOptions::new().write(true).mode(0o600).create_new(true).open(temp.as_str())
+        else { return false };
+    if file.write_all(body.as_bytes()).is_err() || file.sync_all().is_err() ||
+        fs::rename(temp.as_str(), path.as_str()).is_err() {
+        let _ = fs::remove_file(temp.as_str());
+        return false;
+    }
+    h.acp_history.receipt = body;
+    h.acp_history.owed = owed;
+    directory.sync_all().is_ok()
+}
+
+pub fn told(h: &mut Host) {
+    if h.acp_history.owed && !h.acp_history.prompt.is_empty() && h.confirmed {
+        // Retaining the marker is conservative after a failed metadata write.
+        let _ = replace(h, false);
+    }
+}
+
+pub fn save(h: &mut Host) -> bool {
+    if !h.config.get("supervised").flag() || h.confirmed {
         return true;
     }
     if !conversation(&h.session) { return false; }
+    if h.acp_history.replaced { return replace(h, true); }
+    if !h.config.get("session_id").text().is_empty() { return true; }
     let Some((directory, path)) = location(h) else { return false };
     let Ok(mut file) = OpenOptions::new().write(true).mode(0o600).create_new(true).open(path.as_str())
         else { return false };

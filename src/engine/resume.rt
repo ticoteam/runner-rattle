@@ -142,6 +142,10 @@ impl Worker {
         if failure.get("mismatch").flag() || failure.get("limit").flag() || failure.get("auth_rejected").flag() ||
             failure.get("class").text() == "permission_error" || lower.contains("managed requirement") ||
             lower.contains("unauthorized") || lower.contains("authentication") { return false; }
+        // The ACP host can replace an unavailable conversation before
+        // session/prompt. A later error must never run that prompt twice.
+        if matches!(self.attempt.get("config").get("runtime").text(), "antigravity" | "agy") &&
+            !self.host.prestart() { return false; }
         // A provider rejecting the transcript after the prompt ends this
         // attempt. Its successor will receive the handoff and a new thread.
         if !resume && reason == "resume_failed" { return false; }

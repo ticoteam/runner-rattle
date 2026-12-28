@@ -49,6 +49,8 @@ fn save(directory: &str, names: &[String]) -> bool {
 }
 
 impl Marks {
+    pub fn directory(&self) -> &str { &self.directory }
+
     pub fn open(&mut self, config: &Json) {
         let id = config.get("runner_id").text();
         if std::env::args().nth(1).as_deref() != Some("run") || !crate::engine::safe(id) ||

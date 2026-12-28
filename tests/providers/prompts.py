@@ -67,6 +67,8 @@ if case == "lost":
     assert sys.argv[sys.argv.index("--session-id") + 1] == session
     assert "New session: your previous session here was not on this computer" in text
     assert "own-history" in text and "other-history" in text and "old-history" not in text
+    assert "checkpoint-replay" in text
+    assert text.index("body-lost") < text.index("New session:") < text.index("header-lost")
 if case == "command":
     assert text == "/context"
     send(type="system", subtype="init", session_id=session)
@@ -146,6 +148,7 @@ class Handler(BaseHTTPRequestHandler):
                          message=dict(id="m-" + case, from_actor="human:tester", body="body-" + case),
                          conversation=dict(id="room", kind="task"), task=dict(id="job", title="Example"))
             if case == "lost":
+                claim["task"].update(checkpoint="checkpoint-replay")
                 claim.update(run_session=True, history=[
                     dict(id="m-older", from_actor="human:tester", body="old-history"),
                     dict(id="own", from_actor="bot:bot-claude", same_session=True, body="own-history"),

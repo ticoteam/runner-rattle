@@ -1,4 +1,4 @@
-use super::{Accounts, Json, child, http, kill, label, report, runtime};
+use super::{Accounts, Json, child, http, kill, label, receipts, report, runtime};
 
 pub struct Work {
     pub id: String,
@@ -7,6 +7,7 @@ pub struct Work {
     profile: String,
     runtime: String,
     subscription: String,
+    revision: u64,
     owner: usize,
     generation: u64,
     stage: &'static str,
@@ -36,6 +37,10 @@ impl Work {
                 let Some(frame) = Json::parse(line) else { return };
                 if !frame.get("synthetic").flag() { return; }
                 self.verified = frame.get("verified").flag();
+                if self.kind == "recheck" {
+                    self.verified &= frame.get("rotated").flag();
+                    return;
+                }
                 self.account = report::account(&self.runtime, &frame);
                 self.result = report::windows(&frame, epoch.saturating_add(now / 1000));
                 self.version = None;
@@ -72,6 +77,17 @@ impl Work {
         }
     }
 
+    fn receipt(&self) -> Json {
+        let mut row = Json::new();
+        row.set("synthetic", Json::Flag(true));
+        row.set("provider", Json::string(&self.runtime));
+        row.set("subscription", Json::string(&self.subscription));
+        row.set("lease", Json::string(&self.request));
+        row.set("revision", Json::uint(self.revision));
+        row.set("state", Json::string(if self.verified { "succeeded" } else { "failed" }));
+        row
+    }
+
     fn message(&self, confirmation: bool) -> Json {
         let mut body = Json::new();
         let path;
@@ -83,6 +99,12 @@ impl Work {
             body.set("code", Json::string(""));
             body.set("lines", Json::List(Vec::new()));
             path = format!("runner-logins/{}/report", self.request);
+        } else if self.kind == "recheck" {
+            body = self.receipt();
+            body.remove("provider");
+            body.remove("subscription");
+            body.remove("synthetic");
+            path = format!("runner-claude-logins/{}/refreshed", self.subscription);
         } else {
             if self.verified && self.result.has("state") {
                 body = self.result.clone();
@@ -109,9 +131,8 @@ impl Work {
                         }
                     }
                 }
-                let verb = if self.kind == "usage" { "usage" } else { "refreshed" };
-                body.set(if self.kind == "usage" { "id" } else { "lease" }, Json::string(&self.request));
-                path = format!("runner-claude-logins/{}/{}", self.subscription, verb);
+                body.set("id", Json::string(&self.request));
+                path = format!("runner-claude-logins/{}/usage", self.subscription);
             }
         }
         http(&self.id, "result", &path, body)
@@ -119,6 +140,18 @@ impl Work {
 }
 
 impl Accounts {
+    pub(super) fn resume(&mut self) {
+        for row in self.receipts.open(self.marks.directory()) {
+            let index = self.jobs.len();
+            self.offer(&row, "recheck");
+            if let Some(job) = self.jobs.get_mut(index) {
+                job.stage = "report";
+                job.committed = true;
+                job.verified = row.get("state").text() == "succeeded";
+            }
+        }
+    }
+
     fn offer(&mut self, row: &Json, kind: &str) {
         let request = row.get(if kind == "recheck" { "lease" } else { "id" }).text();
         let name = row.get("profile").text();
@@ -129,8 +162,10 @@ impl Accounts {
         if !row.get("synthetic").flag() || !label(request) || !runtime(rt) ||
             (!name.is_empty() && !label(name)) || (!sub.is_empty() && !label(sub)) ||
             (matches!(kind, "usage" | "recheck") && sub.is_empty()) ||
+            (kind == "recheck" && (!name.is_empty() || !receipts::valid(row))) ||
             !matches!(kind, "sign_in" | "sign_out" | "switch" | "remove" | "connect" | "refresh" | "usage" | "recheck") ||
-            self.jobs.iter().any(|job| job.request == request && job.kind == kind) { return; }
+            self.jobs.iter().any(|job| job.request == request && (job.kind == kind ||
+                (matches!(job.kind.as_str(), "usage" | "recheck") && matches!(kind, "usage" | "recheck")))) { return; }
         let present = self.rows.iter().any(|r| r.profile == name && !r.removed);
         let owner = self.ensure(rt, name);
         if self.jobs.iter().any(|j| j.owner == owner && !j.finished() && j.login()) { return; }
@@ -142,6 +177,7 @@ impl Accounts {
         self.jobs.push(Work {
             id: format!("svc-auth-{}", self.serial), request: request.to_string(), kind: kind.to_string(),
             profile: name.to_string(), runtime: rt.to_string(), subscription: sub.to_string(),
+            revision: row.get("revision").number(),
             owner, generation, stage: if denied { "report" } else { "new" },
             until: 0, retry: 0, result: Json::Null, account: Json::Null,
             verified: false, committed: false,
@@ -198,12 +234,25 @@ impl Accounts {
                     }
                 }
                 if !continued {
-                    for item in body.get("usage").list().iter().take(4) { self.offer(item, "usage"); }
                     for item in body.get("refreshes").list().iter().take(4) { self.offer(item, "recheck"); }
+                    for item in body.get("usage").list().iter().take(4) { self.offer(item, "usage"); }
                 }
             }
         } else if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            let recheck = job.kind == "recheck" && job.stage == "sending";
             job.answer(event, now, self.epoch);
+            if recheck && job.finished() {
+                if job.verified {
+                    let status = event.get("status").number();
+                    let body = event.get("body");
+                    let revision = if (200..300).contains(&status) && body.get("stored").flag() {
+                        receipts::revision(body.get("revision"))
+                    } else { None };
+                    self.plans.acknowledged(&job.subscription, job.revision, revision);
+                }
+                job.stage = "ack";
+                self.due[2] = 0;
+            }
         }
     }
 
@@ -222,7 +271,8 @@ impl Accounts {
         ] {
             let continued = i == 2 && !self.more_live.is_empty();
             if closed || self.pending[i] || (!continued && now < self.due[i]) ||
-                (i == 2 && now < self.missing_live_until) { continue; }
+                (i == 2 && (now < self.missing_live_until || (!continued &&
+                    self.jobs.iter().any(|j| j.kind == "recheck" && !j.finished())))) { continue; }
             let mut body = Json::Null;
             if i == 2 {
                 body = Json::new();
@@ -240,9 +290,18 @@ impl Accounts {
         let mut available = 4usize.saturating_sub(self.jobs.iter().filter(|j| j.live()).count());
         for job in &mut self.jobs {
             if job.finished() || now < job.retry { continue; }
+            if job.stage == "ack" {
+                if self.receipts.update(&job.request, None) { job.stage = "done"; }
+                else { job.retry = now.saturating_add(2000); }
+                continue;
+            }
             if job.stage == "new" {
                 if closed { job.stage = "done"; continue; }
                 if available == 0 { continue; }
+                if job.kind == "recheck" && !self.receipts.update(&job.request, Some(job.receipt())) {
+                    job.stage = "done";
+                    continue;
+                }
                 if job.kind == "sign_out" && job.profile.is_empty() {
                     if !self.marks.set(&job.runtime, true) {
                         job.stage = "report";
@@ -260,7 +319,12 @@ impl Accounts {
                     self.changed = true;
                 }
                 available -= 1;
-                let limit = if job.kind == "sign_out" { 60_000 } else if job.login() { 900_000 } else { 15_000 };
+                let limit = match job.kind.as_str() {
+                    "sign_out" | "recheck" => 60_000,
+                    "usage" => 20_000,
+                    _ if job.login() => 900_000,
+                    _ => 15_000,
+                };
                 job.until = now.saturating_add(limit);
                 actions.push(child(&job.id, &job.kind, &job.runtime, &job.profile));
                 job.stage = "running";
@@ -275,7 +339,12 @@ impl Accounts {
                 job.stage = "confirming";
             }
             if job.stage == "report" {
-                if !job.committed && job.verified && job.kind != "connect" {
+                if !job.committed && job.kind == "recheck" {
+                    if job.verified && !self.receipts.update(&job.request, Some(job.receipt())) {
+                        job.retry = now.saturating_add(2000);
+                        continue;
+                    }
+                } else if !job.committed && job.verified && job.kind != "connect" {
                     if self.rows[job.owner].generation != job.generation {
                         job.verified = false;
                     } else if let Some(version) = &job.version {

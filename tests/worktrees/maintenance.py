@@ -27,10 +27,13 @@ class Hub(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.endswith("/runners/me/worktrees"):
+            hub = self.server
             link = dict(LINK, id="approved", owner="bot:pi", updated="synthetic",
-                        task_status="closed" if self.server.closing else "open")
-            if self.server.closing:
+                        task_status="closed" if hub.commit and not hub.restore else "open")
+            if hub.closing and not hub.restore:
                 link["detail"] = dict(delete_requested=True, cleanup_retry_generation="next")
+            elif hub.commit and not hub.restore:
+                link["prs_finished"] = False
             return self.answer(dict(worktrees=[link, dict(link, id="unknown", path="tasks/case/other")]))
         self.answer([])
 
@@ -41,26 +44,45 @@ class Hub(BaseHTTPRequestHandler):
         hub = self.server
         hub.cleanup = body["readiness"].get("disk_cleanup", {})
         rows = body.get("worktrees", [])
+        checkout = hub.repo.parents[1] / LINK["path"]
         if rows:
             hub.reports.append(rows)
             if rows[0]["state"] == "present":
                 if not hub.commit:
-                    # Simulate a turn producing a local commit. The next
-                    # maintenance pass should copy it before any cleanup.
-                    checkout = hub.repo.parents[1] / LINK["path"]
+                    # Close the task while its open review is missing a commit.
+                    # This local branch stands in for the remote review tip.
+                    hub.review = hub.git(checkout, "rev-parse", "HEAD")
+                    hub.git(checkout, "branch", "review", hub.review)
                     hub.git(checkout, "commit", "--allow-empty", "-qm", "synthetic progress")
                     hub.commit = hub.git(checkout, "rev-parse", "HEAD")
-                elif rows[0].get("backed_up") == hub.commit and not hub.closing:
+                elif rows[0].get("backed_up") == hub.commit and not hub.probe:
+                    assert rows[0].get("error") == "Worktree action failed, history kept"
                     assert hub.git(hub.repo, "rev-parse", "refs/rattle/wip/case") == hub.commit
-                    # Simulate the task landing on its own clean fixture base.
-                    hub.git(hub.repo, "merge", "--ff-only", "--no-edit", hub.commit)
-                    hub.closing = True
-            if rows[0]["state"] == "removed":
+                    assert hub.git(hub.repo, "rev-parse", "refs/heads/review") == hub.review
+                    (checkout / ".git").rename(checkout / ".held-pointer")
+                    hub.probe = True
+            if hub.restore and rows[0].get("error") == "Restore refused because the path is occupied by another folder":
+                assert (checkout / "note").read_text() == "preserved"
                 hub.done.set()
                 return self.answer(dict(turns_at_once=1))
+            if hub.probe and not hub.closing and rows[0].get("error") == "Tracked path is not a Git worktree":
+                (checkout / ".held-pointer").rename(checkout / ".git")
+                # Simulate landing the history. Explicit cleanup should now
+                # retry immediately despite the failed action's backoff.
+                hub.git(hub.repo, "merge", "--ff-only", "--no-edit", hub.commit)
+                hub.closing = True
+            if rows[0]["state"] == "removed" and not hub.restore:
+                assert not checkout.exists()
+                checkout.mkdir(parents=True)
+                (checkout / "note").write_text("preserved")
+                hub.restore = True
         action = dict(action="prepare", link_id="approved")
-        if hub.closing:
+        if hub.restore:
+            action.update(action="restore")
+        elif hub.closing:
             action.update(action="remove", cleanup_retry_generation="next")
+        elif hub.commit:
+            action.update(action="remove")
         self.answer(dict(turns_at_once=1, worktree_actions=[action, dict(action, link_id="unknown")]))
 
 
@@ -90,6 +112,7 @@ def exercise(binary, supervisor):
         (disk / "request.json").write_text(json.dumps(dict(volume, recheck=volume)))
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.closing, hub.reports, hub.done = False, [], threading.Event()
+            hub.probe, hub.restore = False, False
             hub.repo, hub.git, hub.commit = repo, git, ""
             cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", token="synthetic", runner_id="runner",
                        projects_dir="projects", repos=dict(pi="projects/repos/local"),
@@ -113,11 +136,13 @@ def exercise(binary, supervisor):
                         assert row["dirty_files"] == 0 and row["checkout_state"] == "ready"
                     if row["state"] == "removed":
                         assert "checkout_state" not in row
-                assert not (root / "projects/tasks/case/project").exists()
+                assert (root / "projects/tasks/case/project/note").read_text() == "preserved"
                 assert not (root / "projects/tasks/case/other").exists()
                 assert hub.cleanup["freed_bytes"] == 3 and not old.exists()
             finally:
                 proc.terminate()
                 assert proc.wait(timeout=10) == 0
                 hub.shutdown()
-    print("runner worktree maintenance, generation-aware removal and disk heartbeat passed")
+        import turns
+        turns.exercise(root, binary, supervisor)
+    print("local backup, error precedence, generation-aware removal and disk heartbeat passed")

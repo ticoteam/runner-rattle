@@ -36,10 +36,48 @@ fn connect(h: &mut Host, out: &mut Vec<Json>) {
         h.call(out, "session/resume", params);
     } else if caps.get("loadSession").flag() {
         h.call(out, "session/load", params);
+    } else if replace_missing(h, out) {
+        return;
     } else {
         finish(h, out, failure("Antigravity cannot resume this session"));
         h.stop(out, true);
     }
+}
+
+fn replace_missing(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    if !h.config.get("supervised").flag() || h.acp_history.replaced || h.interrupted || h.closing {
+        return false;
+    }
+    if h.acp_history.required {
+        failed(h, out, "No conversation found: the required ACP session could not be resumed");
+        return true;
+    }
+    if h.config.get("session_id").text().is_empty() { return false; }
+    h.acp_history.replaced = true;
+    h.session.clear();
+    if !h.acp_history.prompt.is_empty() { h.prompt = h.acp_history.prompt.clone(); }
+    connect(h, out);
+    true
+}
+
+pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.running || h.interrupted || h.closing { return; }
+    let Some(started) = h.acp_history.since else {
+        h.acp_history.since = Some(h.elapsed_ms);
+        return;
+    };
+    let limit = match h.waiting.as_str() {
+        "initialize" => 120000,
+        "session/new" | "session/load" | "session/resume" => 90000,
+        "session/prompt" if !h.acp_history.busy.is_empty() => return,
+        "session/prompt" => 900000,
+        _ => 60000,
+    };
+    if h.elapsed_ms.saturating_sub(started) < limit { return; }
+    if h.resume_rpc() && replace_missing(h, out) { return; }
+    if h.waiting == "session/prompt" {
+        failed(h, out, "Antigravity sent nothing for 15 minutes");
+    } else { failed(h, out, "Antigravity did not confirm setup in time"); }
 }
 
 fn configure(h: &mut Host, out: &mut Vec<Json>) {
@@ -195,7 +233,23 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     if h.waiting != "session/prompt" || p.get("sessionId").text() != h.session.as_str() { return; }
     let u = p.get("update");
     let text = u.get("content").get("text").text();
-    match u.get("sessionUpdate").text() {
+    let kind = u.get("sessionUpdate").text();
+    if matches!(kind, "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk" |
+        "tool_call" | "tool_call_update" | "tool_call_content_chunk" | "terminal_output_chunk" |
+        "terminal_update" | "plan" | "plan_update" | "plan_removed" | "compaction_update" |
+        "compaction_summary_chunk") {
+        h.acp_history.since = Some(h.elapsed_ms);
+    }
+    if matches!(kind, "tool_call" | "tool_call_update") {
+        let id = u.get("toolCallId").text();
+        let busy = &mut h.acp_history.busy;
+        if matches!(u.get("status").text(), "completed" | "failed" | "cancelled") {
+            busy.retain(|value| value.as_str() != id);
+        } else if !id.is_empty() && !busy.iter().any(|value| value.as_str() == id) {
+            busy.push(id.to_string());
+        }
+    }
+    match kind {
         "agent_thought_chunk" if !text.is_empty() => delta(out, "thought", text),
         "agent_message_chunk" if !text.is_empty() => {
             if !confirm(h, out) { return; }
@@ -243,6 +297,7 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
     };
     if !error.is_empty() { failed(h, out, error); return; }
     if !h.interrupted && !confirm(h, out) { return; }
+    if !h.interrupted { acp_store::told(h); }
     if !h.questions.is_empty() {
         if !h.answer.is_empty() { h.answer.push_str("\n\n"); }
         h.answer.push_str(&h.questions);
@@ -307,7 +362,15 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         return;
     }
     if id != h.rpc { return; }
-    if !null(f.get("error")) { failed(h, out, f.get("error").get("message").text()); return; }
+    if !null(f.get("error")) {
+        let reason = f.get("error").get("message").text();
+        if matches!(h.waiting.as_str(), "session/resume" | "session/load") &&
+            crate::turn::continuity::refusal(reason) == "not_found" && !limit(reason) &&
+            !reason.contains("401") && !reason.contains("UNAUTHENTICATED") &&
+            replace_missing(h, out) { return; }
+        failed(h, out, reason);
+        return;
+    }
     let result = f.get("result");
     match h.waiting.as_str() {
         "initialize" => {

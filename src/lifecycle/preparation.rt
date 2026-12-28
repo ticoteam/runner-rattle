@@ -1,0 +1,73 @@
+//! A single race decides who owns the reservation after synchronous
+//! preparation. The lease worker continues to poll ordinary renewals while
+//! a wait request is in flight. The scheduler always finishes local I/O.
+use crate::hub::{Call, Hub, Reply};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+
+const GRACE_MS: u64 = 1500;
+
+pub struct Preparation {
+    claimed: Arc<AtomicBool>,
+    result: Receiver<Reply>,
+}
+
+pub struct Timer {
+    claimed: Arc<AtomicBool>,
+    result: Sender<Reply>,
+    pending: Option<Call>,
+}
+
+pub fn pair() -> (Preparation, Timer) {
+    let claimed = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = channel();
+    (Preparation { claimed: claimed.clone(), result: receiver },
+        Timer { claimed, result: sender, pending: None })
+}
+
+impl Preparation {
+    // true means the timer won the race and must report its response.
+    pub fn released(&self) -> bool {
+        self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn poll(&self) -> Option<Result<bool, String>> {
+        match self.result.try_recv() {
+            Ok(reply) if reply.ok() && crate::hub::wire::readable("place", &reply.body) =>
+                Some(Ok(reply.body.get("stop").flag())),
+            Ok(reply) => Some(Err(format!("Cannot release start place (HTTP {})", reply.status))),
+            Err(TryRecvError::Disconnected) => Some(Err("Lost start place response".to_string())),
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+impl Timer {
+    pub fn done(&mut self, hub: &Hub, aid: &str, elapsed: u64) -> bool {
+        if self.pending.is_none() {
+            if self.claimed.load(Ordering::Acquire) { return true; }
+            if elapsed < GRACE_MS { return false; }
+            if self.claimed.swap(true, Ordering::AcqRel) { return true; }
+            self.pending = Some(hub.send(&format!("attempts/{aid}/start-place"), "",
+                r#"{"waiting":"pre-start requirements"}"#));
+        }
+        if let Some(call) = &mut self.pending {
+            if let Some(reply) = call.poll() {
+                let _ = self.result.send(reply);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn fast_preparation_keeps_the_grant() {
+    let (local, mut worker) = pair();
+    let hub = Hub::new("http://127.0.0.1:3045").unwrap();
+    assert!(!worker.done(&hub, "a", 1499));
+    assert!(!local.released());
+    assert!(worker.done(&hub, "a", 1500));
+    assert!(worker.pending.is_none());
+}

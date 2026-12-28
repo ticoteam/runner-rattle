@@ -77,6 +77,37 @@ def groups():
     assert not again["lost"] and again["map"]["a"] == 20001 and again["map"]["b"] == 20002
     assert again["map"]["other"] != 20001
     assert "error" in policy(op="groups", roots=[checkout("link", symlink=True)])
+    # All permissions and failures below are observations for the policy
+    # model. No chown, setgroups or ACL operations run on this host.
+    assert not policy(op="groups")["lost"]
+    assert policy(op="groups", map={"bad": -1})["lost"]
+    observations = [
+        checkout("refuse", mode=0o775, fail="group"),
+        checkout("unknown", "unknown", mode=0o775),
+        checkout("no-acl", mode=0o775),
+        checkout("denied", "group-full", user_permissions=[7, 0]),
+        checkout("read-only", "group-full", user_permissions=[5]),
+        checkout("full", "group-full", user_permissions=[7, 7]),
+        checkout("unreadable", probe="denied", owner="runner"),
+    ]
+    decision = policy(op="groups", roots=observations, lost=True, complete=True,
+                      actions=[dict(uid=42, op="grant", paths=["refuse", "unreadable"])])
+    refused, unknown, plain, denied, limited, full, unresolved = decision["roots"]
+    assert refused["failed"] and refused["owner"] == "bot"
+    assert refused["gid"] == 301 and refused["mode"] == 0o775
+    assert decision["grants"]["42"] == [] and decision["lost"] and unresolved["unresolved"]
+    assert unresolved["owner"] == "runner" and "unreadable" not in decision["map"]
+    assert plain["borrow_gid"] == full["borrow_gid"] == 301
+    for root in [unknown, denied, limited]:
+        assert root["borrow_gid"] == root["gid"] != 301
+    # Retain a lost-map flag across partial scans even if another directory
+    # produced a valid map. Missing folders alone can finish the scan.
+    saved = dict(op="groups", map="unreadable", roots=[checkout("seen")], complete=True)
+    for partial in [["denied"], ["ok", "entry-error"]]:
+        scan = policy(**saved, listings=partial)
+        assert scan["lost"] and scan["map"]["seen"] == 20000
+        saved.update(map=scan["map"], lost=scan["lost"])
+    assert not policy(**saved, listings=["missing", "not-directory", "ok"])["lost"]
 
 
 def git(cwd, *args, identity=None):

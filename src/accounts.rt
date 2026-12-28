@@ -2,6 +2,7 @@
 // successful child exit still requires an explicit verified status frame.
 mod report;
 mod marks;
+mod receipts;
 mod windows;
 mod catalog;
 pub use windows::{subscribed, window, Window};
@@ -140,6 +141,7 @@ pub struct Accounts {
     catalog: catalog::Catalog,
     gates: windows::Gates,
     marks: marks::Marks,
+    receipts: receipts::Receipts,
     enabled: bool,
     now: u64,
     epoch: u64,
@@ -178,6 +180,7 @@ impl Accounts {
                 if label(name) { self.observe(kind, name, fixture); }
             }
         }
+        self.resume();
     }
 
     fn observe(&mut self, kind: &str, name: &str, fixture: &Json) {

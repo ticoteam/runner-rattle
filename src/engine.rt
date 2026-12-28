@@ -202,7 +202,7 @@ impl Engine {
         // profile refresh, the durable claim and repository preparation.
         let mut lease = event("claim", aid, now);
         if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
-        if !self.lifecycle.apply(&lease).get("ok").flag() { return Err("lease refused".to_string()); }
+        let preparation = self.lifecycle.register(&lease, attempt.has("start_reservation_seconds"))?;
         crate::turn::source::apply(&mut attempt);
         crate::turn::held_primary(&mut attempt);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
@@ -294,6 +294,12 @@ impl Engine {
         w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
         w.claimed = now;
         if w.attempt.get("start_reserved").flag() { w.admission.grant = Some(sent); }
+        if let Some(watch) = preparation {
+            if watch.released() {
+                w.admission.release();
+                w.admission.release_pending = Some(watch);
+            }
+        }
         w.mark("claimed", now);
         if let Err(reason) = profile {
             w.fail(&reason);
@@ -569,6 +575,15 @@ impl Engine {
                     return Err("cannot persist provider output".to_string());
                 }
                 let mut starting = self.requests.iter().any(|r| r.purpose == "started" && r.aid == w.aid);
+                if let Some(watch) = &w.admission.release_pending {
+                    let Some(outcome) = watch.poll() else { continue };
+                    w.admission.release_pending = None;
+                    match outcome {
+                        Ok(true) => w.interrupt(now),
+                        Ok(false) => {}
+                        Err(reason) => w.fail(&reason),
+                    }
+                }
                 if !w.started && !starting && !w.admission.unconfirmed() && !w.interrupted &&
                     !w.completion.has("outcome") && !s.get("stopped").flag() &&
                     now >= s.get("deadline_ms").number() {

@@ -53,7 +53,7 @@ pub fn refusal(error: &str) -> &str {
         (lower.contains("signature") && (lower.contains("thinking") || lower.contains("invalid_request"))) {
         return "resume_failed";
     }
-    for marker in ["no rollout found", "no conversation found", "thread not found", "session not found",
+    for marker in ["no rollout found", "no conversation found", "conversation not found", "thread not found", "session not found",
         "no such session", "no such thread", "unknown thread", "invalid session identifier"] {
         if lower.contains(marker) { return "not_found"; }
     }

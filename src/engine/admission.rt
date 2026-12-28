@@ -16,6 +16,7 @@ enum Gate {
 
 #[derive(Default)]
 pub struct Admission {
+    pub release_pending: Option<crate::lifecycle::Preparation>,
     pub local: bool,
     pub thread: String,
     pub body: String,

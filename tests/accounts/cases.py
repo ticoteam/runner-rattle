@@ -200,10 +200,41 @@ def plan_pages():
     duplicate = dict(usage=[dict(id="one", provider="codex", synthetic=True, subscription="held")])
     rows = run(*attempts, tick, answer("claude", duplicate), tick,
                answer("claude-page", dict(usage=[dict(duplicate["usage"][0], id="two")])), tick)
-    assert sum(a["op"] == "spawn" for row in rows for a in row["actions"]) == 1
+    assert sum(a.get("op") == "spawn" for row in rows for a in row["actions"]) == 1
     rows = run(tick, answer("claude", {}, 422), dict(op="hint", channel="claude_logins"),
                dict(tick, at_ms=599999), dict(tick, at_ms=600000))
     assert not rows[-2]["actions"] and rows[-1]["actions"][0]["tag"] == "claude"
+
+
+def acknowledgments():
+    child = "svc-auth-1"
+    request = dict(subscription="plan", lease="refresh", revision=4, synthetic=True)
+    turn = dict(op="start", id="a", synthetic_subscription=dict(synthetic=True, id="plan",
+                kind="claude_login", runtime="claude", revision=4))
+    issued = answer("claude", dict(refreshes=[request, request, dict(request, lease="../x")]))
+    start = [turn, dict(turn, id="b"), tick, issued, tick]
+    respond = dict(op="in", id=child, line=json.dumps(dict(synthetic=True, verified=True, rotated=True)))
+    exit_ok = dict(op="exit", id=child, code=0)
+    done = answer("result", dict(stored=True, revision=5), child=child)
+    body = dict(lease="refresh", revision=4, state="succeeded")
+    prepared = [*start, respond, exit_ok, tick]
+    rows = run(*prepared, answer("result", {}, 429, child), dict(tick, at_ms=1999),
+               dict(tick, at_ms=2000), done, dict(op="end", id="a"), tick, tick)
+    assert len(rows[4]["actions"]) == 1
+    assert rows[4]["actions"][0]["args"] == ["recheck", "claude", ""]
+    assert rows[7]["actions"][0]["body"] == body and rows[7]["live"][0]["revision"] == 4
+    assert not rows[9]["actions"] and rows[10]["actions"] == rows[7]["actions"]
+    assert rows[11]["live"] == rows[12]["live"] == [dict(subscription="plan", revision=5)]
+    assert rows[-1]["actions"][0]["body"]["live"] == rows[12]["live"]
+    for refused in [dict(done, body=dict(stored=False)), dict(done, status=403)]:
+        result = run(*prepared, refused)
+        assert result[-1]["live"][0]["revision"] == 0
+        later = run(*prepared, dict(op="rotate", id="plan", revision=6), refused)
+        assert later[-1]["live"][0]["revision"] == 6
+    failed = run(*start, dict(respond, line=json.dumps(dict(synthetic=True, verified=True))), exit_ok, tick)
+    assert failed[-1]["actions"][0]["body"] == dict(body, state="failed")
+    timed = run(*start, dict(tick, at_ms=59999), dict(tick, at_ms=60000))
+    assert not timed[-2]["actions"] and timed[-1]["actions"][0]["signal"] == "KILL"
 
 
 def plans():
@@ -514,6 +545,7 @@ claude_usage()
 usage_catalog()
 session()
 plan_pages()
+acknowledgments()
 plans()
 selections()
 stale_reads()

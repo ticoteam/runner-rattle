@@ -114,7 +114,10 @@ fn history(a: &Json, parts: &mut Vec<String>, page: bool) {
     let logical = key(a);
     let fresh = !a.get("resumed").flag() && after.is_empty() &&
         (logical == "public" || logical.starts_with("root:"));
-    if a.has("moved_history") || (a.get("fallback_side").flag() && !a.get("resumed").flag()) || fresh {
+    let lost_acp = yes(a.get("_replaced")) &&
+        matches!(text(a.get("config"), "runtime"), "antigravity" | "agy");
+    if a.has("moved_history") || (a.get("fallback_side").flag() && !a.get("resumed").flag()) ||
+        fresh || lost_acp {
         let block = replay(a, 16000);
         if !block.is_empty() { parts.push(block); }
         return;
