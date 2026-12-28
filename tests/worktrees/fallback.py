@@ -49,7 +49,10 @@ UNSUPPORTED = {
 JOBS = [("memory", "plain", True), ("ordinary", "plain", False), ("unmarked", "other", False),
         ("local", "local", False), ("local-memory", "local", True), ("broken", "broken", False),
         ("reserved", "occupied", False), ("separate", "session", True),
-        ("unresolved", "unresolved", False), ("upstream", "tracked", False)]
+        ("unresolved", "unresolved", False), ("upstream", "tracked", False),
+        ("leftover", "leftover", False), ("never", "never", False),
+        ("fetched", "fetched", False), ("damaged", "damaged", False),
+        ("mismatch", "mismatch", False), ("packed", "packed", False)]
 JOBS.extend((bot, bot, False) for bot in UNSUPPORTED)
 
 
@@ -96,6 +99,16 @@ def exercise(binary, supervisor):
                 git(root, folder.name, "commit", "--allow-empty", "-qm", "seed")
         git(root, "bot-broken", "config", "branch.main.remote", "missing")
         git(root, "bot-broken", "config", "branch.main.merge", "refs/heads/main")
+        for bot in ("never", "fetched", "damaged", "mismatch", "packed"):
+            git(root, f"bot-{bot}", "remote", "add", "origin", "../.rattle-never-fetched")
+            source = "missing-remote" if bot == "mismatch" else "origin"
+            git(root, f"bot-{bot}", "config", "branch.main.remote", source)
+            git(root, f"bot-{bot}", "config", "branch.main.merge", "refs/heads/main")
+        git(root, "bot-fetched", "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(root, "bot-packed", "pack-refs", "--all")
+        damaged = root / repos["damaged"] / ".git/refs/remotes/origin/main"
+        damaged.parent.mkdir(parents=True)
+        damaged.write_text("not a commit\n")
         git(root, "bot-tracked", "branch", "fixture-upstream")
         for bot in ("unresolved", "tracked"):
             git(root, f"bot-{bot}", "config", "branch.main.remote", ".")
@@ -106,6 +119,11 @@ def exercise(binary, supervisor):
         reserved = root / "projects/sessions/bot-occupied/job"
         reserved.mkdir(parents=True)
         (reserved / "other").write_text("preserve")
+        (reserved / ".git").write_text("gitdir: missing\n")
+        leftover = root / "projects/sessions/bot-leftover/job"
+        leftover.mkdir(parents=True)
+        (leftover / "keep").write_text("untouched")
+        prior = leftover.stat().st_ino
         (root / "fake").mkdir()
         (root / "fake/pi.py").write_text(PI)
         approved = {bot: path for bot, path in repos.items() if bot != "session"}
@@ -119,16 +137,25 @@ def exercise(binary, supervisor):
                                   stdout=subprocess.DEVNULL)
         try:
             assert hub.finished.wait(35), (runner.poll(), hub.index, hub.started, hub.done)
-            assert hub.started == ["ordinary", "local", "separate", "upstream"], hub.started
+            assert hub.started == ["ordinary", "local", "separate", "upstream",
+                                   "leftover", "never", "fetched"], hub.started
             assert all((outcome == "completed") == (aid in hub.started) for aid, outcome in hub.done.items())
             assert (root / "placements").read_text().splitlines() == [
                 "projects/bot-plain", "projects/bot-local", ".rattle-personal/bases/session/memory-separate",
-                "projects/sessions/bot-tracked/job"]
+                "projects/sessions/bot-tracked/job", "projects/bot-leftover",
+                "projects/bot-never", "projects/sessions/bot-fetched/job"]
             assert (root / "projects/sessions/bot-session/job/.git").is_file()
             assert not (root / ".rattle-personal/bases/session/memory-separate").exists()
             assert (root / "pi-revoked").is_file(), "Pi must lose the fixture label before TERM"
-            for bot in ("plain", "other", "local", "broken", "unresolved", *UNSUPPORTED):
+            for bot in ("plain", "other", "local", "broken", "unresolved",
+                        "never", "mismatch", "damaged", "packed", *UNSUPPORTED):
                 assert not (root / f"projects/sessions/bot-{bot}/job").exists()
+            assert leftover.stat().st_ino == prior and list(leftover.iterdir()) == [leftover / "keep"]
+            assert (leftover / "keep").read_text() == "untouched"
+            assert (reserved / ".git").read_text() == "gitdir: missing\n"
+            assert damaged.read_text() == "not a commit\n"
+            assert not (root / repos["never"] / ".git/FETCH_HEAD").exists()
+            assert not (root / "projects/.rattle-never-fetched").exists()
             for bot, fragment in UNSUPPORTED.items():
                 assert (root / repos[bot] / ".git/config").read_text().endswith(fragment)
             assert (root / "projects/bot-other/.rattle-unversioned").is_fifo()

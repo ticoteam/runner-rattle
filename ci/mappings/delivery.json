@@ -1,4 +1,6 @@
 {
+  "src/gittests.rs:1920": ["tests/worktrees/fallback.py","approved Git base runs without touching the leftover directory"],
+  "src/gittests.rs:1947": ["tests/worktrees/fallback.py","fixed local origin only, missing tracking ref versus unreadable or present"],
   "src/disk_clean.rs:4019": ["tests/disk/scratch.py","removals at daily and low marks"],
   "src/disk_clean.rs:4058": ["tests/disk/scratch.py","removals and names, tracked synthetic source only"],
   "src/disk_clean.rs:4336": ["tests/disk/scratch.py","registrations and activity, stale index and returning checkout"],
