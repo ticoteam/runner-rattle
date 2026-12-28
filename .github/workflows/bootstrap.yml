@@ -1,0 +1,38 @@
+name: Bootstrap Rattle
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: [.github/workflows/bootstrap.yml, .github/workflows/stage.yml, ci/bootstrap.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: bootstrap-x64
+  cancel-in-progress: false
+
+jobs:
+  reference:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: reference
+      previous: empty
+  prover:
+    needs: reference
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: prover
+      previous: reference
+  dev:
+    needs: prover
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: dev
+      previous: prover
+  fixedpoint:
+    needs: dev
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: fixedpoint
+      previous: dev
