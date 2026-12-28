@@ -691,6 +691,11 @@ impl Worker {
         if self.voice.enabled() { self.voice.stopping(); }
         self.fallback = None;
         self.stopping = now + 5000;
+        if self.recovery.restarting {
+            self.recovery.restarting = false;
+            self.fail("interruption requested");
+            return;
+        }
         if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
             self.fail("interruption requested");
         }
@@ -760,7 +765,7 @@ impl Worker {
         self.start(now)
     }
 
-    pub fn finish(&mut self, now: u64, park: bool, desired: Option<&Json>) -> Result<Json, String> {
+    pub fn finish(&mut self, now: u64, park: bool, lifecycle: &mut crate::lifecycle::Lifecycle) -> Result<Json, String> {
         if park {
             let mut request = Json::op("park");
             request.set("elapsed_ms", Json::uint(now));
@@ -793,7 +798,14 @@ impl Worker {
         let clean = turn::scrub_reply(self.completion.get("text").text());
         self.completion.set("text", Json::Text(clean));
         self.timings.project(&self.attempt, &mut self.completion);
-        providers::failure::negotiate(&self.attempt, desired, &mut self.completion);
+        // The quiet check and session writes can overlap a stop response.
+        // Take one last observation before freezing the completion bytes.
+        if park && self.completion.get("outcome").text() == "completed" &&
+            lifecycle.apply(&event("observe", &self.aid, now)).get("stopped").flag() {
+            self.interrupted = true;
+            self.completion.set("outcome", Json::string("interrupted"));
+        }
+        providers::failure::negotiate(&self.attempt, lifecycle.desired_features(), &mut self.completion);
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;

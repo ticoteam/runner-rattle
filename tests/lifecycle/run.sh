@@ -10,6 +10,7 @@ python3 ci/resources.py lifecycle-launch python3 "$(dirname "$0")/launch.py" "$1
 python3 ci/resources.py lifecycle-stalled python3 "$(dirname "$0")/stalled.py" "$1" || failed=1
 python3 ci/resources.py lifecycle-stalled-prepare python3 "$(dirname "$0")/stalled.py" "$1" prepare || failed=1
 python3 ci/resources.py lifecycle-retiring python3 "$(dirname "$0")/retiring.py" "$1" || failed=1
+python3 ci/resources.py lifecycle-claude-race python3 "$(dirname "$0")/claude_race.py" "$1" || failed=1
 python3 ci/resources.py lifecycle-handoff python3 "$(dirname "$0")/handoff.py" "$1" || failed=1
 python3 ci/resources.py lifecycle-replaced python3 "$(dirname "$0")/replaced.py" "$1" || failed=1
 python3 ci/resources.py lifecycle-tool python3 "$(dirname "$0")/tool.py" "$1" || failed=1

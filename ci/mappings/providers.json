@@ -1,4 +1,7 @@
 {
+  "src/hosts/claude.rs:9804": ["tests/lifecycle/claude_race.py","sweep stop during the quiet check"],
+  "src/hosts/claude.rs:9809": ["tests/lifecycle/claude_race.py","finish stop before sealing completion"],
+  "src/hosts/claude/process.rs:255": ["tests/lifecycle/claude_race.py","restart with recap, partial managed analogue"],
   "src/hosts/acp.rs:402": ["tests/providers/agy_lifetime.py","output and partial, including unclosed quota line"],
   "src/hosts/antigravity.rs:6480": ["tests/providers/agy_lifetime.py","warm, SIGTERM refusal and exit locks"],
   "src/hosts/antigravity.rs:7618": ["tests/providers/agy_lifetime.py","plan_host only for reuse, plans are cold under management"],

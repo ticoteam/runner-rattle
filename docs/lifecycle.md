@@ -191,3 +191,7 @@ zero. Six broken invariant checks returned 12 and the broken decide-race
 schedule returned 20. NeverParkWhileTurnStillRunning also holds under the
 broken configuration and returned zero as expected. These finite model
 checks are separate from compilation proofs and synthetic process tests.
+
+### Stop while handing off a process
+
+[D120 race fixtures](../tests/lifecycle/claude_race.py) synchronize the fake supervisor with two stop renewals during the quiet check, during session persistence and at a compaction restart. Run the controls alongside the existing settled Codex stop and warm Claude cases. Before the completion is sealed the worker checks queued renewals again. A new stop at this point changes the outcome to interrupted. A later stop observed at keeper registration retires the process without changing the already durable bytes. There is no atomic transaction between the hub, local journal and child exit. The restart case measures prompt order and the session change only.
