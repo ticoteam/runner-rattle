@@ -1,0 +1,239 @@
+// Strict synthetic ustar reader. Extract into an unpublished staging
+// directory and reject links, devices, parent paths and Git control files.
+use crate::{json::Json, process};
+use super::{files, gzip};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAX_ARCHIVE: usize = 10_000_000;
+const MAX_ENTRIES: usize = 4096;
+const B64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode(bytes: &[u8]) -> String {
+    let table = B64.as_bytes();
+    let mut out = String::new();
+    for row in bytes.chunks(3) {
+        let a = row[0] as usize;
+        let b = row.get(1).copied().unwrap_or(0) as usize;
+        let c = row.get(2).copied().unwrap_or(0) as usize;
+        out.push(table[a >> 2] as char);
+        out.push(table[((a & 3) << 4) | (b >> 4)] as char);
+        out.push(if row.len() < 2 { '=' } else { table[((b & 15) << 2) | (c >> 6)] as char });
+        out.push(if row.len() < 3 { '=' } else { table[c & 63] as char });
+    }
+    out
+}
+
+fn bytes(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 4 != 0 || text.len() > (MAX_ARCHIVE + 2) / 3 * 4 { return None; }
+    let mut table = [255u8; 256];
+    for (i, b) in B64.bytes().enumerate() { table[b as usize] = i as u8; }
+    let mut output = Vec::new();
+    let mut padding = 0;
+    for chunk in text.as_bytes().chunks(4) {
+        if padding > 0 { return None; }
+        let mut bits = 0u32;
+        for byte in chunk {
+            bits <<= 6;
+            if *byte == b'=' {
+                padding += 1;
+            } else {
+                let code = table[*byte as usize];
+                if code == 255 || padding > 0 { return None; }
+                bits |= code as u32;
+            }
+        }
+        if padding > 2 || (padding == 1 && bits & 255 != 0) ||
+            (padding == 2 && bits & 65_535 != 0) { return None; }
+        output.push((bits >> 16) as u8);
+        if padding < 2 { output.push((bits >> 8) as u8); }
+        if padding == 0 { output.push(bits as u8); }
+    }
+    if output.len() > MAX_ARCHIVE { return None; }
+    Some(output)
+}
+
+fn octal(field: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for byte in field {
+        if *byte == 0 || *byte == b' ' { continue; }
+        if *byte < b'0' || *byte > b'7' { return None; }
+        value = value * 8 + (*byte - b'0') as u64;
+    }
+    Some(value)
+}
+
+fn checksum(block: &[u8]) -> u64 {
+    let mut sum = 0;
+    for (i, b) in block.iter().enumerate() {
+        sum += if (148..156).contains(&i) { 32 } else { *b as u64 };
+    }
+    sum
+}
+
+fn label(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+fn clean(name: &str) -> bool {
+    files::relative(name) && name.len() <= 256 && name.split('/').count() <= 32
+        && name.split('/').all(|part| part != "." && part.to_lowercase() != ".git")
+}
+
+fn unpack(data: &[u8], root: &str) -> Option<()> {
+    let mut at = 0usize;
+    for _ in 0..=MAX_ENTRIES {
+        if at + 512 > data.len() { return None; }
+        let header = &data[at..at + 512];
+        if header.iter().all(|b| *b == 0) {
+            return if data[at..].iter().all(|b| *b == 0) { Some(()) } else { None };
+        }
+        if octal(&header[148..156])? != checksum(header) { return None; }
+        let len = octal(&header[124..136])? as usize;
+        let kind = header[156];
+        let name = label(&header[..100])?;
+        let prefix = label(&header[345..500])?;
+        let full = if prefix.is_empty() { name.to_string() } else { format!("{}/{}", prefix, name) };
+        let bare = full.trim_start_matches("./").trim_end_matches('/');
+        at += 512;
+        if len > data.len() - at { return None; }
+        if kind == b'5' && (bare == "." || bare.is_empty()) && len == 0 { continue; }
+        if !clean(bare) { return None; }
+        let path = format!("{}/{}", root, bare);
+        if kind == b'5' && len == 0 {
+            if !files::safe(&path, true) { return None; }
+        } else if kind == 0 || kind == b'0' {
+            let cut = path.rfind('/')?;
+            if !files::safe(&path[..cut], true) { return None; }
+            // A checked-out regular file may be overlaid. Do not follow a
+            // link, write to a special file or mutate an existing inode.
+            if files::file(&path) { fs::remove_file(path.as_str()).ok()?; }
+            let mut dst = OpenOptions::new().create_new(true).write(true).mode(0o600)
+                .open(path.as_str()).ok()?;
+            dst.write_all(&data[at..at + len]).ok()?;
+        } else {
+            return None;
+        }
+        at += (len + 511) / 512 * 512;
+    }
+    None
+}
+
+fn checkout(folder: &str, source: &str, rev: &str) -> Option<()> {
+    if !files::safe(source, false) || rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    process::git(folder, vec!["init".to_string(), "-q".to_string()]).ok()?;
+    let args = vec!["fetch".to_string(), "-q".to_string(), "--depth".to_string(), "1".to_string(),
+                    "--no-tags".to_string(), "--".to_string(), format!("../../../{}", source), rev.to_string()];
+    process::git(folder, args).ok()?;
+    process::git(folder, vec!["checkout".to_string(), "-q".to_string(),
+        "--detach".to_string(), "FETCH_HEAD".to_string()]).ok()?;
+    let actual = process::git(folder, vec!["rev-parse".to_string(), "HEAD".to_string()]).ok()?;
+    if actual.trim() != rev.to_lowercase() { return None; }
+    fs::remove_file(format!("{}/.git/FETCH_HEAD", folder).as_str()).ok()?;
+    Some(())
+}
+
+pub fn prepare(id: &str, spec: &Json, config: &Json) -> Option<String> {
+    let root = files::job_dir(id)?;
+    let work = format!("{}/work", root);
+    let temp = format!("{}/new", root);
+    for key in ["out", "tmp"] {
+        if !files::safe(&format!("{}/{}", root, key), true) { return None; }
+    }
+    if files::safe(&work, false) { return Some(work); }
+    if files::safe(&temp, false) { fs::remove_dir_all(temp.as_str()).ok()?; }
+    if !files::safe(&temp, true) { return None; }
+    let repo = spec.get("repo").text();
+    if !repo.is_empty() {
+        let source = config.get("job_repos").get(repo).text();
+        checkout(&temp, source, spec.get("ref").text())?;
+    }
+    let encoded = spec.get("files_base64").text();
+    if !encoded.is_empty() {
+        let stream = bytes(encoded)?;
+        if stream.starts_with(&[31, 139]) {
+            unpack(&gzip::decode(&stream)?, &temp)?;
+        } else {
+            unpack(&stream, &temp)?;
+        }
+    }
+    fs::rename(temp.as_str(), work.as_str()).ok()?;
+    Some(work)
+}
+
+fn put_octal(dst: &mut [u8], mut n: u64) {
+    let mut i = dst.len() - 1;
+    while i > 0 {
+        i -= 1;
+        dst[i] = b'0' + (n & 7) as u8;
+        n >>= 3;
+    }
+}
+
+fn pack_entry(out: &mut Vec<u8>, name: &str, bytes: &[u8], directory: bool) -> Option<()> {
+    if out.len() + bytes.len() + 512 > MAX_ARCHIVE || !clean(name) { return None; }
+    let mut head = [0u8; 512];
+    let mut short = name;
+    if name.len() > 100 {
+        let split = name.rfind('/')?;
+        short = &name[split + 1..];
+        if split > 155 || short.len() > 100 { return None; }
+        head[345..345 + split].copy_from_slice(name[..split].as_bytes());
+    }
+    head[..short.len()].copy_from_slice(short.as_bytes());
+    put_octal(&mut head[100..108], if directory { 0o700 } else { 0o600 });
+    put_octal(&mut head[108..116], 0);
+    put_octal(&mut head[116..124], 0);
+    put_octal(&mut head[124..136], bytes.len() as u64);
+    put_octal(&mut head[136..148], 0);
+    head[156] = if directory { b'5' } else { b'0' };
+    head[257..265].copy_from_slice(b"ustar\000");
+    let sum = checksum(&head);
+    put_octal(&mut head[148..155], sum);
+    head[155] = b' ';
+    out.extend_from_slice(&head);
+    out.extend_from_slice(bytes);
+    while out.len() % 512 != 0 { out.push(0); }
+    Some(())
+}
+
+fn collect(root: &str, prefix: &str, out: &mut Vec<u8>, left: &mut usize) -> Option<()> {
+    if !files::safe(root, false) { return None; }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root).ok()? {
+        if names.len() >= *left { return None; }
+        names.push(entry.ok()?.file_name().to_str()?.to_string());
+    }
+    names.sort();
+    for name in names {
+        if *left == 0 { return None; }
+        *left -= 1;
+        let key = format!("{}{}", prefix, name);
+        let path = format!("{}/{}", root, name);
+        let info = fs::symlink_metadata(path.as_str()).ok()?;
+        if info.is_file() && info.len() <= MAX_ARCHIVE as u64 {
+            let bytes = fs::read(path.as_str()).ok()?;
+            pack_entry(out, &key, &bytes, false)?;
+        } else if info.is_dir() {
+            pack_entry(out, &key, &[], true)?;
+            collect(&path, &format!("{}/", key), out, left)?;
+        } else { return None; }
+    }
+    Some(())
+}
+
+pub fn pack(id: &str) -> Option<String> {
+    let folder = format!("jobs/{}/out", id);
+    let mut data = Vec::new();
+    let mut left = MAX_ENTRIES;
+    collect(&folder, "", &mut data, &mut left)?;
+    if data.is_empty() { return Some(String::new()); }
+    data.extend_from_slice(&[0u8; 1024]);
+    let encoded = gzip::encode(&data);
+    if encoded.len() > MAX_ARCHIVE { return None; }
+    Some(encode(&encoded))
+}

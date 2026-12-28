@@ -14,6 +14,7 @@ mod turn;
 mod worktrees;
 mod cli;
 mod flight;
+mod integrations;
 
 use json::Json;
 use std::io::{self, BufRead, Write};
@@ -37,6 +38,7 @@ fn main() {
         "--services" => lines(services::request),
         "--turn" => lines(turn::request),
         "--flight" => lines(flight::request),
+        "--integrations" => lines(integrations::request),
         "--provider" => {
             let mut host = providers::Host::new();
             lines(|req| Json::List(providers::dispatch(&mut host, req)));

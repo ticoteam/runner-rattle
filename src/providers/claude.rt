@@ -21,6 +21,11 @@ fn args(h: &Host) -> Vec<Json> {
         s("--output-format"), s("stream-json"), s("--verbose"), s("--include-partial-messages"),
         s("--setting-sources"), s("project,local"), s("--strict-mcp-config"),
         s("--permission-mode"), s("bypassPermissions"), s("--disallowedTools"), s("AskUserQuestion")];
+    let servers = mcp::settings(h);
+    if !servers.fields().is_empty() {
+        args.push(s("--mcp-config"));
+        args.push(s(&obj(vec![("mcpServers", servers)]).stringify()));
+    }
     let model = h.config.get("model").text();
     if !model.is_empty() && model != "default" && !model.starts_with("gpt-") {
         args.push(s("--model")); args.push(s(model));

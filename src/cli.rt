@@ -172,6 +172,7 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
             Ok(Json::Text(worktrees::fixture_credential(&config, &args[1..], &query)))
         }
         "profile" => profile(&path, &mut config, &args),
+        "browser" | "search" => crate::integrations::command(&config, &args),
         "worktree" => worktrees::command(&config, &args[1..]),
         "screen" => {
             let action = arg(&args, 1);
@@ -180,7 +181,7 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
                     config.set("screen", Json::Flag(action == "on"));
                     save(&path, &config, false)?;
                 }
-                "status" => {}
+                "status" => return crate::integrations::command(&config, &args),
                 _ => return Err("expected screen on, off or status".to_string()),
             }
             let mut out = Json::new();

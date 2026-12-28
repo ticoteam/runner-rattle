@@ -50,9 +50,11 @@ AREAS = {
     "cli": ("src/cli.rt", "tests/turn/check.py"),
     "manifest": ("src/manifest.rt", "tests/turn/check.py"),
     "turn": ("src/turn.rt", "tests/turn/check.py"),
-    "engine": ("src/engine.rt", "tests/turn/check.py"),
-    "wire": ("src/hub.rt", "tests/turn/check.py"),
-    "services": ("src/services.rt", "tests/services"),
+    "engine": ("src/engine.rt", "tests/integration.py"),
+    "wire": ("src/hub.rt", "tests/integration.py"),
+    "services": ("src/services.rt", "tests/services/run.sh"),
+    "flight": ("src/flight.rt", "tests/flight/check.py"),
+    "redaction": ("src/flight/redaction.rt", "tests/flight/check.py"),
 }
 NAMES = {
     "worktrees": "worktrees gitcred gittests",
@@ -65,6 +67,8 @@ NAMES = {
     "wire": "wire client events",
     "engine": "runner execute lease drive lanes",
     "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access",
+    "flight": "flight",
+    "redaction": "redact",
 }
 INDEX = {name: area for area, names in NAMES.items() for name in names.split()}
 
@@ -73,6 +77,11 @@ def area(path, name=""):
     module = path.removeprefix("src/").split("/")[0].removesuffix(".rs")
     if module == "mail_retire":
         return "mail"
+    if path == "src/main.rs":
+        if name.startswith("worktree") or name == "git-credential":
+            return "worktrees"
+        if name.startswith("flight"):
+            return "flight"
     if name == "upload_bench":
         return "bench"
     if module == "upload_pace" or (module == "runner" and name in {"flush", "post_events", "fitting"}):

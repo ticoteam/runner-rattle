@@ -12,4 +12,6 @@ python3 tests/worktrees/run.py "$bin" || fail=1
 python3 tests/integration.py "$bin" || fail=1
 bash tests/services/run.sh "$bin" || fail=1
 python3 tests/flight/check.py "$bin" || fail=1
+python3 tests/integrations/check.py "$bin" || fail=1
+python3 tests/scenarios.py "$bin" || fail=1
 exit "$fail"

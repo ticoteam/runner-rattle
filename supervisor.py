@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -72,7 +73,14 @@ class Processes:
         if op == "git":
             args = req["args"]
             cwd = below(self.root, req["cwd"])
-            if len(args) == 6 and args[:5] == ["clone", "-q", "--no-local", "--", "."]:
+            job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
+            if job and args in (["init", "-q"], ["checkout", "-q", "--detach", "FETCH_HEAD"]):
+                pass
+            elif job and len(args) == 8 and args[:6] == ["fetch", "-q", "--depth", "1", "--no-tags", "--"]:
+                if not args[6].startswith("../../../") or not re.fullmatch("[a-fA-F0-9]{40}", args[7]):
+                    raise ValueError("invalid local source")
+                args[6] = str(below(self.root, cwd / args[6]))
+            elif len(args) == 6 and args[:5] == ["clone", "-q", "--no-local", "--", "."]:
                 dest = below(self.root, cwd / args[5])
                 if ".rattle-personal" not in dest.relative_to(self.root).parts:
                     raise ValueError("invalid personal checkout")
@@ -96,13 +104,25 @@ class Processes:
                 raise ValueError("invalid child")
             script = below(self.root, "fake/" + req["provider"] + ".py")
             cwd = below(self.root, req.get("cwd") or ".")
+            env = self.env.copy()
+            if req["provider"] == "watcher":
+                for name in ("TICO_WATCHER", "TICO_WATCHER_STATE", "HUB_BOT"):
+                    if name in req.get("env", {}):
+                        env[name] = req["env"][name]
+            if req["provider"] == "job":
+                if not re.fullmatch("jobs/[0-9a-fA-F-]{36}/work", cwd.relative_to(self.root).as_posix()):
+                    raise ValueError("invalid job working directory")
+                env.update(HOME=str(cwd), TICO_JOB_ID=cwd.parent.name,
+                           TMPDIR=str(cwd.parent / "tmp"), OUT=str(cwd.parent / "out"))
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(script), *req["args"]], cwd=cwd,
-                env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, start_new_session=True,
                 text=True, encoding="utf8", errors="replace")
             self.live[key] = proc
             threading.Thread(target=self.monitor, args=(key, proc), daemon=True).start()
+            if req["provider"] == "job":
+                return dict(pid=proc.pid)
         elif op == "out":
             send(self.live[key].stdin, req["frame"])
         elif op == "close":

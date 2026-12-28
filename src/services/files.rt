@@ -10,7 +10,7 @@ pub fn relative(path: &str) -> bool {
         path.split('/').all(|part| !part.is_empty() && part != ".." && !part.contains('\0'))
 }
 
-fn safe(path: &str, mkdir: bool) -> bool {
+pub fn safe(path: &str, mkdir: bool) -> bool {
     if !relative(path) { return false; }
     let mut head = String::new();
     for part in path.split('/') {

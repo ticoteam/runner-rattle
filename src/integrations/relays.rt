@@ -1,0 +1,63 @@
+//! Simulated relay lifecycle. Consume a fake response stream only while
+//! the lease is current and the endpoint is a named loopback fixture.
+use super::*;
+
+pub fn run(req: &Json) -> Json {
+    let kind = text(req, "kind");
+    if !matches!(kind, "gateway" | "tool" | "browser_exit") { return error("unknown_relay"); }
+    if !local_url(text(req, "endpoint")) { return error("nonlocal_endpoint"); }
+    if kind == "gateway" && !req.get("isolated").flag() { return error("not_isolated"); }
+    let mut active = false;
+    let mut paused = false;
+    let mut generation = 0;
+    let mut reports = Vec::new();
+    for action in req.get("actions").list() {
+        let id = action.get("generation").number();
+        let op = text(action, "op");
+        if op == "lend" && id > generation {
+            active = true;
+            paused = false;
+            generation = id;
+        } else if active && id == generation {
+            match op {
+                "pause" => paused = true,
+                "resume" => paused = false,
+                "release" => active = false,
+                "call" if !paused => {
+                    reports.push(call(kind, action));
+                    continue;
+                }
+                _ => { reports.push(error("unavailable")); continue; }
+            }
+        } else {
+            reports.push(error("stale_lease"));
+            continue;
+        }
+        reports.push(status(true, "active", Json::Flag(active && !paused)));
+    }
+    status(true, "results", Json::List(reports))
+}
+
+fn call(kind: &str, action: &Json) -> Json {
+    let path = text(action, "path");
+    let method = text(action, "method");
+    let allowed = match kind {
+        "gateway" => method == "POST" && path == "/chat/completions",
+        "tool" => path.starts_with("/api/v2/tool-proxy/") &&
+            path.len() > "/api/v2/tool-proxy/".len() &&
+            path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-')) &&
+            matches!(method, "GET" | "POST" | "PATCH" | "PUT" | "DELETE"),
+        "browser_exit" => action.get("shared").flag() && action.get("allowed").flag() &&
+            matches!(action.get("port").number(), 80 | 443),
+        _ => false,
+    };
+    if !allowed { return error("refused"); }
+    let code = action.get("status").number();
+    if code >= 300 && code < 400 { return error("redirect_refused"); }
+    if code < 200 || code >= 300 { return error("upstream_failed"); }
+    let mut result = status(true, "status", Json::uint(code));
+    let mut bytes = 0u64;
+    for chunk in action.get("chunks").list() { bytes = bytes.saturating_add(chunk.text().len() as u64); }
+    result.set("bytes", Json::uint(bytes));
+    result
+}

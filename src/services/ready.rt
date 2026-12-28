@@ -135,3 +135,55 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     }
     doc
 }
+
+// The caller retains a page until that exact heartbeat is accepted. Compare
+// contents so an edit of the same length in the same clock tick is visible.
+pub fn instructions(config: &Json, assignments: &Json, published: &Json) -> Json {
+    let mut mail = Json::new();
+    let mut changed = Json::new();
+    let mut room = 1_800_000usize;
+    let mut mail_room = 600_000usize;
+    let mut more = false;
+    let me = config.get("runner_id").text();
+    for row in assignments.list() {
+        if me.is_empty() || row.get("runner_id").text() != me || !row.get("mail_agent").flag() {
+            continue;
+        }
+        let bot = row.get("bot").text();
+        let raw = files::instructions(&files::repo(config, bot)).unwrap_or_default();
+        if raw.len() > 100_000 { continue; }
+        let value = Json::Text(raw);
+        let size = Json::string(bot).stringify().len() + value.stringify().len() + 2;
+        if size <= mail_room && mail.fields().len() < 20 {
+            mail.set(bot, value);
+            mail_room -= size;
+            room -= size;
+        }
+    }
+    room = room.saturating_sub(config.get("heartbeat_bytes").number() as usize);
+    for row in assignments.list() {
+        if me.is_empty() || row.get("runner_id").text() != me { continue; }
+        let bot = row.get("bot").text();
+        let raw = files::instructions(&files::repo(config, bot)).unwrap_or_default();
+        if raw.len() > 100_000 || (published.has(bot) && published.get(bot).text() == raw) { continue; }
+        let value = Json::Text(raw);
+        let size = Json::string(bot).stringify().len() + value.stringify().len() + 2;
+        if size > room || changed.fields().len() == 100 {
+            more = true;
+            continue;
+        }
+        room -= size;
+        changed.set(bot, value);
+    }
+    let mut page = Json::new();
+    page.set("agent_instructions", changed);
+    page.set("mail_agent_instructions", mail);
+    page.set("more", Json::Flag(more));
+    page
+}
+
+pub fn publish(published: &mut Json, page: &Json) {
+    for (bot, value) in page.get("agent_instructions").fields() {
+        published.set(bot, value.clone());
+    }
+}

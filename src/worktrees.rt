@@ -11,6 +11,16 @@ use std::fs;
 
 type Answer<T> = Result<T, String>;
 
+pub fn room(attempt: &Json) -> &str {
+    let conversation = attempt.get("conversation");
+    let root = conversation.get("root_id").text();
+    if !root.is_empty() {
+        return root;
+    }
+    let id = conversation.get("id").text();
+    if !id.is_empty() { id } else { attempt.get("id").text() }
+}
+
 fn repo(config: &Json, selector: &str) -> Answer<(String, String)> {
     let entries = config.get("repos");
     let mut matched = None;

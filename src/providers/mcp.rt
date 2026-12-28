@@ -1,0 +1,38 @@
+//! Synthetic endpoint descriptions. Drop everything except explicitly
+//! supplied loopback servers and environment-name placeholders.
+use super::*;
+
+pub fn settings(h: &Host) -> Json {
+    let mut result = Json::new();
+    let claude = h.provider == "claude";
+    for server in h.config.get("mcp_servers").list() {
+        let name = server.get("name").text();
+        let url = server.get("url").text();
+        let transport = server.get("transport").text();
+        if name.is_empty() || name == "tico" || !crate::integrations::local_url(url) ||
+            !(transport == "http" || (claude && transport == "sse")) { continue; }
+        let mut row = tag("url", url);
+        if claude { row.set("type", s(transport)); }
+        if h.provider == "pi" { row.set("exposure", s("deferred")); }
+        let var = server.get("env").text();
+        let mut headers = Json::new();
+        if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            let literal = format!("\u{24}{{{}}}", var);
+            let bearer = format!("Bearer {}", literal);
+            for (header, value) in server.get("headers").fields() {
+                let auth = header.eq_ignore_ascii_case("authorization") && value.text() == bearer.as_str();
+                if !auth && value.text() != literal.as_str() { continue; }
+                if h.provider == "codex" {
+                    if auth { row.set("bearer_token_env_var", s(var)); }
+                    else { headers.set(header, s(var)); }
+                } else { headers.set(header, value.clone()); }
+            }
+        }
+        if !headers.fields().is_empty() {
+            let key = if h.provider == "codex" { "env_http_headers" } else { "headers" };
+            row.set(key, headers);
+        }
+        result.set(name, row);
+    }
+    result
+}

@@ -163,3 +163,87 @@ pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Js
     }
     if !tools.is_empty() { row.set("tools", Json::List(tools)); }
 }
+
+fn unique(label: &str, used: &mut Vec<String>) -> String {
+    let mut base = String::new();
+    for c in label.to_lowercase().chars() {
+        base.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+    }
+    if base.is_empty() { base.push_str("mcp"); }
+    let mut name = base.clone();
+    let mut n = 1;
+    while used.contains(&name) {
+        n += 1;
+        name = format!("{}_{}", base, n);
+    }
+    used.push(name.clone());
+    name
+}
+
+fn candidate(entry: &Json, granted: bool) -> Option<Json> {
+    let env = entry.get("env").text().trim();
+    let mut block = entry.get("mcp").clone();
+    if granted {
+        block = Json::new();
+        for key in ["url", "transport", "headers"] {
+            if entry.has(key) { block.set(key, entry.get(key).clone()); }
+        }
+    }
+    let mut server = mcp(&block, env)?;
+    if !server.has("headers") { server.set("headers", Json::new()); }
+    let mut label = entry.get("service").text();
+    if label.is_empty() { label = entry.get("tool").text(); }
+    if label.is_empty() { label = entry.get("name").text(); }
+    server.set("service", Json::Text(label.trim().to_lowercase()));
+    server.set("env", Json::string(env));
+    Some(server)
+}
+
+// Declared entries take precedence among supported, granted connections.
+// Reserve the built-in's name and deduplicate after filtering by transport.
+pub fn mcp_for_run(config: &Json, assignment: &Json) -> Json {
+    let bot = assignment.get("bot").text().trim_start_matches("bot:");
+    let runtime = assignment.get("config").get("runtime").text();
+    let root = super::files::repo(config, bot);
+    let doc = super::files::document(&root).unwrap_or(Json::Null);
+    let tools = manifest::tools_of(&doc);
+    let grants = config.get("grants").get(bot);
+    let mut names = vec!["tico".to_string()];
+    let mut seen = Vec::new();
+    let mut skipped = Vec::new();
+    let mut servers = Vec::new();
+    for granted in [false, true] {
+        let entries = if granted { config.get("mcp_grants").get(bot) } else { &tools };
+        for entry in entries.list() {
+            let Some(mut server) = candidate(entry, granted) else { continue };
+            let label = server.get("service").text();
+            let env = server.get("env").text();
+            let key = (server.get("url").text().to_string(), env.to_string());
+            if seen.contains(&key) { continue; }
+            let needs = !server.get("headers").fields().is_empty();
+            if !supported(runtime, server.get("transport").text()) {
+                skipped.push((key, format!("{}: unsupported MCP transport", label)));
+                continue;
+            }
+            if !granted && needs && !grants.list().iter().any(|g| g.text() == env) {
+                skipped.push((key, format!("{}: MCP variable {} is not granted", label, env)));
+                continue;
+            }
+            seen.push(key);
+            let name = unique(label, &mut names);
+            server.set("name", Json::Text(name));
+            servers.push(server);
+        }
+    }
+    let mut problems = Vec::new();
+    for (key, message) in skipped {
+        if !seen.contains(&key) {
+            seen.push(key);
+            problems.push(Json::Text(message));
+        }
+    }
+    let mut result = Json::new();
+    result.set("servers", Json::List(servers));
+    result.set("problems", Json::List(problems));
+    result
+}

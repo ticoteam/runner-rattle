@@ -1,0 +1,156 @@
+"""Synthetic integration checks. All addresses are inert input strings."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+def check(ok, message):
+    if not ok:
+        raise AssertionError(message)
+
+
+def call(exe, entry, *requests):
+    stdin = "".join(json.dumps(req) + "\n" for req in requests)
+    with TemporaryDirectory() as root:
+        result = subprocess.run([exe, entry], input=stdin, cwd=root, text=True, capture_output=True,
+                                timeout=10, env=dict(HOME=root))
+    check(result.returncode == 0, "integration process failed")
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    check(len(rows) == len(requests), "reply count")
+    return rows
+
+
+def integration(op, **fields):
+    return call(binary, "--integrations", dict(op=op, **fields))[0]
+
+
+def browser():
+    local = "http://127.0.0.1:8181/"
+    pages = [dict(url=local, elements=[dict(role="link", href=local + "page")]),
+             dict(url=local + "page", elements=[dict(role="textbox", value="hidden-marker")])]
+    commands = []
+
+    def command(verb, at_ms=0, profile="bot_1", **args):
+        commands.append(dict(verb=verb, id=str(len(commands)), at_ms=at_ms, args=args, profile=profile))
+
+    command("read")
+    command("open", url="https://example.invalid")
+    command("open", profile="../profile", url=local)
+    command("open", url=local)
+    command("read")
+    command("click", ref="e1")
+    command("type", ref="e1")
+    command("read")
+    command("type", ref="e1", text="typed-marker")
+    command("back")
+    command("read", at_ms=900000)
+    for i in range(9):
+        command("open", at_ms=901000 + i, profile=f"case_{i}", url=local)
+    output = integration("browser", pages=pages, commands=commands)
+    rows = output["results"]
+    check([x.get("code") for x in rows[:3]] == ["session_lost", "site_refused", "invalid_profile"],
+          "profile and website boundaries")
+    check(rows[4]["elements"] == [dict(ref="e1", role="link")] and rows[5]["page"] == 1, "navigation")
+    check(rows[6]["code"] == "stale_ref" and rows[8]["ok"], "reference invalidation")
+    check(rows[9]["page"] == 0 and rows[10]["code"] == "session_lost", "history and idle")
+    check(output["open"] == 8 and "marker" not in json.dumps(output), "session cap and privacy")
+    print("PASS browser fixtures")
+
+
+def screen():
+    check(not integration("screen", config=dict(cloud_machine=True, screen=False))["screen"], "screen opt-out")
+    cfg = dict(screen_override="on", screen=False, fake_vnc=True)
+    check(integration("screen", config=cfg, session=dict(control=True))["endpoint"] == "view", "view default")
+    session = dict(control=True, authorized=True, display=":121")
+    result = integration("screen", config=cfg, session=session)
+    check(result["endpoint"] == "control" and result["width"] == 1440, "control display")
+    check(not integration("screen", config=cfg, session=dict(display=":900"))["ok"], "display range")
+    print("PASS synthetic screen policy")
+
+
+def search():
+    def proc(pid, args, **fields):
+        return dict(dict(pid=pid, ppid=10, start=pid, argv=args.split()), **fields)
+
+    procs = [
+        proc(10, "parent", ppid=1),
+        proc(11, "find / -name item"),
+        proc(12, "grep -r value /work"),
+        proc(13, "rg --files /work/agents/"),
+        proc(14, "find / -maxdepth 2 -name item"),
+        proc(15, "rg --files /work/agents/case"),
+        proc(16, "find /", ppid=1),
+        proc(17, "find /", ppid=1, sid=17),
+        proc(18, "find /", zombie=True),
+        proc(19, "grep value /work"),
+    ]
+    def poll(t, psi, rows):
+        return dict(at_ms=t, io_psi=psi, processes=rows)
+
+    changed = [dict(p, start=1000) if p["pid"] == 13 else p for p in procs]
+    samples = [poll(0, 30, procs), poll(20000, 19, procs), poll(40000, 20, procs),
+               poll(40001, 20, procs), poll(60000, 30, changed)]
+    answer = integration("search", runner=1, workspace="/work/agents", samples=samples)
+    check([a["pid"] for a in answer["candidates"]] == [11, 12, 17], "search pressure sampling")
+    print("PASS synthetic search candidates")
+
+
+def relays():
+    def op(verb, generation=1, **extra):
+        return dict(op=verb, generation=generation, **extra)
+
+    base = "http://127.0.0.1:8300"
+    request = op("call", method="POST", path="/chat/completions", status=200, chunks=["ab", "é"])
+    actions = [op("lend"), request, op("pause"), request, op("resume"), dict(request, status=302),
+               dict(request, method="GET"), op("release"), request, op("lend", 2), request]
+    report = integration("relay", kind="gateway", isolated=True, endpoint=base, actions=actions)
+    rows = report["results"]
+    check(rows[1]["bytes"] == 4 and not rows[3]["ok"], "stream and pause")
+    check(rows[5]["code"] == "redirect_refused" and rows[6]["code"] == "refused", "route filters")
+    check(rows[8]["code"] == rows[10]["code"] == "stale_lease", "lease rotation")
+    for name, target, denied in [
+        ("tool", dict(request, path="/api/v2/tool-proxy/demo"), dict(request, path="/api/v2/other")),
+        ("browser_exit", dict(request, shared=True, allowed=True, port=443),
+         dict(request, shared=True, allowed=True, port=22)),
+    ]:
+        output = integration("relay", kind=name, endpoint=base, actions=[op("lend"), target, denied])
+        check(output["results"][1]["ok"] and not output["results"][2]["ok"], "restricted relay")
+    print("PASS synthetic relay decisions")
+
+
+def prepare():
+    url = "http://127.0.0.1:8123/mcp"
+    setup = dict(synthetic_integrations=dict(browser=url, gateway=url, isolated=False))
+    result = integration("prepare", config=setup, attempt=dict(integrations=dict(browser=True, gateway=True)))
+    check(result["problems"] == ["gateway_unavailable"], "gateway isolation required")
+    server = result["mcp_servers"][0]
+    server.update(env="EXAMPLE", headers=dict(Authorization="Bearer \u0024{EXAMPLE}"))
+    bad = dict(server, name="unavailable", url="https://example.invalid")
+    for provider in ("claude", "pi", "codex"):
+        opened = dict(op="open", provider=provider, mcp_servers=[server, bad])
+        turn = dict(op="turn", prompt="fixture")
+        ack = {"op": "in", "frame": dict(id=1, result={})}
+        rows = call(binary, "--provider", opened, turn, ack)
+        spawn = rows[1][0]
+        if provider == "claude":
+            args = spawn["args"]
+            settings = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]
+        elif provider == "codex":
+            settings = rows[2][-1]["frame"]["params"]["config"]["mcp_servers"]
+            check(settings["fixture_browser"]["bearer_token_env_var"] == "EXAMPLE", "header placeholder")
+        else:
+            settings = spawn["mcp"]["mcpServers"]
+            check(settings["fixture_browser"]["exposure"] == "deferred", "deferred discovery")
+        check(list(settings) == ["fixture_browser"], "bound MCP servers")
+    print("PASS MCP transport preparation")
+
+
+if __name__ == "__main__":
+    binary = str(Path(sys.argv[1]).resolve())
+    browser()
+    screen()
+    search()
+    relays()
+    prepare()

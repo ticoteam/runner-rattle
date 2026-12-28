@@ -8,7 +8,7 @@ use crate::json::Json;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::time::Instant;
-use worker::Worker;
+use worker::{Parked, Worker};
 
 pub fn safe(name: &str) -> bool {
     !name.is_empty() && name.len() <= 200 && name != "." && name != ".." &&
@@ -54,9 +54,12 @@ struct Engine {
     directory: String,
     config: Json,
     assignments: Json,
+    published: Json,
+    page: Json,
     services: services::Services,
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
+    parked: Vec<Parked>,
     requests: Vec<Pending>,
     load: delivery::Load,
     claim: Option<Claim>,
@@ -84,8 +87,11 @@ impl Engine {
         body.set("capabilities", Json::List(Vec::new()));
         body.set("readiness", services::readiness(&self.config, &self.assignments));
         body.set("compute_running", self.services.running());
-        body.set("agent_instructions", Json::new());
-        body.set("mail_agent_instructions", Json::new());
+        let mut cfg = self.config.clone();
+        cfg.set("heartbeat_bytes", Json::uint(body.stringify().len() as u64 + 64));
+        self.page = services::instructions(&cfg, &self.assignments, &self.published);
+        body.set("agent_instructions", self.page.get("agent_instructions").clone());
+        body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         let call = self.hub.send("runners/heartbeat", "", &body.stringify());
         schedule(&mut self.requests, "heartbeat", "", call, now);
         self.beat = now + 10_000;
@@ -133,16 +139,36 @@ impl Engine {
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let task = attempt.get("task").get("id").text();
         let workspace = if attempt.get("personal").flag() {
-            worktrees::personal(&self.config, bot, attempt.get("conversation").get("id").text(), aid)
+            worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
             worktrees::assigned(&self.config, bot, task)
         };
         let mut reg = event("claim", aid, now);
         if attempt.has("lease_seconds") { reg.set("lease_seconds", attempt.get("lease_seconds").clone()); }
-        reg.set("thread", attempt.get("thread_id").clone());
-        reg.set("inputs", Json::Text(attempt.get("config").stringify()));
+        let extra = crate::integrations::prepare(&self.config, &attempt);
+        let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
+        servers.extend_from_slice(extra.get("mcp_servers").list());
+        let mut spec = attempt.get("config").clone();
+        if !servers.is_empty() {
+            spec.set("mcp_servers", Json::List(servers));
+            attempt.set("config", spec);
+        }
+        let thread = attempt.get("thread_id").text();
+        let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
+            && !attempt.get("lane").text().starts_with("entity:")
+            && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
+            && !attempt.get("config").get("stateless").flag();
+        if keep { reg.set("thread", Json::string(thread)); }
+        let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
+            attempt.get("config").clone(), Json::Text(crate::turn::key(&attempt)),
+            attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
+            attempt.get("bot_session_epoch").clone(),
+            Json::Text(workspace.clone().unwrap_or_default())]);
+        reg.set("inputs", Json::Text(identity.stringify()));
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        w.keep = keep;
         w.claimed = now;
         w.mark("claimed", now);
         if let Err(reason) = workspace { w.fail(&reason); }
@@ -155,6 +181,10 @@ impl Engine {
         let body = &reply.body;
         match r.purpose {
             "heartbeat" if reply.ok() => {
+                services::publish(&mut self.published, &self.page);
+                if self.page.get("more").flag() && !self.page.get("agent_instructions").fields().is_empty() {
+                    self.beat = now;
+                }
                 crate::flight::record(&self.directory, "", "heartbeat", now - r.sent);
                 let mut tick = body.clone();
                 tick.set("op", Json::string("heartbeat"));
@@ -211,7 +241,13 @@ impl Engine {
                         let state = self.lifecycle.apply(&event("acknowledged", aid, now));
                         if !state.get("ok").flag() || state.get("stopped").flag() {
                             w.interrupt(now);
-                        } else if let Err(reason) = w.start(now) { w.fail(&reason); }
+                        } else {
+                            let handle = state.get("handle").number();
+                            let result = if let Some(index) = self.parked.iter().position(|p| p.handle == handle) {
+                                w.resume(self.parked.remove(index), now)
+                            } else { w.start(now) };
+                            if let Err(reason) = result { w.fail(&reason); }
+                        }
                     }
                     "started" | "place" if !reply.retry() && !reply.ok() => w.fail("hub refused start"),
                     _ => {}
@@ -238,9 +274,14 @@ impl Engine {
         }
         if !self.stopping { self.services.tick(&self.config, &self.assignments, &self.hub, now); }
         let mut check = event("check", "", now);
-        check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident())));
+        check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
         let state = self.lifecycle.apply(&check);
+        self.parked.retain(|p| {
+            let live = state.get("parked").list().iter().any(|s| s.get("handle").number() == p.handle);
+            if !live { p.stop(); }
+            live
+        });
         let holds = self.services.close(self.stopping || state.get("draining").flag());
         if state.get("restart_ready").flag() && !self.stopping && !holds {
             self.stopping = true;
@@ -262,9 +303,21 @@ impl Engine {
                     w.interrupt(now);
                 }
                 if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
-                if w.completion.has("outcome") {
-                    let finished = w.finish(now)?;
+                if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
+                    if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                } else if w.completion.has("outcome") {
+                    let park = w.keep && !w.exited && !s.get("lost").flag() && !self.stopping &&
+                        !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
+                    let finished = w.finish(now, park)?;
                     self.lifecycle.apply(&finished);
+                    if park {
+                        self.parked.push(Parked {
+                            handle: s.get("handle").number(), owner: w.aid.clone(),
+                            child: std::mem::take(&mut w.child),
+                            host: std::mem::replace(&mut w.host, crate::providers::Host::new()),
+                        });
+                        w.exited = true;
+                    }
                     self.next_claim = now;
                 } else {
                     drive(w, &self.hub, &mut self.requests, now);
@@ -274,7 +327,7 @@ impl Engine {
             w.upload(&self.hub, &mut self.load, now * 1000);
             if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
                 worktrees::clear_personal(&self.config, &w.bot,
-                    w.attempt.get("conversation").get("id").text(), &w.aid)?;
+                    worktrees::room(&w.attempt), &w.aid)?;
             }
         }
         let before = self.workers.len();
@@ -299,6 +352,13 @@ impl Engine {
         for row in poll.get("events").list() {
             let key = row.get("id").text();
             if key.starts_with("svc-") { self.services.event(row); continue; }
+            if let Some(i) = self.parked.iter().position(|p| p.child == key) {
+                if row.get("op").text() == "exit" {
+                    let old = self.parked.remove(i);
+                    self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                }
+                continue;
+            }
             if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
                 let mut req = row.clone();
                 if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
@@ -350,7 +410,8 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     }
     let mut runner = Engine {
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
-        services: services::Services::new(), workers, requests: Vec::new(),
+        page: Json::new(), published: Json::new(),
+        services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         load: delivery::Load::new(), claim: None, lanes: true, places: false,
         ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };

@@ -6,6 +6,7 @@ mod acp;
 mod claude;
 mod codex;
 mod guards;
+mod mcp;
 mod pi;
 mod usage;
 
@@ -81,7 +82,12 @@ impl Host {
         self.running = true;
         self.closing = false;
         self.rpc = 0;
-        out.push(obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]));
+        let mut action = obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]);
+        if self.provider == "pi" {
+            let settings = mcp::settings(self);
+            if !settings.fields().is_empty() { action.set("mcp", obj(vec![("mcpServers", settings)])); }
+        }
+        out.push(action);
     }
 
     fn stop(&mut self, out: &mut Vec<Json>, signal: bool) {

@@ -1,5 +1,8 @@
 """Synthetic service scheduling and a supervised loopback exercise."""
+import base64
+import io
 import json
+import tarfile
 import subprocess
 import sys
 import tempfile
@@ -97,6 +100,37 @@ def readiness(root):
     print("Services readiness, access, mail and legacy manifest cases passed")
 
 
+def declarations(root, repo):
+    original = (repo / "employee.yaml").read_text()
+    (repo / "bot.yaml").write_text(original + """
+  - service: Tico
+    env: MISSING_VAR
+    mcp:
+      url: https://missing.example.test/mcp
+      headers: {Authorization: "Bearer ${MISSING_VAR}"}
+  - service: Tico
+    env: DEMO_VAR
+    mcp:
+      url: https://second.example.test/mcp
+      headers: {Authorization: "Bearer ${DEMO_VAR}"}
+""")
+    granted = dict(service="Tico", env="MISSING_VAR", url="https://missing.example.test/mcp")
+    options = dict(config, mcp_grants={"demo": [granted, granted]})
+    rows = run(root, [
+        event("mcp", assignment=assignment), event("instructions"), event("instructions"),
+        event("accepted"), event("instructions"),
+    ], settings=options, bots=[dict(assignment, mail_agent=True)])["states"]
+    connections = rows[0]["actions"][0]
+    assert [s["name"] for s in connections["servers"]] == ["tico_2", "tico_3"]
+    assert len(connections["problems"]) == 1 and "unsupported" in connections["problems"][0]
+    assert rows[1]["actions"] == rows[2]["actions"]
+    assert rows[1]["actions"][0]["agent_instructions"] == {"demo": "synthetic agent"}
+    assert not rows[4]["actions"][0]["agent_instructions"]
+    assert rows[4]["actions"][0]["mail_agent_instructions"] == {"demo": "synthetic agent"}
+    (repo / "bot.yaml").unlink()
+    print("Services MCP filtering, deduplication and acknowledged instruction paging passed")
+
+
 def watchers(root):
     key = "svc-watch-1"
     rows = run(root, [
@@ -115,6 +149,39 @@ def watchers(root):
     skip = dict(assignment, onboarding_state="needs_setup")
     assert not run(root, [tick()], bots=[skip])["states"][0]["actions"]
     print("Services watcher schedule, timeout, event validation and redaction passed")
+
+
+def archive(name="payload.txt", data=b"fixture", mode="w:gz", kind=tarfile.REGTYPE):
+    data_file = io.BytesIO()
+    with tarfile.open(fileobj=data_file, mode=mode, format=tarfile.USTAR_FORMAT) as package:
+        info = tarfile.TarInfo(name)
+        info.type = kind
+        if kind == tarfile.SYMTYPE:
+            info.linkname = "another"
+        else:
+            info.size = len(data)
+        package.addfile(info, io.BytesIO(data))
+    return base64.b64encode(data_file.getvalue()).decode()
+
+
+def archives(root):
+    for payload in (archive("../../../escape"), archive(kind=tarfile.SYMTYPE), archive(".git/config"),
+                    "invalid", archive()[:-8] + "AAAAAAAA"):
+        spec = dict(job, files_base64=payload)
+        rows = run(root, [event("beat", compute_jobs=[listed]), tick(), answer("fetch", spec), tick(),
+                          answer("end", {})])["states"]
+        assert rows[3]["actions"][0]["body"]["state"] == "failed"
+        assert not (root / "escape").exists()
+    for mode in ("w", "w:gz"):
+        data = bytes(range(256)) * 128
+        spec = dict(job, files_base64=archive("nested/one", data, mode))
+        begin = [event("beat", compute_jobs=[listed]), tick(), answer("fetch", spec), tick()]
+        row = run(root, begin)["states"][-1]
+        assert row["actions"][0]["tag"] == "start"
+        assert (root / "jobs" / jid / "work/nested/one").read_bytes() == data
+        # Reopen the existing folder. An already unpacked assignment keeps its files.
+        run(root, [*begin, answer("start", dict(stop=True)), tick(), answer("end", {})])
+    print("Services tar, gzip, path and symlink cases passed")
 
 
 def jobs(root):
@@ -168,6 +235,21 @@ def side(root):
 
 def loopback(root, repo):
     # Run the actual event loop, sidecar, HTTP client and two fake children.
+    source = root / "source"
+    source.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=source, text=True, capture_output=True,
+                              check=True, timeout=10).stdout.strip()
+
+    git("init", "-q")
+    (source / "source.txt").write_text("selected revision")
+    git("add", "source.txt")
+    git("-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-qm", "first")
+    revision = git("rev-parse", "HEAD")
+    (source / "source.txt").write_text("newer revision")
+    git("-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-qam", "next")
+    with_input = dict(job, repo="example/source", ref=revision, files_base64=archive())
     watched = threading.Event()
     finished = threading.Event()
     frames = []
@@ -187,7 +269,7 @@ def loopback(root, repo):
             if self.path.endswith("/runners/assignments"):
                 self.reply(value=[assignment])
             elif self.path.endswith("/compute/" + jid):
-                self.reply(value=job)
+                self.reply(value=with_input)
             else:
                 self.reply(404)
 
@@ -210,7 +292,18 @@ def loopback(root, repo):
                 self.reply(404)
 
     (root / "fake").mkdir()
-    (root / "fake" / "job.py").write_text("import sys\nassert sys.argv[1:] == ['test-only']\nprint('job-log')")
+    (root / "fake" / "job.py").write_text("""
+import os, sys
+from pathlib import Path
+assert sys.argv[1:] == ['test-only']
+assert Path('source.txt').read_text() == 'selected revision'
+assert Path('payload.txt').read_text() == 'fixture'
+assert Path(os.environ['HOME']) == Path.cwd()
+assert 'remote "origin"' not in Path('.git/config').read_text()
+assert not Path('.git/FETCH_HEAD').exists()
+(Path(os.environ['OUT']) / 'result.txt').write_text('archive output')
+print('job-log')
+""")
     (root / "fake" / "watcher.py").write_text(
         "from pathlib import Path\nPath('.state/queue/cursor').write_text('after')\nprint('watch-log')")
     cursor = repo / ".state" / "queue" / "cursor"
@@ -218,7 +311,7 @@ def loopback(root, repo):
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
-        (root / "runner.json").write_text(json.dumps(dict(config, url=f"http://127.0.0.1:{server.server_port}")))
+        (root / "runner.json").write_text(json.dumps(dict(config, job_repos={"example/source": "source"}, url=f"http://127.0.0.1:{server.server_port}")))
         child = subprocess.Popen([sys.executable, str(supervisor), "--root", root,
                                   "--binary", binary, "run"], stdout=subprocess.DEVNULL)
         try:
@@ -229,6 +322,10 @@ def loopback(root, repo):
             assert cursor.read_text() == "before"
             assert any(f.get("log") == "job-log" and f.get("state") == "done" for f in frames)
             assert any(f.get("output") == "watch-log" for f in frames)
+            receipt = next(f for f in frames if f.get("state") == "done")
+            output = io.BytesIO(base64.b64decode(receipt["output_base64"], validate=True))
+            with tarfile.open(fileobj=output, mode="r:gz") as result:
+                assert result.extractfile("result.txt").read() == b"archive output"
         finally:
             child.terminate()
             child.wait(timeout=10)
@@ -242,7 +339,9 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     root = Path(directory)
     repository = fixture(root)
     readiness(root)
+    declarations(root, repository)
     watchers(root)
+    archives(root)
     jobs(root)
     side(root)
     loopback(root, repository)

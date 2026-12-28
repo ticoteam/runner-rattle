@@ -1,0 +1,44 @@
+# Reference inventory and evidence rules
+
+The target is [runner-rs at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs). A trusted, GitHub-hosted ubuntu-24.04 workflow with that object in the reference checkout can run `python3 ci/inventory.py reference/runner-rs`. Publish the resulting `inventory/` directory with the run. The generator uses Git tree and blob reads against the pinned hash. It never imports reference code, launches a provider, reads a live configuration or emits source bodies, fixture contents, filesystem roots or logs.
+
+## Reading the inventory
+
+| Artifact | Evidence and limits |
+| --- | --- |
+| summary.json | Counts discovered on this run, ignored tests and unresolved attributes. An unknown pass count stays null. |
+| files.jsonl | Every tracked path, including build metadata, harnesses, source, non-Rust assets and replay fixtures. Rust rows also carry test attribute and name counts. |
+| tests.jsonl | Source location and function name for each recognized test attribute, including ignored and asynchronous tests. Use file plus line as the identity when names repeat. |
+| features.jsonl | Declaration inventory for functions, modules, structs, enums, traits, types and constants. Function rows include a name-based call count and up to three possible call sites. Local methods with the same name can collide. Dynamic dispatch, callback registration and implicit calls can be missed. |
+| cli.jsonl | Commands and subcommands from main.rs plus global flags and the gh entry point. Alias, option parsing, output and exit-code parity need separate behavioral tests. |
+| manifests.jsonl | Key paths from Cargo and the four provider TOML manifests. Neither installed versions nor working provider behavior follow from these rows. |
+| platforms.jsonl | Explicit platform and target predicates at their source locations. A guard can be negated or nested. Read the linked source for the complete expression. |
+| omissions.jsonl | Fixed-policy references and mail startup call sites. The removal rationale is below. |
+| extraction_gaps.jsonl | Test attributes without a recognized function and named macro templates requiring review. A zero count does not imply macro expansion or target-specific compilation was checked. |
+
+The source scan masks comments, character literals and strings. It records source test names independently of enabled target, feature switches or ignored status. It cannot expand macros or prove equivalence to a compiler-generated test list. Compare the eventual native reference test list and retain generated tests as separate rows. Platform behavior can also be selected by runtime branches, environment variables, tools or dependencies.
+
+**Candidate-only** means an area of this implementation and a possible test entry point exist. It does not mean this particular feature exists, runs, or passes. A candidate test may exercise only an adjacent function. **Unmapped** identifies a remaining gap. Both carry an unknown checked result. Keep diagnostic runs of the shared syntax subset separate from checked Rattle results. The generated inventory does not automatically promote any row based on a suite exit status.
+
+## Feature map
+
+| Public contract or service | Implementation and evidence to inspect | Open boundary |
+| --- | --- | --- |
+| CLI, config, enrollment, profiles, screen, flight | [CLI](../src/cli.rt), [entry point](../src/main.rt), [turn checks](../tests/turn/check.py) | Simulated development commands only. Real enrollment, subscriptions, screen provisioning and installation are out of scope. |
+| Codex, Claude Code, Antigravity, Pi and normalized transcripts | [Providers](../src/providers.rt), [replay checks](../tests/providers/replay.py), [provider notes](providers.md) | Compare the event and frame sequences for each covered fixture. Live accounts and provider installations remain excluded. |
+| Manifest, launch, prompt, sessions, jobs and helpers | [Manifest](../src/manifest.rt), [turn](../src/turn.rt), [service cases](../tests/services/cases.py) | Operator integrations and behavior outside the synthetic harness require individual evidence. |
+| Claims, lease handling, hub requests, child control and concurrency | [Engine](../src/engine.rt), [hub](../src/hub.rt), [supervisor](../supervisor.py), [integration checks](../tests/integration.py) | Python process control is outside Rattle proofs. Include its cost for end-to-end measurements. |
+| Flight diagnostics and redaction | [Flight](../src/flight.rt), [diagnostic checks](../tests/flight/check.py) | Use only synthetic grant labels and strings. Production telemetry is excluded. |
+| Upload pressure, streamed delivery, restart and retained history | [Delivery notes](delivery.md), [checks](../tests/delivery/test.sh), [workload](../tests/delivery/run.sh) | File format, scheduling and synthetic hub differences are documented separately. |
+| Worktrees, cleanup, rooms, task assignment and Git fixture | [Worktree notes](worktrees.md), [local Git test](../tests/worktrees/run.py) | Only synthetic local repositories. No remote publication, token exchange or operator secrets. |
+| Release and drain model schedules | [Lifecycle notes](lifecycle.md), [model checks](../tests/lifecycle/run.sh) | Preserve the seven release and three drain schedules, model verdicts and broken controls separately. |
+| Other files and tests | Review each unassigned source location in the generated ledgers. | Every unverified row remains open. |
+
+## Deliberate omissions and platforms
+
+* The [reference pacer](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace.rs) places FIXED behind its test gate. The [streamed workload](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace/streamed.rs) uses it in the benchmark and comparisons. Production pacing in the experiment uses the adaptive policy. Only the benchmark harness offers fixed scheduling.
+* [Startup](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/main.rs#L614) calls the one-time [retirement routine](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/mail_retire.rs). Its tests cover repeated retirement, protecting operator-selected files and unlinking symlinks safely. Fresh development stores never contain that retired copy. The rewrite omits this step and skips those tests. **Upgrade gap** — it would leave historical mail data and obsolete connector artifacts behind. Existing installations are unsupported.
+* A declaration with zero lexical calls supplies no basis for removal. Any additional proposed removal needs evidence about callers and tests. No unmatched behavior is classified as obsolete by this inventory.
+* Rattle targets x86-64 Linux. macOS, Windows and non-x86-64 systems remain unsupported here. No evidence establishes container user separation, platform-specific process controls, system package setup, production telemetry, certificate behavior or program updates outside simulated endpoints.
+
+On 2026-12-28 at approximately 11:31 UTC, the delivery and worktree contributor began the inventory pass. The script was handed off around 11:34 UTC. Source locations replace copied test bodies to keep artifacts small and public. The scanner is descriptive. Test outcomes, compiler verdicts and timing evidence are tracked separately.

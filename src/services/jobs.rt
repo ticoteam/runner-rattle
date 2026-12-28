@@ -1,5 +1,5 @@
 use crate::json::Json;
-use super::{files, http, signal, spawn, tail};
+use super::{archive, files, http, signal, spawn, tail};
 
 fn uuid(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
@@ -16,6 +16,7 @@ fn units(value: &Json, factor: f64) -> u64 {
 
 struct Job {
     id: String,
+    cwd: String,
     child: String,
     at: String,
     stage: &'static str,
@@ -33,7 +34,7 @@ struct Job {
 impl Job {
     fn new(id: &str, child: String) -> Self {
         Self {
-            id: id.to_string(), child, at: String::new(), stage: "fetch", next: 0,
+            id: id.to_string(), cwd: String::new(), child, at: String::new(), stage: "fetch", next: 0,
             started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, log: String::new(),
             stopped: false, docker: false, holds: false,
         }
@@ -175,6 +176,13 @@ impl Job {
         if self.stage == "ready" && self.stopped {
             self.finish("stopped", Json::Null, "Stopped", "");
         }
+        if self.stage == "ready" && allowed && self.cwd.is_empty() {
+            if let Some(folder) = archive::prepare(&self.id, &self.spec, config) {
+                self.cwd = folder;
+            } else {
+                self.finish("failed", Json::Null, "Could not prepare the job files or checkout", "");
+            }
+        }
         if self.stage == "ready" && allowed {
             self.holds = !self.at.is_empty() && !self.spec.get("restartable").flag();
             let mut message = self.body("running");
@@ -184,21 +192,17 @@ impl Job {
         if self.stage == "spawn" {
             if self.stopped {
                 self.finish("stopped", Json::Null, "Stopped", "");
-            } else if !self.spec.get("files_base64").text().is_empty() || !self.spec.get("repo").text().is_empty() {
-                self.finish("failed", Json::Null, "Synthetic job input archive or checkout unavailable", "");
             } else if self.docker && !config.get("fake_docker").flag() {
                 self.finish("failed", Json::Null, "Container simulation disabled", "");
             } else if !self.persist() {
                 self.finish("failed", Json::Null, "Cannot record job start", "");
-            } else if let Some(cwd) = files::job_dir(&self.id) {
+            } else {
                 // The fake job receives the command as one opaque argument. Never use a shell.
-                actions.push(spawn(&self.child, "job", &cwd, vec![self.spec.get("command").clone()]));
+                actions.push(spawn(&self.child, "job", &self.cwd, vec![self.spec.get("command").clone()]));
                 self.started = now;
                 self.heard = now;
                 self.next = now.saturating_add(60_000);
                 self.stage = "running";
-            } else {
-                self.finish("failed", Json::Null, "Cannot create job directory", "");
             }
         }
         if self.stage == "save" && self.persist() {
@@ -207,6 +211,16 @@ impl Job {
         }
         if self.stage == "end" {
             self.send("end", self.receipt.clone(), actions);
+        }
+    }
+
+    fn capture(&mut self) {
+        match archive::pack(&self.id) {
+            Some(encoded) => self.receipt.set("output_base64", Json::Text(encoded)),
+            None => {
+                let why = format!("{} Output archive unavailable", self.receipt.get("reason").text());
+                self.receipt.set("reason", Json::string(why.trim()));
+            }
         }
     }
 
@@ -228,7 +242,10 @@ impl Job {
                 self.log.push('\n');
                 self.log = tail(&self.log, 16_000);
             }
-            "exit" if self.stage == "stopping" => self.stage = "save",
+            "exit" if self.stage == "stopping" => {
+                self.capture();
+                self.stage = "save";
+            }
             "exit" if self.stage == "running" => {
                 let code = e.get("code");
                 if code.stringify() == "0" {
@@ -236,6 +253,7 @@ impl Job {
                 } else {
                     self.finish("failed", code.clone(), "Job exited unsuccessfully", "");
                 }
+                self.capture();
             }
             _ => {}
         }

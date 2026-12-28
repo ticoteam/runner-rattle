@@ -4,12 +4,13 @@ use super::{Answer, Json, git, storage};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
-fn paths(root: &str, bot: &str, room: &str) -> Answer<(String, String)> {
-    if !storage::component(bot) || !storage::component(room) || bot.len() + room.len() > 220 {
+fn paths(root: &str, runner: &str, bot: &str, room: &str) -> Answer<(String, String)> {
+    if !storage::component(bot) || !storage::component(room) || !storage::component(runner)
+        || runner.len() + bot.len() + room.len() > 220 {
         return Err("Invalid room or bot".to_string());
     }
-    let path = format!(".rattle-personal/{}/{}", bot, room);
-    let ledger = format!("{}/{}-{}-{}.copy", storage::directory(root), bot.len(), bot, room);
+    let path = format!(".rattle-personal/{}/{}/{}", runner, bot, room);
+    let ledger = format!("{}/{}-{}-{}-{}-{}.copy", storage::directory(root), runner.len(), runner, bot.len(), bot, room);
     Ok((path, ledger))
 }
 
@@ -24,8 +25,8 @@ fn inode(path: &str) -> Answer<String> {
     Ok(format!("{}-{}", stat.dev(), stat.ino()))
 }
 
-fn clear(root: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
-    let (path, ledger) = paths(root, bot, room)?;
+fn clear(root: &str, runner: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
+    let (path, ledger) = paths(root, runner, bot, room)?;
     let Some(row) = storage::read(&ledger)? else {
         if storage::exists(&path)? {
             return Err("Kept unregistered personal directory".to_string());
@@ -33,7 +34,7 @@ fn clear(root: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
         return Ok(());
     };
     if row.get("attempt").text() != attempt || row.get("room").text() != room
-        || row.get("bot").text() != bot || attempt.is_empty() {
+        || row.get("bot").text() != bot || row.get("runner").text() != runner || attempt.is_empty() {
         return Err("Different attempt owns the personal checkout".to_string());
     }
     if storage::exists(&path)? {
@@ -51,7 +52,8 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
     }
     let root = storage::workspace(config)?;
     let _held = storage::lock(&root)?;
-    let (path, ledger) = paths(&root, bot, room)?;
+    let runner = config.get("runner_id").text();
+    let (path, ledger) = paths(&root, runner, bot, room)?;
     if storage::exists(&ledger)? || storage::exists(&path)? {
         return Err("Room already has a checkout".to_string());
     }
@@ -63,10 +65,11 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
             return Err("Room copy cannot be a source".to_string());
         }
     }
-    let parent = format!(".rattle-personal/{}", bot);
+    let parent = format!(".rattle-personal/{}/{}", runner, bot);
     fs::create_dir_all(parent.as_str()).map_err(|_| "Cannot create personal area".to_string())?;
     fs::create_dir(path.as_str()).map_err(|_| "Cannot create personal checkout".to_string())?;
     let mut row = Json::new();
+    row.set("runner", Json::string(runner));
     row.set("bot", Json::string(bot));
     row.set("room", Json::string(room));
     row.set("attempt", Json::string(attempt));
@@ -77,7 +80,7 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
     }
     if !base.is_empty() {
         if let Err(problem) = git::clone_room(base, &path) {
-            let _ = clear(&root, bot, room, attempt);
+            let _ = clear(&root, runner, bot, room, attempt);
             return Err(problem);
         }
     }
@@ -87,7 +90,7 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
 pub fn clear_personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<()> {
     let root = storage::workspace(config)?;
     let _held = storage::lock(&root)?;
-    clear(&root, bot, room, attempt)
+    clear(&root, config.get("runner_id").text(), bot, room, attempt)
 }
 
 // Only at startup after taking the runner lease. Never sweep live sessions.
@@ -95,6 +98,7 @@ pub fn sweep_personal(config: &Json) -> Answer<usize> {
     let root = storage::workspace(config)?;
     let _held = storage::lock(&root)?;
     let place = storage::directory(&root);
+    let runner = config.get("runner_id").text();
     let mut count = 0;
     let entries = fs::read_dir(place.as_str()).map_err(|_| "Cannot enumerate personal checkouts".to_string())?;
     for entry in entries {
@@ -108,8 +112,8 @@ pub fn sweep_personal(config: &Json) -> Answer<usize> {
         let Ok(Some(owner)) = storage::read(&ledger) else { continue };
         let bot = owner.get("bot").text();
         let room = owner.get("room").text();
-        let Ok((_, expected)) = paths(&root, bot, room) else { continue };
-        if ledger == expected && clear(&root, bot, room, owner.get("attempt").text()).is_ok() {
+        let Ok((_, expected)) = paths(&root, runner, bot, room) else { continue };
+        if ledger == expected && clear(&root, runner, bot, room, owner.get("attempt").text()).is_ok() {
             count += 1;
         }
     }

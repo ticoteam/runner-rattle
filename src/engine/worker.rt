@@ -4,6 +4,22 @@ use crate::hub::{Call, Hub};
 use crate::json::Json;
 use super::{event, id, safe, schedule, Pending};
 
+pub struct Parked {
+    pub child: String,
+    pub handle: u64,
+    pub owner: String,
+    pub host: providers::Host,
+}
+
+impl Parked {
+    pub fn stop(&self) {
+        let mut action = Json::op("signal");
+        action.set("id", Json::string(&self.child));
+        action.set("signal", Json::string("KILL"));
+        let _ = process::exchange(&action);
+    }
+}
+
 pub struct Worker {
     pub aid: String,
     pub claimed: u64,
@@ -25,6 +41,9 @@ pub struct Worker {
     pub directory: String,
     pub interrupted: bool,
     pub seen: Vec<String>,
+    pub fallback: Option<Json>,
+    pub tools_ran: bool,
+    pub keep: bool,
 }
 
 impl Worker {
@@ -46,6 +65,7 @@ impl Worker {
             started: false, exited: true, sealed: recovering, stopping: 0,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
             directory: directory.to_string(), interrupted: false, seen: Vec::new(),
+            fallback: None, tools_ran: false, keep: false,
         })
     }
 
@@ -77,6 +97,7 @@ impl Worker {
         let session = turn::session(&self.attempt, &self.directory);
         if !session.is_empty() { self.attempt.set("resumed", Json::Flag(true)); }
         open.set("op", Json::string("open"));
+        open.set("keep", Json::Flag(self.keep));
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
         open.set("thread_id", Json::string(&id()?));
@@ -84,7 +105,22 @@ impl Worker {
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
         self.handle(&open, now)?;
+        self.begin(now)
+    }
+
+    pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
+        self.mark("started", now);
+        self.host = parked.host;
+        self.child = parked.child;
+        self.started = true;
+        self.exited = false;
+        self.attempt.set("resumed", Json::Flag(true));
+        self.begin(now)
+    }
+
+    fn begin(&mut self, now: u64) -> Result<(), String> {
         let mut begin = Json::op("turn");
+        begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
         begin.set("prompt", Json::Text(turn::prompt(&self.attempt)));
         begin.set("uuid", Json::string(&id()?));
         self.handle(&begin, now)
@@ -101,7 +137,8 @@ impl Worker {
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
                     match kind.as_str() {
-                        "delta" if payload.get("delta_kind").text() == "text" => self.mark("first_text", now),
+                        "tool" => self.tools_ran = true,
+                        "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
                         "turn_completed" => {
                             let status = if self.interrupted || payload.get("status").text() == "interrupted" {
                                 "interrupted"
@@ -109,6 +146,9 @@ impl Worker {
                             self.completion.set("outcome", Json::string(status));
                         }
                         "turn_failed" => {
+                            if !self.interrupted && !self.tools_ran {
+                                self.fallback = turn::fallback(&self.attempt, &payload);
+                            }
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
                             self.completion.set("error", payload.get("error").clone());
                             self.completion.set("limited", payload.get("limit").clone());
@@ -147,6 +187,7 @@ impl Worker {
     }
 
     pub fn fail(&mut self, reason: &str) {
+        self.fallback = None;
         self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
         self.completion.set("error", Json::string(reason));
     }
@@ -154,6 +195,7 @@ impl Worker {
     pub fn interrupt(&mut self, now: u64) {
         if self.interrupted || self.sealed { return; }
         self.interrupted = true;
+        self.fallback = None;
         self.stopping = now + 5000;
         if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
             self.fail("interruption requested");
@@ -178,7 +220,25 @@ impl Worker {
         }
     }
 
-    pub fn finish(&mut self, now: u64) -> Result<Json, String> {
+    pub fn switch_provider(&mut self, now: u64) -> Result<(), String> {
+        if !self.exited {
+            if self.stopping == 0 {
+                self.close();
+                self.stopping = now + 2000;
+            } else if now >= self.stopping { self.kill(); }
+            return Ok(());
+        }
+        let Some(next) = self.fallback.take() else { return Ok(()) };
+        self.attempt = next;
+        self.host = providers::Host::new();
+        self.stopping = 0;
+        self.keep = false;
+        self.completion = Json::new();
+        self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+        self.start(now)
+    }
+
+    pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
@@ -186,11 +246,15 @@ impl Worker {
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;
+        if !park { self.close(); }
+        Ok(event(if park { "finish" } else { "exit" }, &self.aid, now))
+    }
+
+    pub fn close(&mut self) {
         for mut action in providers::dispatch(&mut self.host, &Json::op("close")) {
             action.set("id", Json::string(&self.child));
             let _ = process::exchange(&action);
         }
-        Ok(event("exit", &self.aid, now))
     }
 
     pub fn kill(&self) {

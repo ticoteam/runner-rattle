@@ -70,7 +70,10 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             let mut args = policy(h);
             args.set("sandbox", s("danger-full-access"));
             let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);
-            args.set("config", obj(vec![("shell_environment_policy", env), ("model_auto_compact_token_limit", n(250000))]));
+            let mut config = obj(vec![("shell_environment_policy", env), ("model_auto_compact_token_limit", n(250000))]);
+            let servers = mcp::settings(h);
+            if !servers.fields().is_empty() { config.set("mcp_servers", servers); }
+            args.set("config", config);
             if h.session.is_empty() {
                 h.call(out, "thread/start", args);
             } else {
