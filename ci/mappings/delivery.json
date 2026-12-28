@@ -1,4 +1,7 @@
 {
+  "src/gittests.rs:5853": ["tests/worktrees/refused_history.py","partial, fixture pushes to local peer, runner keeps original and restores separate WIP"],
+  "src/gittests.rs:5968": ["tests/worktrees/refused_history.py","partial, local WIP conflict preserves all drafts"],
+  "src/gittests.rs:5984": ["tests/worktrees/refused_history.py","closed local task refuses ignored files with clean control"],
   "src/gittests.rs:5564": ["tests/worktrees/interrupted_add.py","managed Git while registered, owned branch rollback, changed and existing tips retained"],
   "src/gittests.rs:1920": ["tests/worktrees/fallback.py","approved Git base runs without touching the leftover directory"],
   "src/gittests.rs:1947": ["tests/worktrees/fallback.py","fixed local origin only, missing tracking ref versus unreadable or present"],

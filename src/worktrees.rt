@@ -252,6 +252,18 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
         git::no_ignored(path)?;
     }
     initialization::complete(&current, base, path, marker, row, &git::metadata(base, path)?)?;
+    // Setup verification can take several Git calls. Git's unforced removal
+    // alone would still discard personal files that match an ignore rule.
+    let last = git::inspect(base, path, branch)?;
+    if last.get("head").text() != details.get("head").text() ||
+        !matches!(last.get("operation_in_progress"), Json::Flag(false)) ||
+        !matches!(last.get("dirty"), Json::Flag(false)) ||
+        !matches!(last.get("kept_ignored"), Json::Flag(false)) ||
+        !matches!(last.get("unpushed"), Json::Num(n) if n == "0") ||
+        git::named(base)? == branch {
+        return Err("Worktree changed during cleanup".to_string());
+    }
+    if !pressure.is_empty() { git::no_ignored(path)?; }
     git::remove(base, path, marker)
 }
 

@@ -175,7 +175,7 @@ def rebuilt(binary, supervisor, git):
             git(self.tree, "commit", "-qm", name)
             return git(self.tree, "rev-parse", "HEAD")
 
-        def call(self, operation, *, ok=True, closed=False):
+        def call(self, operation, *, ok=True, closed=False, refusal=None):
             (self.root / "runner.json").write_text(json.dumps(dict(
                 projects_dir="projects", runner_id="disk", token="synthetic", bot="pi", task="move",
                 task_closed=closed, synthetic_backup=True, repos=dict(app="projects/repos/app"),
@@ -183,6 +183,8 @@ def rebuilt(binary, supervisor, git):
             child = subprocess.run([sys.executable, supervisor, "--root", str(self.root), "--binary", binary,
                                     "worktree", operation, "app"], capture_output=True, text=True, timeout=30)
             assert (child.returncode == 0) == ok, (operation, child.returncode, child.stdout, child.stderr)
+            if refusal:
+                assert not ok and refusal in child.stdout + child.stderr, (child.stdout, child.stderr)
             return json.loads(child.stdout.splitlines()[-1]) if ok else None
 
     def fresh():
@@ -253,3 +255,5 @@ def rebuilt(binary, supervisor, git):
         last.call("backup", ok=False)
         assert last.ref(wip) == apart and git(last.tree, "rev-parse", "HEAD") == ahead
     print("backup retained after landed removal, recreated on fresh disks and advanced safely")
+    from refused_history import exercise
+    exercise(Disk, fresh, git)
