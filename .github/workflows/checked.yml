@@ -96,6 +96,7 @@ jobs:
           path: ${{ runner.temp }}/stdlib-actions
           key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
       - name: Check the pinned standard library
+        id: dependencies
         run: |
           echo 'CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }}' >> "$GITHUB_ENV"
           CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }} bash ci/checked.sh std
@@ -107,16 +108,25 @@ jobs:
           path: ${{ runner.temp }}/stdlib-actions
           key: ${{ steps.std.outputs.cache-primary-key }}
       - name: Build the test crate with proof checking
+        id: proofs
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash ci/checked.sh proofs
       - name: Build the checked application
+        id: checked_app
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash ci/checked.sh debug
+      - name: Exercise the checked application
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        run: bash ci/checked.sh suite
       - name: Run checked Rattle units
+        if: ${{ !cancelled() && steps.proofs.outcome == 'success' }}
         run: bash ci/checked.sh unit
       - name: Build the optimized application
+        id: optimized_app
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash ci/checked.sh optimized
-      - name: Exercise the checked application
-        run: bash ci/checked.sh suite
       - name: Exercise the optimized application
+        if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
         run: bash ci/checked.sh optimized-suite
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
