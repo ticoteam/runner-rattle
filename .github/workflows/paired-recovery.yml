@@ -1,0 +1,94 @@
+name: Recover disconnected checked pairs 2 and 5
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/paired-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: Checked pair ${{ matrix.sample }}
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [2, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      STUDY_ROUND: ${{ matrix.sample }}
+      APP_REVISION: 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.APP_REVISION }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Check application and measurement revisions
+        run: |
+          test "$(git rev-parse HEAD)" = "$APP_REVISION"
+          test "$(git -C driver rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f driver/ci/paired/action.yml
+          # The driver uses the trigger SHA. Require the identical measurement files from fa97879.
+          test "$(git -C driver rev-parse HEAD:ci/pair.py)" = 74cdeb9f9a8ba9f4c4967a2b6a69ac27ddb672cd
+          test "$(git -C driver rev-parse HEAD:ci/paired/action.yml)" = 3c527922f1fa09144b60abfca883201005c751f5
+          test "$(git -C driver rev-parse HEAD:ci/resources.py)" = bc70feebd745d6384bb43204c4f48998c41b4aa0
+          test "$(git -C driver rev-parse HEAD:ci/stamp.py)" = 34bd7432ebb3a9bce477625bc6dc687eb61a41f5
+          test "$(git -C driver rev-parse HEAD:ci/watch_unit.py)" = 6f2dd9eab11ce80bf3d494a17d855ece0924bcbb
+          cmp ci/stamp.py driver/ci/stamp.py
+          cmp ci/resources.py driver/ci/resources.py
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - name: Restore pinned compiler
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Record machine and provision swap
+        run: |
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          grep -qw avx2 /proc/cpuinfo
+          grep MemTotal /proc/meminfo
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\):'
+          sudo fallocate -l 16G /swap-rattle
+          sudo chmod 600 /swap-rattle
+          sudo mkswap /swap-rattle
+          sudo swapon /swap-rattle
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      - name: Fetch and verify Bazel
+        run: bash ci/bazel.sh
+      - name: Cold builds, verification and transfer
+        uses: ./driver/ci/paired
+        env:
+          CACHE_STATE: cold
+      - name: Record capacity before the restored builds
+        run: df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      - name: Restored builds and verification
+        uses: ./driver/ci/paired
+        env:
+          CACHE_STATE: warm
+      - name: Report remaining capacity
+        if: always()
+        run: df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
