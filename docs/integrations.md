@@ -36,6 +36,25 @@ Profiles and paths remain local to a generated test directory. No browser
 starts or connects. Automation suppression, disabling the sandbox, desktop
 profile discovery and orphan recovery are outside this fixture.
 
+### Managed browser process lifetime
+
+The scheduled service accepts `synthetic_browser_process` alongside
+`synthetic_browser`. The [profile controller](../src/services/optional/profiles.rt)
+uses the existing supervised `fake/tool.py` fixture with a browser label,
+profile and generated launch arguments. A ready line establishes the
+open result. An exit removes that generation's page, and a close report
+waits for its process tree to exit. A pending open that expires discards
+its page and signals cleanup. Later commands on that profile wait for the
+exit receipt. Idle expiry, eviction and shutdown also request cleanup.
+
+The [Linux process fixture](../tests/services/profile_process.py) observes
+the process group and checks leader loss, launch failure, close, reopen
+and shutdown with a detached helper. [Service replay](../tests/services/optional.py)
+checks the timeout, stale receipt and 15-minute expiry. These cases use
+real process supervision with an in-memory page model. The child handles
+no DOM data, network operations or account state. It uses a line on
+standard output for readiness, without the browser's DevTools handshake.
+
 ### Browser transport fixture
 
 An optional `cdp` object in a synthetic browser request exercises numbered

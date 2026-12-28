@@ -109,6 +109,28 @@ def browser_slots(root):
     assert [r["key"] for r in rows[4] if r["tag"] == "report"] == ["browser-report-open1"]
     assert not rows[5] and rows[7][0]["body"]["error"] == "browser_timeout"
     assert not rows[10] and rows[12][0]["browser"]["open"] == 0
+    # A failed launch cannot occupy a slot. A late receipt from that
+    # generation cannot close its replacement. Expiry reaps the latter.
+    first, second = "svc-optional-page-1", "svc-optional-page-2"
+    retry = dict(new(0), id="again")
+    rows = replay(root, dict(browser, synthetic_browser_process=True), [
+        tick(0), answer("commands", dict(commands=[dict(new(0), expires_in=.5)])),
+        tick(1), dict(op="readiness"), tick(251), ack("open0"),
+        answer("commands", dict(commands=[retry])), tick(252),
+        dict(op="exit", id=first), tick(253), dict(op="in", id=second, line="ready"),
+        tick(254), ack("again"), dict(op="exit", id=first),
+        tick(255), dict(op="readiness"), tick(900253), dict(op="readiness"),
+    ])
+    assert [r["id"] for r in rows[2] if r.get("op") == "spawn"] == [first]
+    assert rows[3][0]["browser"]["open"] == 0
+    assert [r["id"] for r in rows[4] if r.get("signal") == "KILL"] == [first]
+    assert [r["body"]["error"] for r in rows[4] if r.get("tag") == "report"] == ["browser_timeout"]
+    assert not any(r.get("op") == "spawn" for r in rows[7])
+    assert [r["id"] for r in rows[9] if r.get("op") == "spawn"] == [second]
+    assert [r["body"]["ok"] for r in rows[11] if r.get("tag") == "report"] == [True]
+    assert rows[15][0]["browser"]["open"] == 1
+    assert [r["id"] for r in rows[16] if r.get("signal") == "KILL"] == [second]
+    assert rows[17][0]["browser"]["open"] == 0
 
 
 def display_slots(root):

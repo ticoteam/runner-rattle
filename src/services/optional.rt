@@ -4,9 +4,12 @@
 use crate::{integrations, json::Json};
 use super::{http, signal, spawn};
 
+mod profiles;
+
 struct Command {
     row: Json,
     deadline: u64,
+    waiting: Option<(String, Json)>,
 }
 
 struct Report {
@@ -30,6 +33,7 @@ pub struct Optional {
     commands: Vec<Command>,
     reports: Vec<Report>,
     browser: integrations::Browser,
+    profiles: profiles::Profiles,
     began: u64,
     backoff: u64,
     count: u64,
@@ -61,7 +65,7 @@ fn limited(row: &Json, now: u64) -> Command {
         if row.get("args").has(key) { args.set(key, row.get("args").get(key).clone()); }
     }
     fields.set("args", args);
-    Command { row: fields, deadline: now.saturating_add(ms.saturating_sub(250)) }
+    Command { row: fields, deadline: now.saturating_add(ms.saturating_sub(250)), waiting: None }
 }
 
 impl Optional {
@@ -176,6 +180,10 @@ impl Optional {
 
     pub fn event(&mut self, e: &Json, now: u64) {
         let child = e.get("id").text();
+        if child.starts_with("svc-optional-page-") {
+            self.profiles.event(e, &mut self.browser);
+            return;
+        }
         if child.starts_with("svc-optional-screen-") && e.get("op").text() == "exit" {
             self.sessions.retain(|name| name != child);
             return;
@@ -252,9 +260,12 @@ impl Optional {
         }
         if !closing && browser(config) {
             let pages = config.get("synthetic_integrations").get("pages").list();
+            let supervised = config.get("synthetic_browser_process").flag();
+            self.browser.count(now);
+            self.profiles.retire(&self.browser, actions);
             // The previous command on this profile owns it until its report
             // is settled. A retry must never stall another profile's work.
-            for entry in std::mem::take(&mut self.commands) {
+            for mut entry in std::mem::take(&mut self.commands) {
                 let profile = entry.row.get("profile").text();
                 if self.reports.iter().any(|r| r.profile == profile) ||
                     self.commands.iter().any(|c| c.row.get("profile").text() == profile) {
@@ -266,6 +277,10 @@ impl Optional {
                 let mut body = Json::new();
                 body.set("signed_in", Json::Null);
                 if now >= entry.deadline {
+                    if entry.waiting.is_some() {
+                        self.browser.forget(profile);
+                        self.profiles.retire(&self.browser, actions);
+                    }
                     body.set("ok", Json::Flag(false));
                     body.set("error", Json::string("browser_timeout"));
                     body.set("text", Json::string("Browser command expired"));
@@ -274,7 +289,14 @@ impl Optional {
                     body.set("error", Json::string("invalid_launch"));
                     body.set("text", Json::string("Invalid synthetic browser configuration"));
                 } else {
-                    let reply = self.browser.apply(&entry.row, pages, now);
+                    let reply = if supervised {
+                        let Some(reply) = self.profiles.apply(&mut self.browser, &entry.row,
+                            &mut entry.waiting, pages, now, actions) else {
+                            self.commands.push(entry);
+                            continue;
+                        };
+                        reply
+                    } else { self.browser.apply(&entry.row, pages, now) };
                     if reply.get("pending").flag() {
                         self.commands.push(entry);
                         continue;
@@ -296,7 +318,7 @@ impl Optional {
                 let action = http(&child, "report", &path, &key, body);
                 self.reports.push(Report { action, profile: profile.to_string(), due: now, tries: 0 });
             }
-            let count = self.browser.count(now);
+            let count = if supervised { self.profiles.active() } else { self.browser.count(now) };
             self.reported |= count != self.count;
             self.count = count;
             if self.reports.len() + self.commands.len() <= 64 { self.poll(2, now, actions); }
@@ -312,6 +334,7 @@ impl Optional {
 
     pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
         for child in &self.sessions { actions.push(signal(child, "KILL")); }
+        self.profiles.shutdown(actions);
         self.browser = integrations::Browser::default();
         self.commands.clear();
         self.reports.clear();

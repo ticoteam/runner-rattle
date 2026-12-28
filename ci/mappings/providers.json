@@ -1,4 +1,6 @@
 {
+  "src/browser/launch.rs:851": ["tests/services/profile_process.py", "scheduled fixture process group with same-group descendant, explicit close receipt and relaunch"],
+  "src/browser/launch.rs:937": ["tests/services/profile_process.py", "leader loss, failed startup and a detached helper reaped at runner shutdown, no Chromium or DevTools"],
   "src/hosts/codex.rs:5573": ["tests/accounts/kept_codex.py","inert plan marker held across a failed retirement wait and released on exit receipt"],
   "src/hosts/codex.rs:5426": ["tests/accounts/kept_codex.py","partial, attempt-scoped marker remains across two matching leased turns"],
   "src/hosts/codex.rs:5663": ["tests/accounts/kept_codex.py","revision changes the kept process even with identical synthetic marker contents"],

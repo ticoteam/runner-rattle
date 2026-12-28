@@ -7,6 +7,7 @@ python3 ci/resources.py services-mac_metrics python3 "$(dirname "$0")/mac_metric
 python3 ci/resources.py services-cases python3 "$(dirname "$0")/cases.py" "${1:?runner binary}" || failed=1
 python3 ci/resources.py services-children python3 "$(dirname "$0")/children.py" "$1" || failed=1
 python3 ci/resources.py services-optional python3 "$(dirname "$0")/optional.py" "$1" || failed=1
+python3 ci/resources.py services-profile-process python3 "$(dirname "$0")/profile_process.py" "$1" || failed=1
 python3 ci/resources.py services-browser_exit python3 "$(dirname "$0")/browser_exit.py" "$1" || failed=1
 python3 ci/resources.py services-model_exit python3 "$(dirname "$0")/model_exit.py" "$1" || failed=1
 python3 ci/resources.py services-exit_turn python3 "$(dirname "$0")/exit_turn.py" "$1" || failed=1

@@ -203,6 +203,14 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.open.iter().any(|page| page.profile == name)
+    }
+
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.open.retain(|page| page.profile != name);
+    }
+
     /// Use these launch settings for profiles opened from now on. Null turns
     /// preparation off. Invalid settings leave the previous ones in place.
     pub fn configure(&mut self, settings: &Json) -> bool {
