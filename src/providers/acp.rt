@@ -388,6 +388,9 @@ fn native_error(h: &mut Host, out: &mut Vec<Json>, stop: &str) -> bool {
     spent(h, out);
     if broken_transcript(&step.text) {
         failed(h, out, &step.text);
+    } else if let Some(link) = step.verification(acp_steps::sign_in_domain(h)) {
+        signed_out(h, out, "Authentication required: Antigravity needs account verification before it can continue",
+            Some(link));
     } else {
         let reason = step.reason(h.acp_history.continued, stop == "refusal");
         h.acp_history.notice = step.text;
@@ -457,13 +460,26 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
         let now = h.config.get("now").number();
         let raw = if h.acp_history.notice.is_empty() { text } else { h.acp_history.notice.as_str() };
         acp_limit::quota(&mut event, capacity, raw, now);
-    } else if text.contains("401") || text.contains("UNAUTHENTICATED") || text.contains("needs account verification") {
+    } else if text.contains("401") || text.contains("UNAUTHENTICATED") {
         event.set("class", s("permission_error"));
-        let verify = text.contains("needs account verification");
-        event.set("code", s(if verify { "authentication_failed" } else { "api_error_401" }));
-        if verify { event.set("auth_rejected", Json::Flag(true)); }
+        event.set("code", s("api_error_401"));
         event.set("retryable", Json::Flag(false));
     }
+    finish(h, out, event);
+    h.stop(out, true);
+}
+
+// The account has no usable sign-in. When a person must verify it, the link
+// has its own field, empty without a trusted link. The engine holds the login
+// on that field. The error text never repeats the link.
+fn signed_out(h: &mut Host, out: &mut Vec<Json>, text: &str, verify: Option<String>) {
+    let mut event = failure(text);
+    event.set("limit", Json::Flag(false));
+    event.set("class", s("permission_error"));
+    event.set("code", s("authentication_failed"));
+    event.set("retryable", Json::Flag(false));
+    event.set("auth_rejected", Json::Flag(true));
+    if let Some(link) = verify { event.set("verify_url", Json::Text(link)); }
     finish(h, out, event);
     h.stop(out, true);
 }
@@ -501,13 +517,7 @@ fn refused(h: &mut Host, out: &mut Vec<Json>, error: &Json) {
         return;
     }
     if code == "-32000" || (code == "-32603" && message.starts_with("No browser is available here")) {
-        let mut event = failure("Antigravity requires authentication");
-        event.set("class", s("permission_error"));
-        event.set("code", s("authentication_failed"));
-        event.set("retryable", Json::Flag(false));
-        event.set("auth_rejected", Json::Flag(true));
-        finish(h, out, event);
-        h.stop(out, true);
+        signed_out(h, out, "Antigravity requires authentication", None);
         return;
     }
     if !null(data) && (raw.contains("QUOTA_EXHAUSTED") || raw.contains("RESOURCE_EXHAUSTED") || limit(&raw)) {
@@ -529,7 +539,24 @@ fn refused(h: &mut Host, out: &mut Vec<Json>, error: &Json) {
     failed(h, out, if public.is_empty() { "Antigravity rejected a request" } else { &public });
 }
 
+pub(crate) const SIGN_IN: &str = "Open the following link to authenticate the ACP server: ";
+
+// A plan always uses its Google account, whatever method the config names.
+fn method(h: &Host) -> &str {
+    let named = h.config.get("auth_method").text();
+    if named.is_empty() || h.config.get("synthetic_acp_plan").flag() { "oauth-personal" } else { named }
+}
+
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
+    if null(f) && line.starts_with(SIGN_IN) {
+        // Nobody is here to open the link. Drop it before it can reach an
+        // error. A key or cloud sign-in does not depend on it.
+        if method(h) == "oauth-personal" && h.active && !h.interrupted && !h.closing {
+            spent(h, out);
+            signed_out(h, out, "Authentication required: Antigravity asked for a sign-in in a browser", None);
+        }
+        return;
+    }
     if null(f) && !line.is_empty() && h.error.len() < 4096 {
         if !h.error.is_empty() { h.error.push('\n'); }
         h.error.push_str(line);
@@ -573,9 +600,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
     match h.waiting.as_str() {
         "initialize" => {
             h.acp_init = result.clone();
-            let auth = h.config.get("auth_method").text();
-            let method = if auth.is_empty() { "oauth-personal" } else { auth };
-            let params = tag("methodId", method);
+            let params = tag("methodId", method(h));
             h.call(out, "authenticate", params);
         }
         "authenticate" => connect(h, out),

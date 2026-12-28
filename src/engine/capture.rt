@@ -129,7 +129,11 @@ impl Stream {
         let Some(log) = &mut self.file else { return };
         if line.trim().is_empty() { return; }
         let raw = line.trim();
-        let mut frame = Json::parse(raw).unwrap_or_else(|| Json::string(raw));
+        // Browser login prompts may carry a one-use value that the runner
+        // has never been given. Do not put the link in the trace.
+        let mut frame = if dir == "in" && raw.starts_with(crate::providers::ACP_SIGN_IN) {
+            Json::string("[sign-in prompt omitted]")
+        } else { Json::parse(raw).unwrap_or_else(|| Json::string(raw)) };
         scrub(&mut frame, masks);
         if !log.write(dir, "frame", frame) { self.file = None; }
     }

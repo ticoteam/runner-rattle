@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from uuid import uuid4
 
+from replay import fake
 from threads import Handler, ROOT
 from wire import validate_completion, validate_events, validate_start
 
@@ -665,6 +666,202 @@ def busy_owner(binary, died):
               "PASS ACP end_kept retires only the busy owner and child before cold resume")
 
 
+def sign_in(binary):
+    """A browser prompt ends Google sign-ins only, and nobody repeats its link."""
+    prompt = ("Open the following link to authenticate the ACP server: "
+              "https://accounts.sign-in.example/authorize?state=fixture-withheld")
+    key = dict(auth_method="gemini-api-key")
+    for name, options, method in (
+            ("google", {}, "oauth-personal"),
+            ("plan", dict(key, synthetic_acp_plan=True), "oauth-personal"),
+            ("key", key, "gemini-api-key"),
+            ("cloud", dict(auth_method="agent-platform"), "agent-platform"),
+            ("exit", key, "gemini-api-key")):
+        with fake(binary, "antigravity", **options) as host:
+            host.send("turn", prompt="work")
+            host.ack("initialize")
+            request = host.frames[-1]
+            assert request["method"] == "authenticate" and request["params"] == dict(methodId=method), name
+            for _ in range(2):
+                host.send("in", line=prompt)
+            if method == "oauth-personal":
+                assert host.frames[-1] == request, "request after refused sign-in " + name
+            elif name == "exit":
+                host.send("exit", code=1)
+            else:
+                host.ack("authenticate")
+                host.ack("session/new", sessionId="demo")
+                host.ack("session/prompt", stopReason="end_turn")
+            failures = [e for e in host.events if e["kind"] == "turn_failed"]
+            assert "sign-in.example" not in json.dumps(host.events), "sign-in link " + name
+            if method == "oauth-personal":
+                failure, = failures
+                assert failure["code"] == "authentication_failed" and failure["class"] == "permission_error", name
+                assert failure["auth_rejected"] and not failure["retryable"] and not failure["limit"], name
+                assert "verify_url" not in failure, name
+            elif name == "exit":
+                failure, = failures
+                assert failure["process_exit"] and "auth_rejected" not in failure
+            else:
+                assert not failures and any(e["kind"] == "turn_completed" for e in host.events), name
+        print("PASS ACP sign-in", name)
+
+
+VERIFY = r'''
+import json, os, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+
+case = os.environ["TICO_FIXTURE_CASE"]
+root = Path(__file__).parent
+with (root / "launches").open("a") as log:
+    print(case, file=log)
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def read(method):
+    frame = json.loads(sys.stdin.readline())
+    assert frame["method"] == method
+    return frame
+
+for method in ("initialize", "authenticate"):
+    frame = read(method)
+    if case == "scope" and method == "authenticate":
+        assert frame["params"]["methodId"] == "gemini-api-key"
+        print("Open the following link to authenticate the ACP server: "
+              "https://accounts.sign-in.example/authorize?state=fixture-withheld", flush=True)
+    send(id=frame["id"], result={})
+send(id=read("session/new")["id"], result=dict(sessionId=case))
+req = read("session/prompt")
+step = json.loads((root / (case + ".json")).read_text())
+db = root.parent / "state-verify" / ("fixture-agy-" + case + ".db")
+with closing(sqlite3.connect(db)) as connection, connection:
+    db.chmod(0o600)
+    connection.execute("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+    connection.execute("INSERT INTO steps(step_type,step_payload) VALUES(17,?)", (step["text"].encode(),))
+send(id=req["id"], result=dict(stopReason=step["stop"], usage=dict(inputTokens=9, outputTokens=2)))
+sys.stdin.read()
+'''
+
+DOMAIN = "sign-in.example"
+LINK = "https://accounts.sign-in.example/continue?step=1&proof=" + "synthetic-proof-0123456789" * 3
+
+
+def refusal(link=LINK, indent=2, **changes):
+    detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": changes.get("reason", "VALIDATION_REQUIRED"),
+              "domain": changes.get("domain", "cloudcode-pa.googleapis.com"),
+              "metadata": {} if link is None else dict(validation_url=link)}
+    body = dict(error=dict(code=changes.get("code", 403), status="PERMISSION_DENIED",
+                           message="fixture-withheld {an unclosed brace", details=[detail]))
+    return ("PERMISSION_DENIED (code 403): fixture-withheld\n" + json.dumps(body, indent=indent) +
+            "\nfixture-withheld stack")
+
+
+# step text, stop reason, reserved sign-in domain, link on the event (None without a verification), failure code
+REFUSALS = {
+    "scope": (refusal(reason="ACCESS_TOKEN_SCOPE_INSUFFICIENT"), "end_turn", DOMAIN, None, None),
+    "service": (refusal(domain="other.example"), "end_turn", DOMAIN, None, None),
+    "status": (refusal(code=401), "end_turn", DOMAIN, None, None),
+    "cut": (refusal()[:120], "end_turn", DOMAIN, None, None),
+    "mention": ("fixture-withheld VALIDATION_REQUIRED", "end_turn", DOMAIN, None, None),
+    "signedout": ("UNAUTHENTICATED (code 401): fixture-withheld", "end_turn", DOMAIN, None, "api_error_401"),
+    "linked": (refusal(), "end_turn", DOMAIN, LINK, "authentication_failed"),
+    "refused": (refusal(indent=None), "refusal", DOMAIN, LINK, "authentication_failed"),
+    "absent": (refusal(None), "end_turn", DOMAIN, "", "authentication_failed"),
+    "lookalike": (refusal("https://accounts.sign-in.example.invalid/verify"), "end_turn", DOMAIN, "",
+                  "authentication_failed"),
+    "ordinary": (refusal(), "end_turn", None, "", "authentication_failed"),
+}
+
+
+class VerifyHub(Handler):
+    def do_POST(self):
+        hub = self.server
+        aid, op = self.path.split("/")[-2:]
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if op == "claim" and hub.count == len(hub.done) and hub.count < len(REFUSALS):
+            case = list(REFUSALS)[hub.count]
+            hub.count += 1
+            config = dict(runtime="antigravity", synthetic_acp_steps=True)
+            if case == "scope":
+                config.update(auth_method="gemini-api-key", capture_stream="on")
+            if REFUSALS[case][2]:
+                config["synthetic_verify_host"] = REFUSALS[case][2]
+            return self.reply(dict(attempt=dict(id=case, bot=case, prompt=case, thread_id=str(uuid4()),
+                                                fixture_environment=dict(TICO_FIXTURE_CASE=case), config=config,
+                                                run_failure=True, lease_seconds=90)))
+        if op == "heartbeat":
+            return self.reply(dict(turns_at_once=1))
+        if op == "events":
+            hub.events.setdefault(aid, []).append(data)
+            return self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        if op == "capture":
+            hub.captures.append((aid, data["frames"]))
+        if op == "complete":
+            hub.done[aid] = data
+        self.reply({})
+        if len(hub.done) == len(REFUSALS):
+            hub.end.set()
+
+
+def verification(binary):
+    """Only the structured account refusal holds a login, with its link in one event field."""
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), VerifyHub) as hub:
+        root = Path(tmp)
+        hub.count, hub.done, hub.events, hub.end = 0, {}, {}, Event()
+        hub.captures = []
+        folder = root / "fake"
+        folder.mkdir()
+        (folder / "antigravity.py").write_text(VERIFY)
+        for case, (text, stop, *_) in REFUSALS.items():
+            (folder / (case + ".json")).write_text(json.dumps(dict(text=text, stop=stop)))
+        (root / "state-verify").mkdir(mode=0o700)
+        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="verify", projects_dir="projects",
+                   token="synthetic", keep_warm=False, capacity=1, synthetic_accounts=True,
+                   runtimes=dict(antigravity=dict(installed=True, authenticated="ready")))
+        (root / "runner.json").write_text(json.dumps(cfg))
+        Thread(target=hub.serve_forever, daemon=True).start()
+        proc = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            assert hub.end.wait(40), f"ACP verification blocked at {hub.count}"
+        finally:
+            proc.terminate()
+            try:
+                assert proc.wait(timeout=10) == 0
+            finally:
+                hub.shutdown()
+        # Every refusal ran once. None was retried or replayed.
+        assert (folder / "launches").read_text().splitlines() == list(REFUSALS)
+        (captured, trace), = hub.captures
+        assert captured == "scope" and "[sign-in prompt omitted]" in trace
+        assert "fixture-withheld" not in trace and "sign-in.example" not in trace
+        for case, (_, _, _, link, code) in REFUSALS.items():
+            row = hub.done[case]
+            validate_completion(row)
+            assert row["outcome"] == "failed" and not row.get("limited") and "fallback" not in row, case
+            assert (row["tokens_in"], row["tokens_out"]) == (9, 2), case
+            assert (row.get("failure") or {}).get("code") == code, "failure code " + case
+            for batch in hub.events[case]:
+                validate_events(batch)
+            failure, = [event["payload"] for batch in hub.events[case] for event in batch["events"]
+                        if event["kind"] == "error"]
+            assert failure.get("verify_url") == link, "verification link " + case
+            if link is None:
+                assert "auth_rejected" not in row and not failure.get("auth_rejected"), "held login " + case
+            else:
+                assert row["auth_rejected"] == dict(runtime="antigravity", reason="Account verification required"), case
+                assert row["failure"] == dict(kind="permission_error", code=code, retryable=False, capacity=False), case
+                assert failure["auth_rejected"] and not failure["limit"], case
+            # The link has its own field and appears nowhere else.
+            failure.pop("verify_url", None)
+            sent = json.dumps([row, hub.events[case]])
+            assert "sign-in.example" not in sent and "synthetic-proof" not in sent, "copied link " + case
+            assert "fixture-withheld" not in sent, "private step text " + case
+            print("PASS ACP verification", case)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.starts, hub.keys, hub.done, hub.events, hub.end, hub.index = {}, {}, {}, [], Event(), 0
@@ -678,3 +875,5 @@ if __name__ == "__main__":
         wake(Path(sys.argv[1]).resolve(), woke)
     for died in (False, True):
         busy_owner(Path(sys.argv[1]).resolve(), died)
+    sign_in(Path(sys.argv[1]).resolve())
+    verification(Path(sys.argv[1]).resolve())

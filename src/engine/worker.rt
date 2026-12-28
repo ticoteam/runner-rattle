@@ -397,7 +397,7 @@ impl Worker {
                             payload.set("class", if self.attempt.get("turn_memory_limit").flag() {
                                 Json::string("turn_memory_limit")
                             } else { Json::Null });
-                            for key in ["code", "retryable", "auth_rejected", "auth_retry"] {
+                            for key in ["code", "retryable", "auth_rejected", "auth_retry", "verify_url"] {
                                 payload.set(key, Json::Null);
                             }
                         }

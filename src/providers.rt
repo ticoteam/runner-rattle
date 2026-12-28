@@ -3,6 +3,7 @@
 use crate::json::Json;
 
 mod acp;
+pub(crate) use acp::SIGN_IN as ACP_SIGN_IN;
 mod acp_late;
 mod acp_store;
 mod acp_limit;
