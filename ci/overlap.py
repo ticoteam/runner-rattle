@@ -14,7 +14,9 @@ from time import monotonic, sleep
 
 assert __debug__ and os.getenv("GITHUB_ACTIONS") == "true" and sys.platform == "linux"
 binary = Path(sys.argv[1]).resolve()
-size, iteration = map(int, sys.argv[2:])
+size, iteration = map(int, sys.argv[2:4])
+assert sys.argv[4:] in ([], ["stream"])
+streaming = bool(sys.argv[4:])
 assert size in (1, 10, 30)
 ids = [f"pi-{i:02d}" for i in range(size)]
 fixture = r'''
@@ -34,6 +36,17 @@ for line in sys.stdin:
         print(os.getpid(), os.getppid(), thread, file=f)
     while not (home/"release").exists():
         time.sleep(.01)
+    if streaming:
+        pieces = [f"{aid[-2:]}:{i:04d}." for i in range(2000)]
+        start = time.monotonic_ns()
+        for piece in pieces:
+            emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=piece))
+        (home / ("emitted-" + aid)).write_text(str(start))
+        while not (home/"settle").exists():
+            time.sleep(.01)
+        emit(type="message_end", message=dict(role="assistant", content="".join(pieces)))
+        emit(type="agent_settled")
+        continue
     emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=aid))
     emit(type="message_end", message=dict(role="assistant", content=aid))
     emit(type="agent_settled")
@@ -104,15 +117,22 @@ class Hub(BaseHTTPRequestHandler):
         if action == "events":
             batch = data["events"]
             assert key == f"events:{aid}:{batch[0]['seq']}:{batch[-1]['seq']}"
+            if streaming and any(row["kind"] == "delta" for row in batch):
+                h.stream.uploads[aid] += 1
             for row in batch:
                 assert row["seq"] == len(events)+1
                 events.append(row)
+                if streaming:
+                    h.stream.observe(aid, row)
             return dict(ack_seq=len(events), historical=False)
         assert action == "complete" and key == "complete:"+aid and aid not in h.finished
-        assert data["outcome"] == "completed" and data["text"] == aid
-        assert data["last_seq"] == len(events) == 5
-        assert [r["kind"] for r in events] == ["status","delta","message","message","status"]
-        assert [r["payload"]["text"] for r in events[1:4]] == [aid]*3
+        assert data["outcome"] == "completed" and data["last_seq"] == len(events)
+        if streaming:
+            h.stream.check(aid, events, data["text"])
+        else:
+            assert len(events) == 5 and data["text"] == aid
+            assert [r["kind"] for r in events] == ["status","delta","message","message","status"]
+            assert [r["payload"]["text"] for r in events[1:4]] == [aid]*3
         h.finished.add(aid)
         if len(h.finished) == size:
             h.done.set()
@@ -147,6 +167,11 @@ def sample(h, home, parent):
     assert Path(f"/proc/{runner}/exe").samefile(binary)
     groups = dict(runner=[runner], providers=sorted(processes), reapers=sorted(reapers),
                   supervisor=[parent], hub=[os.getpid()])
+    if streaming:
+        if hasattr(h, "initial_groups"):
+            assert h.initial_groups == groups
+        else:
+            h.initial_groups = groups
     began = monotonic()
     result = {}
     for label, pids in groups.items():
@@ -162,10 +187,13 @@ def sample(h, home, parent):
 
 def exercise(home, h):
     h.done, h.guard, h.failure = Event(), Lock(), None
+    if streaming:
+        from stream_roles import Stream
+        h.stream = Stream(ids)
     h.claims, h.asks, h.starts, h.events, h.finished = {}, defaultdict(int), {}, defaultdict(list), set()
     Thread(target=h.serve_forever, daemon=True).start()
     (home/"fake").mkdir()
-    (home/"fake/pi.py").write_text(fixture)
+    (home/"fake/pi.py").write_text(f"streaming = {streaming}\n" + fixture)
     config = dict(url=f"http://127.0.0.1:{h.server_port}", runner_id="overlap", projects_dir="bots",
                   capacity=size, start_places=True, token="synthetic")
     (home/"runner.json").write_text(json.dumps(config))
@@ -180,12 +208,17 @@ def exercise(home, h):
         reached = monotonic()
         with h.guard:
             result = sample(h, home, proc.pid)
-        (home/"release").touch()
+        if streaming:
+            h.stream.measure(home, h, proc, sample, result)
+        else:
+            (home/"release").touch()
         assert h.done.wait(60), (size, len(h.finished))
         if h.failure: raise h.failure
         done = monotonic()
     finally:
         (home/"release").touch()
+        if streaming:
+            (home/"settle").touch()
         proc.terminate()
         try:
             stdout, _ = proc.communicate(timeout=15)
@@ -194,17 +227,21 @@ def exercise(home, h):
             proc.wait()
             raise
     assert proc.returncode == 0 and json.loads(stdout)["finished"] == size
+    if streaming:
+        result.update(exit_code=proc.returncode, run=os.environ["GITHUB_RUN_ID"],
+                      attempt=os.environ["GITHUB_RUN_ATTEMPT"])
     assert h.finished == set(ids) and len(set(h.starts.values())) == size
     with sqlite3.connect(f"file:{home}/state-overlap/runner.sqlite?mode=ro", uri=True) as db:
         for aid in ids:
             stored = [dict(seq=n, kind=k, payload=json.loads(v)) for n, k, v in db.execute(
                 "select seq,kind,payload from events where attempt_id=? order by seq", (aid,))]
             assert stored == h.events[aid]
-            assert db.execute("select ack,phase from attempts where id=?", (aid,)).fetchone() == (5,"synced")
+            assert db.execute("select ack,phase from attempts where id=?", (aid,)).fetchone() == (len(stored),"synced")
     result.update(revision=os.environ["GITHUB_SHA"], flavor=os.environ["MEASURE_FLAVOR"],
                   app_revision=os.getenv("APP_REVISION", os.environ["GITHUB_SHA"]),
                   round=iteration, turns=size, starts=len(h.starts), concurrent=size, completions=len(h.finished),
-                  events=5*size, exact=True, provider="pi", to_barrier_s=reached-origin, to_complete_s=done-origin)
+                  events=sum(map(len, h.events.values())), exact=True, provider="pi",
+                  to_barrier_s=reached-origin, to_complete_s=done-origin)
     return result
 
 
@@ -215,5 +252,6 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as folder:
         finally:
             server.shutdown()
 line = json.dumps(record, sort_keys=True)
-Path(f"measurements/overlap-{size}-{iteration}.json").write_text(line + "\n")
-print("OVERLAP", line, flush=True)
+prefix = "stream" if streaming else "overlap"
+Path(f"measurements/{prefix}-{size}-{iteration}.json").write_text(line + "\n")
+print(prefix.upper(), line, flush=True)

@@ -73,9 +73,33 @@ The author read the delivery, engine, transport and CLI sources, the existing re
 | Provider usage through handoff | 26 uncached input, 144,056 cache writes, 1,377,628 cache reads, 20,117 output |
 | Provider usage through final response | 28 uncached input, 144,921 cache writes, 1,539,092 cache reads, 20,621 output |
 | Cost | Unknown |
-| Compile, proof, test and regression results | Original checked proof build, application and suite passed. The host disconnected during the unit step. Optimized verification was lost. |
+| Compile, proof, test and regression results | Original proof build, checked application and suite passed. The host disconnected during the unit step. The separate recovery below passed both modes. |
 
-The [separate recovery run](https://github.com/ticoteam/runner-rattle/actions/runs/52375969444) checks the exact isolated application and fixtures at a9ae845. Driver 93d682c uses the observer from 0c862b5 to run both proof targets and force the unit test with one Bazel job. Keep its timings separate. The original failure remains in the record.
+The [separate recovery run](https://github.com/ticoteam/runner-rattle/actions/runs/52375969444/job/162003957365)
+checked the isolated application and fixtures at a9ae845. Driver 93d682c used
+the observer from 0c862b5 to run both proof targets and force the unit test
+with one Bazel job. All five phases exited zero. Times are seconds. RSS is
+the maximum single-process reading in KiB.
+
+| Recovery phase | Wall | CPU | RSS |
+| --- | ---: | ---: | ---: |
+| Checked application build | 840.820 | 2327.308 | 7,841,876 |
+| Checked suite | 962.407 | 173.262 | 112,900 |
+| Combined proofs and unit | 447.346 | 1481.031 | 13,166,276 |
+| Optimized build | 770.061 | 2772.217 | 9,056,280 |
+| Optimized suite | 963.870 | 174.591 | 113,700 |
+
+Within those suites, config-retry took 31.932 and 31.927 seconds respectively.
+The unit executable took 0.5 seconds. The action query showed two distinct
+RattleTheorem outputs in the same k8-fastbuild configuration,
+`runner.tests.theorem` and `runner.tests.linked-theorem`. The elapsed times
+alone cannot identify the cause of the original host disconnect.
+
+The [later optimized regression](https://github.com/ticoteam/runner-rattle/actions/runs/52370572090/job/161985759530)
+at 8f8e23b involved the unrelated start-request timing assertion. That job
+did not record the actual gap. The development follow-up at 28ceb1f starts
+the retry clock on receipt of a failure, adds a delayed response and reports
+the observed gap. This change is outside the isolated maintenance cohort.
 
 The coordinator counted each provider message once, 13 at handoff and
 14 by 18:40:41 UTC. The final total of 165,570 excluding reads or 1,704,662

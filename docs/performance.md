@@ -280,6 +280,42 @@ Both controls passed on 5b4aea1 under driver 4c25a22 with the unedited seed from
 
 In both modes Bazel reported 54 disk hits on restore and 58 action hits on the no-op. Each edit had 52 action hits, two internal actions and five sandboxed actions. The five remaining actions took minutes. Timing one worker per mode cannot establish how much of the difference comes from cache policy, command order or variation between machines.
 
+### A1 restored builds
+
+All five warm jobs in [52359842170](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170)
+passed. The overall run failed. Cold workers 1 and 2 disconnected, and the
+runtime worker failed a separate voice timing assertion. The original
+report retained these [five warm observations](results/a1-warm.json)
+independently. They used application 5b4aea1, driver 1b85743, the same
+unedited cold-5 seed, and separate x86-64 Linux workers. Values are seconds.
+
+| Operation | Median | Range |
+| --- | ---: | ---: |
+| Job creation to start | 3 | 3–4 |
+| Compiler restore | 2 | 1–3 |
+| Application cache restore | 244 | 179–265 |
+| Launcher | 7.088 | 3.046–13.301 |
+| Reaper compile | 0.232 | 0.189–2.761 |
+| Dependency fetch | 20.029 | 10.060–26.742 |
+| Restored debug build | 7.568 | 6.235–9.506 |
+| Debug no-op | 6.473 | 5.600–8.315 |
+| Unit test command | 6.853 | 5.912–9.420 |
+| Checked application suite | 797.663 | 789.942–811.939 |
+| Debug edit with disk cache omitted | 1,092.199 | 1,001.674–1,377.690 |
+| Restored proof target | 11.445 | 7.617–12.880 |
+| Restored optimized build | 7.115 | 6.288–9.441 |
+| Optimized application suite | 796.203 | 791.917–805.406 |
+| Job duration | 3,034 | 2,947–3,271 |
+| Run creation to warm result, including waiting for cold jobs | 9,861 | 9,774–10,099 |
+
+GitHub returned zero billable milliseconds for each of these jobs. Actual
+cost is unknown. Debug executables were 4,971,488 bytes, optimized
+executables 8,368,928 bytes. The edit command exercised additional actions
+when it omitted the disk cache. Its timing cannot isolate the cost of
+changing a single source line under constant cache settings. The
+[paired driver](../ci/paired/README.md) keeps the flags fixed and records
+transfer cost on the same machine.
+
 ### Successful development CI observations
 
 The following are distinct revisions, with the checked standard library action cache restored. All six commands in each row exited zero. Wall times are seconds. RSS is the maximum single-process reading across the six commands, in KiB. Both proof and unit phases include compilation. These are development checks and cannot substitute for repeated verification of a single candidate.
@@ -313,3 +349,16 @@ for the runner, 0.10 and 0.04 for the supervisor, 0.37 and 0.00 for the
 providers, and 0.09 and 0.05 for the hub. Both reaper columns were 0.00 at
 the process clock's resolution. These five-round medians describe startup
 and overlap. They cannot apportion the later common pilot's streaming cost.
+
+An optional measurement in [overlap.py](../ci/overlap.py) takes a final
+`stream` argument after the binary, turn count and round. It keeps each
+provider alive until the hub has received all 2,000 uniquely ordered
+fragments per turn. [The second sample](../ci/stream_roles.py) subtracts
+per-process CPU ticks taken before release from ticks after receipt,
+checking that all five process groups still have the same members.
+The hub includes the driver and observation overhead. Timings exclude
+the final provider messages, completion delivery and shutdown. At-rest
+equality and terminal messages are checked after sampling. Interval CPU
+can include time waiting for the last provider and scanning process data.
+This is a separate burst workload without tools or lost replies. No
+measurements from this new mode are available yet.

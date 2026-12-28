@@ -28,17 +28,24 @@ EDIT_PHASES = ("launcher", "fetch-optimized", "restore-optimized", "release-base
 ALL_BUILDS = (*BUILDS, "edit-stamp", "restore-stamp", "clean-before-proofs", "clean-before-optimized")
 
 
-def metadata(run_id):
+def attempt_for(run_id, n):
+    # Only the disconnected first optimized worker was restarted. GitHub
+    # lists the four previous successes under new job IDs in attempt 2.
+    return 2 if run_id == EDIT and n == 1 else 1
+
+
+def metadata(run_id, attempt):
     def api(suffix):
         data = subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/runs/{run_id}{suffix}"])
         return json.loads(data)
-    run = api("")
+    run = api(f"/attempts/{attempt}")
     revision, name = DRIVERS[run_id]
-    assert run["id"] == run_id and run["run_attempt"] == 1 and run["status"] == "completed"
+    assert run["id"] == run_id and run["run_attempt"] == attempt and run["status"] == "completed"
     assert run["head_sha"] == revision and run["path"] == f".github/workflows/{name}.yml"
     assert run["head_repository"]["full_name"] == REPO and run["head_branch"] == "mchusma/runner-rattle"
     assert run["actor"]["login"] == "mchusma" and run["event"] == "push"
-    jobs = api("/attempts/1/jobs?per_page=100")
+    assert run["triggering_actor"]["login"] == "mchusma"
+    jobs = api(f"/attempts/{attempt}/jobs?per_page=100")
     assert jobs["total_count"] == len(jobs["jobs"])
     try:
         timing = api("/timing")
@@ -88,7 +95,8 @@ def validate_rows(s, rows, run_id, kind, n):
     expected = EDIT_PHASES if opt else ALL_BUILDS
     for p in rows:
         assert p["revision"] == s["revision"] and p["app_revision"] == APP and p["run"] == str(run_id)
-        assert p["attempt"] == "1" and int(p["round"]) == n and p["architecture"] == "x86_64"
+        assert p["attempt"] == str(attempt_for(run_id, n))
+        assert int(p["round"]) == n and p["architecture"] == "x86_64"
         assert p["flavor"] == ("optimized-edit" if opt else "checked-study")
         assert p["cache"] == ("warm" if opt else kind) and p["cores"] == 4 and p["ram_kib"] > 0
         assert type(p["exit_code"]) is int and p["exit_code"] == 0
@@ -121,6 +129,7 @@ def controls(header, rows, run_id, kind, n):
         (header, [*others, dict(chosen, exit_code=1)]),
         (header, [*others, dict(chosen, wall_s=float("nan"))]),
         (header, [*others, dict(chosen, round="6")]),
+        (header, [*others, dict(chosen, attempt="0")]),
     ]
     for changed, phases in corrupt:
         try:
@@ -134,27 +143,40 @@ def controls(header, rows, run_id, kind, n):
 def sample(metadata_by_run, kind, n):
     opt = kind == "optimized-edit"
     run_id = EDIT if opt else REPLACEMENT if kind == "cold" and n <= 2 else ORIGINAL
-    run, jobs, billed = metadata_by_run[run_id]
+    attempt = attempt_for(run_id, n)
+    run, jobs, billed = metadata_by_run[run_id, attempt]
     name = f"Restored optimized edit {n}" if opt else f"{kind} ({n}) / {kind}-{n}"
     job, = [j for j in jobs if j["name"] == name]
+    assert job["run_attempt"] == attempt
+    if attempt == 2:
+        assert job["id"] == 162043720753
+        original, = [j for j in metadata_by_run[EDIT, 1][1] if j["name"] == name]
+        assert original["id"] == 162005469706 and original["conclusion"] == "failure"
     timings = job_data(job, run, billed)
     if kind != "cold":
         assert "Restore matching baseline" in timings
-    artifact = f"optimized-edit-{n}-1" if opt else f"study-{kind}-{n}-1"
+    artifact = f"optimized-edit-{n}-{attempt}" if opt else f"study-{kind}-{n}-1"
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["gh", "run", "download", str(run_id), "--repo", REPO,
                         "-n", artifact, "-D", tmp], check=True)
         result = validate(Path(tmp), run_id, kind, n)
-    result.update(run=run_id, job=job["id"], artifact=artifact, driver=run["head_sha"], timings=timings)
+    result.update(run=run_id, attempt=attempt, job=job["id"], artifact=artifact,
+                  driver=run["head_sha"], timings=timings)
     return result
 
 
 def collect():
-    runs = {i: metadata(i) for i in DRIVERS}
+    runs = {}
     results = dict(app=APP, compiler_sha256=COMPILER, inputs={}, groups={}, samples={}, rejected=[])
-    for run_id, (run, jobs, _) in runs.items():
-        results["inputs"][run_id] = dict(revision=run["head_sha"], conclusion=run["conclusion"],
-            jobs=[dict(name=j["name"], id=j["id"], conclusion=j["conclusion"]) for j in jobs])
+    for key in [(ORIGINAL, 1), (REPLACEMENT, 1), (EDIT, 1), (EDIT, 2)]:
+        try:
+            runs[key] = metadata(*key)
+        except (AssertionError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            results["rejected"].append(["metadata", *key, type(error).__name__])
+    for (run_id, attempt), (run, jobs, _) in runs.items():
+        results["inputs"][f"{run_id}/{attempt}"] = dict(revision=run["head_sha"], conclusion=run["conclusion"],
+            jobs=[dict(name=j["name"], id=j["id"], conclusion=j["conclusion"]) for j in jobs
+                  if attempt == 1 or j["id"] == 162043720753])
     for kind in ("cold", "warm", "optimized-edit"):
         data = results["samples"][kind] = {}
         for i in range(1, 6):
@@ -166,7 +188,8 @@ def collect():
             continue
         # The two replacement cold workers have a different observer. Keep
         # individual timings and label the mixed series explicitly.
-        label = "cold-with-two-observed-replacements" if kind == "cold" else kind
+        label = {"cold": "cold-with-two-observed-replacements",
+                 "optimized-edit": "optimized-edit-with-one-replacement"}.get(kind, kind)
         group = results["groups"][label] = {}
         for phase in data[1]["phases"]:
             group[phase] = reduce_group([(i, row["phases"][phase]) for i, row in data.items()])
