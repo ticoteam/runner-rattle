@@ -271,6 +271,15 @@ A separate managed Pi barrier held 1, 10 or 30 generated providers simultaneousl
 
 The separate cache control uses one GitHub-hosted worker per build mode. Each starts from the unedited seed restored into its own temporary workspace. It uses the same batch invocation, jobs, repository cache, disk cache and target for three successive builds. The edit must change the release response to dev-probe and change both hashes. A one-use mark prevents reusing an edited working copy. No worker saves its cache. These diagnostic results are separate from both the original five-round study and its optimized-only follow-up.
 
+Both controls passed on 5b4aea1 under driver 4c25a22 with the unedited seed from run 52359842170. Each row is one observation in seconds, including Bazel startup. A separate command verified each release response. The unchanged builds matched byte for byte, the edit changed the source fingerprint and executable digest, and restoring the source restored the original stamp.
+
+| Cache control | Restored build | No-op | Edited build | Edited maximum single-process RSS in KiB |
+|---|---:|---:|---:|---:|
+| [Debug](https://github.com/ticoteam/runner-rattle/actions/runs/52376963595/job/162007352941) | 7.064 | 5.826 | 512.892 | 12,142,628 |
+| [Optimized](https://github.com/ticoteam/runner-rattle/actions/runs/52376963595/job/162007352348) | 11.364 | 7.905 | 728.547 | 11,747,156 |
+
+In both modes Bazel reported 54 disk hits on restore and 58 action hits on the no-op. Each edit had 52 action hits, two internal actions and five sandboxed actions. The five remaining actions took minutes. Timing one worker per mode cannot establish how much of the difference comes from cache policy, command order or variation between machines.
+
 ### Successful development CI observations
 
 The following are distinct revisions, with the checked standard library action cache restored. All six commands in each row exited zero. Wall times are seconds. RSS is the maximum single-process reading across the six commands, in KiB. Both proof and unit phases include compilation. These are development checks and cannot substitute for repeated verification of a single candidate.
@@ -280,5 +289,20 @@ The following are distinct revisions, with the checked standard library action c
 | [76236e3](https://github.com/ticoteam/runner-rattle/actions/runs/52358882369) | 287.787 | 317.100 | 915.969 | 349.995 | 636.389 | 916.810 | 13,133,232 |
 | [0a7097d](https://github.com/ticoteam/runner-rattle/actions/runs/52359268728) | 252.106 | 296.541 | 917.830 | 299.484 | 562.128 | 909.417 | 13,196,668 |
 | [410aa47](https://github.com/ticoteam/runner-rattle/actions/runs/52365059311) | 248.394 | 274.014 | 1012.065 | 326.254 | 568.663 | 997.509 | 13,480,968 |
+| [b80695e](https://github.com/ticoteam/runner-rattle/actions/runs/52369631487) | 290.172 | 318.727 | 1085.062 | 351.773 | 607.218 | 1071.782 | 13,628,908 |
+| [f058aed](https://github.com/ticoteam/runner-rattle/actions/runs/52372383243) | 278.636 | 295.046 | 1090.236 | 319.376 | 592.137 | 1072.426 | 13,567,152 |
+| [0c862b5](https://github.com/ticoteam/runner-rattle/actions/runs/52372851981) | 269.221 | 275.054 | 1089.716 | 314.445 | 581.818 | 1087.518 | 13,484,260 |
 
 [Combining the targets](https://github.com/ticoteam/runner-rattle/actions/runs/52372852089/job/161993270559) with one Bazel job still ran two distinct theorem actions for runner.tests, at 72/87 and 75/87. Running the unit binary took 0.6 s. The single build job does not explain the older host disconnects. No proof target was removed.
+
+### Managed Pi pilot
+
+The study coordinator reported all nine Rattle cases passing in the [single-worker pilot](https://github.com/ticoteam/runner-rattle/actions/runs/52377904395/job/162010573014), including 41 byte-identical retries. This used application 410aa47 on an EPYC 7763. At 30 turns the first text p95 ranged from 49 to 55 ms across cases. Tool p95 ranged from 96 to 101 ms.
+
+| 30-turn case | Process tree CPU s | Peers before final frames, CPU s | Separate driver CPU s | Runner, supervisor and reapers at barrier, PSS KiB |
+|---|---:|---:|---:|---:|
+| Text | 14.836534 | 3.911335 | 1.150292 | 29,064 |
+| Tools | 14.767798 | 3.992182 | 1.258513 | 29,056 |
+| Lost receipts | 14.790891 | 3.959009 | 1.246492 | 29,069 |
+
+The tree includes the Python provider peers and excludes the driver. Peer reporting stops before the last messages. Subtracting peer CPU therefore still includes some peer work. There is no separate runner, supervisor or reaper CPU figure for this pilot. The PSS measurement covers 32 processes and excludes the peers. Differences from the A1 direct HTTP measurement include the provider transport, turn scheduling, coalescing and process management.
