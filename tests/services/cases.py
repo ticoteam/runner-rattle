@@ -227,6 +227,29 @@ def harness_labels(root):
     held = dict(settings, harness_versions=dict(claude=dict(policy, broken=["2.1.380"])))
     rows, _ = reports([tick(), view], held)
     assert versions(rows) == ["2.1.360"] and "held back" in rows[0]["claude-code"]["detail"]
+
+    # Late claims and fresh assignments must be accounted for at the
+    # moment an optional harness would be taken out of readiness.
+    choice = answer("actions", dict(choices={"claude-code": False}), child=owner)
+    pinned = dict(settings, harness_versions=dict(claude=dict(policy, policy="pinned", pin=cli["version"])))
+    waiting = [tick(), dict(idle, pending=True), choice, tick(1), view,
+               active, tick(2), view, idle, tick(3), view]
+    rows, _ = reports(waiting, pinned)
+    assert versions(rows) == ["2.1.360", "2.1.360", ""]
+    assert not rows[-1]["claude-code"]["installed"] and not rows[-1]["claude-code"]["source"]
+    rows, _ = reports(waiting, pinned, [bot])
+    assert all(row["claude-code"]["installed"] for row in rows)
+    rows, _ = reports([tick(), dict(idle, pending=True), choice, tick(1), view,
+                       answer("config", {}, child="svc-harness"), tick(2),
+                       answer("assignments", [bot], child="svc-harness"), idle, tick(3), view], pinned)
+    assert versions(rows) == ["2.1.360", "2.1.360"] and rows[-1]["claude-code"]["wanted"]
+
+    observations = dict(managed=True, owned=True, fixture_checks=[None, "2.1.380", "2.1.400"])
+    managed = dict(settings, harness_versions=dict(claude=observations))
+    rows, _ = reports([tick(), view, tick(1799999), view, tick(1800000), view,
+                       tick(88199999), view, tick(88200000), view], managed)
+    assert versions(rows) == ["2.1.360", "2.1.360", "2.1.380", "2.1.380", "2.1.400"]
+    assert [r["claude-code"]["state"] for r in rows] == ["failed", "failed", "idle", "idle", "idle"]
     print("Synthetic harness versions waited for idle and accepted only scoped owner actions")
 
 

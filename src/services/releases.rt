@@ -53,6 +53,7 @@ impl Harness {
         }
         wanted.sort();
         wanted.dedup();
+        self.owner.required = Some(wanted.clone());
         self.required = wanted;
     }
 
@@ -250,8 +251,9 @@ pub fn report(config: &Json) -> Json {
             probe.set("version", policy.get("_fixture_version").clone());
         }
         let Some(check) = evaluation(kind, &probe, policy) else { continue };
-        let prepared = config.get("synthetic_harness").flag() && policy.get("_fixture_managed").flag();
-        let present = probe.get("installed").flag() || prepared;
+        let hidden = config.get("synthetic_harness").flag() && policy.get("_fixture_hidden").flag();
+        let prepared = !hidden && config.get("synthetic_harness").flag() && policy.get("_fixture_managed").flag();
+        let present = !hidden && (probe.get("installed").flag() || prepared);
         let managed = prepared || present && policy.get("managed").flag();
         let pinned = policy.get("policy").text() == "pinned";
         let auth = if !present { "missing" } else {
@@ -269,10 +271,15 @@ pub fn report(config: &Json) -> Json {
         row.set("pinned", Json::Flag(pinned));
         row.set("pin", Json::Text(if pinned { policy.get("pin").text().chars().take(100).collect() }
             else { String::new() }));
-        row.set("version", Json::Text(probe.get("version").text().chars().take(100).collect()));
+        row.set("version", Json::Text(if hidden { String::new() } else {
+            probe.get("version").text().chars().take(100).collect()
+        }));
         row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
         row.set("wanted", Json::Flag(policy.get("wanted").flag()));
-        if config.get("synthetic_harness").flag() && policy.get("_fixture_failed").flag() {
+        if hidden {
+            row.set("state", Json::string("idle"));
+            row.set("detail", Json::string("Turned off on this fixture"));
+        } else if config.get("synthetic_harness").flag() && policy.get("_fixture_failed").flag() {
             row.set("state", Json::string("failed"));
             row.set("detail", Json::string("The synthetic version check failed"));
         } else if config.get("synthetic_harness").flag() && policy.get("_waiting").flag() {

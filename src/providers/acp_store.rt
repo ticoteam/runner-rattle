@@ -14,6 +14,7 @@ pub(super) struct History {
     pub detached: bool,
     pub since: Option<u64>,
     pub busy: Vec<String>,
+    pub work: super::acp_work::Work,
     pub boundary: bool,
     pub notice: String,
     pub cursor: Option<u64>,

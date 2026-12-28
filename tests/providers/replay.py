@@ -223,6 +223,9 @@ def legacy(program, path):
         elif provider == "pi":
             host.incoming({"type": "agent_settled"})
         elif provider == "antigravity":
+            if path.stem in ("turn", "question"):
+                # The fixture's pending command never sends its completion.
+                host.send("tick", elapsed_ms=1800000)
             if path.stem == "junk":
                 host.send("exit", code=1, stderr=path.with_suffix(".stderr").read_text())
             if path.stem == "quota":
@@ -1555,6 +1558,149 @@ def acp_events(program, case):
             check("quota reached" not in json.dumps(host.events), "notice leaked")
 
 
+def acp_work(program, case):
+    with fake(program, "antigravity", keep=True) as host:
+        host.send("turn", prompt="test")
+        host.ack("initialize")
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="root")
+
+        def update(tag, owner="root", **fields):
+            host.incoming(dict(method="session/update", params=dict(
+                sessionId=owner, update=dict(sessionUpdate=tag, **fields))))
+
+        def open_prompt():
+            check(not any(e["kind"] in ("turn_completed", "turn_failed", "tokens") for e in host.events),
+                  "early settlement")
+
+        def done(count=1):
+            compare(sum(e["kind"] == "turn_completed" for e in host.events), count, "settlement")
+            compare([e["total"] for e in host.events if e["kind"] == "tokens"], [14], "usage once")
+
+        host.send("tick", elapsed_ms=1)
+        if case == "schedule":
+            update("tool_call", toolCallId="wake", title="Running schedule", status="in_progress")
+        else:
+            update("tool_call", toolCallId="wake", title="run_command", kind="execute",
+                   rawInput=dict(IsDaemon=case == "daemon"), status="in_progress")
+        host.ack("session/prompt", stopReason="end_turn", usage=dict(inputTokens=11, outputTokens=3))
+        if case == "daemon":
+            done()
+            return
+        open_prompt()
+        update("tool_call_update", "other", toolCallId="wake", status="completed")
+        host.send("tick", elapsed_ms=1800000)
+        open_prompt()
+        if case in ("timeout", "past"):
+            host.send("tick", elapsed_ms=1800001)
+            done()
+            if case == "past":
+                host.send("turn", prompt="next")
+                host.ack("session/prompt", stopReason="end_turn")
+                done(2)
+            return
+        if case == "interrupt":
+            host.send("interrupt")
+            compare(host.frames[-1]["method"], "session/cancel", "cancel during hold")
+            done()
+            check(any(e.get("status") == "interrupted" for e in host.events), "cancelled")
+            return
+        if case == "exit":
+            host.send("exit", code=1)
+            compare([e["kind"] for e in host.events if e["kind"] in ("tokens", "turn_failed")],
+                    ["tokens", "turn_failed"], "held usage on close")
+            return
+        if case == "schedule":
+            host.send("tick", elapsed_ms=3600000)
+            open_prompt()
+        update("tool_call_update", toolCallId="wake", status="completed")
+        if case == "settle":
+            update("usage_update")
+            host.send("tick", elapsed_ms=1809999)
+            open_prompt()
+            host.send("tick", elapsed_ms=1810000)
+            done()
+            return
+        update("agent_message_chunk", content=dict(type="text", text="late answer"))
+        if case == "quiet":
+            host.send("tick", elapsed_ms=1919999)
+            open_prompt()
+            host.send("tick", elapsed_ms=1920000)
+        else:
+            update("usage_update")
+        done()
+        compare([e["text"] for e in host.events if e["kind"] == "message"], ["late answer"], "held answer")
+
+
+def acp_child(program, case):
+    with fake(program, "antigravity", home="state-acp", supervised=True, synthetic_acp_children=True) as host:
+        home = host.folder / "state-acp"
+        home.mkdir(mode=0o700)
+        host.send("turn", prompt="test")
+        host.ack("initialize")
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="root")
+
+        def update(tag, **fields):
+            host.incoming(dict(method="session/update", params=dict(
+                sessionId="root", update=dict(sessionUpdate=tag, **fields))))
+
+        swarm = case in ("roster", "full", "absent", "named", "list", "post")
+        call = "swarm:kid" if swarm else "launch"
+        fixture = home / "fixture-agy-root.json"
+        sent = dict(sender="root", sourceMetadata=dict(tool=dict(
+            toolCall=dict(name="invoke_subagent", id="other" if case == "foreign" else call))))
+        kid = dict(conversationId="kid", state="SUBAGENT_STATE_ALIVE", messages=[sent])
+        rows = dict(children=dict(kid=kid), messages=[dict(sender="system")])
+
+        def publish():
+            fixture.write_text(json.dumps(rows))
+            fixture.chmod(0o600)
+
+        fields = dict(title="Running start_subagent" if case == "start" else "Run invoke_subagent", kind="other")
+        if swarm:
+            fields.update(title="Run post_message" if case == "post" else "Run swarm",
+                          rawInput=dict(action="list" if case == "list" else "Add"))
+            rows.update(members=dict(bot=dict(conversation_id="kid", phase="WORKING")), messages=[dict(sender="kid")])
+        if case == "absent":
+            del rows["messages"]
+        if case == "full":
+            rows["messages"] *= 257
+        if case == "named":
+            fields = dict(_meta=dict(antigravity=dict(swarm=dict(tool="swarm", action="add"))))
+        if case == "external":
+            fields["_meta"] = dict(is_mcp_tool_call=True)
+        if case == "execute":
+            fields["kind"] = "execute"
+        if case == "reported":
+            rows["messages"].append(dict(sender="system", sourceMetadata=dict(conversationId="kid")))
+        if case == "link":
+            fixture.symlink_to(home / "other")
+        publish()
+        host.send("tick", elapsed_ms=1)
+        update("tool_call", toolCallId=call, status="in_progress", **fields)
+        update("tool_call_update", toolCallId=call, status="failed" if case == "failed" else "completed")
+        host.send("tick", elapsed_ms=900001)
+        if case in ("failed", "external", "execute", "list", "post"):
+            compare(sum(e["kind"] == "turn_failed" for e in host.events), 1, "ordinary silence deadline")
+            return
+        check(not host.signals, "active child silence")
+        host.ack("session/prompt", stopReason="end_turn")
+        if case not in ("reported", "link", "foreign"):
+            host.send("tick", elapsed_ms=2700001)
+            check(not any(e["kind"] == "turn_completed" for e in host.events), "child still working")
+            if swarm:
+                rows["members"]["bot"].update(wake_mode="mentions")
+            else:
+                rows["messages"].append(dict(sender="system", sourceMetadata=dict(conversationId="kid")))
+            publish()
+            update("agent_message_chunk", content=dict(type="text", text="child done"))
+            host.send("tick", elapsed_ms=2705001)
+            update("usage_update")
+            compare([e["text"] for e in host.events if e["kind"] == "message"], ["child done"], "child answer")
+        compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "prompt complete")
+
+
 def acp_timeout(program, case):
     thread = str(uuid4())
     with fake(program, "antigravity", supervised=True, thread_id=thread, session_id=thread) as host:
@@ -1723,6 +1869,11 @@ def main(program, fixtures=None):
     cases += [("acp/capabilities/" + k, acp_capabilities, k) for k in ("none", "http", "sse")]
     cases += [("acp/timeout/" + k, acp_timeout, k) for k in
               ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool")]
+    cases += [("acp/work/" + k, acp_work, k) for k in
+              ("command", "schedule", "daemon", "timeout", "past", "settle", "quiet", "interrupt", "exit")]
+    cases += [("acp/child/" + k, acp_child, k) for k in
+              ("invoke", "start", "failed", "external", "execute", "foreign", "reported", "link", "roster",
+               "full", "absent", "named", "list", "post")]
     cases += [("acp/events/" + k, acp_events, k) for k in
               ("empty", "length", "requests", "tool", "update", "quoted", "noicon", "long", "ordinary", "notice",
                "warning", "structured", "outside", "suffix", "auth", "capacity")]

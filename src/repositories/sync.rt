@@ -1,4 +1,5 @@
 use super::{Json, R, names, safety, git, fs};
+mod mirror;
 
 const ROOT: &str = "repository-fixture";
 const INDEX: &str = "repository-fixture/index.json";
@@ -72,7 +73,15 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     if git(&source, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
         return Err("fixture source must be on main".to_string());
     }
-    let new = !safety::exists(&mirror)?;
+    let repair = spec.get("repair_mirror").flag();
+    let mut new = !safety::exists(&mirror)?;
+    if repair && row.has("mirror_stamp") && new {
+        return Err("recorded fixture mirror missing".to_string());
+    }
+    if repair && !new && !safety::exists(&format!("{mirror}/refs"))? {
+        mirror::preserve(&mirror, &source, &leaf, &expected, row)?;
+        new = true;
+    }
     if new {
         git(&source, &["clone", "-q", "--mirror", "--no-local", "--", ".",
             &format!("../../mirrors/{leaf}")])?;
@@ -87,6 +96,9 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
             &format!("../../sources/{name}"), "refs/heads/main:refs/heads/main"])?;
     }
     if head(&mirror)? != expected { return Err("mirror revision mismatch".to_string()); }
+    if repair && new {
+        row.set("mirror_stamp", Json::Text(mirror::stamp(&mirror, &source)?));
+    }
     let fresh = !safety::exists(&base)?;
     if fresh {
         git(&mirror, &["clone", "-q", "--no-local", "--", ".", &format!("../../bases/{leaf}")])?;

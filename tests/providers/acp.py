@@ -15,7 +15,7 @@ from wire import validate_completion, validate_events, validate_start
 
 STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link")
 CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
-         "broken", "strictbroken", "afterbroken", "last") + STEPS
+         "broken", "strictbroken", "afterbroken", "last", "command", "schedule") + STEPS
 REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
          "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
 FAKE = r'''
@@ -77,6 +77,17 @@ assert ("earlier-history" in text) == replay
 assert "audience-limited" not in text
 assert "body-" + case in text and text.endswith("header-" + case)
 record("checked")
+if case in ("command", "schedule"):
+    def update(kind, **fields):
+        emit(method="session/update", params=dict(sessionId=remote, update=dict(sessionUpdate=kind, **fields)))
+    command = case == "command"
+    update("tool_call", toolCallId="job", title="run_command" if command else "Run schedule",
+           kind="execute" if command else "other", status="in_progress")
+    emit(id=request["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=40, outputTokens=5)))
+    update("tool_call_update", toolCallId="job", status="completed")
+    update("agent_message_chunk", content=dict(type="text", text="finished " + case))
+    update("usage_update")
+    finish()
 if case in ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link"):
     db = folder.parent / "state-acp" / "fixture-agy-first.db"
     def steps(*rows):
@@ -240,6 +251,8 @@ def run(root, binary, hub):
         expected_calls = int(case not in ("strict", "network"))
         if case in ("continued", "twice", "refused"):
             expected_calls += 1
+        if case in ("command", "schedule"):
+            assert row["text"] == "finished " + case and (row["tokens_in"], row["tokens_out"]) == (40, 5), case
         if case in STEPS:
             both = case in ("continued", "twice")
             assert (row["tokens_in"], row["tokens_out"]) == ((120, 10) if both else (100, 7)), case

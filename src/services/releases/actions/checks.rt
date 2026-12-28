@@ -1,0 +1,73 @@
+//! A synthetic release lookup consumes one bounded plain version label.
+//! The last fixture observation repeats after the supplied list ends.
+use super::{Json, release};
+
+const DAY: u64 = 86_400_000;
+const RECHECK: u64 = 1_800_000;
+
+#[derive(Default)]
+pub(super) struct Checks {
+    due: u64,
+    observed: usize,
+    latest: String,
+    pub failed: bool,
+}
+
+impl Checks {
+    pub fn step(&mut self, policy: &Json, now: u64) -> bool {
+        let checks = policy.get("fixture_checks").list();
+        if checks.is_empty() || now < self.due { return false; }
+        let version = checks[self.observed.min(checks.len() - 1)].text();
+        self.observed = self.observed.saturating_add(1);
+        self.failed = version.len() > 60 || release(version).is_none();
+        if !self.failed { self.latest = version.to_string(); }
+        let delay = if self.failed && policy.get("owned").flag() { RECHECK } else { DAY };
+        self.due = now.saturating_add(delay);
+        true
+    }
+
+    pub fn project(&self, policy: &mut Json) {
+        if !self.latest.is_empty() { policy.set("latest", Json::string(&self.latest)); }
+    }
+
+    pub fn save(&self, value: &mut Json) {
+        if self.due == 0 { return; }
+        value.set("next_check", Json::uint(self.due));
+        value.set("release_label", Json::string(&self.latest));
+        value.set("check_failed", Json::Flag(self.failed));
+    }
+
+    pub fn restore(&mut self, policy: &Json, saved: &Json, now: u64) {
+        if policy.get("fixture_checks").list().is_empty() { return; }
+        let latest = saved.get("release_label").text();
+        if latest.len() <= 60 && release(latest).is_some() { self.latest = latest.to_string(); }
+        if policy.get("owned").flag() { return; }
+        self.due = saved.get("next_check").number().min(now.saturating_add(DAY));
+        self.failed = saved.get("check_failed").flag();
+    }
+}
+
+#[test]
+fn owned_wake_ignores_a_saved_deadline() {
+    let mut policy = Json::parse(r#"{"fixture_checks":[null,"2.1.380","2.1.400"]}"#).unwrap();
+    let stored = Json::parse(r#"{"release_label":"2.1.365","next_check":7776000000}"#).unwrap();
+    let mut daily = Checks::default();
+    daily.restore(&policy, &stored, 1000);
+    assert!(!daily.step(&policy, DAY + 999));
+    assert!(daily.step(&policy, DAY + 1000) && daily.failed);
+    assert!(!daily.step(&policy, DAY + RECHECK + 1000));
+    assert!(daily.step(&policy, DAY * 2 + 1000) && !daily.failed);
+
+    policy.set("owned", Json::Flag(true));
+    let mut awake = Checks::default();
+    awake.restore(&policy, &stored, 1000);
+    assert!(awake.step(&policy, 1000) && awake.failed);
+    assert!(!awake.step(&policy, RECHECK + 999));
+    assert!(awake.step(&policy, RECHECK + 1000) && !awake.failed);
+    let mut saved = Json::new();
+    awake.save(&mut saved);
+    assert_eq!(saved.get("release_label").text(), "2.1.380");
+    assert!(!awake.step(&policy, RECHECK + DAY + 999));
+    assert!(awake.step(&policy, RECHECK + DAY + 1000));
+    assert_eq!(awake.latest, "2.1.400");
+}

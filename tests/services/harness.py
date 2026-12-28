@@ -138,11 +138,13 @@ def restarts(root, hub):
           len(reports) > before, [request])
     assert hub.rows[0]["pinned"]
     assert reports[before:] == [("pin-again", "done")]
-    # An independent restart can resume a pending cold wait using fixture time.
-    stored["claude"].update(pin="", warm=1700000000000, target="2.1.400", since=1700000000000)
+    # An old activity timestamp alone cannot prove idle after a stop
+    # interrupted a turn. Resume the cold wait from process startup.
+    stored["claude"].update(pin="", busy=True, warm=1699990000000, target="2.1.400", since=1699990000000)
     path.write_text(json.dumps(stored))
-    check(lambda row: row["state"] == "updating" and row["version"] == "2.1.321")
-    config.update(fixture_epoch_s=1700003601)
+    check(lambda row: row["state"] == "updating" and row["version"] == "2.1.321"
+          and not json.loads(path.read_text())["claude"]["busy"])
+    config.update(fixture_epoch_s=1700003610)
     check(lambda row: row["state"] == "idle" and row["version"] == "2.1.400")
     assert "target" not in json.loads(path.read_text())["claude"]
     moved = root / "other.json"

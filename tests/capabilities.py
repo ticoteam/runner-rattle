@@ -70,6 +70,7 @@ class Hub(Endpoint):
         caps = body["capabilities"]
         if not h.finished.is_set():
             h.beats.append(caps)
+            h.bodies.append(body)
             h.profiles.append(body["readiness"].get("computer_profile"))
             rejected = [i for i, name in enumerate(caps) if name not in h.allowed]
             if len(caps) > h.limit or rejected:
@@ -77,15 +78,20 @@ class Hub(Endpoint):
                 if h.indexed and len(caps) <= h.limit:
                     detail = "; ".join(f"body.capabilities.{i}: unknown" for i in rejected)
                 return self.answer(422, dict(error=dict(detail=detail)))
+            if h.reject_browser and "browser" in body["readiness"]:
+                detail = ("body.readiness.StructuredReadiness.browser: Extra inputs are not permitted; "
+                          "body.readiness.dict[constrained-str,bool].schema_version: Input should be a valid boolean")
+                return self.answer(422, dict(error=dict(code="validation", detail=detail)))
             h.finished.set()
         self.answer(200, dict(features=dict(computer_logins_v1=True)))
 
 
-def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=()):
+def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=(), reject_browser=False):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as h:
             h.beats, h.finished = [], Event()
             h.rows, h.profiles = rows, []
+            h.bodies, h.reject_browser = [], reject_browser
             h.allowed, h.limit, h.indexed = allowed, limit, indexed
             Thread(target=h.serve_forever, daemon=True).start()
             config = dict(cfg, url=f"http://127.0.0.1:{h.server_port}", runner_id="offers",
@@ -106,6 +112,14 @@ def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=()):
                     else:
                         expect.remove(next(name for name in newest if name in row))
                 assert len(h.beats) <= 20
+                if reject_browser:
+                    first, second, last = h.bodies
+                    assert "browser" in first["readiness"] and "plan_usage_v1" in first["capabilities"]
+                    assert second == dict(first, capabilities=[c for c in first["capabilities"] if c != "plan_usage_v1"])
+                    assert last == dict(second, readiness={k: v for k, v in second["readiness"].items() if k != "browser"})
+                if label.startswith("selective-"):
+                    assert len(h.beats) == 2
+                    assert h.bodies[1] == dict(h.bodies[0], capabilities=expect)
                 # The pin tries the burst suffix before NEWEST_FIRST even
                 # against a server that accepts burst but rejects newer jobs.
                 lost = allowed.intersection(offered) - set(expect)
@@ -129,6 +143,9 @@ observe("latest-active-logins", settings, enabled, set(wire), rows=[legacy, shar
 observe("override-denied", dict(fixture_capabilities=forced, job_probe=dict(work_bytes=0),
                                synthetic_browser=True), base, set(wire))
 observe("list-only", settings, enabled, enabled - {"burst_lease_v1", "compute_jobs_v2"})
+observe("plan-and-browser", settings, enabled, enabled - {"plan_usage_v1"}, indexed=True, reject_browser=True)
+for cap in ["make_page", "fork_session_v1", "fresh_session_v1"]:
+    observe("selective-" + cap, {}, base, base - {cap}, indexed=True)
 retired = set(json.loads((contracts / "wire.json").read_text()).get("retired", {}).get(
     "heartbeat.request.capabilities[]", {}).get("values", []))
 releases = sorted((contracts / "releases").glob("*/requests.json"))

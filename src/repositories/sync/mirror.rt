@@ -1,0 +1,103 @@
+//! Recover only a generated bare clone with missing refs directory and
+//! one published packed branch. A retained copy is never overwritten.
+use super::{Json, R, fs, safety};
+use super::super::instructions;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+const UNCERTAIN: &str = "cannot establish private mirror ownership";
+const REFUSAL: &str = "mirror refs unpublished or different from fixture source";
+
+fn private_root() -> R<u64> {
+    let root = fs::canonicalize(".").map_err(|_| UNCERTAIN.to_string())?;
+    let info = root.symlink_metadata().map_err(|_| UNCERTAIN.to_string())?;
+    if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") ||
+        root.parent() != Some(Path::new("/tmp")) ||
+        !root.file_name().and_then(|name| name.to_str()).unwrap_or("").starts_with("runner-rattle-") ||
+        info.mode() & 0o077 != 0 {
+        return Err(UNCERTAIN.to_string());
+    }
+    Ok(info.dev())
+}
+
+// Only stored for a clone made by this fixture. Never adopt an existing
+// mirror by creating a receipt during a subsequent successful fetch.
+pub(super) fn stamp(mirror: &str, source: &str) -> R<String> {
+    let dev = private_root()?;
+    let tree = fs::symlink_metadata(mirror).map_err(|_| UNCERTAIN.to_string())?;
+    let original = fs::symlink_metadata(source).map_err(|_| UNCERTAIN.to_string())?;
+    if !tree.is_dir() || !original.is_dir() || tree.dev() != dev || original.dev() != dev {
+        return Err(UNCERTAIN.to_string());
+    }
+    let config = safety::read(&format!("{mirror}/config"))?;
+    if config.len() > 4096 { return Err(UNCERTAIN.to_string()); }
+    let digest = instructions::digest(&config)?;
+    Ok(format!("{dev}:{}:{}:{digest}", tree.ino(), original.ino()))
+}
+
+// A dependent can be outside the manager's own bases. Fail closed on
+// any alternate object store in the temporary root, without resolving
+// its path or reading anything outside the fixture.
+fn independent() -> R<()> {
+    let dev = private_root()?;
+    let mut stack = vec![(PathBuf::from("."), 0usize)];
+    let mut count = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 48 { return Err(UNCERTAIN.to_string()); }
+        for entry in fs::read_dir(dir).map_err(|_| UNCERTAIN.to_string())? {
+            count += 1;
+            if count > 16384 { return Err(UNCERTAIN.to_string()); }
+            let path = entry.map_err(|_| UNCERTAIN.to_string())?.path();
+            let metadata = path.symlink_metadata().map_err(|_| UNCERTAIN.to_string())?;
+            if path.ends_with("objects/info/alternates") || path.ends_with("objects/info/http-alternates") {
+                return Err("shared object store retained".to_string());
+            }
+            if metadata.dev() != dev { return Err(UNCERTAIN.to_string()); }
+            if metadata.is_dir() { stack.push((path, depth + 1)); }
+            else if !metadata.is_file() || metadata.nlink() != 1 { return Err(UNCERTAIN.to_string()); }
+        }
+    }
+    Ok(())
+}
+
+fn check(mirror: &str, source: &str, expected: &str, row: &Json) -> R<()> {
+    if safety::exists(&format!("{mirror}/worktrees"))? {
+        return Err("mirror has registered worktrees".to_string());
+    }
+    if !row.get("managed").flag() || row.get("adopted").flag() ||
+        row.get("mirror_stamp").text() != stamp(mirror, source)?.as_str() {
+        return Err(UNCERTAIN.to_string());
+    }
+    if expected.len() != 40 || safety::exists(&format!("{mirror}/refs"))? ||
+        safety::read(&format!("{mirror}/HEAD"))? != "ref: refs/heads/main\n" {
+        return Err(REFUSAL.to_string());
+    }
+    let contents = safety::read(&format!("{mirror}/packed-refs"))?;
+    let mut rows = contents.lines().filter(|line| !line.starts_with("# pack-refs with:"));
+    let published = format!("{expected} refs/heads/main");
+    if rows.next() != Some(published.as_str()) || rows.next().is_some() {
+        return Err(REFUSAL.to_string());
+    }
+    let config = safety::read(&format!("{mirror}/config"))?.to_ascii_lowercase();
+    let mut version = false;
+    for line in config.lines() {
+        if line.trim().starts_with("[extensions") { return Err(UNCERTAIN.to_string()); }
+        if let Some((name, value)) = line.split_once('=') {
+            if name.trim() == "repositoryformatversion" { version = value.trim() == "0"; }
+        }
+    }
+    if !version { return Err(UNCERTAIN.to_string()); }
+    independent()
+}
+
+pub(super) fn preserve(mirror: &str, source: &str, leaf: &str, expected: &str, row: &Json) -> R<()> {
+    let folder = format!("repository-fixture/retained/{leaf}.broken");
+    if safety::exists(&folder)? { return Err("previous broken mirror retained".to_string()); }
+    check(mirror, source, expected, row)?;
+    let _gate = safety::guard(mirror)?;
+    if super::head(source)? != expected { return Err(REFUSAL.to_string()); }
+    // Re-read dependencies and the configuration after the source query.
+    check(mirror, source, expected, row)?;
+    fs::create_dir(&folder).map_err(|_| UNCERTAIN.to_string())?;
+    fs::rename(mirror, format!("{folder}/original")).map_err(|_| UNCERTAIN.to_string())
+}

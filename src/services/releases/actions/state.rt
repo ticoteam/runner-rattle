@@ -23,8 +23,10 @@ fn record(row: &Row) -> Option<Json> {
     out.set("pin", Json::string(if row.pinned { &row.pin } else { "" }));
     out.set("managed", Json::Flag(row.managed));
     out.set("warm", row.warm.map(Json::uint).unwrap_or(Json::Null));
+    out.set("busy", Json::Flag(row.busy));
     out.set("failures", Json::uint(row.failures));
     out.set("retry", Json::uint(row.retry));
+    row.checks.save(&mut out);
     if let Some(job) = &row.staged {
         if job.owner.is_empty() && version(&job.target) {
             out.set("target", Json::string(&job.target));
@@ -50,14 +52,20 @@ fn restore(rows: &mut [Row], config: &Json, data: &str, now: u64) -> Option<()> 
         row.pin = value.get("pin").text().to_string();
         row.pinned = !row.pin.is_empty();
         row.managed = value.get("managed").flag();
+        // A process can stop before a long turn records its end. Count
+        // the restart as its last use when the live registry is empty.
+        row.busy = value.get("busy").flag();
         row.warm = match value.get("warm") {
             Json::Num(_) => Some(value.get("warm").number().min(now)),
             _ => None,
         };
         row.retry = value.get("retry").number().min(now.saturating_add(1_800_000));
         row.failures = value.get("failures").number().min(1000);
+        row.checks.restore(policy, &value, now);
         let target = value.get("target").text();
-        if !row.pinned && !target.is_empty() && row.target(policy).as_deref() == Some(target) {
+        let mut effective = policy.clone();
+        row.checks.project(&mut effective);
+        if !row.pinned && !target.is_empty() && row.target(&effective).as_deref() == Some(target) {
             row.staged = Some(Change {
                 target: target.to_string(), owner: String::new(), since: value.get("since").number().min(now),
             });

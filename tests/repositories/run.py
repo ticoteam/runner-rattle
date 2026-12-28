@@ -22,6 +22,7 @@ import files
 import gitrun
 import instructions
 import formats
+import mirrors
 
 
 def boundaries(root, work):
@@ -442,6 +443,7 @@ def managed_runner(root, work):
 
 names()
 groups()
+mirrors.exercise(create, git, fixture)
 for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities,
              boundaries, placement, catch_up, instruction_links, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:

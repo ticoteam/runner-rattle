@@ -6,6 +6,7 @@ mod acp;
 mod acp_store;
 mod acp_limit;
 mod acp_steps;
+mod acp_work;
 mod claude;
 mod codex;
 mod context;
@@ -240,6 +241,7 @@ impl Host {
         self.acp_history.replaced = false;
         self.acp_history.since = None;
         self.acp_history.busy.clear();
+        self.acp_history.work = acp_work::Work::default();
         self.acp_history.boundary = false;
         self.acp_history.notice.clear();
         self.acp_history.prompt = req.get("acp_replacement").text().to_string();
@@ -533,6 +535,7 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     }
     if !h.active { return; }
     if h.provider == "claude" { claude::exited(h, out, req.get("code").number() != 0); }
+    if h.provider == "antigravity" && h.acp_history.work.holding { acp::spent(h, out); }
     if !h.active { return; }
     if h.interrupted { complete(h, out); return; }
     let code = req.get("code");

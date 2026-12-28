@@ -74,6 +74,10 @@ fn replace_missing(h: &mut Host, out: &mut Vec<Json>) -> bool {
 
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     if !h.running || h.interrupted || h.closing { return; }
+    if h.acp_history.work.holding {
+        if acp_work::expired(h) { release(h, out); }
+        return;
+    }
     let Some(started) = h.acp_history.since else {
         h.acp_history.since = Some(h.elapsed_ms);
         return;
@@ -81,7 +85,7 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     let limit = match h.waiting.as_str() {
         "initialize" => 120000,
         "session/new" | "session/load" | "session/resume" => 90000,
-        "session/prompt" if !h.acp_history.busy.is_empty() => return,
+        "session/prompt" if !h.acp_history.busy.is_empty() || h.acp_history.work.launched() => return,
         "session/prompt" => 900000,
         _ => 60000,
     };
@@ -180,6 +184,7 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let mut params = tag("sessionId", &h.session);
     if h.interrupted {
         send(out, rpc("session/cancel", params, 0));
+        if h.acp_history.work.holding { release(h, out); }
     } else if steerable(h) {
         params.set("prompt", input(req.get("prompt").text()));
         h.call(out, "session/prompt", params);
@@ -218,6 +223,7 @@ fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let params = f.get("params");
     let ours = h.active && !h.closing && !h.interrupted && !h.session.is_empty() &&
         params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt";
+    if ours { h.acp_history.work.hear(h.elapsed_ms); }
     let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", f.get("id").clone())]);
     match f.get("method").text() {
         "session/request_permission" => {
@@ -262,6 +268,10 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     let u = p.get("update");
     let text = u.get("content").get("text").text();
     let kind = u.get("sessionUpdate").text();
+    if h.acp_history.work.update(h.elapsed_ms, u) {
+        release(h, out);
+        return;
+    }
     if matches!(kind, "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk" |
         "tool_call" | "tool_call_update" | "tool_call_content_chunk" | "terminal_output_chunk" |
         "terminal_update" | "plan" | "plan_update" | "plan_removed" | "compaction_update" |
@@ -333,7 +343,7 @@ fn count(value: &Json) -> u64 {
     if total > 1000000000000000 { 0 } else { total }
 }
 
-fn spent(h: &Host, out: &mut Vec<Json>) {
+pub(super) fn spent(h: &Host, out: &mut Vec<Json>) {
     let u = &h.acp_usage;
     let cached = usage::count(u, &["cachedReadTokens"]);
     let input = usage::count(u, &["inputTokens"]) + cached;
@@ -368,6 +378,12 @@ fn native_error(h: &mut Host, out: &mut Vec<Json>, stop: &str) -> bool {
         failed(h, out, &reason);
     }
     true
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>) {
+    h.acp_history.work.holding = false;
+    let result = h.acp_answer.get("result").clone();
+    settle(h, out, &result);
 }
 
 fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
@@ -530,7 +546,10 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
             refused(h, out, last.get("error"));
             return;
         }
-        settle(h, out, last.get("result"));
+        let result = last.get("result");
+        if !h.interrupted && matches!(result, Json::Object(_)) &&
+            matches!(result.get("stopReason").text(), "" | "end_turn") && acp_work::hold(h) { return; }
+        settle(h, out, result);
         return;
     }
     if id != h.rpc { return; }

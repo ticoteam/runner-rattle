@@ -119,6 +119,7 @@
   "src/harness_tools.rs:3582": ["tests/services/cases.py","harness_labels tracks last activity after a turn"],
   "src/harness_tools.rs:3619": ["tests/services/harness_turn.py","exercise changes a pinned version after a turn overlaps the action poll"],
   "src/harness_tools.rs:3671": ["tests/services/cases.py","harness_labels retains an unmanaged version"],
+  "src/harness_tools.rs:3717": ["src/services/releases/actions/checks.rt","owned_wake_ignores_a_saved_deadline"],
   "src/harness_tools.rs:3756": ["tests/services/cases.py","harness_labels gives required task runtime precedence"],
   "src/harness_tools.rs:3798": ["tests/services/cases.py","harness_schedule checks a disabled optional gateway"],
   "src/inbox_rewrites.rs:2040": ["tests/services/cases.py","loopback"],

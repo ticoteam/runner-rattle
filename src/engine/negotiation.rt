@@ -297,6 +297,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_heartbeat_sheds_mail_last() {
+        let mut n = Negotiation::new();
+        let mut page = Json::parse(r#"{"agent_instructions":{"a":"","b":""},"mail_agent_instructions":{"m":"message"}}"#).unwrap();
+        n.begin(page.clone(), 0);
+        for (ordinary, mail) in [(1, 1), (0, 1), (0, 0)] {
+            assert!(n.retry(413, "", 0, &mut page));
+            assert_eq!(n.body.get("agent_instructions").fields().len(), ordinary);
+            assert_eq!(n.body.get("mail_agent_instructions").fields().len(), mail);
+            if ordinary == 1 { assert!(n.body.get("agent_instructions").has("a")); }
+            for key in ["agent_instructions", "mail_agent_instructions"] {
+                assert_eq!(page.get(key).stringify(), n.body.get(key).stringify());
+            }
+            assert!(page.get("more").flag());
+        }
+        assert!(!n.retry(413, "", 0, &mut page));
+    }
+
+    #[test]
     fn accounts_require_a_current_grant() {
         let mut negotiation = Negotiation::new();
         let mut page = Json::new();

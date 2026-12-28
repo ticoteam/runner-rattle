@@ -2,6 +2,7 @@
 //! A session counts as busy at the moment the label would change.
 use super::{Json, defaults, evaluation, installed, release};
 mod state;
+mod checks;
 
 #[derive(Default)]
 pub struct Owner {
@@ -9,6 +10,7 @@ pub struct Owner {
     outstanding: Vec<ResultRow>,
     seen: Vec<String>,
     choices: Vec<(String, bool)>,
+    pub required: Option<Vec<String>>,
     active: Vec<String>,
     unknown: bool,
     due: u64,
@@ -29,6 +31,8 @@ struct Row {
     staged: Option<Change>,
     failures: u64,
     retry: u64,
+    checks: checks::Checks,
+    hidden: bool,
 }
 
 struct Change {
@@ -140,14 +144,18 @@ impl Owner {
                 baseline: probe.get("version").text().to_string(),
                 version: probe.get("version").text().to_string(), pinned: policy.get("policy").text() == "pinned",
                 pin: policy.get("pin").text().to_string(), warm: None, busy: false, staged: None,
-                failures: 0, retry: 0,
+                failures: 0, retry: 0, checks: checks::Checks::default(), hidden: false,
             };
             self.rows.push(row);
         }
         if !self.rows.is_empty() {
             self.store.open(config, &mut self.rows, now);
             let clock = self.store.clock(now);
-            for row in &mut self.rows { row.activity(&self.active, clock); }
+            for row in &mut self.rows {
+                let interrupted = row.busy;
+                row.activity(&self.active, clock);
+                self.store.dirty |= interrupted || row.busy;
+            }
         }
     }
 
@@ -156,8 +164,10 @@ impl Owner {
             policy.set("wanted", Json::Flag(required || *on));
         }
         let Some(row) = self.rows.iter().find(|r| r.kind == kind) else { return };
-        policy.set("_fixture_failed", Json::Flag(self.store.blocked || row.failures > 0));
+        policy.set("_fixture_failed", Json::Flag(self.store.blocked || row.failures > 0 || row.checks.failed));
         if self.store.blocked { return; }
+        row.checks.project(policy);
+        policy.set("_fixture_hidden", Json::Flag(row.hidden && !required));
         if row.pinned || policy.get("policy").text() != "off" {
             policy.set("policy", Json::string(if row.pinned { "pinned" } else { "latest" }));
         }
@@ -226,12 +236,33 @@ impl Owner {
         let clock = self.store.clock(now);
         for row in &mut self.rows {
             if self.store.blocked { break; }
-            let policy = config.get("harness_versions").get(&row.kind);
+            // An explicit off choice only applies to a known optional
+            // runtime. A newer assignment or claimant can still arrive
+            // while the request is outstanding.
+            let off = row.managed &&
+                self.required.as_ref().is_some_and(|needed| !needed.contains(&row.kind)) &&
+                self.choices.iter().any(|(key, enabled)| key == defaults(&row.kind).0 && !*enabled);
+            if off && !row.staged.as_ref().is_some_and(|job| !job.owner.is_empty()) {
+                if !self.asking && !row.busy && !self.unknown && !row.hidden {
+                    row.hidden = true;
+                    self.changed = true;
+                }
+                continue;
+            }
+            self.changed |= row.hidden;
+            row.hidden = false;
+            let mut selected = config.get("harness_versions").get(&row.kind).clone();
+            if row.managed && row.staged.is_none() && row.checks.step(&selected, clock) {
+                self.store.dirty = true;
+                self.changed = true;
+            }
+            row.checks.project(&mut selected);
+            let policy = &selected;
             if row.candidate(policy, clock) {
                 self.changed = true;
                 self.store.dirty = true;
             }
-            if row.staged.is_none() && !row.pinned && row.managed {
+            if row.staged.is_none() && !row.pinned && row.managed && !row.checks.failed {
                 if let Some(target) = row.target(policy) {
                     row.staged = Some(Change { target, owner: String::new(), since: clock });
                     self.store.dirty = true;

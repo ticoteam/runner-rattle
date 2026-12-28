@@ -96,3 +96,16 @@ At 30 turns the adapter used 8.75 CPU seconds in the 21.60-second measurement. I
 | 30-child barrier | 1.202 | 0.952 | 0.241 | 0.992 | 26632 | 0 / 16800 | 6841 / 1169 |
 
 Linux wait4 reports cumulative CPU for the measured process and reaped descendants, including the synthetic hub and adapters where used. RSS is the highest single process peak. See the separate simultaneous memory samples above for full process groups. Nested phases overlap their parent and cannot be summed with it.
+
+## D28 elapsed loopback regression, 2026-12-28
+
+[4e3a61e on GitHub-hosted Ubuntu 24.04 x64](https://github.com/ticoteam/runner-rattle/actions/runs/52318104752/job/161805542299) repeated D13 with one real-time round per load. This is a rustc diagnostic observation. All 82,492 generated rows matched at rest and at the HTTP hub. The [numeric summaries](results/d28-paced.jsonl) include per-role measurements and the enclosing process tree, with raw latency arrays retained in the job artifact. Each row has one observation per turn for first text and ten per turn for controls. RSS is the peak for a single process, including the harness. The two CPU columns overlap.
+
+| Turns | Rows | Rows/s | Uploads/turn | First p95 ms emitted / committed | Control p95 ms emitted / committed | CPU seconds runner / adapter / hub | Outer CPU s | Peak KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,012 | 100.1 | 385 | 1.042 / 0.377 | 1.921 / 0.704 | 0.382 / 0.576 / 0.248 | 1.225 | 23,760 |
+| 10 | 20,120 | 998.1 | 50.7 | 1.119 / 0.416 | 4.027 / 3.633 | 1.575 / 2.815 / 0.352 | 4.778 | 36,704 |
+| 30 | 60,360 | 2,973.6 | 42.9 | 11.387 / 0.421 | 31.712 / 30.302 | 3.984 / 8.197 / 0.879 | 13.135 | 66,488 |
+| Idle | 0 | — | — | — | — | 0.065 / 0.109 / 0.075 | 0.265 | 21,128 |
+
+The 30-turn control p95 from emission increased from 19.381 to 31.712 ms while first text fell from 18.938 to 11.387 ms. The delivery source and HTTP driver were unchanged between these revisions. The observed SQLite call count changed from 39,222 to 61,738. Timing affects which due events arrive together. These single runs cannot isolate a cause or establish a sustained change. The adapter remains the largest CPU component. The 60-second idle interval observed six heartbeats and 31 claims. This producer drives the durable outbox directly. Concurrent CLI memory and the five-round checked comparison are separate measurements.

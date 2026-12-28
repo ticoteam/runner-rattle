@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 const LIMIT: u64 = 262_144;
 const ERROR: &str = "cannot verify generated instruction files";
 
-fn digest(content: &str) -> R<String> {
+pub(super) fn digest(content: &str) -> R<String> {
     let mut request = Json::op("sha256");
     request.set("text", Json::string(content));
     let reply = process::exchange(&request)?;

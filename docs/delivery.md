@@ -88,6 +88,8 @@ The same fixture exercises a zero-minute refusal before provider start and a 0.0
 
 A native-goal drain uses a two-second burst cutoff with a synthetic Codex process and a running chat goal. It checks a single interrupt, a yielded result and no goal change on either the provider or the hub. The five-minute shutdown cap and resumption under another registration are outside this fixture.
 
+[Diagnostic 52318104752](https://github.com/ticoteam/runner-rattle/actions/runs/52318104752) passed the late, queue, loss, prior, zero-minute and fractional timeout cases. The later native-goal and capacity cases require their own evidence.
+
 ## Reply selection, 2026-12-28
 
 The worker keeps the latest ordinary assistant message as a candidate reply. A top-level tool start clears that candidate. A nested tool call or a later completion of a previous tool leaves the current answer alone. Progress messages still reach the loopback hub. Blank deltas count as output while first_text requires nonblank message text or a nonblank delta other than a thought. Model calls are counted only when usage lists the requests.
