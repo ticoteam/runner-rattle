@@ -55,6 +55,25 @@ fn gate(path: &str) -> Result<Option<File>, String> {
 }
 
 impl Reservation {
+    fn initial_copy(&self, bot: &str) -> Result<(), String> {
+        let dest = format!("projects/.rattle-published/bot-{bot}");
+        if !crate::services::files::safe(&dest, false) { return Err(CHANGED.to_string()); }
+        let _source = crate::repositories::guard(&self.base)?;
+        let head = crate::worktrees::checkout_head(&self.base, "HEAD")?;
+        // The receiver is a sealed, disposable bare fixture. Only allow
+        // fast-forward transfer of the exact main commit into its main ref.
+        let mut args: Vec<String> = ["fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            "--no-recurse-submodules", "--"].iter().map(|arg| (*arg).to_string()).collect();
+        args.push(format!("../../bot-{bot}"));
+        args.push(format!("{head}:refs/heads/main"));
+        crate::process::git(&dest, args).map_err(|_| "Cannot confirm initial local publication".to_string())?;
+        if crate::worktrees::checkout_head(&dest, "refs/heads/main")? != head ||
+            crate::worktrees::checkout_head(&self.base, "HEAD")? != head {
+            return Err(CHANGED.to_string());
+        }
+        Ok(())
+    }
+
     pub(super) fn poll(&self, config: &Json, attempt: &Json) -> Result<Option<Checkout>, String> {
         let initial = self.identity.as_ref().map_err(|_| CHANGED.to_string())?;
         if crate::repositories::turn_stamp(&self.base)? != *initial ||
@@ -63,6 +82,12 @@ impl Reservation {
         }
         let main = self.target == self.base;
         let cold = !main && !crate::worktrees::checkout_exists(&self.target)?;
+        let publisher = if cold && config.get("synthetic_initial_publication").flag() {
+            // Do not take the copy permit or the checkout gate while the
+            // publisher is occupied. The regular reservation timer still runs.
+            let Some(permit) = gate("projects/.rattle-publish-permit")? else { return Ok(None) };
+            Some(permit)
+        } else { None };
         let _copy = if cold {
             let Some(permit) = gate("projects/.rattle-copy-permit")? else { return Ok(None) };
             Some(permit)
@@ -74,6 +99,9 @@ impl Reservation {
         // A cold task inherits the committed standing files from main.
         // Never rewrite an existing linked checkout to force this inheritance.
         if main || cold { crate::bot_files::standing::ensure(config, attempt, &self.base)?; }
+        if let Some(_held) = publisher {
+            self.initial_copy(attempt.get("bot").text().trim_start_matches("bot:"))?;
+        }
         let placed = crate::worktrees::for_attempt(config, attempt, false)?;
         if placed != self.target { return Err(CHANGED.to_string()); }
         Ok(Some(Checkout::capture(config, attempt, &placed)?))

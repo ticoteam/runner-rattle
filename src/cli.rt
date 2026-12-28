@@ -459,8 +459,7 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
                 out.set("assignments", assignments);
                 out.set("eligible", hub.request("runners/eligible", "")?);
             } else {
-                crate::accounts::Accounts::default().project(&mut config, 0);
-                let mut ready = services::readiness(&config, &assignments);
+                let mut ready = services::Services::doctor(&mut config, &assignments, &hub)?;
                 let mut engine = Json::new();
                 engine.set("name", Json::string("rattle"));
                 engine.set("build", Json::string(env!("TICO_BUILD_ID")));

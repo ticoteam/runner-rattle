@@ -49,6 +49,27 @@ fn args(h: &Host) -> Vec<Json> {
     args
 }
 
+// These synthetic labels are already restricted to simple file names.
+// Just inspect the projected name, never read a file or the machine's env.
+pub(super) fn scoped(h: &Host) -> Option<&'static str> {
+    let env = h.config.get("fixture_env");
+    if env.has("TICO_FIXTURE_EXIT_PORT") && env.has("TICO_FIXTURE_EXIT_LABEL") {
+        return Some("model_exit");
+    }
+    if env.fields().iter().any(|(key, value)| key.starts_with("TICO_FIXTURE_") &&
+        value.text().starts_with("tico-credential-")) {
+        return Some("credential_file");
+    }
+    None
+}
+
+fn warm_miss(h: &Host) -> &'static str {
+    if !h.config.get("supervised").flag() { return "not_reused"; }
+    if !h.config.get("keep").flag() { return "no_keeper"; }
+    if h.session.is_empty() { return "new_session"; }
+    scoped(h).unwrap_or("none_kept")
+}
+
 pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     goal_log::begin(h);
     h.claude_held = None;
@@ -91,7 +112,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let mut active = status("active");
     active.set("tool_events", Json::Flag(true));
     active.set("warm", Json::Flag(warm));
-    if !warm { active.set("warm_miss", s("not_reused")); }
+    if !warm { active.set("warm_miss", s(warm_miss(h))); }
     emit(out, active);
 }
 
@@ -446,7 +467,8 @@ fn release(h: &mut Host, out: &mut Vec<Json>) {
     let Some(last) = h.pending.last() else { return };
     if h.interrupted || last.get("is_error").flag() { h.stop(out, false); return; }
     if !h.echo.answered() || background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
-    if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
+    if ((h.config.get("keep").flag() && scoped(h).is_none()) ||
+        (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {
         exited(h, out, None);
     } else { h.stop(out, false); }
@@ -540,6 +562,29 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "result" => result(h, out, f),
         _ => {}
     }
+}
+
+#[test]
+fn cold_uses_the_first_applicable_keeper_reason() {
+    let mut h = Host::new();
+    h.config = Json::new();
+    assert_eq!(warm_miss(&h), "not_reused");
+    h.config.set("supervised", Json::Flag(true));
+    assert_eq!(warm_miss(&h), "no_keeper");
+    h.config.set("keep", Json::Flag(true));
+    assert_eq!(warm_miss(&h), "new_session");
+    h.session = "saved".to_string();
+    assert_eq!(warm_miss(&h), "none_kept");
+    let mut env = tag("TICO_FIXTURE_EXAMPLE_FILE", "other-tico-credential-fixture");
+    h.config.set("fixture_env", env.clone());
+    assert_eq!(warm_miss(&h), "none_kept");
+    env.set("TICO_FIXTURE_ANY", s("tico-credential-sample"));
+    h.config.set("fixture_env", env.clone());
+    assert_eq!(warm_miss(&h), "credential_file");
+    env.set("TICO_FIXTURE_EXIT_PORT", s("1234"));
+    env.set("TICO_FIXTURE_EXIT_LABEL", s("sample"));
+    h.config.set("fixture_env", env);
+    assert_eq!(warm_miss(&h), "model_exit");
 }
 
 #[test]

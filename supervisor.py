@@ -178,6 +178,59 @@ def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
             proc.wait()
 
 
+def initial_copy(root, cwd, args):
+    """Receive one exact local revision in a generated bare repository."""
+    if len(args) != 8 or args[:6] != ["fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                                     "--no-recurse-submodules", "--"]:
+        return False
+    location = re.fullmatch(r"projects/\.rattle-published/bot-([a-z][a-z0-9_-]{0,49})",
+                            cwd.relative_to(root).as_posix())
+    if not location or args[6] != "../../bot-" + location[1]:
+        return False
+    bot = location[1]
+    source = root / "projects" / ("bot-" + bot)
+    admin = source / ".git"
+
+    def read(path):
+        if (below(root, path) != path or not path.is_file() or path.stat().st_uid != os.getuid() or
+                path.stat().st_nlink != 1 or path.stat().st_size > 65536):
+            raise ValueError("invalid publication fixture")
+        return path.read_text()
+
+    config = json.loads(read(root / "runner.json"))
+    if (any(config.get(k) is not True for k in ("synthetic_session_checkouts", "synthetic_session_waits",
+                                               "synthetic_initial_publication")) or
+            config.get("projects_dir") != "projects" or
+            config.get("repos", {}).get(bot) != source.relative_to(root).as_posix() or
+            below(root, admin) != admin or not admin.is_dir()):
+        return False
+    runner = config.get("runner_id", "")
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner):
+        return False
+    def identity(path):
+        st = path.stat()
+        return f"{st.st_dev}-{st.st_ino}"
+    permit = dict(runner=runner, bot=bot, admin=identity(admin), destination=identity(cwd))
+    for folder in (admin, cwd):
+        default = ["[core]", "repositoryformatversion = 0", "filemode = true"]
+        default += ["bare = true"] if folder == cwd else ["bare = false", "logallrefupdates = true"]
+        if ([s.strip().lower() for s in read(folder / "config").splitlines()] != default or
+                json.loads(read(folder / "rattle-publish")) != permit or
+                read(folder / "HEAD").strip() != "ref: refs/heads/main" or
+                below(root, folder / "hooks") != folder / "hooks" or
+                any(p.is_symlink() or not p.name.endswith(".sample") for p in (folder / "hooks").iterdir())):
+            return False
+        for name in ("config.worktree", "objects/info/alternates", "objects/info/http-alternates",
+                     "refs/replace", "shallow", "index.lock"):
+            if os.path.lexists(folder / name):
+                return False
+        for name in ("objects", "objects/pack", "refs", "refs/heads", "refs/heads/main", "packed-refs"):
+            if below(root, folder / name) != folder / name:
+                return False
+    head = read(admin / "refs/heads/main").strip()
+    return bool(re.fullmatch("[0-9a-f]{40}", head) and args[7] == head + ":refs/heads/main")
+
+
 def marked_git(root, cwd, args):
     """Bind write arguments to one opted-in generated repository and its registration."""
     standing = (args == ["ls-tree", "--name-only", "HEAD", "--", *STANDING] or
@@ -640,7 +693,7 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args):
+            if fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args):
                 pass
             elif args in INSTRUCTION_READS:
                 raise ValueError("expected generated base for instruction probe")

@@ -106,6 +106,22 @@ impl Harness {
         actions.push(super::http("svc-harness", "config", "config", "", Json::Null));
     }
 
+    pub(super) fn company(&mut self, body: &Json) {
+        let primary = body.get("default_runtime").text();
+        let gateway = body.get("gateway_runtime").text();
+        let models = body.get("readiness_listed_models").flag();
+        let shared = body.get("computer_logins_v1").flag();
+        self.changed |= self.computer_logins.unwrap_or(false) != shared;
+        self.computer_logins = Some(shared);
+        let legacy = body.get("readiness_listed_legacy").flag();
+        self.changed |= self.models != models || self.legacy != legacy;
+        self.models = models;
+        self.legacy = legacy;
+        self.changed |= self.primary != primary || self.gateway != gateway;
+        self.primary = primary.to_string();
+        self.gateway = gateway.to_string();
+    }
+
     pub fn event(&mut self, answer: &Json) {
         if !self.asking || answer.get("op").text() != "answer" { return; }
         let ok = (200..300).contains(&answer.get("status").number());
@@ -113,21 +129,7 @@ impl Harness {
         self.asking = false;
         if answer.get("tag").text() == "config" {
             self.accepted = ok && matches!(body, Json::Object(_));
-            if self.accepted {
-                let primary = body.get("default_runtime").text();
-                let gateway = body.get("gateway_runtime").text();
-                let models = body.get("readiness_listed_models").flag();
-                let shared = body.get("computer_logins_v1").flag();
-                self.changed |= self.computer_logins.unwrap_or(false) != shared;
-                self.computer_logins = Some(shared);
-                let legacy = body.get("readiness_listed_legacy").flag();
-                self.changed |= self.models != models || self.legacy != legacy;
-                self.models = models;
-                self.legacy = legacy;
-                self.changed |= self.primary != primary || self.gateway != gateway;
-                self.primary = primary.to_string();
-                self.gateway = gateway.to_string();
-            }
+            if self.accepted { self.company(body); }
             self.rereading = !self.shared();
         } else if ok && answer.get("tag").text() == "assignments" {
             let previous = self.required.clone();

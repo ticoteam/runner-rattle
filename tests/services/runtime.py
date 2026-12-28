@@ -1,6 +1,7 @@
 """Typed runtime probes and gated model listings from fake children."""
 from pathlib import Path
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -78,6 +79,49 @@ def exercise(root, server, legacy):
         assert "private-marker" not in json.dumps(server.reports)
 
 
+def doctor(root, server):
+    # Reuse the exact fake tools from the managed runner. The command
+    # performs one batch without opening an initialize or owner-action job.
+    config = json.loads((root / "runner.json").read_text())
+    config.update(synthetic_harness=True, harness_versions={
+        "antigravity": dict(managed=True, fixture_read_only=True, latest="1.5.17")})
+    path = root / "doctor.json"
+    path.write_text(json.dumps(config))
+    receipt = root / "calls.txt"
+    state = root / "state-sim"
+    mark = state / "_signed_out.json"
+    assert not mark.exists()
+    for signed_out in (False, True):
+        server.asked = False
+        if signed_out:
+            mark.write_text(json.dumps(["antigravity"]))
+            mark.chmod(0o600)
+        saved = path.read_bytes()
+        names = sorted(state.iterdir())
+        receipt.write_text("")
+        result = subprocess.run([sys.executable, supervisor, "--root", root, "--binary", binary,
+                                 "--config=doctor.json", "doctor"], text=True, capture_output=True, timeout=15)
+        assert result.returncode == int(signed_out) and server.asked
+        assert "private-marker" not in result.stdout
+        report = json.loads(result.stdout)
+        assert report["checks"][0]["bot"] == "relationship-worker"
+        assert report["checks"][0]["ready"] == (not signed_out)
+        runtimes = report["readiness"]["runtimes"]
+        assert runtimes["codex"]["authenticated"] == "missing"
+        assert "listed_models" not in runtimes["claude"]
+        assert runtimes["claude"]["account"]["email"] == "demo@example.test"
+        agy = runtimes["antigravity"]
+        assert agy["version"] == "1.5.16"
+        assert agy["authenticated"] == ("missing" if signed_out else "ready")
+        assert ("listed_models" in agy) == (not signed_out)
+        harness = report["readiness"]["harnesses"]["antigravity"]
+        assert harness["wanted"] and harness["version"] == "1.5.16"
+        assert sorted(receipt.read_text().splitlines()) == ["probe antigravity", "probe claude", "probe codex"]
+        assert path.read_bytes() == saved and sorted(state.iterdir()) == names
+        if signed_out:
+            assert json.loads(mark.read_text()) == ["antigravity"]
+
+
 with tempfile.TemporaryDirectory(prefix="runner-rattle-runtime-", dir="/tmp") as directory:
     root = Path(directory)
     (root / "fake").mkdir()
@@ -108,4 +152,5 @@ print(json.dumps(reply))
     with Fixture(("127.0.0.1", 0), Hub) as server:
         exercise(root, server, True)
         exercise(root, server, False)
+        doctor(root, server)
 print("Synthetic runtime probes and legacy model-list negotiation passed")

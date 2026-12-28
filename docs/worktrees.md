@@ -234,3 +234,7 @@ D27 routes a Make page task into an empty directory with a generated room ID eve
 ## Relationship turns
 
 D29 assigns each entity lane a state-local `tmp/relationship-runs/<attempt>` directory. The shared parent is mode 0711 and a new leaf is 0700. The runner verifies its private owner record against the leaf device and inode before passing both workspace variables to a fake provider. Startup and completion use those records to avoid removing unregistered or replaced directories. The two-child fixture requires simultaneous north and south claims on one bot, two distinct session IDs, both lanes in the busy list and cleanup of one without damage to the other. Generated fixtures run as one OS user. UID separation, external publication and full provider-specific conversation teardown remain incomplete.
+
+### Waiting for the initial publication
+
+With synthetic session waits and `synthetic_initial_publication`, a cold task can wait on a separate publication permit. The fixture holds that permit past simulated server second 180 and requires renewal while both the copy and repository gates remain available. Once released, a generated bare repository receives the exact main commit by local Git fetch before task checkout. Both repositories require matching registration and filesystem identities. The receiver permits fast forwards only. This tests local transfer and waiting, leaving remote authentication, remote failure recovery and asynchronous renewal during a slow transfer open.

@@ -1,6 +1,10 @@
 # Checked build and proof boundary
 
-**Compiler bootstrap completed on 2026-12-28. Proof results pending.** No proved property is claimed here. The graph job runs a source spelling audit and resolves rules. The diagnostic job erases clauses and compiles a temporary projection with rustc. Neither executes a proof. A missed cache, missing verdict or interrupted proof is an unknown result.
+**Compiler bootstrap completed on 2026-12-28. The first checked test build failed.** No proved property is claimed here. The graph job runs a source spelling audit and resolves rules. The diagnostic job erases clauses and compiles a temporary projection with rustc. Neither executes a proof. A missed cache, missing verdict or interrupted proof is an unknown result.
+
+[D72](https://github.com/ticoteam/runner-rattle/actions/runs/52344315495) and [D74](https://github.com/ticoteam/runner-rattle/actions/runs/52345441288) both rejected two thread-local destructor obligations for the flight recorder. [D76](https://github.com/ticoteam/runner-rattle/actions/runs/52348209480) replaces the thread-local values with explicit scheduler ownership. The shutdown guard removes the sender before joining the reader. No runner obligations were waived.
+
+The pinned [standard library rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/BUILD.bazel) explicitly has unproved error, object, reference count and string properties. This includes Rc and Arc object counts. All runner claims remain conditional on the dependency assumptions. Routine CI seeds a Bazel disk cache from the standard library target before building any runner code. The five-round comparison uses independent caches.
 
 ## Reviewable obligations
 

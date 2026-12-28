@@ -70,6 +70,21 @@ fn codex_signed_out(frame: &Json) -> bool {
 }
 
 impl Probe {
+    fn apply(&self, row: &Json) -> Json {
+        let mut updated = row.clone();
+        updated.remove("_probe_models");
+        if self.runtime == "claude" && self.status.is_empty() { updated.remove("version"); }
+        if !self.status.is_empty() {
+            updated.set("installed", Json::Flag(self.installed));
+            updated.set("version", Json::string(&self.version));
+            if !row.get("signed_out").flag() && row.get("authenticated").text() != "rejected" {
+                updated.set("authenticated", Json::string(self.status));
+                if !self.listed.is_empty() { updated.set("_probe_models", Json::List(self.listed.clone())); }
+            }
+        }
+        updated
+    }
+
     fn projection(&self) -> String {
         Json::List(vec![Json::Flag(self.installed), Json::string(&self.version),
             Json::string(self.status), Json::List(self.listed.clone())]).stringify()
@@ -149,17 +164,7 @@ impl Probes {
             };
             let p = &mut self.entries[index];
             p.wanted = true;
-            let mut updated = row.clone();
-            updated.remove("_probe_models");
-            if kind == "claude" && p.status.is_empty() { updated.remove("version"); }
-            if !p.status.is_empty() {
-                updated.set("installed", Json::Flag(p.installed));
-                updated.set("version", Json::string(&p.version));
-                if !row.get("signed_out").flag() && row.get("authenticated").text() != "rejected" {
-                    updated.set("authenticated", Json::string(p.status));
-                    if !p.listed.is_empty() { updated.set("_probe_models", Json::List(p.listed.clone())); }
-                }
-            }
+            let updated = p.apply(row);
             runtimes.set(kind, updated);
         }
         // Never revive a retired probe, even if its inputs change back
@@ -259,6 +264,51 @@ impl Probes {
         for p in &self.entries {
             if !p.id.is_empty() { actions.push(signal(&p.id, "KILL")); }
         }
+    }
+}
+
+// A one-off diagnostic owns exactly one batch. It doesn't enter the
+// scheduler, perform configuration writes, or follow up with initialize.
+impl super::Services {
+    pub(crate) fn doctor(config: &mut Json, assignments: &Json, hub: &crate::hub::Hub) -> Result<Json, String> {
+        let mut service = Self::new();
+        service.accounts.inspect(config);
+        service.runtime.prepare(config, assignments);
+        if service.runtime.configured() || config.get("synthetic_harness").flag() {
+            service.harness.observe(assignments);
+            let company = hub.request("config", "").unwrap_or(Json::Null);
+            service.harness.company(&company);
+        }
+        let start = std::time::Instant::now();
+        let mut actions = Vec::new();
+        service.runtime.tick(false, 0, &mut actions);
+        service.execute(hub, actions);
+        while service.runtime.entries.iter().any(|p| !p.id.is_empty()) {
+            let response = crate::process::poll(50)?;
+            service.now = start.elapsed().as_millis() as u64;
+            for event in response.get("events").list() { service.event(event); }
+            if response.get("stopping").flag() || service.now >= DEADLINE {
+                let mut cancel = Vec::new();
+                service.runtime.shutdown(&mut cancel);
+                service.execute(hub, cancel);
+                if response.get("stopping").flag() { return Err("doctor stopped".to_string()); }
+                for probe in &mut service.runtime.entries {
+                    if !probe.id.is_empty() { probe.status = "unknown"; }
+                }
+                break;
+            }
+        }
+        service.accounts.project(config, service.now);
+        let mut rows = config.get("runtimes").clone();
+        for probe in &service.runtime.entries {
+            let row = probe.apply(rows.get(&probe.runtime));
+            rows.set(&probe.runtime, row);
+        }
+        if service.runtime.configured() { config.set("runtimes", rows); }
+        if service.runtime.configured() || config.get("synthetic_harness").flag() {
+            service.harness.project(config, service.now);
+        }
+        Ok(super::readiness(config, assignments))
     }
 }
 

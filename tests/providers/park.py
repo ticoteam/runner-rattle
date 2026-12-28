@@ -245,7 +245,7 @@ class ParkHub(Handler):
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
          "claude1", "claude2", "claude3", "claude4", "claude16", "claude17", "claude18",
          "claude19", "claude20", "claude21", "claude22", "claude23", "claude24", "claude25",
-         "claude5", "claude6",
+         "claude26", "claude27", "claude5", "claude6",
          "claude13", "claude14", "claude15", "claude7", "claude8", "claude9", "claude10",
          "claude11", "claude12", "codex2",
          "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
@@ -386,6 +386,9 @@ for line in sys.stdin:
             assert wait == (None if name in ("claude1", "claude2") else "1" if name == "claude17" else "0")
         if name == "claude16":
             assert sys.argv[sys.argv.index("--model") + 1] == "demo-other"
+        if name in ("claude26", "claude27"):
+            assert os.environ["TICO_FIXTURE_TOOL_FILE"] == "tico-credential-example"
+        assert os.environ["TICO_FIXTURE_ENABLE_TOOL_SEARCH"] == ("false" if name == "claude17" else "true")
         if name not in ("claude1", "claude2", "claude5"):
             assert sys.argv[sys.argv.index("--resume") + 1] == thread
         else:
@@ -475,7 +478,10 @@ class LifecycleHub(Handler):
             if case == "claude16":
                 config["model"] = "demo-other"
             if case == "claude17":
-                claim["fixture_environment"] = dict(TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING="1")
+                claim["fixture_environment"] = dict(TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING="1",
+                                                    TICO_FIXTURE_ENABLE_TOOL_SEARCH="false")
+            if case in ("claude26", "claude27"):
+                claim["fixture_environment"] = dict(TICO_FIXTURE_TOOL_FILE="tico-credential-example")
             self.reply(dict(attempt=claim))
             return
         if op == "events":
@@ -561,6 +567,16 @@ def run(root, binary, hub):
             warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8",
                             "claude2", "claude7", "claude13", "claude15", "claude19", "claude22", "claude24")
             assert row["timings"]["warm"] == warm, "warm " + case
+            if case.startswith("claude"):
+                active = [e["payload"] for e in hub.events[case]
+                          if e["kind"] == "status" and e["payload"].get("state") == "active" and "warm" in e["payload"]]
+                assert len(active) == 1 and active[0]["warm"] == warm, "active " + case
+                if warm:
+                    assert "warm_miss" not in active[0], case
+                elif case in ("claude26", "claude27"):
+                    assert active[0]["warm_miss"] == "credential_file", case
+                else:
+                    assert active[0]["warm_miss"] == ("new_session" if fresh else "none_kept"), case
             if case == "claude2":
                 phases = row["timings"]["phases"]
                 assert "claude_spawned" not in phases and phases["claude_init"] <= phases["claude_result"]
@@ -586,6 +602,7 @@ def run(root, binary, hub):
             "launch", "claude16", "launch", "claude17", "launch", "claude18",
             "claude19", "launch", "claude20", "launch", "claude21",
             "claude22", "launch", "claude23", "claude24", "launch", "claude25",
+            "launch", "claude26", "launch", "claude27",
             "launch", "claude5", "launch", "claude6", "claude13", "launch", "claude14", "claude15",
             "claude7", "launch", "claude8", "launch", "claude9", "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [

@@ -56,8 +56,14 @@ impl Marks {
         let id = config.get("runner_id").text();
         if !crate::engine::safe(id) || crate::cli::running_path().is_none() { return; }
         self.directory = format!("state-{id}");
-        self.labels = read(&self.directory, "_signed_out.json").unwrap_or_default();
-        self.key_off = read(&self.directory, "_key_off.json").unwrap_or_default();
+        self.snapshot(id);
+    }
+
+    pub(super) fn snapshot(&mut self, id: &str) {
+        if !crate::engine::safe(id) { return; }
+        let directory = format!("state-{id}");
+        self.labels = read(&directory, "_signed_out.json").unwrap_or_default();
+        self.key_off = read(&directory, "_key_off.json").unwrap_or_default();
     }
 
     pub fn has(&self, name: &str) -> bool { self.labels.iter().any(|r| r == name) }

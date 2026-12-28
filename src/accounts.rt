@@ -199,6 +199,15 @@ pub struct Accounts {
 }
 
 impl Accounts {
+    // Doctor can read these labels without acquiring a writable directory
+    // for either the sign-out marks or the refresh receipts.
+    pub(crate) fn inspect(&mut self, config: &mut Json) {
+        if config.get("synthetic_accounts").flag() {
+            self.marks.snapshot(config.get("runner_id").text());
+        }
+        self.project(config, 0);
+    }
+
     fn ensure(&mut self, kind: &str, name: &str) -> usize {
         if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
         self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,

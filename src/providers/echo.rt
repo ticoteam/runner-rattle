@@ -49,7 +49,8 @@ impl Host {
             return !mcp::turn_scoped(self);
         }
         self.provider != "claude" ||
-            (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted)
+            (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted &&
+                claude::scoped(self).is_none())
     }
 }
 

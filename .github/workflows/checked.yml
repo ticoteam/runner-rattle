@@ -89,6 +89,23 @@ jobs:
       - run: bash ci/bazel.sh
       - name: Stage compiler and fetch dependencies
         run: bash ci/checked.sh prepare
+      - name: Restore checked standard library actions
+        id: std
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
+      - name: Check the pinned standard library
+        run: |
+          echo 'CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }}' >> "$GITHUB_ENV"
+          CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }} bash ci/checked.sh std
+          du -sh "$RUNNER_TEMP/stdlib-actions"
+      - name: Save dependency actions before building runner code
+        if: steps.std.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: ${{ steps.std.outputs.cache-primary-key }}
       - name: Build the test crate with proof checking
         run: bash ci/checked.sh proofs
       - name: Build the checked application

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-flags=(--jobs=3 --sandbox_default_allow_network=false)
+flags=(--jobs=3 --sandbox_default_allow_network=false "--disk_cache=$RUNNER_TEMP/stdlib-actions")
 export MEASURE_FLAVOR=checked
 case "${1:?phase}" in
     prepare)
@@ -13,6 +13,9 @@ case "${1:?phase}" in
         sudo swapon /swap-rattle
         python3 ci/resources.py compile-reaper bash ci/reaper.sh
         python3 ci/resources.py fetch bazel --batch fetch //:runner_test //:optimized
+        ;;
+    std)
+        python3 ci/resources.py standard-library bazel --batch build "${flags[@]}" @rattle//library/std:std
         ;;
     proofs)
         python3 ci/resources.py proofs bazel --batch build "${flags[@]}" //:runner.tests

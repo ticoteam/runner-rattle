@@ -98,6 +98,17 @@ def case(binary, key):
         cfg = dict(projects_dir="projects", runner_id="sessionwaits", token="synthetic",
                    repos=dict(ops="projects/bot-ops"), url=f"http://127.0.0.1:{hub.server_port}",
                    synthetic_session_checkouts=True, synthetic_session_waits=True, synthetic_renew_ms=160)
+        if key == "publish":
+            cfg["synthetic_initial_publication"] = True
+            leaf = ".rattle-published/bot-ops"
+            receiver = root / "projects" / leaf
+            receiver.mkdir(parents=True)
+            git(root, leaf, "init", "-q", "--bare", "-b", "main")
+            admin, dest = (repo / ".git").stat(), receiver.stat()
+            seal = json.dumps(dict(bot="ops", runner="sessionwaits",
+                admin=f"{admin.st_dev}-{admin.st_ino}", destination=f"{dest.st_dev}-{dest.st_ino}"))
+            for directory in (repo / ".git", receiver):
+                (directory / "rattle-publish").write_text(seal)
         if key == "refresh":
             cfg["synthetic_standing"] = True
             admin = (repo / ".git").stat()
@@ -113,6 +124,8 @@ def case(binary, key):
         copy = root / "projects/.rattle-copy-permit"
         gate = repo / ".git/tico-lock-recovery"
         lock, other = (copy, gate) if key == "timeout" else (gate, copy)
+        if key == "publish":
+            lock, other = root / "projects/.rattle-publish-permit", gate
         checkout = root / "projects/sessions/bot-ops" / key
         with lock.open("ab") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -126,6 +139,9 @@ def case(binary, key):
                 assert hub.waiting[0][1] >= 1.4 and hub.trace == []
                 assert not checkout.exists() and not (root / "timeout-called").exists()
                 exclusive(other)
+                if key == "publish":
+                    exclusive(copy)
+                    assert not git(root, leaf, "for-each-ref", "refs/heads")
                 if key == "drain":
                     runner.terminate()
                 else:
@@ -138,10 +154,13 @@ def case(binary, key):
                     assert hub.trace[0] == "grant" and hub.trace[-2:] == ["started", "completed"], hub.trace
                     assert (root / "opened").read_text().splitlines() == ["refresh"]
                     assert git(root, repo.name, "show", "HEAD:AGENTS.md") == (repo / "AGENTS.md").read_text()
-                elif key == "released":
+                elif key in ("released", "publish"):
                     assert hub.trace[0] == "grant" and hub.trace[-2:] == ["started", "completed"], hub.trace
                     assert (root / "opened").read_text().splitlines() == [key]
                     assert (checkout / ".git").is_file()
+                    if key == "publish":
+                        assert git(root, leaf, "rev-parse", "refs/heads/main") == git(root, repo.name, "rev-parse", "HEAD")
+                        assert not git(root, leaf, "remote")
                 else:
                     assert hub.trace == ["interrupted"], hub.trace
                     assert not checkout.exists() and not (root / "opened").exists()
@@ -164,7 +183,7 @@ def case(binary, key):
 
 
 def exercise(binary):
-    for case_name in ("timeout", "drain", "released", "refresh"):
+    for case_name in ("timeout", "drain", "released", "refresh", "publish"):
         case(binary, case_name)
     print("cold copy and Git waits renewed, unstarted checkout timeout, drain and resumed placement passed")
 
