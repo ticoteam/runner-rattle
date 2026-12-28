@@ -2,6 +2,7 @@
 // contains relative paths and immutable checkout identity. Every reuse rechecks
 // the Git association independently of the saved state.
 mod storage;
+mod kept;
 mod git;
 mod rooms;
 pub mod relationship;
@@ -264,6 +265,9 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         return Err("Saved worktree differs from the authorized link".to_string());
     }
     let rel = row.get("path").text().to_string();
+    if rel.split('/').any(|part| part.eq_ignore_ascii_case(".left-behind")) {
+        return Err("Reserved worktree recovery directory".to_string());
+    }
     let branch = row.get("branch").text().to_string();
     let path = storage::place(&root, &base, &rel)?;
     storage::exclusive(&root, &marker, &rel)?;
@@ -300,9 +304,14 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         storage::store(&root, &marker, &row)?;
         return Ok(report(row, &path, &Json::new()));
     }
-    if !present {
+    let preserve = op == "restore" && row.get("checkout_state").text() == "removed" &&
+        ((present && spec.get("keep_obstruction").flag()) || row.has("retention_slot"));
+    if !present || preserve {
         if op == "setup" || op == "attach" {
             return Err("Task worktree does not exist".to_string());
+        }
+        if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
+            return Err("Insufficient disk for worktree".to_string());
         }
         if op == "restore" {
             let sha = match git::head(&base, &format!("refs/heads/{}", branch)) {
@@ -314,15 +323,15 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
                     id
                 }
             };
+            if preserve {
+                kept::preserve(config, &root, &base, &marker, &path, &mut row, present)?;
+            }
             row.set("expected_head", Json::string(&sha));
             row.set("checkout_target", Json::Text(sha));
             state(&mut row, "initializing");
         }
         if row.get("checkout_state").text() != "initializing" {
             return Err("Missing worktree is not resumable. Use restore".to_string());
-        }
-        if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
-            return Err("Insufficient disk for worktree".to_string());
         }
         storage::store(&root, &marker, &row)?;
         let branch_exists = git::head(&base, &format!("refs/heads/{}", branch)).is_ok();

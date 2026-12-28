@@ -956,6 +956,69 @@ def child_retry(program, scenario):
         compare(host.events[-1]["kind"], "turn_completed", "root cannot finish")
 
 
+def pi_files(program, case):
+    base = "http://127.0.0.1:19177"
+    model = "kimi-k3" if case == "router" else "tico-extra-9.0"
+    catalog = {model: "image" if case == "invalid" else ["text", "pdf", "image"],
+               "tico-high-1.0": ["image"], "tico-low-1.0": ["text", "pdf"]}
+    limits = {model: dict(contextWindow=1000000, maxTokens=128000),
+              "tico-high-1.0": dict(contextWindow=-1, maxTokens="80")}
+    repo = dict(docs=dict(type="http", url=base + "/project"), notes=dict(type="stdio", command="fixture-tool"),
+                feed=dict(type="sse", url=base + "/feed"), tico=dict(type="http", url=base + "/fake"))
+    declared = [dict(name="docs", transport="http", url=base + "/declared")]
+    url = "https://example.invalid" if case == "remote" else base + "/gateway/"
+    with fake(program, "pi", home="state-fixture", supervised=True, synthetic_pi_agent=True, model=model,
+              synthetic_no_proxy="corp.test, LOCALHOST",
+              gateway_inputs=catalog, gateway_limits=limits, synthetic_repository_mcp=repo,
+              mcp_servers=declared, compact_at="600000", synthetic_gateway_url=url) as host:
+        home = host.folder / "state-fixture"
+        if case == "link":
+            (host.folder / "other").mkdir()
+            home.symlink_to(host.folder / "other", target_is_directory=True)
+        else:
+            home.mkdir(mode=0o700)
+        actions = host.send("turn", prompt="test")
+        if case in ("remote", "link"):
+            check(not host.args and not host.frames and not list(home.iterdir()), "unsafe Pi settings")
+            check(any(e["kind"] == "turn_failed" for e in host.events), "settings failure")
+            return
+        spawn, = [a for a in actions if a["op"] == "spawn"]
+        directory = host.folder / spawn["env"]["TICO_FIXTURE_PI_DIR"]
+        compare(directory.parent, home, "state root")
+        compare(directory.stat().st_mode & 0o777, 0o700, "private directory")
+        check(all(f.stat().st_mode & 0o777 == 0o600 for f in directory.iterdir()), "file mode")
+        servers = json.loads((directory / "mcp.json").read_text())["mcpServers"]
+        compare(sorted(servers), ["docs", "notes"], "Pi deferred servers")
+        compare(servers["docs"], dict(url=base + "/declared", exposure="deferred"), "declared override")
+        check(servers["notes"]["exposure"] == "deferred" and
+              all(v == "" for v in servers["notes"]["env"].values()), "stdio environment")
+        settings = json.loads((directory / "settings.json").read_text())
+        if case == "router":
+            check("TICO_FIXTURE_NO_PROXY" not in spawn["env"], "router proxy")
+            compare(settings, {}, "unknown window")
+            check(not (directory / "models.json").exists(), "stale gateway models")
+        else:
+            compare(spawn["env"]["TICO_FIXTURE_NO_PROXY"], "corp.test,LOCALHOST,127.0.0.1,::1", "loopback")
+            compare(spawn["env"]["TICO_FIXTURE_LOWER_NO_PROXY"], "localhost,127.0.0.1,::1", "lowercase")
+            compare(settings, dict(compaction=dict(reserveTokens=400000), retry=dict(enabled=False),
+                                   shellCommandPrefix="unset TICO_FIXTURE_GATEWAY_LABEL"), "settings")
+            doc = json.loads((directory / "models.json").read_text())["providers"]["tico"]
+            compare(doc["baseUrl"], base + "/gateway", "loopback only")
+            compare(doc["apiKey"], "$TICO_FIXTURE_GATEWAY_LABEL", "placeholder")
+            entries = {e["id"]: e for e in doc["models"]}
+            compare(len(entries), 11, "built-ins and requested model")
+            compare(entries[model]["input"], ["text"] if case == "invalid" else ["text", "image"], "content types")
+            compare(entries["tico-xlow-1.0"]["input"], ["text"], "missing input declaration")
+            compare(entries["tico-high-1.0"]["input"], ["text", "image"], "image")
+            compare(entries["tico-low-1.0"]["input"], ["text"], "no PDF")
+            for name, context, output in [(model, 1000000, 128000), ("tico-high-1.0", 200000, 32000)]:
+                row = entries[name]
+                compare((row["contextWindow"], row["maxTokens"]), (context, output), "window and limits")
+                check(row["reasoning"] and row["thinkingLevelMap"] == {"max": "xhigh"}, "thinking map")
+        host.send("exit", code=1)
+        check(not directory.exists(), "private configuration retained after child exit")
+
+
 def pi_stream(program, case):
     with fake(program, "pi", model=" tico-medium-1.0 ", effort=" XHIGH ") as host:
         host.send("turn", prompt="demo")
@@ -2013,6 +2076,7 @@ def main(program, fixtures=None):
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
     cases += [("pi/stream/" + k, pi_stream, k) for k in
               ("partial", "empty", "tool", "trailing", "usage", "late_abort", "stop")]
+    cases += [("pi/files/" + k, pi_files, k) for k in ("router", "gateway", "invalid", "remote", "link")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]

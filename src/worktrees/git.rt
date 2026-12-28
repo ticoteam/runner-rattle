@@ -88,6 +88,27 @@ pub fn registered(base: &str, path: &str) -> Answer<bool> {
     Ok(false)
 }
 
+// A stale worktree registration can own this path even without a .git file.
+// Likewise a different worktree may already own the branch.
+pub(super) fn available(base: &str, path: &str, branch: &str) -> Answer<()> {
+    let path = storage::canonical(path)?;
+    let branch = format!("branch refs/heads/{branch}");
+    let list = git(base, &["worktree", "list", "--porcelain"])?;
+    let mut found = false;
+    for line in list.lines() {
+        if line == branch { return Err("Restore branch in use".to_string()); }
+        if let Some(existing) = line.strip_prefix("worktree ") {
+            if !existing.starts_with('/') || existing == path ||
+                existing.starts_with(&format!("{path}/")) || path.starts_with(&format!("{existing}/")) {
+                return Err("Restore path in use".to_string());
+            }
+            found = true;
+        }
+    }
+    if !found { return Err("Cannot verify worktree list".to_string()); }
+    Ok(())
+}
+
 // Never run git in a checkout until both sides of its link to the configured
 // base have been inspected. No absolute path is retained in the result.
 pub fn metadata(base: &str, path: &str) -> Answer<String> {

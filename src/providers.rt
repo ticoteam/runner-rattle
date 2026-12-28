@@ -19,6 +19,7 @@ mod mcp;
 pub mod meter;
 mod park;
 mod pi;
+mod pi_agent;
 mod permissions;
 mod progress;
 mod transcript;
@@ -84,6 +85,7 @@ pub struct Host {
     pi_queue: Vec<String>,
     pi_clear: Option<u64>,
     pi_cutoff: bool,
+    pi_agent: Option<pi_agent::Agent>,
     waiting: String,
     turns: u64,
     turn: String,
@@ -213,7 +215,7 @@ impl Host {
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
             acp_history: acp_store::History::default(),
-            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false,
+            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false, pi_agent: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
@@ -527,6 +529,7 @@ fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let lost = h.prestart && h.allocated();
+    h.pi_agent = None;
     h.running = false;
     h.closing = false;
     h.prepared = false;

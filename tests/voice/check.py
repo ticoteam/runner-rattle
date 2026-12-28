@@ -99,7 +99,8 @@ for line in sys.stdin:
                 continue
             spoken, answer = "Hello", "Hello there"
         def usage(n):
-            return dict(inputTokens=75*n, cachedInputTokens=25*n, outputTokens=4*n, totalTokens=79*n)
+            # The provider total includes cached input. The hub splits it.
+            return dict(inputTokens=100*n, cachedInputTokens=25*n, outputTokens=4*n, totalTokens=104*n)
         emit(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
              tokenUsage=dict(total=usage(int(turn)), last=usage(1))))
         emit(method="item/agentMessage/delta", params=dict(threadId=thread, turnId=turn, delta=spoken))
@@ -268,7 +269,7 @@ def run(root, binary, hub):
             count = 2 if case == "resume" else 3
             usage = result["usage"]
             check((usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"]) ==
-                  (75 * count, 25 * count, 4 * count), case + " session metering")
+                  (75 * count, 25 * count, 4 * count), (case, "session metering", usage))
         rows = list(hub.events.get(case, {}).values())
         check(len(rows) == result["last_seq"], case + " sequence")
         check(all(row["kind"] in ("delta", "message") for row in rows), case + " unexpected event")

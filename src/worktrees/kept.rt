@@ -1,0 +1,184 @@
+//! Opt-in recovery for a displaced, explicitly marked synthetic directory.
+//! The registry records a reservation before the move and the final note
+//! before invoking Git. A retry never chooses a folder based on its age.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const REFUSED: &str = "Cannot verify displaced fixture files";
+
+fn stem(name: &str) -> String {
+    let mut shortened = String::new();
+    let mut encode = name.len() > 40;
+    for c in name.chars() {
+        let safe = c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if !safe { encode = true; }
+        if shortened.len() < 31 { shortened.push(if safe { c } else { '_' }); }
+    }
+    if !encode { return name.to_string(); }
+    // FNV-1a is the stable suffix in the existing checkout naming convention.
+    let mut digest = 2166136261u32;
+    for b in name.bytes() { digest = (digest ^ (b as u32)).wrapping_mul(16777619); }
+    format!("{shortened}~{digest:08x}")
+}
+
+fn valid(slot: &str, name: &str) -> bool {
+    let Some(suffix) = slot.strip_prefix(&format!("{}-", stem(name))) else { return false };
+    let bytes = suffix.as_bytes();
+    if bytes.len() != 16 && (bytes.len() != 18 || bytes[16] != b'-' || !(b'2'..=b'9').contains(&bytes[17])) {
+        return false;
+    }
+    for n in 0..16 {
+        match n {
+            8 if bytes[n] == b'T' => (),
+            15 if bytes[n] == b'Z' => (),
+            8 | 15 => return false,
+            _ if bytes[n].is_ascii_digit() => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn reserve(holder: &str, name: &str) -> Answer<String> {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| REFUSED.to_string())?.as_secs();
+    let utc = crate::accounts::stamp(seconds).ok_or_else(|| REFUSED.to_string())?;
+    let date = utc.trim_end_matches("+00:00").replace('-', "").replace(':', "");
+    let first = format!("{}-{date}Z", stem(name));
+    // A private slot contains a single child so an older slot, even an
+    // empty one, is never a rename target. Keep the full note <= 100 bytes.
+    for n in 1..=9 {
+        let slot = if n == 1 { first.clone() } else { format!("{first}-{n}") };
+        match fs::create_dir(format!("{holder}/{slot}")) {
+            Ok(()) => return Ok(slot),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            _ => break,
+        }
+    }
+    Err(REFUSED.to_string())
+}
+
+fn checked(path: &str, link: &str, root: &fs::Metadata) -> Answer<String> {
+    let source = fs::symlink_metadata(path).map_err(|_| REFUSED.to_string())?;
+    if !source.is_dir() || source.dev() != root.dev() || source.uid() != root.uid() ||
+        regular::text(&format!("{path}/.rattle-preserve"), 128)? != link {
+        return Err(REFUSED.to_string());
+    }
+    let mut todo = vec![path.to_string()];
+    let mut budget = 4096;
+    while let Some(parent) = todo.pop() {
+        for entry in fs::read_dir(&parent).map_err(|_| REFUSED.to_string())? {
+            if budget == 0 { return Err(REFUSED.to_string()); }
+            budget -= 1;
+            let entry = entry.map_err(|_| REFUSED.to_string())?;
+            let leaf = entry.file_name();
+            let name = leaf.to_str().ok_or_else(|| REFUSED.to_string())?;
+            let item = format!("{parent}/{name}");
+            let data = fs::symlink_metadata(&item).map_err(|_| REFUSED.to_string())?;
+            if !storage::component(name) || git::rebuildable(name) || data.dev() != root.dev() ||
+                data.uid() != root.uid() || (!data.is_dir() && !(data.is_file() && data.nlink() == 1)) {
+                return Err(REFUSED.to_string());
+            }
+            if data.is_dir() { todo.push(item); }
+        }
+    }
+    Ok(format!("{}-{}", source.dev(), source.ino()))
+}
+
+fn approved(config: &Json, row: &Json, base: &str, path: &str) -> Answer<()> {
+    let raw = regular::text("runner.json", regular::CONTENT)?;
+    let current = Json::parse(&raw).ok_or_else(|| REFUSED.to_string())?;
+    let repo = row.get("repo").text();
+    let link = row.get("link_id").text();
+    let spec = current.get("synthetic_worktree_links").get(link);
+    let old = config.get("synthetic_worktree_links").get(link);
+    if !storage::component(link) || !spec.get("keep_obstruction").flag() ||
+        spec.stringify() != old.stringify() || spec.get("repo").text() != repo ||
+        spec.get("bot").text() != config.get("bot").text() ||
+        spec.get("task_id").text() != row.get("task_id").text() ||
+        spec.get("path").text() != row.get("path").text() ||
+        spec.get("branch").text() != row.get("branch").text() ||
+        !matches!(spec.get("setup_command").text(), "" | "verify-index") ||
+        current.get("repos").get(repo).text() != base ||
+        current.get("runner_id").text() != config.get("runner_id").text() ||
+        current.get("projects_dir").text() != config.get("projects_dir").text() ||
+        current.get("task_busy").flag() || crate::services::pending_under(&current, path) {
+        return Err(REFUSED.to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn preserve(config: &Json, root: &str, base: &str, marker: &str,
+                       path: &str, row: &mut Json, present: bool) -> Answer<()> {
+    let sandbox = storage::canonical(".")?;
+    let owner = fs::metadata(".").map_err(|_| REFUSED.to_string())?;
+    let rel = row.get("path").text().to_string();
+    if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") ||
+        !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') ||
+        owner.mode() & 0o077 != 0 || git::rebuildable(path) ||
+        rel.split('/').any(|s| s.eq_ignore_ascii_case(".left-behind")) {
+        return Err(REFUSED.to_string());
+    }
+    approved(config, row, base, path)?;
+    let link = row.get("link_id").text().to_string();
+    let (parent, name) = rel.rsplit_once('/').ok_or_else(|| REFUSED.to_string())?;
+    let folder = format!("{parent}/.left-behind");
+    let holder = storage::place(root, base, &folder)?;
+    storage::exclusive(root, marker, &folder)?;
+    if present {
+        if row.has("retention_slot") {
+            let prior = row.get("retention_slot").text();
+            if !valid(prior, name) || storage::exists(&format!("{holder}/{prior}/files"))? {
+                return Err(REFUSED.to_string());
+            }
+        }
+        let mut prefix = root.to_string();
+        for part in parent.split('/') {
+            prefix.push('/');
+            prefix.push_str(part);
+            if storage::exists(&format!("{prefix}/.git"))? { return Err(REFUSED.to_string()); }
+        }
+        git::available(base, path, row.get("branch").text())?;
+        let identity = checked(path, &link, &owner)?;
+        if row.has("retention_slot") && row.get("retention_identity").text() != identity {
+            return Err(REFUSED.to_string());
+        }
+        if !storage::exists(&holder)? {
+            fs::create_dir(&holder).map_err(|_| REFUSED.to_string())?;
+        }
+        let meta = fs::symlink_metadata(&holder).map_err(|_| REFUSED.to_string())?;
+        if !meta.is_dir() || meta.uid() != owner.uid() || meta.dev() != owner.dev() ||
+            storage::exists(&format!("{holder}/.git"))? {
+            return Err(REFUSED.to_string());
+        }
+        let slot = reserve(&holder, name)?;
+        row.set("retention_slot", Json::Text(slot));
+        row.set("retention_identity", Json::Text(identity));
+        storage::store(root, marker, row)?;
+    }
+    let slot = row.get("retention_slot").text().to_string();
+    if !valid(&slot, name) { return Err(REFUSED.to_string()); }
+    let relative = format!(".left-behind/{slot}/files");
+    let kept = format!("{root}/{parent}/{relative}");
+    let identity = row.get("retention_identity").text();
+    if present {
+        approved(config, row, base, path)?;
+        if !storage::exists(path)? || checked(path, &link, &owner)? != identity || storage::exists(&kept)? {
+            return Err(REFUSED.to_string());
+        }
+        fs::rename(path, &kept).map_err(|_| REFUSED.to_string())?;
+        for dir in [format!("{root}/{parent}"), format!("{holder}/{slot}"), holder] {
+            fs::File::open(&dir).and_then(|f| f.sync_all()).map_err(|_| REFUSED.to_string())?;
+        }
+    }
+    if !storage::exists(&kept)? || checked(&kept, &link, &owner)? != identity {
+        return Err(REFUSED.to_string());
+    }
+    row.set("restore_source", Json::Text(format!("Kept earlier files in {relative}")));
+    row.remove("retention_slot");
+    row.remove("retention_identity");
+    Ok(())
+}

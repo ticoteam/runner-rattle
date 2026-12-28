@@ -187,6 +187,29 @@ for scenario in [decide, ordinary, recheck, daily, migrated]:
         scenario(Path(temp))
 
 
+def git_trace(root):
+    sequences = dict(late=[], editing=[], stale=[])
+    for line in (root / "trace.jsonl").read_text().splitlines():
+        case, verb = json.loads(line)
+        sequences[case].append(verb)
+    for case, names in sequences.items():
+        print("disk fixture", case, " ".join(names), flush=True)
+    for case, injection in [("late", "insert-lock"), ("editing", "overwrite")]:
+        names = sequences[case]
+        assert names.count("rev-list") == 2 and names.count(injection) == 1
+        index = names.index(injection)
+        assert names[index - 1] == "rev-list" and names[:index].count("rev-list") == 2
+        assert names[:index].count("hash-object-match") == 1
+        if case == "late":
+            assert names[-1] == "insert-lock"
+        else:
+            assert names[index + 1] in ("probe-edited", "probe-clean")
+            assert any(name in ("status-clean", "status-edited") for name in names[index + 2:])
+            assert names[-1] in ("hash-object-changed", "status-edited")
+    assert "status-clean" in sequences["stale"]
+    assert sequences["stale"][-1] == "hash-object-changed"
+
+
 def supervised(root, op, late=False):
     request = dict(BASE, op=op, shared=[])
     request["recheck"] = dict(request)
@@ -198,6 +221,8 @@ def supervised(root, op, late=False):
         [sys.executable, str(host), "--root", str(root), "--binary", BINARY, "--disk-git"],
         capture_output=True, timeout=50, text=True,
     )
+    if late:
+        git_trace(root)
     assert not proc.returncode and str(root) not in proc.stdout
     return json.loads(proc.stdout)
 
@@ -285,6 +310,7 @@ def git_cases(root):
                                  capture_output=True, timeout=10)
         if command.returncode:
             raise AssertionError(f"local Git fixture {args[0]} failed")
+        return command.stdout
 
     for name in ("source", "tracked"):
         origin = fixture / "origins" / name
@@ -330,6 +356,7 @@ def git_cases(root):
         elif name == "borrowed":
             (checkout_path / ".git" / "objects" / "info" / "alternates").touch()
     clean = checkout("bot-published.data/repo")
+    stale = checkout("bot-stale.data/repo")
     bare = checkout("bot-bare.data/repo")
     git(root, "clone", "-q", "--bare", "--no-local", str(fixture / "origins/source"), str(bare.parent / "sibling"))
     late = checkout("bot-late.data/repo")
@@ -356,6 +383,20 @@ def git_cases(root):
     for entry in (fixture / "workspace").rglob("*"):
         if ".git" not in entry.parts:
             os.utime(entry, (stamp, stamp))
+    # Independently reproduce clean porcelain output with changed bytes
+    # before either pass. Only this generated clone uses reduced stat checks.
+    git(stale, "config", "core.trustctime", "false")
+    git(stale, "config", "core.checkStat", "minimal")
+    git(stale, "update-index", "--refresh")
+    assert git(stale, "status", "--porcelain", "-z") == b""
+    old = (stale / "tracked").stat()
+    (stale / "tracked").write_text("!!")
+    os.utime(stale / "tracked", ns=(old.st_atime_ns, old.st_mtime_ns))
+    fresh = git(stale, "status", "--porcelain", "-z")
+    print("disk reduced-stat fixture after overwrite",
+          {b"": "clean", b" M tracked\0": "edited"}.get(fresh, "unexpected"), flush=True)
+    assert fresh == b""
+    assert git(stale, "hash-object", "--no-filters", "--", "tracked") != git(stale, "rev-parse", ":tracked")
     migrated_report = supervised(root, "migrated")
     assert migrated_report["freed_bytes"] > 0 and not (generated / ".next").exists()
     assert (shared / "node_modules").is_dir()
@@ -363,6 +404,7 @@ def git_cases(root):
     assert report["freed_bytes"] > 0 and not clean.exists()
     assert (late / ".git" / "index.lock").is_file()
     assert (editing / "tracked").read_text() == "!!"
+    assert (stale / "tracked").read_text() == "!!"
     assert bare.exists() and (bare.parent / "sibling" / "HEAD").is_file()
     assert (consumer / "dependency" / ".package-lock.json").read_text() == "{}"
     assert (task / "tracked").is_file() and not (task / "node_modules").exists()

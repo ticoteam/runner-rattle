@@ -39,6 +39,33 @@ def below(root, name):
     return path
 
 
+def disk_blobs(root, cwd, args):
+    """Allow only read-only, unfiltered object IDs inside a sealed disposable checkout."""
+    if args[:3] != ["hash-object", "--no-filters", "--"] or not 4 <= len(args) <= 67:
+        return False
+    base = root / "disk-fixture"
+    if not any(cwd.is_relative_to(base / part) for part in ("workspace", "tmp")):
+        return False
+    marker = base / ".synthetic"
+    if (marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1 or
+            marker.stat().st_size > 64 or marker.read_bytes() != b"disposable-disk-fixture-v1" or
+            not (cwd / ".git").is_dir() or (cwd / ".git").is_symlink()):
+        return False
+    total = 0
+    for name in args[3:]:
+        if (not isinstance(name, str) or len(name) > 1024 or "\\" in name or
+                any(part in ("", ".", "..", ".git") for part in name.split("/"))):
+            return False
+        path = cwd / name
+        if below(cwd, name) != path or not path.is_file():
+            return False
+        stat = path.stat()
+        total += stat.st_size
+        if stat.st_uid != os.getuid() or stat.st_nlink != 1 or stat.st_size > 1 << 20 or total > 8 << 20:
+            return False
+    return True
+
+
 def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
     """Drain both pipes of an owned session leader. Never return partial stdout."""
     out, err = bytearray(), bytearray()
@@ -373,6 +400,9 @@ class Processes:
                             or repo != below(self.root, cwd / args[5])):
                         raise ValueError("invalid synthetic fetch")
                     args[5] = str(repo)
+            elif args and args[0] == "hash-object":
+                if not disk_blobs(self.root, cwd, args):
+                    raise ValueError("invalid disk object comparison")
             elif args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
                 if not cwd.is_relative_to(self.root / "disk-fixture"):
                     raise ValueError("invalid disk fixture")

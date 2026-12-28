@@ -252,11 +252,13 @@ struct Item {
     newest: u64,
     inode: u64,
     repos: Vec<String>,
+    snapshots: Vec<String>,
 }
 
 impl Item {
     fn new(class: &'static str, path: String, owner: &str) -> Item {
-        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0, repos: Vec::new() }
+        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0,
+            repos: Vec::new(), snapshots: Vec::new() }
     }
 
     fn check(&mut self, scope: &Scope, snapshot: &Json) -> Result<(), &'static str> {
@@ -353,13 +355,20 @@ impl Item {
         if age > 0 && self.newest >= scope.now.saturating_sub(age) {
             return Err("recent");
         }
+        if !recheck {
+            for repo in &self.repos { self.snapshots.push(git::snapshot(repo)?); }
+        }
         Ok(())
     }
 
     // Other repositories, package records and pending publication work
     // can take time to check. Look for new Git activity before removal.
     fn settled(&self) -> Result<(), &'static str> {
-        for repo in &self.repos { git::settled(repo)?; }
+        if self.repos.len() != self.snapshots.len() { return Err("changed"); }
+        for (repo, digest) in self.repos.iter().zip(&self.snapshots) {
+            git::settled(repo)?;
+            if git::snapshot(repo)? != *digest { return Err("changed"); }
+        }
         Ok(())
     }
 

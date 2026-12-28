@@ -65,6 +65,14 @@ The next diagnostic at `daf20b1` passed queued directory replacement and prompt 
 
 [Hosted storage job 161793750732](https://github.com/ticoteam/runner-rattle/actions/runs/52314672317/job/161793750732) passed the confirmed PI digest case, queued directory replacement and failed initialization retry. Same-directory branch replacement and late-lock cases came later.
 
+## Preserving an obstructed checkout
+
+The synthetic link must explicitly enable keep_obstruction and a plain folder at the previously removed checkout must contain a regular .rattle-preserve file holding that link ID. The [restore guard](../src/worktrees/kept.rt) checks the current registration, task policy, pending file work, path ownership and Git worktree list. It refuses a checked-out branch, a Git folder, a generated cache location, symlinks, hardlinked files and trees over 4096 entries. A failed check keeps the original path intact.
+
+With the workspace and repository locks held, the runner reserves a new directory under .left-behind, records its name and the source directory's device and inode, then moves the original tree into a child named files. Earlier reservations remain untouched. The registry records the complete recovery location in restore_source before Git receives an add request. A retry between the move and the final marker write rechecks the recorded directory. A retry after Git fails can use the ordinary initialization path. Only the local marker and command output expose the note. The heartbeat retains the pinned WorktreeStatus shape.
+
+[The fixture](../tests/worktrees/kept.py) interrupts the runner before Git add, models an earlier marker write and requests four restores over loopback. It checks directory identities, raw bytes and distinct names after the restart. This implementation uses explicit ownership markers instead of scanning for the newest folder, caps reservations at nine per second and retains the extra files directory. It cannot establish safety against a hostile same-user writer replacing paths between inspection and rename, or prove power-loss durability. This pass began around 15:01 UTC on 2026-12-28.
+
 ## Low-space session review
 
 [Session review](../src/worktrees/review.rt) requires synthetic_session_checkouts and an explicit low_disk flag under synthetic_session_review. It runs once in a private generated root, scans up to 4096 session directories under projects/sessions and requests at most 500 keys per page from the loopback hub. Duplicate or unrelated records and failed pages prevent cleanup. Missing records and absent timestamps do not qualify. A worker becoming active during a scan cancels that scan.

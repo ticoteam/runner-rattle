@@ -109,6 +109,52 @@ pub fn settled(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+// The Git stat cache can consider a same-size rewrite clean when the
+// original mtime was restored. Compare current bytes independently from
+// the first survey, including the index record and executable mode.
+pub fn snapshot(repo: &str) -> Result<String, &'static str> {
+    if !repo.starts_with("disk-fixture/") { return Err("git_unreadable"); }
+    let index = ask(repo, &["ls-files", "--stage", "-z"])?;
+    let mut bytes = Vec::new();
+    let mut expected = Vec::new();
+    for (i, line) in index.split('\0').filter(|s| !s.is_empty()).enumerate() {
+        if i >= 2048 { return Err("too_many_entries"); }
+        let (stage, name) = line.split_once('\t').ok_or("git_unreadable")?;
+        if !stage.ends_with(" 0") || !(stage.starts_with("100644 ") || stage.starts_with("100755 ")) ||
+            name.split('/').any(|part| matches!(part, "" | "." | ".." | ".git")) {
+            return Err("git_unreadable");
+        }
+        let object = stage.split(' ').nth(1).ok_or("git_unreadable")?;
+        if !matches!(object.len(), 40 | 64) || !object.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("git_unreadable");
+        }
+        expected.push((name, object));
+        let path = format!("{repo}/{name}");
+        let mode = fs::symlink_metadata(&path).map_err(|_| "git_unreadable")?.mode();
+        if (mode & 0o100 != 0) != stage.starts_with("100755 ") { return Err("unsaved_work"); }
+        let data = crate::bot_files::regular::read(&path, crate::bot_files::regular::CONTENT)
+            .map_err(|_| "git_unreadable")?;
+        if bytes.len() + data.len() + line.len() + 9 > 8 * 1024 * 1024 { return Err("too_many_entries"); }
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&data);
+    }
+    // An edit can predate the first survey as well. Read raw local Git
+    // object IDs without clean filters, writes or a status-cache lookup.
+    for chunk in expected.chunks(64) {
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        for (name, _) in chunk { args.push(*name); }
+        let data = ask(repo, &args)?;
+        let mut found = data.lines();
+        for (_, object) in chunk {
+            if found.next() != Some(*object) { return Err("unsaved_work"); }
+        }
+        if found.next().is_some() { return Err("git_unreadable"); }
+    }
+    crate::services::digest(&bytes).ok_or("git_unreadable")
+}
+
 pub fn clear(path: &str, candidate: &str) -> Result<(), &'static str> {
     settled(path)?;
     if !candidate.is_empty() {

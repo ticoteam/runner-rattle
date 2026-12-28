@@ -245,7 +245,7 @@ ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "claude1", "claude2", "cla
          "codex3", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
-import json, sys
+import json, os, sys
 
 provider = Path(__file__).stem
 folder = Path(__file__).parent
@@ -264,6 +264,24 @@ def rpc(method):
     return req
 
 log("launch")
+if provider == "pi":
+    directory = Path(os.environ["HOME"]) / os.environ["TICO_FIXTURE_PI_DIR"]
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in directory.iterdir())
+    with (folder / "dirs").open("a") as used:
+        print(directory.name, file=used)
+    config = json.loads((directory / "settings.json").read_text())
+    servers = json.loads((directory / "mcp.json").read_text())["mcpServers"]
+    assert servers["docs"]["exposure"] == "deferred"
+    if sys.argv[sys.argv.index("--provider") + 1] == "tico":
+        assert servers["docs"]["url"].endswith("/docs")
+        assert config["compaction"]["reserveTokens"] == 250000
+        assert not config["retry"]["enabled"]
+        models = json.loads((directory / "models.json").read_text())["providers"]["tico"]["models"]
+        assert any(m["id"] == "tico-medium-1.1" and m["input"] == ["text", "image"] for m in models)
+    else:
+        assert servers["docs"]["url"].endswith("/router")
+        assert not config and not (directory / "models.json").exists()
 if provider == "codex":
     emit(id=rpc("initialize")["id"], result={})
     rpc("initialized")
@@ -349,10 +367,17 @@ class LifecycleHub(Handler):
                          thread_id=provider + "-kept", config=config, run_session=True,
                          run_timings=True, run_timings_turn=True)
             if provider == "pi":
+                config.update(synthetic_pi_agent=True, model="tico-medium-1.1", compact_at=750000,
+                              synthetic_gateway_url=f"http://127.0.0.1:{hub.server_port}/v1/gateway",
+                              gateway_inputs={"tico-medium-1.1": ["text", "image", "pdf"]},
+                              gateway_limits={"tico-medium-1.1": dict(contextWindow=1000000, maxTokens=128000)},
+                              synthetic_repository_mcp=dict(docs=dict(type="http",
+                                  url=f"http://127.0.0.1:{hub.server_port}/docs")))
                 if case in ("pi1", "pi2"):
                     config["reasoning_effort"] = "HIGH" if case == "pi1" else "xhigh"
                 if case in ("pi4", "pi5"):
                     config["model"] = "kimi-k3"
+                    config["synthetic_repository_mcp"]["docs"]["url"] = f"http://127.0.0.1:{hub.server_port}/router"
                 if case == "pi3":
                     claim["usage_requests"] = True
                 if case == "pi5":
@@ -433,6 +458,8 @@ def run(root, binary, hub):
                 assert row["text"] == case
         assert (hub.folder / "pi.log").read_text().splitlines() == [
             "launch", "pi1", "level max", "pi2", "level low", "pi3", "launch", "pi4", "launch", "pi5"]
+        assert len(set((hub.folder / "dirs").read_text().splitlines())) == 3
+        assert not list((root / "state-park").glob("pi-agent-*"))
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
             "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9",

@@ -30,6 +30,10 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     let level = level(&h.effort);
     h.effort = level.to_string();
     if !h.running {
+        if pi_agent::prepare(h).is_none() {
+            finish(h, out, failure("Private Pi fixture settings unavailable"));
+            return;
+        }
         let name = model(h.config.get("model").text());
         let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
         let mut args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),
