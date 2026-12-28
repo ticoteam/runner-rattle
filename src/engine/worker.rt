@@ -376,7 +376,10 @@ impl Worker {
     }
 
     pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
-        if req.get("op").text() == "exit" { self.exited = true; }
+        if req.get("op").text() == "exit" {
+            self.exited = true;
+            self.host.codex_home = None;
+        }
         if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
         if self.sealed || self.recovery.restarting || self.cleanup.begun(&self.child) { return Ok(()); }
         let actions = providers::dispatch(&mut self.host, req);
@@ -601,6 +604,17 @@ impl Worker {
                     };
                     if spawn {
                         self.exited = false;
+                        if self.keep && action.get("provider").text() == "codex" &&
+                            self.attempt.get("_managed_plans").flag() {
+                            // Keep the original private marker through parking
+                            // and retirement, independent of outbox delivery.
+                            self.host.codex_home = self.material.plans.take_codex_home();
+                            if self.host.codex_home.is_none() || !self.host.plan_intact() {
+                                self.keep = false;
+                                self.kill();
+                                return Err("Managed Codex home unavailable".to_string());
+                            }
+                        }
                         self.scope.launched(&self.aid, response.get("pid").number());
                         self.mark("harness_spawned", now);
                         if action.get("provider").text() == "claude" { self.mark("claude_spawned", now); }

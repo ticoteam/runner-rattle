@@ -20,6 +20,7 @@ python3 ci/resources.py accounts-switch python3 "$(dirname "$0")/switch.py" "$1"
 python3 ci/resources.py accounts-attempts python3 "$(dirname "$0")/attempts.py" "$1" || failed=1
 python3 ci/resources.py accounts-payer python3 "$(dirname "$0")/payer.py" "$1" || failed=1
 python3 ci/resources.py accounts-slots python3 "$(dirname "$0")/slots.py" "$1" || failed=1
+python3 ci/resources.py accounts-kept-codex python3 "$(dirname "$0")/kept_codex.py" "$1" || failed=1
 python3 ci/resources.py accounts-connect python3 "$(dirname "$0")/connect.py" "$1" || failed=1
 python3 ci/resources.py accounts-profile python3 "$(dirname "$0")/profile.py" "$1" || failed=1
 python3 ci/resources.py accounts-named python3 "$(dirname "$0")/named.py" "$1" || failed=1

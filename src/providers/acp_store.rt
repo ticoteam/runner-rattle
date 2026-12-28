@@ -28,6 +28,7 @@ pub(super) struct History {
 
 impl Host {
     pub(crate) fn plan_intact(&self) -> bool {
+        if let Some(home) = &self.codex_home { return home.intact("attempt"); }
         if !self.config.has("_acp_plan_encoding") { return true; }
         self.acp_history.home.as_ref().is_some_and(|home|
             home.intact(self.config.get("_acp_plan_encoding").text()))

@@ -54,16 +54,22 @@ pub fn prepare(config: &Json, a: &mut Json) -> bool {
     true
 }
 
-// Only a fully matched, pre-delivered Antigravity label has a stable
+// Only a fully matched, pre-delivered plan label has a stable
 // identity before keeper selection. Never lend a pending or routed plan,
 // a command slot, or a plan for which the hub supplied no revision.
 pub fn keeper_plan(a: &Json) -> Option<&Json> {
-    if !a.get("_managed_plans").flag() || a.get("_attempt_shell").flag() ||
-        a.get("config").get("runtime").text() != "antigravity" { return None; }
+    if !a.get("_managed_plans").flag() || a.get("_attempt_shell").flag() { return None; }
     let [row] = a.get("_paid_labels").list() else { return None };
-    if row.get("source").text() == "attempt" && row.get("runtime").text() == "antigravity" &&
-        row.get("revision").number() > 0 && matches!(row.get("encoding").text(), "legacy" | "unified") &&
-        plans::valid(row) { Some(row) } else { None }
+    let runtime = a.get("config").get("runtime").text();
+    if row.get("source").text() != "attempt" || row.get("runtime").text() != runtime ||
+        !matches!(row.get("revision"), Json::Num(n) if n.parse::<u64>().is_ok_and(|x| x > 0)) ||
+        !plans::valid(row) { return None; }
+    match runtime {
+        "antigravity" if matches!(row.get("encoding").text(), "legacy" | "unified") => Some(row),
+        "codex" if row.get("kind").text() == "codex_login" && !row.has("encoding") &&
+            a.get("attempt_credential_required").flag() && a.get("synthetic_lease").flag() => Some(row),
+        _ => None,
+    }
 }
 
 pub fn available(a: &Json, runtime: &str) -> bool {
@@ -102,6 +108,10 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
+    pub(crate) fn take_codex_home(&mut self) -> Option<slot::Home> {
+        if self.active == "codex" { self.home.take() } else { None }
+    }
+
     pub fn new(a: &Json) -> Self {
         let expected = a.get("_managed_plans").flag();
         let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
@@ -203,4 +213,29 @@ impl Gate {
         self.active = runtime;
         Ok(true)
     }
+}
+
+#[test]
+fn codex_keeper_needs_an_exact_attempt_plan_and_a_rotating_lease() {
+    let a = Json::parse(r#"{"_managed_plans":true,"attempt_credential_required":true,"synthetic_lease":true,
+        "config":{"runtime":"codex"},"_paid_labels":[{"id":"fixture-kept","kind":"codex_login",
+        "runtime":"codex","source":"attempt","revision":7,"synthetic":true}]}"#).unwrap();
+    let plan = keeper_plan(&a).unwrap().clone();
+    for (key, value) in [("kind", Json::string("codex_key")), ("runtime", Json::string("claude")),
+        ("revision", Json::uint(0)), ("revision", Json::string("7")), ("synthetic", Json::Flag(false)),
+        ("encoding", Json::Null), ("source", Json::string("model_exit"))] {
+        let mut row = plan.clone();
+        row.set(key, value);
+        let mut candidate = a.clone();
+        candidate.set("_paid_labels", Json::List(vec![row]));
+        assert!(keeper_plan(&candidate).is_none());
+    }
+    for key in ["synthetic_lease", "_managed_plans", "attempt_credential_required", "_attempt_shell"] {
+        let mut candidate = a.clone();
+        candidate.set(key, Json::Flag(key == "_attempt_shell"));
+        assert!(keeper_plan(&candidate).is_none());
+    }
+    let mut multiple = a.clone();
+    multiple.set("_paid_labels", Json::List(vec![plan.clone(), plan]));
+    assert!(keeper_plan(&multiple).is_none());
 }

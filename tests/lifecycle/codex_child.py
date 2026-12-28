@@ -51,6 +51,12 @@ for line in sys.stdin:
         name = args["input"][0]["text"].split()[-1]
         assert args["threadId"] == thread and label.read_text() == "fixture-" + name
         note("prompt", name)
+        if (folder / "check-slot").exists():
+            slot = Path(os.environ["TICO_FIXTURE_CODEX_SLOT"])
+            assert slot.parent == Path("state-kept")
+            marker = folder.parent / slot / "fixture-format"
+            assert marker.read_text() == "attempt"
+            note("slot", name, slot.name, marker.stat().st_ino)
         emit(id=row["id"], result=dict(turn=dict(id=name)))
         emit(method="turn/started", params=dict(threadId=thread, turn=dict(id=name)))
         if closes and name == "first":

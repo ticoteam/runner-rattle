@@ -1,4 +1,6 @@
 {
+  "src/hosts/codex.rs:5426": ["tests/accounts/kept_codex.py","partial, attempt-scoped marker remains across two matching leased turns"],
+  "src/hosts/codex.rs:5663": ["tests/accounts/kept_codex.py","revision changes the kept process even with identical synthetic marker contents"],
   "src/hosts/codex.rs:3259": ["tests/lifecycle/reap_wait.py","six-second cleanup diagnostic, held receipt and successor renewal"],
   "src/hosts/codex.rs:3276": ["tests/lifecycle/reap_wait.py","injected failed wait, no invented leftover count"],
   "src/hosts/claude.rs:9804": ["tests/lifecycle/claude_race.py","sweep stop during the quiet check"],

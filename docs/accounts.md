@@ -140,3 +140,7 @@ The [Claude reset fixtures](../tests/accounts/credits.py) supplement the usage c
 ### Synthetic Claude usage reads
 
 With synthetic accounts enabled, set `synthetic_usage_port` to an unprivileged local fixture port to handle a synthetic Claude usage job by HTTP. The only destination is 127.0.0.1, with a fixed fixture label and no redirects. An optional `synthetic_usage_version` supplies the three-part CLI version. Other jobs keep their existing child protocol. Requests share the four-job limit and the loopback transport's ten-second deadline. The test checks the CLI path and headers, weekly usage, reset credits without grant identifiers, invalid responses, version refusal, 429 with numeric or invalid Retry-After, redirect refusal and a service error. Real authentication, external HTTP, TLS and installed CLI discovery are outside this fixture.
+
+### Managed Codex keeper
+
+Only one matched, pre-delivered synthetic Codex login with a positive revision and rotating fixture lease can enter this keeper. The child host owns the original private format marker during parking and retirement. The keeper compares the full label in its identity and rechecks marker integrity before reuse. The managed fixture observes the process, marker inode and per-turn lease, changes only the revision, then replaces a marker at the same path. It requires a cold start on each change and leaves the replacement alone. Shared slots, command labels, pending activation and routed plans remain excluded. This test never creates or rotates actual provider login files.
