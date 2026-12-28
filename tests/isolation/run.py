@@ -1,6 +1,7 @@
 """Synthetic policy inputs and loopback idle exit. No privilege changes."""
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -88,6 +89,58 @@ def adoption():
     assert result == dict(adopted=[1, 2, 3, 9], refused=[4, 5, 6, 7, 8], pending=[])
 
 
+def filesystem():
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+        root = Path(directory) / "isolation-fixture"
+        root.mkdir(mode=0o700)
+        def invoke(op, **params):
+            return json.loads(subprocess.check_output([Path(sys.argv[1]).resolve(), "--isolation"],
+                input=json.dumps(dict(op=op, **params)) + "\n", text=True, cwd=directory,
+                env={"TICO_SYNTHETIC": "1"}, timeout=5))
+
+        checkout = root / "checkout"
+        checkout.mkdir(mode=0o700)
+        sidecar = checkout / "disabled"
+        sidecar.touch(mode=0)
+        regular = checkout / "notes"
+        regular.touch(mode=0o600)
+        binary = checkout / "tool"
+        binary.touch(mode=0o700)
+        external = Path(directory) / "witness"
+        external.touch(mode=0o600)
+        os.link(external, checkout / "hard")
+        (checkout / "symlink").symlink_to(external)
+        os.mkfifo(checkout / "fifo")
+        (root / "execution").symlink_to(directory)
+        roots = ["checkout", "checkout", "execution", "checkout/."]
+        assert invoke("share", roots=["checkout", ".."]) == {"op": "refused"}
+        assert regular.stat().st_mode & 0o777 == 0o600
+        first = invoke("share", roots=roots)
+        assert first["roots"] == ["checkout", "execution", "checkout/."]
+        assert first["changed"] == 3 and first["skipped"] == 9
+        assert regular.stat().st_mode & 0o777 == 0o660
+        assert binary.stat().st_mode & 0o777 == 0o770
+        assert external.stat().st_mode & 0o777 == 0o600
+        assert sidecar.stat().st_mode & 0o777 == 0
+        before = regular.stat().st_ctime_ns
+        time.sleep(.02)
+        assert invoke("share", roots=roots)["changed"] == 0
+        assert regular.stat().st_ctime_ns == before
+
+        sessions = root / "relationship-runs"
+        scratch = sessions / "interrupted"
+        scratch.mkdir(parents=True)
+        (scratch / "result").write_text("synthetic")
+        assert invoke("scratch", uid=os.geteuid()+1)["changed"] == 0 and scratch.is_dir()
+        assert invoke("scratch", uid=os.geteuid())["changed"] == 2
+        assert sessions.is_dir() and not scratch.exists()
+        scratch.mkdir()
+        (scratch / "other").symlink_to(external)
+        assert invoke("scratch", startup=True) == {"op": "refused"} and external.is_file()
+        (scratch / "other").unlink()
+        assert invoke("scratch", startup=True)["changed"] == 2 and not sessions.exists()
+
+
 class IdleHub(Endpoint):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -130,6 +183,6 @@ def engine_idle():
             hub.shutdown()
 
 
-for check in (sandbox, identity, leases, adoption, engine_idle):
+for check in (sandbox, identity, leases, adoption, filesystem, engine_idle):
     check()
     print("synthetic isolation policy passed", check.__name__, flush=True)

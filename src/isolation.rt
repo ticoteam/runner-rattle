@@ -1,8 +1,9 @@
-//! Pure contracts over synthetic IDs, times, inode snapshots and options.
+//! Synthetic IDs and snapshots plus narrowly scoped temporary file fixtures.
 //! No calls to a process launcher or operating-system privilege APIs.
 mod limits;
 mod adoption;
 mod leases;
+mod workspace;
 use crate::json::Json;
 
 fn number(value: &Json) -> Option<u64> {
@@ -91,6 +92,7 @@ pub fn request(input: &Json) -> Json {
         "identity" => identity(input),
         "adopt" => adoption::plan(input),
         "leases" => leases::plan(input),
+        "share" | "scratch" => workspace::request(input),
         _ => Json::op("unsupported"),
     }
 }

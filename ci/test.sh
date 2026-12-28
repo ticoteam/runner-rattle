@@ -32,6 +32,7 @@ python3 ci/resources.py diagnostics python3 tests/flight/diagnostics.py "$bin" |
 python3 ci/resources.py integrations python3 tests/integrations/check.py "$bin" || fail=1
 python3 ci/resources.py scenarios python3 tests/scenarios.py "$bin" || fail=1
 python3 ci/resources.py restart python3 tests/restart.py "$bin" || fail=1
+python3 ci/resources.py outage python3 tests/outage.py "$bin" || fail=1
 python3 ci/resources.py state python3 tests/state/run.py "$bin" "$ref" || fail=1
 python3 ci/resources.py voice python3 tests/voice/check.py "$bin" || fail=1
 python3 ci/resources.py disk python3 tests/disk/run.py "$bin" || fail=1

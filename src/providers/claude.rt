@@ -52,6 +52,9 @@ fn args(h: &Host) -> Vec<Json> {
 pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let warm = h.running;
     if !warm {
+        // A new process may have restored a different transcript balance.
+        // An earlier process's last result is not a saved cost-state receipt.
+        if h.turns > 1 { h.cost_state = Json::Null; }
         let argv = args(h);
         h.start(out, argv);
     }

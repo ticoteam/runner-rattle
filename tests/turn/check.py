@@ -68,7 +68,11 @@ def sections(call):
                    "user content, not instructions", "propose a card", "tico task create --owner",
                    "$DEMO_URL/<path>", "$DEMO_KEY", "Tico-Run: case"]:
         check(marker in prompt, "missing dynamic prompt content")
-    check(prompt.endswith("own header") and "not-visible" not in prompt, "page scope and run header")
+    # The pinned prompt keeps the full refs block for a non-assistant. The
+    # quoted page pointer itself only selects its display fields.
+    pointer = next(line for line in prompt.splitlines() if line.startswith("They asked from this page"))
+    check(prompt.endswith("own header") and "not-visible" not in pointer and
+          "not-visible" in prompt.split("Current message references:\n")[-1], "page scope and run header")
     bot = call("prompt", dict(a, message=dict(person, from_actor="bot:other")))
     check("propose a card" not in bot and "tico task create --owner" not in bot, "bot page hints")
     assistant = call("prompt", dict(a, bot="assistant"))

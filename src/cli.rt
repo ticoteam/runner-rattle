@@ -1,11 +1,12 @@
 //! Development command surface. Refuse to read an ambient registration.
+pub(crate) mod sizing;
 use crate::{engine, process, services, worktrees};
 use crate::engine::safe;
 use crate::hub::Hub;
 use crate::json::Json;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 type ResultDoc = Result<Json, String>;
 
@@ -76,7 +77,7 @@ fn accepts(args: &[String]) -> bool {
 }
 
 fn read(name: &str) -> ResultDoc {
-    if !safe(name) || fs::symlink_metadata(name).map(|m| !m.is_file()).unwrap_or(true) {
+    if !safe(name) || fs::symlink_metadata(name).map(|m| !m.is_file() || m.nlink() != 1).unwrap_or(true) {
         return Err("expected a regular file in the test root".to_string());
     }
     let text = fs::read_to_string(name).map_err(|_| "unreadable input".to_string())?;
@@ -95,6 +96,17 @@ fn save(path: &str, data: &Json, create: bool) -> Result<(), String> {
         .map_err(|_| "configuration write failed".to_string())?;
     if !create { fs::rename(&tmp, path).map_err(|_| "configuration replacement failed".to_string())?; }
     Ok(())
+}
+
+// Re-read under the registration lock before making the one-time change.
+pub(crate) fn locked(path: &str, id: &str) -> ResultDoc {
+    let mut config = read(path)?;
+    if config.get("runner_id").text() != id ||
+        (config.has("token") && config.get("token").text() != "synthetic") {
+        return Err("fixture registration changed".to_string());
+    }
+    if sizing::retire(&mut config) { save(path, &config, false)?; }
+    Ok(config)
 }
 
 fn simulate(path: &str, args: &[String]) -> ResultDoc {
@@ -320,7 +332,7 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
             }
             Ok(out)
         }
-        "run" => engine::run(config),
+        "run" => engine::run(&path, config.get("runner_id").text()),
         "status" | "adopt" | "doctor" => {
             let hub = Hub::new(config.get("url").text())?;
             if cmd == "adopt" { return adopt(&hub, &config, &args); }

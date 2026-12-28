@@ -62,6 +62,7 @@ struct Engine {
     directory: String,
     config: Json,
     assignments: Json,
+    assignment_wait: u64,
     published: Json,
     negotiation: negotiation::Negotiation,
     diagnostics: diagnostics::Queue,
@@ -174,8 +175,8 @@ impl Engine {
             attempt.set("continuing", Json::Flag(true));
         }
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
-        if self.config.get("features").get("run_session").flag() {
-            attempt.set("run_session", Json::Flag(true));
+        for name in ["run_session", "run_notes"] {
+            if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         let aid = attempt.get("id").text();
         if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
@@ -257,8 +258,8 @@ impl Engine {
                 tick.set("sent_ms", Json::uint(r.sent));
                 tick.set("job_hold", Json::Flag(self.services.holds_restart()));
                 tick.set("at_ms", Json::uint(now));
-                let limit = body.get("turns_at_once").number();
-                tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.negotiation.body.get("capacity").clone() });
+                let offered = self.negotiation.body.get("capacity").number();
+                tick.set("capacity", Json::uint(crate::cli::sizing::limit(body, offered)));
                 self.places = body.get("start_places").flag();
                 self.health.enabled = body.get("performance").flag();
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
@@ -274,7 +275,18 @@ impl Engine {
                     self.post_heartbeat(now);
                 } else { self.beat = now + 1000; }
             }
-            "assignments" if reply.ok() => self.assignments = body.clone(),
+            "assignments" if reply.ok() && matches!(body, Json::List(_)) => {
+                self.assignments = body.clone();
+                self.assignment_wait = 1000;
+                if !self.stopping { self.heartbeat(now); }
+            }
+            "assignments" => {
+                // The first successful read establishes which bots exist.
+                // A transient failure must not look like an empty assignment.
+                self.empty_claim = false;
+                self.beat = now.saturating_add(self.assignment_wait);
+                self.assignment_wait = (self.assignment_wait * 2).min(10_000);
+            }
             "claim" => {
                 self.empty_claim = false;
                 self.next_claim = now + self.wait;
@@ -379,7 +391,8 @@ impl Engine {
                 self.repositories.tick(&mut self.config, &self.hub, now) {
                 self.beat = now;
             }
-            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
+            if matches!(self.assignments, Json::List(_)) &&
+                self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
                 self.services.refresh(&mut self.config, &self.assignments, now) {
                 self.beat = now;
             }
@@ -388,14 +401,13 @@ impl Engine {
             if self.events.take("importers") { self.services.hint(); }
             self.services.relays(self.events.relays());
         }
-        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") {
-            if !self.has("assignments", "") {
-                let call = self.hub.send("runners/assignments", "", "");
-                schedule(&mut self.requests, "assignments", "", call, now);
-            }
-            self.heartbeat(now);
+        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") && !self.has("assignments", "") {
+            let call = self.hub.send("runners/assignments", "", "");
+            schedule(&mut self.requests, "assignments", "", call, now);
         }
-        if !self.stopping { self.services.tick(&self.config, &self.assignments, &self.hub, now); }
+        if !self.stopping && matches!(self.assignments, Json::List(_)) {
+            self.services.tick(&self.config, &self.assignments, &self.hub, now);
+        }
         let mut check = event("check", "", now);
         check.set("job_hold", Json::Flag(self.services.holds_restart()));
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
@@ -602,18 +614,25 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     }
 }
 
-pub fn run(mut config: Json) -> Result<Json, String> {
-    let directory = format!("state-{}", config.get("runner_id").text());
+pub fn run(path: &str, id: &str) -> Result<Json, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = format!("state-{id}");
     fs::create_dir_all(&directory).map_err(|_| "cannot create state directory".to_string())?;
-    let lock = OpenOptions::new().write(true).create(true).open(format!("{directory}/lock"))
+    if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
+        return Err("invalid fixture state directory".to_string());
+    }
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(0x20000 | 0x800)
+        .open(format!("{directory}/lock"))
         .map_err(|_| "cannot open runner lock".to_string())?;
     lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    let mut config = crate::cli::locked(path, id)?;
     let recovery = crate::state::startup(&directory)?;
     worktrees::sweep_personal(&config)?;
     let _flight = crate::flight::begin(&directory);
-    if config.get("capacity").number() == 0 { config.set("capacity", Json::uint(1)); }
+    let sized = crate::cli::sizing::machine(&config);
+    config.set("capacity", Json::uint(sized));
     let hub = Hub::new(config.get("url").text())?;
-    let assignments = hub.request("runners/assignments", "")?;
+    let assignments = Json::Null;
     let mut workers = Vec::new();
     for aid in recovery {
         let mut job = Json::new();
@@ -629,7 +648,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         repositories: crate::repositories::Manager::new(),
         worktree_maintenance: worktrees::Maintenance::new(),
         disk_maintenance: crate::disk::Maintenance::new(),
-        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
+        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000,
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),
         diagnostics: diagnostics::Queue::new(),
@@ -639,13 +658,22 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);
+    let mut flush_since = None;
     loop {
         let now = origin.elapsed().as_millis() as u64;
         runner.advance(now)?;
-        if runner.stopping && runner.workers.is_empty() && runner.claim.is_none() && !runner.services.busy() { break; }
+        if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&
+            runner.workers.iter().all(|w| w.exited && w.sealed) {
+            // A sealed worker has committed its terminal payload. Drain normally
+            // while the hub is reachable. Leave failed uploads to startup replay.
+            if runner.workers.is_empty() { break; }
+            let since = *flush_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 2000 { break; }
+        } else { flush_since = None; }
         runner.poll(now)?;
     }
     let mut summary = Json::new();
+    if !runner.workers.is_empty() { summary.set("pending_uploads", Json::uint(runner.workers.len() as u64)); }
     if runner.slept { summary.set("slept", Json::Flag(true)); }
     summary.set("finished", Json::uint(runner.finished));
     Ok(summary)

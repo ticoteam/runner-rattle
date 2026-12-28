@@ -183,6 +183,7 @@ impl Lifecycle {
         let restarting = self.follower.restart.is_some() || self.drain.stopping();
         out.set("active", Json::uint(self.active()));
         out.set("capacity", Json::uint(self.capacity));
+        out.set("routine_limit", Json::uint(crate::cli::sizing::routine_limit(self.capacity)));
         out.set("renew_due", Json::List(due));
         out.set("return_due", Json::List(returns));
         out.set("turns_running", Json::uint(running));

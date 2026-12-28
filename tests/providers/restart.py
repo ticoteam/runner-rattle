@@ -21,6 +21,7 @@ CASES = {
     "pi": ("pi", 1, "compacted"),
     "cannotstart": ("codex", 1, "not_found"),
     "continued": ("codex", 1, None),
+    "mismatch": ("codex", 1, None),
 }
 
 FIXTURE = r'''
@@ -77,6 +78,11 @@ else:
     if start["method"] == "thread/resume":
         record("resume")
         assert start["params"]["threadId"] == "original"
+        if case == "mismatch":
+            emit(id=start["id"], result=dict(thread=dict(id="different")))
+            if sys.stdin.readline():
+                record("unexpected")
+            sys.exit(0)
         if case in ("missing", "cannotstart", "continued"):
             refused(start, "no rollout found for thread")
         if case == "refusal" or (case == "transient" and trace.read_text().count("resume") == 1):
@@ -136,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
                        fixture_environment=dict(TICO_FIXTURE_CASE=case), run_session=True,
                        lease_seconds=90, prompt=case,
                        compact_first=case in ("compact", "compactfail", "claude", "pi", "continued"))
-            if case == "continued":
+            if case in ("continued", "mismatch"):
                 job.update(continue_thread="original")
             self.reply(dict(attempt=job))
         elif self.path.endswith("/events"):
@@ -196,11 +202,11 @@ def run(root, binary, server):
         fresh = why in ("not_found", "compact_failed", "resume_failed")
         if fresh:
             expected.append("new")
-        if case not in ("cannotstart", "continued"):
+        if case not in ("cannotstart", "continued", "mismatch"):
             expected.append("prompt")
         trace = root / "fake" / (case + ".actions")
         check(trace.exists() and trace.read_text().splitlines() == expected, "session actions " + case)
-        status = {"cannotstart": "failed", "continued": "interrupted"}.get(case, "completed")
+        status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted"}.get(case, "completed")
         check(row["outcome"] == status, "session outcome " + case)
         check(row["session"]["why"] == why, "session reason " + case)
         replacement = fresh and case != "cannotstart"

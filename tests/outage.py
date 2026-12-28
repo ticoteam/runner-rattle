@@ -1,0 +1,114 @@
+"""Assignment outages, deferred delivery and recovery with no duplicate worker."""
+from contextlib import closing
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from threading import Event, Thread
+from restart import Endpoint, PI
+
+assert __debug__
+
+
+class Outage(Endpoint):
+    def unavailable(self):
+        self.send_response(503)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def do_GET(self):
+        h = self.server
+        if self.path.endswith("runners/assignments"):
+            h.reads += 1
+            if h.reads == 1 or h.restarted:
+                return self.unavailable()
+            if h.reads == 2:
+                # A malformed 200 response must not count as an empty assignment.
+                return self.answer(dict(unknown=True))
+            h.loaded = True
+        self.answer([])
+
+    def do_POST(self):
+        h = self.server
+        path = self.path[8:]
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if path in ("runners/heartbeat", "jobs/claim") and not h.loaded:
+            h.premature = True
+        if path == "runners/heartbeat":
+            return self.answer(dict(turns_at_once=1))
+        if path == "jobs/claim" and not h.claimed:
+            h.claimed = True
+            return self.answer(dict(attempt=dict(id="job", bot="demo", prompt="synthetic",
+                                                  config=dict(runtime="pi"), lease_seconds=90)))
+        if path == "attempts/job/started":
+            h.starts += 1
+        if path == "attempts/job/events":
+            data = json.loads(raw)["events"]
+            h.events.extend(data)
+            return self.answer(dict(ack_seq=data[-1]["seq"]))
+        if path == "attempts/job/complete":
+            h.posts.append((self.headers.get("Idempotency-Key"), raw))
+            if not h.restarted:
+                h.failed.set()
+                return self.unavailable()
+            self.answer({})
+            h.delivered.set()
+            return
+        self.answer({})
+
+
+def check(root, h):
+    (root / "fake").mkdir()
+    (root / "fake/pi.py").write_text(PI)
+    (root / "append").touch()
+    settings = dict(url=f"http://127.0.0.1:{h.server_port}", runner_id="offline", capacity=1,
+                    token="synthetic", projects_dir="projects")
+    (root / "runner.json").write_text(json.dumps(settings))
+    cmd = [sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
+           "--root", root, "--binary", Path(sys.argv[1]).resolve(), "run"]
+    h.events, h.posts = [], []
+    h.failed, h.delivered = Event(), Event()
+    h.starts = h.reads = 0
+    h.restarted = h.claimed = h.premature = False
+    Thread(target=h.serve_forever, daemon=True).start()
+    for restart in [False, True]:
+        h.restarted = restart
+        h.loaded = False
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        try:
+            wait = h.delivered if restart else h.failed
+            assert wait.wait(15), (restart, h.reads, h.starts, proc.poll())
+            proc.terminate()
+            out, _ = proc.communicate(timeout=10)
+            assert proc.returncode == 0
+            summary = json.loads(out)
+            assert summary.get("pending_uploads", 0) == int(not restart)
+            assert summary["finished"] == int(restart)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        db = root / "state-offline/runner.sqlite"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            phase, answer = connection.execute("SELECT phase, completion FROM attempts WHERE id='job'").fetchone()
+        assert phase == ("synced" if restart else "uploading")
+        assert json.loads(answer) == json.loads(h.posts[-1][1])
+        assert json.loads(answer)["text"] == "onetwo"
+        assert h.starts == 1 and not h.premature
+    assert len(h.posts) >= 3 and len(set(h.posts)) == 1
+    assert h.posts[0][0] == "complete:job" and h.reads >= 4
+    assert [e["seq"] for e in h.events] == list(range(1, json.loads(answer)["last_seq"]+1))
+    assert (root / "starts").read_text().count("started") == 1
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as folder:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Outage) as hub:
+        try:
+            check(Path(folder), hub)
+        finally:
+            hub.shutdown()
+print("Recovered through malformed assignments and HTTP 503, one worker and one durable completion key")

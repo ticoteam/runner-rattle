@@ -53,6 +53,8 @@ pub struct Host {
     elapsed_ms: u64,
     retry_since: Option<u64>,
     retry_error: Json,
+    child_turns: Json,
+    child_retries: Json,
     prompt: String,
     seen: Vec<String>,
     tools: Json,
@@ -78,6 +80,9 @@ impl Host {
     }
     pub fn resume_rpc(&self) -> bool {
         matches!(self.waiting.as_str(), "thread/resume" | "session/resume" | "session/load")
+    }
+    pub fn child_turn(&self, thread: &str) -> bool {
+        self.provider == "codex" && !thread.is_empty() && self.children.has(thread)
     }
     pub fn lend_masks(&mut self, masks: &[String]) -> Vec<String> {
         let mut all: Vec<String> = self.config.get("redact_values").list().iter()
@@ -127,6 +132,7 @@ impl Host {
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(),
             pi_queue: Vec::new(), pi_clear: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
+            child_turns: Json::new(), child_retries: Json::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
             keeps_context: false, instructions: String::new(), turn_text: String::new(),
@@ -157,6 +163,8 @@ impl Host {
         self.elapsed_ms = 0;
         self.retry_since = None;
         self.retry_error = Json::Null;
+        self.child_turns = Json::new();
+        self.child_retries = Json::new();
         self.turn = format!("turn-{}", self.turns);
         self.prompt = req.get("prompt").text().to_string();
         self.instructions = req.get("instructions").text().to_string();
@@ -408,7 +416,8 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if h.retry_since.is_none() && h.pi_clear.is_none() && h.compact_since.is_none() { return Vec::new(); }
+    if h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+        h.pi_clear.is_none() && h.compact_since.is_none() { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

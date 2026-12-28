@@ -135,12 +135,18 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             }
         }
         "thread/start" | "thread/resume" => {
-            h.thread = result.get("thread").get("id").text().to_string();
-            if h.thread.is_empty() {
-                publish(out, "", &h.turn, failure("Missing thread id"));
+            let offered = result.get("thread").get("id").text();
+            if offered.is_empty() || (h.waiting == "thread/resume" && offered != h.session.as_str()) {
+                let mut refused = failure(if offered.is_empty() { "Missing thread id" }
+                    else { "Provider returned the wrong thread" });
+                refused.set("mismatch", Json::Flag(true));
+                publish(out, &h.thread, &h.turn, refused);
                 h.active = false;
                 h.stop(out, true);
-            } else { prompt(h, out); }
+            } else {
+                h.thread = offered.to_string();
+                prompt(h, out);
+            }
         }
         "turn/start" => {
             let id = result.get("turn").get("id").text();
@@ -250,6 +256,14 @@ fn compact_end(h: &mut Host, out: &mut Vec<Json>) {
     h.compact_since = None;
 }
 
+fn expired(details: &Json) -> Json {
+    let mut event = error(details, false);
+    let text = format!("{} (Codex was still retrying 10 minutes after its first retry notice, so the turn was ended)",
+        event.get("error").text());
+    event.set("error", s(&text));
+    event
+}
+
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     if let Some(start) = h.compact_since {
         if h.elapsed_ms.saturating_sub(start) >= 540000 {
@@ -258,14 +272,26 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
         }
         return;
     }
+    if h.interrupted || h.closing { return; }
+    let mut elapsed = Vec::new();
+    for (thread, row) in h.child_retries.fields() {
+        if h.elapsed_ms.saturating_sub(row.get("start").number()) >= 600000 {
+            let turn = h.child_turns.get(thread).text();
+            if !turn.is_empty() && h.children.get(thread).text() == h.turn.as_str() {
+                publish(out, thread, turn, expired(row.get("details")));
+                h.next_control += 1;
+                send(out, rpc("turn/interrupt", obj(vec![("threadId", s(thread)), ("turnId", s(turn))]),
+                    h.next_control));
+                h.child_turns.remove(thread);
+            }
+            elapsed.push(thread.clone());
+        }
+    }
+    for thread in elapsed { h.child_retries.remove(&thread); }
     let Some(start) = h.retry_since else { return };
-    if h.elapsed_ms.saturating_sub(start) < 600000 || h.interrupted || h.closing { return; }
+    if h.elapsed_ms.saturating_sub(start) < 600000 { return; }
     h.retry_since = None;
-    let mut event = error(&h.retry_error, false);
-    let text = format!("{} (Codex was still retrying 10 minutes after its first retry notice, so the turn was ended)",
-        event.get("error").text());
-    event.set("error", s(&text));
-    publish(out, &h.thread, &h.turn, event);
+    publish(out, &h.thread, &h.turn, expired(&h.retry_error));
     h.active = false;
     h.interrupted = true;
     control(h, out, &Json::Null);
@@ -433,8 +459,27 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         }
         return;
     }
+    let progress = matches!(method, "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" |
+        "item/reasoning/textDelta" | "item/plan/delta") ||
+        (method == "item/started" && !matches!(p.get("item").get("type").text(),
+            "subAgentActivity" | "contextCompaction" | "userMessage"));
     if h.waiting != "initialize" && h.children.has(thread) {
         if h.children.get(thread).text() != h.turn.as_str() || !h.active { return; }
+        let id = if turn.is_empty() { p.get("turn").get("id").text() } else { turn };
+        if !id.is_empty() && method == "turn/started" && id != h.child_turns.get(thread).text() {
+            h.child_retries.remove(thread);
+            h.child_turns.set(thread, s(id));
+        } else if !id.is_empty() && id == h.child_turns.get(thread).text() {
+            if method == "error" && p.get("willRetry").flag() {
+                let mut record = h.child_retries.get(thread).clone();
+                if !record.has("start") { record = obj(vec![("start", n(h.elapsed_ms))]); }
+                record.set("details", p.get("error").clone());
+                h.child_retries.set(thread, record);
+            } else if matches!(method, "turn/completed" | "error") {
+                h.child_retries.remove(thread);
+                h.child_turns.remove(thread);
+            } else if progress { h.child_retries.remove(thread); }
+        }
         if !matches!(method, "item/started" | "item/completed") ||
             p.get("item").get("type").text() == "agentMessage" { return; }
     }
@@ -454,11 +499,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.answer.clear();
         } else if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
     }
-    if !h.children.has(thread) && h.turn.as_str() == turn &&
-       (matches!(method, "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" |
-            "item/reasoning/textDelta" | "item/plan/delta") ||
-        (method == "item/started" && !matches!(p.get("item").get("type").text(),
-            "subAgentActivity" | "contextCompaction" | "userMessage"))) {
+    if !h.children.has(thread) && h.turn.as_str() == turn && progress {
         h.retry_since = None;
         h.retry_error = Json::Null;
     }

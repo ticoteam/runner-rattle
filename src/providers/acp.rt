@@ -305,6 +305,14 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         }
         "authenticate" => connect(h, out),
         "session/new" | "session/resume" | "session/load" => {
+            let offered = result.get("sessionId").text();
+            if h.waiting != "session/new" && !offered.is_empty() && offered != h.session.as_str() {
+                let mut refused = failure("Provider returned the wrong session");
+                refused.set("mismatch", Json::Flag(true));
+                finish(h, out, refused);
+                h.stop(out, true);
+                return;
+            }
             if !result.get("sessionId").text().is_empty() { h.session = result.get("sessionId").text().to_string(); }
             if h.session.is_empty() { failed(h, out, "Missing ACP session identifier"); return; }
             h.acp_options = result.get("configOptions").clone();

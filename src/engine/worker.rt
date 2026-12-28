@@ -216,6 +216,10 @@ impl Worker {
                     let mut payload = action.get("frame").clone();
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
+                    if kind == "turn_failed" && self.host.child_turn(payload.get("thread_id").text()) {
+                        rows.push((kind, payload));
+                        continue;
+                    }
                     if self.voice.enabled() {
                         self.voice.event(&kind, &payload, now, &mut self.completion, &mut rows);
                         continue;

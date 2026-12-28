@@ -129,7 +129,7 @@ impl Worker {
                 return true;
             }
         }
-        if failure.get("limit").flag() || failure.get("auth_rejected").flag() ||
+        if failure.get("mismatch").flag() || failure.get("limit").flag() || failure.get("auth_rejected").flag() ||
             failure.get("class").text() == "permission_error" || lower.contains("managed requirement") ||
             lower.contains("unauthorized") || lower.contains("authentication") { return false; }
         if reason == "not_found" {

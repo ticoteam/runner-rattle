@@ -638,6 +638,43 @@ def acp_config(program, case):
               "unconfirmed settings retained")
 
 
+def child_retry(program, scenario):
+    with fake(program, "codex") as host:
+        host.send("turn", prompt="root")
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="main"))
+        host.ack("turn/start", turn=dict(id="root"))
+
+        def deliver(ms, method, **kwargs):
+            host.send("in", elapsed_ms=ms, frame=dict(method=method, params=kwargs))
+
+        deliver(0, "turn/started", threadId="main", turn=dict(id="root"))
+        deliver(0, "thread/started", thread=dict(id="nested", parentThreadId="main"))
+        deliver(0, "turn/started", threadId="nested", turn=dict(id="inner"))
+        delivery = dict(threadId="nested", turnId="inner")
+        deliver(100, "error", **delivery, willRetry=True, error=dict(message="one"))
+        deliver(500000, "error", **delivery, willRetry=True, error=dict(message="two"))
+        if scenario == "recovered":
+            deliver(520000, "item/agentMessage/delta", **delivery, delta="child progress")
+        elif scenario == "completed":
+            deliver(520000, "turn/completed", threadId="nested", turn=dict(id="inner", status="completed"))
+        else:
+            deliver(520000, "item/agentMessage/delta", threadId="main", turnId="root", delta="root progress")
+        compare(host.send("tick", elapsed_ms=600099), [], "child early timeout")
+        host.send("tick", elapsed_ms=600100)
+        failures = [e for e in host.events if e["kind"] == "turn_failed"]
+        if scenario == "deadline":
+            check(len(failures) == 1 and failures[0]["thread_id"] == "nested" and
+                  failures[0]["turn_id"] == "inner" and "two" in failures[0]["error"], "child retry scope")
+            compare(host.frames[-1]["params"], delivery, "wrong interrupted thread")
+        else:
+            compare(failures, [], "child timeout after recovery")
+        check(not host.signals, "root process killed")
+        compare(host.send("tick", elapsed_ms=620000), [], "second child timeout")
+        deliver(620100, "turn/completed", threadId="main", turn=dict(id="root", status="completed"))
+        compare(host.events[-1]["kind"], "turn_completed", "root cannot finish")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -655,6 +692,7 @@ def main(program, fixtures=None):
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
+    cases += [("codex/child/" + k, child_retry, k) for k in ("deadline", "recovered", "completed")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

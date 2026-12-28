@@ -1,0 +1,102 @@
+//! Machine sizing uses aggregate resources only. Synthetic overrides keep
+//! admission tests independent of the worker that runs them.
+use crate::json::Json;
+use std::fs;
+
+pub fn retire(config: &mut Json) -> bool {
+    if config.has("capacity_auto") { return false; }
+    if matches!(config.get("capacity"), Json::Num(s) if s == "4") {
+        config.set("capacity", Json::string("auto"));
+    }
+    config.set("capacity_auto", Json::Flag(true));
+    true
+}
+
+fn cpu_count(text: &str) -> Option<u64> {
+    let mut count = 0u64;
+    for range in text.trim().split(',') {
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        let first = a.parse::<u64>().ok()?;
+        let last = b.parse::<u64>().ok()?;
+        if first > last { return None; }
+        count = count.saturating_add((last - first).saturating_add(1));
+    }
+    Some(count)
+}
+
+fn memory_kib(text: &str) -> Option<u64> {
+    let mut line = text.lines().next()?.split_whitespace();
+    if line.next()? != "MemTotal:" { return None; }
+    let n = line.next()?.parse::<u64>().ok()?;
+    if line.next()? != "kB" { return None; }
+    Some(n)
+}
+
+pub fn machine(config: &Json) -> u64 {
+    let fixed = match config.get("capacity") {
+        Json::Num(text) => text.parse::<f64>().ok().map(|n| n as i64),
+        Json::Text(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    if let Some(number) = fixed { return number.clamp(1, 256) as u64; }
+    let fixture = config.get("fixture_machine");
+    let (cores, kib) = if matches!(fixture, Json::Object(_)) {
+        (fixture.get("cpu_count").number(), fixture.get("memory_bytes").number() / 1024)
+    } else {
+        let cpus = fs::read_to_string("/sys/devices/system/cpu/online").ok()
+            .and_then(|s| cpu_count(&s)).unwrap_or(1);
+        let memory = fs::read_to_string("/proc/meminfo").ok()
+            .and_then(|s| memory_kib(&s)).unwrap_or(8 * 1024 * 1024);
+        (cpus, memory)
+    };
+    let by_memory = kib.saturating_mul(3) / (1024 * 1024);
+    by_memory.min(cores.saturating_mul(5)).clamp(4, 64)
+}
+
+pub fn limit(answer: &Json, fallback: u64) -> u64 {
+    let bound = match answer.get("turns_at_once") {
+        Json::Num(n) => n.parse::<u64>().ok(),
+        _ => None,
+    };
+    bound.unwrap_or(fallback.max(1)).min(256)
+}
+
+pub fn routine_limit(limit: u64) -> u64 {
+    if limit >= 2 { limit - 1 } else { limit }
+}
+
+#[test]
+fn capacity_migration() {
+    let mut data = Json::new();
+    data.set("capacity", Json::uint(4));
+    assert!(retire(&mut data) && data.get("capacity").text() == "auto");
+    data.set("capacity", Json::uint(4));
+    assert!(!retire(&mut data) && machine(&data) == 4);
+    data.set("capacity", Json::string(" 80 "));
+    assert_eq!(machine(&data), 80);
+    data.set("capacity", Json::uint(1000));
+    assert_eq!(machine(&data), 256);
+}
+
+#[test]
+fn resource_limits() {
+    assert_eq!(cpu_count("0-2,5,7-8\n"), Some(6));
+    assert_eq!(memory_kib("MemTotal: 4194304 kB\n"), Some(4194304));
+    for (cpus, gb, expected) in [(2, 16, 10), (2, 2, 6), (1, 1, 4), (64, 512, 64)] {
+        let mut config = Json::new();
+        let mut fixture = Json::new();
+        fixture.set("cpu_count", Json::uint(cpus));
+        fixture.set("memory_bytes", Json::uint(gb * 1_073_741_824));
+        config.set("fixture_machine", fixture);
+        assert_eq!(machine(&config), expected);
+    }
+    let mut answer = Json::new();
+    assert_eq!(limit(&answer, 0), 1);
+    answer.set("turns_at_once", Json::Null);
+    assert_eq!(limit(&answer, 7), 7);
+    for (cap, total, routine) in [(0, 0, 0), (1, 1, 1), (40, 40, 39), (300, 256, 255)] {
+        answer.set("turns_at_once", Json::uint(cap));
+        assert_eq!(limit(&answer, 5), total);
+        assert_eq!(routine_limit(total), routine);
+    }
+}
