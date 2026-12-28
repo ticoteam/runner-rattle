@@ -56,6 +56,15 @@ impl Json {
             items.retain(|(k, _)| k.as_str() != key);
         }
     }
+    /// Consume an envelope member, retaining the order of the other fields.
+    pub(crate) fn take(&mut self, key: &str) -> Json {
+        if let Json::Object(items) = self {
+            if let Some(i) = items.iter().position(|(k, _)| k.as_str() == key) {
+                return items.remove(i).1;
+            }
+        }
+        Json::Null
+    }
     pub fn parse(input: &str) -> Option<Json> {
         let mut p = Parser { input: input.as_bytes(), pos: 0 };
         let value = p.value(0)?;

@@ -311,7 +311,7 @@ def primary():
 cases = ("primary", "maintenance", "session_sizes", "lanes", "remote", "review", "open_idle",
          "review_race", "departures", "local_departures", "space", "archives", "archive_restart",
          "release", "rebased", "branches", "guidance", "fallback", "memory", "personal", "checkout_wait",
-         "checkout_locks", "copy_owners", "notes", "call_memory", "capacity", "movement", "initialization")
+         "checkout_locks", "copy_owners", "notes", "call_memory", "push_credits", "capacity", "movement", "initialization")
 failed = []
 for case in cases:
     try:

@@ -53,8 +53,13 @@ class RetryHandler(Endpoint):
             return self.answer(dict(turns_at_once=1))
         if path == "attempts/job/started":
             h.starts.append((arrived, self.headers["Idempotency-Key"], raw))
-            # One failed start measures a delay this setting must not move.
-            return self.refuse() if len(h.starts) == 1 else self.answer({})
+            if len(h.starts) == 1:
+                # Delay the refusal so dispatch and receipt have distinct
+                # deadlines, even when the worker is otherwise idle.
+                time.sleep(.45)
+                h.refused_start_at = time.monotonic()
+                return self.refuse()
+            return self.answer({})
         if path == "jobs/claim" and not h.claimed:
             h.claimed = True
             return self.answer(dict(attempt=dict(id="job", bot="demo", prompt="synthetic",
@@ -159,7 +164,8 @@ def timed(folder, binary, setting, delay):
         assert min(gaps) < delay + .7, (setting, gaps)
         assert len({u["key"] for u in hub.uploads if u["kind"] == "events"}) >= 2, "no later rows"
         first, second = hub.starts
-        assert second[0] - first[0] >= .75, "start retry delay moved"
+        start_gap = second[0] - hub.refused_start_at
+        assert start_gap >= .95, ("start retry delay moved", start_gap, second[0] - first[0])
         assert first[1:] == second[1:], "start retry changed"
         check_delivery(root, hub)
     print(f"{FIELD}={setting or 'absent'}: shortest retry {min(gaps):.3f}s, exact keys and bytes", flush=True)

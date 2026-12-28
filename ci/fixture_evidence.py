@@ -73,7 +73,8 @@ print(json.dumps(summary, sort_keys=True))
 for mode in modes:
     if builds.get(mode + "/suite") == 0:
         assert observed[mode, "tests/providers/replay.py"] and observed[mode, "tests/lifecycle/formal.py"]
-        for name in ("maintenance", "refused_history", "initialization", "personal", "capacity"):
+        for name in ("maintenance", "refused_history", "initialization", "personal", "capacity",
+                     "call_memory", "push_credits"):
             assert observed[mode, "tests/worktrees/" + name + ".py"], name
         assert {entry[0] for entry in observed[mode, "tests/worktrees/chat.py"]} == {
             "worktrees/exercise", "worktrees/refresh"}

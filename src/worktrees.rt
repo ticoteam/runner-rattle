@@ -12,6 +12,7 @@ mod initialization;
 mod rooms;
 pub mod memory;
 pub mod notes;
+pub(crate) mod pushes;
 pub mod relationship;
 mod maintenance;
 mod remote;

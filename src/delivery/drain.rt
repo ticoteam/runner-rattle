@@ -25,13 +25,28 @@ fn combine(prior: &mut Json, value: &Json) -> bool {
         return false;
     }
     for (key, field) in prior.fields() {
-        if key != "text" && (!value.has(key) || field.stringify() != value.get(key).stringify()) {
-            return false;
+        if key == "text" { continue; }
+        if !value.has(key) { return false; }
+        let other = value.get(key);
+        let same = match (field, other) {
+            (Json::Text(left), Json::Text(right)) => left == right,
+            _ => field.stringify() == other.stringify(),
+        };
+        if !same { return false; }
+    }
+    // Reuse the allocation for the prefix. Reformatting the entire prefix
+    // for every small provider update makes a long sequence quadratic.
+    if let Json::Object(fields) = prior {
+        for (name, field) in fields {
+            if name == "text" {
+                if let Json::Text(text) = field {
+                    text.push_str(b);
+                    return true;
+                }
+            }
         }
     }
-    let text = format!("{a}{b}");
-    prior.set("text", Json::Text(text));
-    true
+    false
 }
 
 impl Outbox {
@@ -81,5 +96,30 @@ impl Outbox {
     pub(crate) fn end_drain(&mut self) -> bool {
         let Some(batch) = self.collecting.take() else { return true };
         batch.events.is_empty() || self.store_batch(&batch.events, batch.first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combining_preserves_metadata_order_and_exact_byte_limit() {
+        let mut first = Json::new();
+        first.set("kind", Json::string("delta"));
+        first.set("text", Json::string("a"));
+        first.set("n", Json::Num("1.0".to_string()));
+        let mut next = first.clone();
+        next.set("text", Json::string("é"));
+        assert!(combine(&mut first, &next));
+        assert_eq!(first.stringify(), r#"{"kind":"delta","text":"aé","n":1.0}"#);
+        next.set("n", Json::uint(1));
+        assert!(!combine(&mut first, &next));
+        next = first.clone();
+        next.set("text", Json::Text("x".repeat(CAP - 3)));
+        assert!(combine(&mut first, &next));
+        assert!(!combine(&mut first, &next));
+        assert_eq!(first.get("text").text().len(), CAP);
+        assert!(first.get("text").text().starts_with("aé"));
     }
 }

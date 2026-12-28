@@ -14,12 +14,15 @@ pub(super) fn words(kind: &str, payload: &Json) -> bool {
 pub struct Timings {
     wall: Option<Json>,
     phases: Json,
+    pub(super) output_seen: bool,
+    pub(super) text_seen: bool,
     pub(super) facts: crate::flight::Facts,
 }
 
 impl Timings {
     pub fn new() -> Timings {
-        Timings { wall: None, phases: Json::new(), facts: crate::flight::Facts::default() }
+        Timings { wall: None, phases: Json::new(), output_seen: false, text_seen: false,
+            facts: crate::flight::Facts::default() }
     }
 
     pub fn mark(&mut self, phase: &str, elapsed_ms: u64) {

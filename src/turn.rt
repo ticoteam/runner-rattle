@@ -3,6 +3,15 @@ use crate::json::Json;
 
 mod context;
 mod guards;
+pub(crate) use guards::report_pushes;
+
+#[test]
+fn push_gates_are_independent() {
+    for state in 0..16 {
+        assert_eq!(report_pushes(state & 1 != 0, state & 2 != 0, state & 4 != 0, state & 8 != 0),
+            state == 15);
+    }
+}
 pub mod playbook;
 pub mod cache;
 pub mod continuity;

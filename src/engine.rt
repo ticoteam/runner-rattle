@@ -228,6 +228,7 @@ impl Engine {
     }
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        let push_window = worktrees::pushes::Pushes::at_claim();
         // A claim cannot assert facts about the machine or a local checkout.
         for key in ["_cloud_machine", "_session", "branch_sync_problem", "repo_sync_problem"] {
             attempt.remove(key);
@@ -440,6 +441,7 @@ impl Engine {
         }
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
         let mut w = Worker::new(self.flight.clone(), attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        w.pushes = push_window;
         w.checkout = checkout;
         if plans_ok && w.material.plans.ready() { self.services.account_start(&w.attempt); }
         w.admission.configure(&self.config, &w.attempt);
@@ -493,7 +495,7 @@ impl Engine {
         Ok(())
     }
 
-    fn receive(&mut self, r: Pending, mut reply: Reply, now: u64) -> Result<(), String> {
+    fn receive(&mut self, r: Pending, mut reply: Reply, now: u64, origin: &Instant) -> Result<(), String> {
         let aid = &r.aid;
         if reply.ok() && matches!(r.purpose, "heartbeat" | "claim" | "place" | "renew")
             && !crate::hub::wire::readable(r.purpose, &reply.body) {
@@ -698,6 +700,11 @@ impl Engine {
                             if let Err(reason) = result { w.fail(&reason); }
                         }
                     }
+                    "started" if reply.retry() => {
+                        // A slow response or local preparation can exhaust
+                        // the dispatch timer. Pace retries from observation.
+                        w.next_start = (origin.elapsed().as_millis() as u64).saturating_add(1000);
+                    }
                     "started" | "place" if !reply.retry() && !reply.ok() => w.fail("hub refused start"),
                     _ => {}
                 }
@@ -706,7 +713,7 @@ impl Engine {
         Ok(())
     }
 
-    fn advance(&mut self, now: u64) -> Result<(), String> {
+    fn advance(&mut self, now: u64, origin: &Instant) -> Result<(), String> {
         if !self.stopping {
             for aid in self.watches.tick(&self.hub, now)? {
                 if let Some(item) = self.parked.iter_mut().find(|p| p.owner == aid) {
@@ -720,7 +727,7 @@ impl Engine {
         while i < self.requests.len() {
             if let Some(reply) = self.requests[i].call.poll() {
                 let req = self.requests.remove(i);
-                self.receive(req, reply, now)?;
+                self.receive(req, reply, now, origin)?;
             } else { i += 1; }
         }
         if !self.stopping {
@@ -1051,6 +1058,15 @@ impl Engine {
                         w.stopping = now.saturating_add(2000);
                     }
                 } else if w.completion.has("outcome") {
+                    let grant = self.lifecycle.desired_features().unwrap_or(self.config.get("features"))
+                        .get("run_pushes").flag();
+                    let count_pushes = w.pushes.eligible(grant, &w.attempt,
+                        permitted && w.started && !w.voice.enabled());
+                    if count_pushes && w.pushes.pending(&self.hub, now) {
+                        w.upload(&self.hub, &mut self.load, now * 1000);
+                        if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+                        continue;
+                    }
                     if w.watch && w.exited && w.started && !w.admission.returned {
                         let receipt = crate::afterwatch::sweep_report(&w.directory, &w.aid);
                         if receipt.is_none() && now < w.sweep_deadline { continue; }
@@ -1128,6 +1144,9 @@ impl Engine {
                                 return Err("cannot journal the local notes warning".to_string());
                             }
                         }
+                    }
+                    if count_pushes {
+                        w.pushes.record(&self.config, &w.attempt, &w.bot, &mut w.completion);
                     }
                     let mut finished = w.finish(now, park, &mut self.lifecycle)?;
                     let busy = park && w.host.background(now);
@@ -1231,7 +1250,7 @@ impl Engine {
 
     fn poll(&mut self, now: u64) -> Result<(), String> {
         let ms = if self.requests.is_empty() && self.workers.is_empty() { 100 } else { 3 };
-        let poll = process::poll(ms)?;
+        let mut poll = process::poll(ms)?;
         self.live = poll.get("live").number();
         self.usage_reader = poll.get("usage_reader").flag();
         if poll.get("stopping").flag() && !self.stopping {
@@ -1249,18 +1268,22 @@ impl Engine {
             self.lifecycle.apply(&event("shutdown", "", now));
             if self.services.busy() { self.services.shutdown(); }
         }
-        for row in poll.get("events").list() {
+        let batch = match poll.take("events") {
+            Json::List(items) => items,
+            _ => Vec::new(),
+        };
+        for row in batch {
             let key = row.get("id").text();
             if key.starts_with("svc-copy-") {
-                if self.worktree_maintenance.copy_event(row, now) { self.beat = now; }
+                if self.worktree_maintenance.copy_event(&row, now) { self.beat = now; }
                 continue;
             }
-            if key.starts_with("svc-") { self.services.event(row); continue; }
+            if key.starts_with("svc-") { self.services.event(&row); continue; }
             if row.get("op").text() == "exit" { self.retiring.exited(key); }
             if row.get("op").text() == "exit" && !self.workers.iter().any(|w| w.child == key) {
                 self.users.release(key);
             }
-            if self.watches.event(row) { continue; }
+            if self.watches.event(&row) { continue; }
             if let Some(i) = self.parked.iter().position(|p| p.child == key) {
                 if row.get("op").text() == "in" {
                     if self.parked[i].host.parked() {
@@ -1279,9 +1302,9 @@ impl Engine {
                     w.cleanup.reap_failed(key);
                     continue;
                 }
-                let mut req = row.clone();
-                if matches!(row.get("op").text(), "in" | "eof") { req.set("elapsed_ms", Json::uint(now)); }
-                if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
+                let mut req = row;
+                if matches!(req.get("op").text(), "in" | "eof") { req.set("elapsed_ms", Json::uint(now)); }
+                if let Some(frame) = Json::parse(req.get("line").text()) { req.set("frame", frame); }
                 if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
                     req.get("frame").get("type").text() == "fixture_background_kept" {
                     self.watches.keep(&w.aid, &w.bot, w.host.session_id(), req.get("frame"), now)?;
@@ -1480,7 +1503,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
             timed_out = true;
             break;
         }
-        let advanced = runner.advance(now);
+        let advanced = runner.advance(now, &origin);
         crate::flight::flush_git(&runner.flight, &runner.directory);
         advanced?;
         if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&

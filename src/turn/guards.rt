@@ -1,5 +1,21 @@
 #![dialect(Rattle)]
 
+// The hub does not accept a pushes field on older contracts. A task link
+// or feature bit alone is insufficient evidence of a hosted turn.
+#[total]
+pub fn report_pushes(granted: bool, hosted: bool, task: bool, active: bool) -> bool
+    ensures contract { result ≡ true → granted ≡ true }
+    ensures allocated { result ≡ true → hosted ≡ true }
+    ensures scoped { result ≡ true → task ≡ true }
+    ensures owned { result ≡ true → active ≡ true }
+    ensures complete { granted ≡ true → hosted ≡ true → task ≡ true → active ≡ true → result ≡ true }
+{
+    if !granted { return false; }
+    if !hosted { return false; }
+    if !task { return false; }
+    active
+}
+
 // A driver may fail after a tool was observed and before it can report
 // the tool in a final frame. Either witness fences the next provider.
 #[total]

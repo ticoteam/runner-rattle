@@ -107,6 +107,7 @@ pub struct Worker {
     pub watch: bool,
     pub sweep_deadline: u64,
     pub(super) cleanup: super::cleanup::Cleanup,
+    pub(super) pushes: crate::worktrees::pushes::Pushes,
     pub watch_note: String,
 }
 
@@ -145,6 +146,7 @@ impl Worker {
             keeper_thread: String::new(),
             tool: false, sweep_deadline: 0,
             cleanup: super::cleanup::Cleanup::default(),
+            pushes: crate::worktrees::pushes::Pushes::default(),
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -294,6 +296,7 @@ impl Worker {
         self.mark("started", now);
         self.timings.harness(true);
         self.host = parked.host;
+        self.pushes.allocated();
         self.host.masks.include(self.attempt.get("config"));
         self.host.masks.include(&self.attempt);
         self.child = parked.child;
@@ -399,7 +402,7 @@ impl Worker {
         for mut action in actions {
             match action.get("op").text() {
                 "event" => {
-                    let mut payload = action.get("frame").clone();
+                    let mut payload = action.take("frame");
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
                     if kind == "status" && payload.get("state").text() == "active" {
@@ -449,9 +452,13 @@ impl Worker {
                     if matches!(kind.as_str(), "message" | "delta" | "tool") {
                         self.recovery.progressed = true;
                     }
-                    if matches!(kind.as_str(), "message" | "delta") {
-                        self.mark("first_output", now);
+                    if !self.timings.text_seen && matches!(kind.as_str(), "message" | "delta") {
+                        if !self.timings.output_seen {
+                            self.timings.output_seen = true;
+                            self.mark("first_output", now);
+                        }
                         if super::timings::words(&kind, &payload) {
+                            self.timings.text_seen = true;
                             self.mark("first_text", now);
                         }
                     }
@@ -604,6 +611,7 @@ impl Worker {
                     };
                     if spawn {
                         self.exited = false;
+                        self.pushes.allocated();
                         if self.keep && action.get("provider").text() == "codex" &&
                             self.attempt.get("_managed_plans").flag() {
                             // Keep the original private marker through parking
