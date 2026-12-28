@@ -78,8 +78,8 @@ assert "audience-limited" not in text
 assert "body-" + case in text and text.endswith("header-" + case)
 record("checked")
 if case in ("command", "schedule"):
-    def update(kind, **fields):
-        emit(method="session/update", params=dict(sessionId=remote, update=dict(sessionUpdate=kind, **fields)))
+    def update(tag, **fields):
+        emit(method="session/update", params=dict(sessionId=remote, update=dict(sessionUpdate=tag, **fields)))
     command = case == "command"
     update("tool_call", toolCallId="job", title="run_command" if command else "Run schedule",
            kind="execute" if command else "other", status="in_progress")

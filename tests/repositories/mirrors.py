@@ -39,7 +39,7 @@ def exercise(binary, create, git, fixture):
             assert refresh()["state"] == "ready" and mirror.stat().st_ino == inode
             assert not saved.parent.exists()
             if case == "unpublished":
-                git(mirror, "branch", "unpublished", "HEAD")
+                git(mirror, "update-ref", "refs/heads/unpublished", revision)
             elif case == "worktree":
                 linked = work / "linked"
                 git(mirror, "worktree", "add", "--detach", "-q", str(linked), "HEAD")
@@ -55,6 +55,10 @@ def exercise(binary, create, git, fixture):
                 (mirror / "config").write_text("[core]\nrepositoryformatversion=3\n")
             config = (mirror / "config").read_bytes()
             packed = (mirror / "packed-refs").read_bytes()
+            if case == "unpublished":
+                assert f"{revision} refs/heads/unpublished\n".encode() in packed
+            if case == "changed":
+                assert git(source, "rev-parse", "HEAD") != revision
             if case == "late":
                 # Register a real worktree after the initial check, while
                 # the manager awaits the final local source read.
@@ -94,7 +98,7 @@ def exercise(binary, create, git, fixture):
                 assert "shared object" in refresh()["error"]
                 assert git(work / "dependent", "rev-parse", "HEAD") == revision
             if case in ("changed", "unpublished"):
-                assert "unpublished" in reply["error"]
+                assert "unpublished" in reply["error"], (case, reply["error"])
             assert mirror.stat().st_ino == inode and not saved.parent.exists()
             assert (mirror / "config").read_bytes() == config and (mirror / "packed-refs").read_bytes() == packed
             assert (mirror / "refs").exists() == (case == "late")

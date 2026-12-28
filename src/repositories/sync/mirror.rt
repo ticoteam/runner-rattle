@@ -64,8 +64,7 @@ fn check(mirror: &str, source: &str, expected: &str, row: &Json) -> R<()> {
     if safety::exists(&format!("{mirror}/worktrees"))? {
         return Err("mirror has registered worktrees".to_string());
     }
-    if !row.get("managed").flag() || row.get("adopted").flag() ||
-        row.get("mirror_stamp").text() != stamp(mirror, source)?.as_str() {
+    if !row.get("managed").flag() || row.get("adopted").flag() || !row.has("mirror_stamp") {
         return Err(UNCERTAIN.to_string());
     }
     if expected.len() != 40 || safety::exists(&format!("{mirror}/refs"))? ||
@@ -77,6 +76,11 @@ fn check(mirror: &str, source: &str, expected: &str, row: &Json) -> R<()> {
     let published = format!("{expected} refs/heads/main");
     if rows.next() != Some(published.as_str()) || rows.next().is_some() {
         return Err(REFUSAL.to_string());
+    }
+    // A branch operation may also change Git's config. Preserve the
+    // specific unpublished-ref diagnosis before checking the full receipt.
+    if row.get("mirror_stamp").text() != stamp(mirror, source)?.as_str() {
+        return Err(UNCERTAIN.to_string());
     }
     let config = safety::read(&format!("{mirror}/config"))?.to_ascii_lowercase();
     let mut version = false;
