@@ -88,6 +88,7 @@ phase services state python3 tests/state/run.py "$bin" "$ref" || fail=1
 phase services voice python3 tests/voice/check.py "$bin" || fail=1
 phase admission voice-hints python3 tests/voice/hints.py "$bin" || fail=1
 phase storage disk python3 tests/disk/run.py "$bin" || fail=1
+phase storage disk-walk python3 tests/disk/walk.py "$bin" || fail=1
 # Validate deterministic event counts without mixing diagnostic timing with Rattle results.
 phase core pacing-sanity bash tests/delivery/run.sh "$bin" sim >/dev/null || fail=1
 exit "$fail"

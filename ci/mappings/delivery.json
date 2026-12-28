@@ -1,4 +1,7 @@
 {
+  "src/disk_clean.rs:3806": ["tests/disk/walk.py","Synthetic mountinfo escapes and same-volume rechecks, unreadable folder"],
+  "src/disk_clean.rs:4646": ["tests/disk/walk.py","Reduced entry bound and recheck in disposable walk"],
+  "src/disk_clean.rs:4562": ["tests/disk/walk.py","Manifest and digest cases with link and unrelated-file refusals"],
   "src/gittests.rs:5086": ["tests/worktrees/kept.py","displaced folder with module directories and binary files"],
   "src/gittests.rs:5139": ["tests/worktrees/kept.py","missing local Git pointer only, external pointers refused"],
   "src/gittests.rs:5182": ["tests/worktrees/kept.py","obstructed holder preserves files"],

@@ -41,3 +41,20 @@ For task caches, the final owner, task, path and repository set must match the i
 The remaining reference scope includes ownership of other users' files, moved session eviction within the pressure sweep, Git maintenance and managed Docker cache pruning. Unimplemented stages are skipped. Machine readings, including held paths, are synthetic snapshots. The fixture does not inspect live processes or other users' files.
 
 On 2026-12-28 from roughly 11:36 to 11:41 UTC the delivery contributor investigated this gap and added the fixture path and tests. The central constraint was preserving the difference between an empty assignment list and an unavailable one. The same distinction is applied to missing held-path and mount snapshots so cleanup defaults to keeping uncertain candidates. No additional agents were involved. Individual token counts and costs are unknown.
+
+### Synthetic mount and package evidence
+
+When a sweep supplies `mount_table`, both surveys require readable mount
+points in Linux mountinfo form. The check includes the candidate, ancestors
+inside the fixture, descendants and repository gates. No bind mount or host
+mount table is used. Device, owner, ordinary-file and link checks still apply.
+The optional `entry_cap` can lower the walk limit for a disposable test.
+
+A matching npm or Cargo manifest can explain token-named source files and
+directories. Files below such directories also need attribution, even if
+their own names look ordinary. Wheel and crate data require listed digests
+from the supervised fixture. An unexplained note, a changed certificate,
+links, retained work or an unreadable subdirectory keep the candidate intact.
+Package metadata is synthetic, not an authenticated software inventory.
+Real installations containing executable links and unlisted generated files
+can be skipped. No public test touches an installed package tree.

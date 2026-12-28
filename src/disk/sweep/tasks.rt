@@ -60,7 +60,8 @@ pub(super) fn gates(scope: &Scope, folder: &str, snapshot: &Json, live: &Json) -
         }
         let base = format!("workspace/repos/{owner}__{name}");
         for state in [snapshot, live] {
-            for group in ["mounts", "held", "keep"] {
+            scope.mounted(state, &base)?;
+            for group in ["held", "keep"] {
                 if overlaps(state.get(group), &base) { return Err("in_use"); }
             }
         }

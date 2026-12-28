@@ -56,6 +56,8 @@ struct Scope {
     low: bool,
     migrated: bool,
     git_enabled: bool,
+    // Once the first snapshot supplies a mount table, its recheck must too.
+    tabled: bool,
 }
 
 impl Scope {
@@ -89,6 +91,31 @@ impl Scope {
         }
         names.sort();
         Some(names)
+    }
+
+    // The device check cannot see a bind mount from the same volume. The
+    // optional table has mountinfo lines. A mount above the fixture is fine.
+    fn mounted(&self, snapshot: &Json, path: &str) -> Result<(), &'static str> {
+        if overlaps(snapshot.get("mounts"), path) {
+            return Err("mounted");
+        }
+        if !self.tabled && !snapshot.has("mount_table") {
+            return Ok(());
+        }
+        let Json::Text(table) = snapshot.get("mount_table") else { return Err("unknown_usage") };
+        let base = fs::canonicalize(ROOT).map_err(|_| "unreadable")?;
+        let base = base.to_str().ok_or("unreadable")?;
+        let own = format!("{base}/{path}");
+        let below = format!("{}/", own);
+        for line in table.lines() {
+            let field = line.split(' ').nth(4).ok_or("unknown_usage")?;
+            let point = mount_point(field).ok_or("unknown_usage")?;
+            if point == own || point.starts_with(below.as_str()) || point == base ||
+                (point.starts_with(format!("{base}/").as_str()) && own.starts_with(format!("{point}/").as_str())) {
+                return Err("mounted");
+            }
+        }
+        Ok(())
     }
 
     fn regular(&self, path: &str) -> bool {
@@ -214,19 +241,56 @@ impl Scope {
     }
 }
 
+// Mountinfo writes spaces, tabs, newlines and backslashes as octal escapes.
+// A field that cannot be decoded leaves the whole table unknown.
+fn mount_point(field: &str) -> Option<String> {
+    let raw = field.as_bytes();
+    if !field.starts_with('/') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            if i + 4 > raw.len() {
+                return None;
+            }
+            out.push(match &raw[i + 1..i + 4] {
+                b"040" => b' ', b"011" => b'\t', b"012" => b'\n', b"134" => b'\\',
+                _ => return None,
+            });
+            i += 4;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn protected(leaf: &str) -> bool {
+    reserved(leaf) || loose(leaf)
+}
+
+// Sign-in, key, profile and retained-work names. Package metadata alone
+// never explains these. Only a matching checksum can, for a few of them.
+fn reserved(leaf: &str) -> bool {
     let folded = leaf.to_lowercase();
     let n = folded.as_str();
-    if matches!(n, "cookies" | "login data" | "local state" | ".credentials.json" | "auth.json"
+    matches!(n, "cookies" | "login data" | "local state" | ".credentials.json" | "auth.json"
         | "hosts.yml" | ".ssh" | ".netrc" | ".npmrc" | ".git-credentials" | ".gitconfig"
         | ".codex" | ".claude" | ".claude.json" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
         | ".azure" | ".kube" | ".pypirc" | ".mozilla" | ".password-store" | "runner.json"
         | "keyrings" | "google-chrome" | "chromium" | "ms-playwright" | ".rattle-worktrees" | ".rattle-personal"
         | ".left-behind")
         || n.starts_with(".env") || n.starts_with("credentials") || n.starts_with("id_")
-        || n.starts_with(".antigravity") || n.starts_with(".yarnrc") || n.starts_with("state-") {
-        return true;
-    }
+        || n.starts_with(".antigravity") || n.starts_with(".yarnrc") || n.starts_with("state-")
+}
+
+// Names a token or key may use, as do many package sources.
+fn loose(leaf: &str) -> bool {
+    let folded = leaf.to_lowercase();
+    let n = folded.as_str();
     for extension in [".whl", ".crate", ".tgz", ".tar.gz", ".zip", ".rlib", ".rmeta", ".d"] {
         if n.ends_with(extension) {
             return false;
@@ -270,9 +334,11 @@ impl Item {
         if overlaps(snapshot.get("keep"), &self.path) {
             return Err("protected");
         }
-        if overlaps(snapshot.get("mounts"), &self.path) {
-            return Err("mounted");
-        }
+        scope.mounted(snapshot, &self.path)?;
+        // A fixture can lower the walk's bound, never raise it.
+        let cap = if snapshot.has("entry_cap") {
+            snapshot.get("entry_cap").number().min(LIMIT as u64) as usize
+        } else { LIMIT };
         if self.class == "finished_task_cache" && folder_state(snapshot, &self.owner) != "closed" {
             return Err("task_active");
         }
@@ -298,15 +364,16 @@ impl Item {
         self.inode = identity.ino();
         self.bytes = 0;
         self.newest = 0;
-        let mut left = vec![self.path.clone()];
+        let mut left = vec![(self.path.clone(), false)];
         let mut visited = 0;
-        while let Some(path) = left.pop() {
+        while let Some((path, sensitive_parent)) = left.pop() {
             visited += 1;
-            if visited + left.len() > LIMIT {
+            if visited + left.len() > cap {
                 return Err("too_many_entries");
             }
             let label = path.split('/').last().unwrap_or("");
-            if protected(label) && !packages::verified(scope, self.class, &self.path, &path) {
+            let sensitive = sensitive_parent || protected(label);
+            if sensitive && !packages::verified(scope, self.class, &self.path, &path, sensitive_parent) {
                 return Err("credential_name");
             }
             let meta = fs::symlink_metadata(full(&path)).map_err(|_| "unreadable")?;
@@ -335,7 +402,7 @@ impl Item {
                     if matches!(name.as_str(), "HEAD" | "objects" | "refs") {
                         bare += 1;
                     }
-                    left.push(format!("{}/{}", path, name));
+                    left.push((format!("{}/{}", path, name), sensitive));
                 }
                 if bare == 3 {
                     return Err("git_checkout");
@@ -519,6 +586,7 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
         low: policy.get("mode").text() == "low",
         migrated: policy.get("mode").text() == "migrated",
         git_enabled,
+        tabled: req.has("mount_table"),
     };
     let mut blocked = Vec::new();
     let mut classes = Vec::new();
@@ -552,7 +620,7 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
                 let registry = "workspace/.rattle-worktrees";
                 if !matches!(live.get("held"), Json::List(_)) || !matches!(live.get("mounts"), Json::List(_)) ||
                     !scope.safe(workspace).is_some_and(|m| m.is_dir()) ||
-                    overlaps(live.get("mounts"), registry) || overlaps(live.get("keep"), registry) ||
+                    scope.mounted(live, registry).is_err() || overlaps(live.get("keep"), registry) ||
                     overlaps(live.get("held"), registry) {
                     add(&mut blocked, item.class, "in_use", was);
                     continue;
