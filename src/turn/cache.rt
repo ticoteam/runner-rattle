@@ -24,6 +24,22 @@ fn fingerprint(parts: &context::Sections, group: &[usize], salt: &str) -> String
     digest(&Json::List(list).stringify())
 }
 
+fn task_fingerprint(layout: &context::Sections, task: &Json) -> String {
+    let id = text(task, "id");
+    let Some((first, rest)) = layout.task.split_first() else { return String::new() };
+    if id.is_empty() || !layout.parts[*first].starts_with("Assigned task:") { return String::new(); }
+    // The full prompt still shows timestamps. A clock-only change does not
+    // invalidate a previously delivered task. Goals have a separate line.
+    let mut stable = task.clone();
+    for field in ["updated", "updated_at", "checkpoint_state", "stale_asked_at",
+        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"] {
+        stable.remove(field);
+    }
+    let mut list = vec![Json::string(id), Json::Text(format!("Assigned task:\n{}", context::pretty(&stable)))];
+    for index in rest { list.push(Json::string(&layout.parts[*index])); }
+    digest(&Json::List(list).stringify())
+}
+
 fn guidance(attempt: &Json, cwd: &str) -> String {
     // The prompt-only harness has no checkout. A real fixture checkout
     // must supply its own current evidence even if the claim includes a
@@ -141,7 +157,7 @@ impl Cache {
         let standing = fingerprint(&layout, &layout.standing, &key);
         let task = a.get("task");
         let tid = text(task, "id");
-        let task_hash = fingerprint(&layout, &layout.task, tid);
+        let task_hash = task_fingerprint(&layout, task);
         let short = !sessions::side(&a) && !standing.is_empty() && standing == text(&old, "standing");
         let same_task = !sessions::side(&a) && !task_hash.is_empty() && task_hash == text(&old, "task");
         meta.set("standing", Json::Text(standing));

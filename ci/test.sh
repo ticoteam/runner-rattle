@@ -38,6 +38,7 @@ phase core windows python3 tests/providers/windows.py "$bin" || fail=1
 phase core prompts python3 tests/providers/prompts.py "$bin" || fail=1
 phase core side python3 tests/providers/side.py "$bin" || fail=1
 phase core source python3 tests/providers/source.py "$bin" || fail=1
+phase core environment python3 tests/providers/environment.py "$bin" || fail=1
 phase core handback python3 tests/handback.py "$bin" || fail=1
 phase core restart-request python3 tests/restart_request.py "$bin" || fail=1
 phase core afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1

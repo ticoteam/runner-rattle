@@ -2,9 +2,65 @@
 use super::*;
 
 // SPDX-License-Identifier: Apache-2.0
-// Static session notices adapted from runner-rs/src/continuity.rs at
-// ticoteam/tico c4cf6bd113. See LICENSE. Other state transitions are local.
+// Static session and checkout notices adapted from runner-rs/src/
+// continuity.rs and sessions.rs at ticoteam/tico c4cf6bd113. See LICENSE. Other state transitions are local.
 const INTERRUPTED: &str = "Your previous turn in this session was interrupted before it finished (a restart or a Stop), and it may already have done part of its work. Check what it did (\u{60}git status\u{60}, \u{60}git log\u{60}, \u{60}tico task show\u{60}) before repeating any step.";
+
+// The runner owns _session and branch_sync_problem. Only a sync problem
+// belongs to a single turn. Everything else describes the whole session.
+#[derive(Default)]
+pub struct Checkout {
+    pub shared: Vec<String>,
+    pub shared_problem: String,
+    pub own: String,
+    pub own_problem: bool,
+}
+
+pub fn checkout(a: &Json) -> Checkout {
+    let mut out = Checkout::default();
+    let cfg = a.get("config");
+    let stateless = yes(cfg.get("stateless"));
+    let problem = text(a, "branch_sync_problem");
+    let source = text(cfg, "shared_from");
+    let shared = yes(cfg.get("shared")) || yes(cfg.get("shared_from"));
+    if shared {
+        let bot = text(a, "bot");
+        if !stateless {
+            out.shared.push("Other people run branches from this same repository. Every branch reads and writes the same AGENTS.md, knowledge and memory. Follow those files on every computer.".to_string());
+        }
+        if !source.is_empty() {
+            out.shared.push(format!("You run as `{bot}`, a branch of `{source}`. Where your files name `{source}` as yourself, they mean you; use `{bot}` in tico commands about your own work."));
+        }
+        if !stateless {
+            out.shared.push("Save only lessons about the code, designs and work to the repository, never who asked or one person's preferences, messages or attachments. Commit lessons, then `git pull --rebase` and `git push`, keeping both sides' lessons on a conflict.".to_string());
+        }
+        if !problem.is_empty() {
+            let steps = if stateless { "resolve conflicts, and push before doing the work." }
+                else { "resolve conflicts keeping both sides' lessons, and push before reading AGENTS.md and memory." };
+            out.shared_problem = format!("Before anything else: the checkout could not sync with the original repository ({problem}). Commit or preserve unfinished changes, run `git pull --rebase`, {steps}");
+        }
+    }
+    let session = a.get("_session");
+    if !matches!(session, Json::Object(_)) { return out; }
+    out.own = format!("This task has its own checkout of your repository, `{}` on branch `{}`", text(session, "path"), text(session, "branch"));
+    if yes(cfg.get("memory_pass")) {
+        out.own.push_str(". This is a nightly memory tidy pass: read your memory and knowledge, and change nothing in the checkout. Do not commit or push; what you change there is discarded when the turn ends.");
+        return out;
+    }
+    if session.get("local").flag() {
+        out.own.push_str(". Keep commits in this local checkout. This fixture has no remote.");
+    } else {
+        out.own.push_str(&format!("; your other tasks run at the same time in theirs. Commit here, then `git pull --rebase` and `git push`, which sends to `{}`.", text(session, "upstream")));
+    }
+    if !stateless && (!session.get("local").flag() || session.get("notes").flag()) {
+        out.own.push_str(" What you leave uncommitted in memory/ or knowledge/ is committed for you when the turn ends.");
+    }
+    if !shared && !problem.is_empty() {
+        out.own_problem = true;
+        out.own.push_str(&format!(" The checkout could not sync before this turn ({problem}): commit or keep what is there, run `git pull --rebase`, and resolve conflicts first."));
+    }
+    out
+}
 
 pub fn revision(a: &Json, dir: &str, session: &str) -> Json {
     let saved = sessions::record(a, dir);

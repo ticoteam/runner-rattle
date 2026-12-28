@@ -4,7 +4,7 @@ use crate::json::Json;
 
 mod browser;
 mod display;
-mod machine;
+pub(crate) mod machine;
 pub(crate) use display::occupied;
 pub(crate) use browser::Browser;
 mod searches;

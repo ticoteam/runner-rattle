@@ -6,6 +6,7 @@ The provider worker traced these paths from 12:08 UTC on 2026-12-28. No operator
 
 | Pinned reference and case | Rattle code | Trusted test |
 | --- | --- | --- |
+| env.rs 1053, 1239, 1313, 1346 | turn/environment.rt derives synthetic hub-tool, repository and non-secret setting labels. The projected labels participate in keeper identity. | tests/providers/environment.py exercises a fake Pi child. Reserved names are a subset, duplicate settings are dropped and actual hub tools and gh are outside this fixture. |
 | fallback.rs configured_for, inherited effort, compact_at, named refusal and subscription override | turn.rt | tests/turn/check.py routes and fallback |
 | fallback.rs limited_config, choose, next_choice, spent login, mismatched harness, blocked slots | turn.rt | routes passes through Pi, Claude and the gateway, then exhausts slots |
 | fallback.rs login, Limits, reset and success | turn/quota.rt | routes checks shared and isolated profile keys, expiry boundary, completion and per-bot Pi |

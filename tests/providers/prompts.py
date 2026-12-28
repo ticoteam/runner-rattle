@@ -2,6 +2,7 @@
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -17,6 +18,7 @@ CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
          "pi-reset", "pi-unknown", "pi-still", "modern", "legacy",
          "declined", "postfailed", "silentexit", "silentroot", "silentquota", "answered",
          "coststart", "costagain", "taskfirst", "tasklost", "taskagain")
+CLOUD = ("cloudfirst", "cloudagain")
 CODEX = ("modern", "legacy", "declined", "postfailed")
 FIXTURE = r'''
 import json, sys, os
@@ -100,6 +102,26 @@ if case.startswith("task"):
         assert "task checkpoint" in text and "task-progress" in text
     send(type="system", subtype="init", session_id="stateless-thread")
     send(type="result", result="ok")
+    sys.stdin.read()
+    sys.exit(0)
+if case.startswith("cloud"):
+    again = case == "cloudagain"
+    if again:
+        assert sys.argv[sys.argv.index("--resume") + 1] == "cloud-demo"
+        assert text.startswith("The standing context of this conversation is unchanged")
+        assert "Assigned task job: Example (unchanged since your last turn" in text
+    else:
+        assert "Assigned task:" in text and "updated_at" in text
+    assert os.getcwd().endswith("/projects/sessions/bot-bot-cloud/job")
+    for label in ("dedicated Linux cloud machine", "Every branch reads and writes", "rattle-session/bot-cloud/job",
+                  "systemd-run", "Plain English in chat", "This fixture has no remote"):
+        assert (label in text) != again
+    assert "it diverged" not in text and "tico-session/job" not in text and "origin/main" not in text
+    assert "committed for you when the turn ends" not in text
+    assert "You are bot-cloud, an AI teammate" in text and "This turn's run is " + case in text
+    assert text.endswith("header-" + case)
+    send(type="system", subtype="init", session_id="cloud-demo")
+    send(type="result", result="ok", usage=dict(input_tokens=1000, output_tokens=1))
     sys.stdin.read()
     sys.exit(0)
 if case == "lost":
@@ -189,11 +211,11 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         server = self.server
         if self.path.endswith("/claim"):
-            if server.index == len(CASES) or server.index != len(server.done):
+            if server.index == len(server.cases) or server.index != len(server.done):
                 self.reply({})
                 return
             i = server.index
-            case = CASES[i]
+            case = server.cases[i]
             server.index += 1
             runtime = "pi" if case.startswith("pi-") else "claude"
             if case in CODEX:
@@ -231,6 +253,15 @@ class Handler(BaseHTTPRequestHandler):
                 claim.update(bot="stateless", thread_id="stateless-thread", run_notes=False, run_session=True)
                 claim["config"].update(stateless=True, session="task")
                 claim["task"].update(checkpoint="task-progress")
+            if case.startswith("cloud"):
+                claim.update(bot="bot-cloud", thread_id="cloud-demo", run_notes=False,
+                             _cloud_machine=dict(systemd=False),
+                             _session=dict(path="projects/bot-cloud-job", branch="tico-session/job",
+                                           upstream="origin/main"))
+                claim["config"]["shared"] = True
+                claim["task"].update(updated_at=case, stale_asked_at=case)
+                if case == "cloudagain":
+                    claim["branch_sync_problem"] = "it diverged"
             self.reply(dict(attempt=claim))
         elif self.path.endswith("/events"):
             server.events.setdefault(self.path.split("/")[-2], []).extend(data["events"])
@@ -238,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.endswith("/complete"):
             server.done[self.path.split("/")[-2]] = data
             self.reply({})
-            if len(server.done) == len(CASES):
+            if len(server.done) == len(server.cases):
                 server.end.set()
         elif self.path.endswith("/heartbeat"):
             self.reply(dict(turns_at_once=1))
@@ -251,12 +282,160 @@ def check(value, label):
         raise AssertionError(label)
 
 
+def shows(text, given=(), absent=()):
+    for label in given:
+        check(label in text, "missing prompt text: " + label)
+    for label in absent:
+        check(label not in text, "unexpected prompt text: " + label)
+
+
+def rendered(binary):
+    """Exact claims through --turn, with no hub, provider or saved session."""
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as home:
+        def prompt(claim, **changes):
+            line = json.dumps(dict(op="prompt", attempt=dict(claim, **changes)), ensure_ascii=False)
+            result = subprocess.run([binary, "--turn"], input=line + "\n", text=True, cwd=home,
+                                    capture_output=True, timeout=10, env=dict(HOME=home))
+            check(result.returncode == 0, "prompt process")
+            return json.loads(result.stdout)
+
+        own_posts(prompt)
+        pages(prompt)
+        checkouts(prompt)
+        machines(prompt)
+
+
+def own_posts(prompt):
+    # pinned prompt.rs:1175 and 1213
+    def post(name, body, actor="bot:assistant", **fields):
+        return dict(id=name, from_actor=actor, body=body, **dict(dict(refs={}), **fields))
+
+    now = post("p7", "Which reminder was that?", "human:lee", refs=dict(assistant=True))
+    base = dict(id="turn", bot="assistant", after="p1", resumed=True, message=now,
+                conversation=dict(id="room", kind="chat", scope="personal", owner_actor="human:lee"))
+    first = post("p1", "Watch the calendar", "human:lee")
+    rows = [first, post("p2", "Watching it now", refs=dict(run=dict(attempt_id="t0"))),
+            post("p3", "Filed the outline", refs=dict(by_run="t0")),
+            post("p4", "Reminder from a schedule", refs=dict(automation="s1", automation_run="r1")),
+            post("p5", "Relayed answer", refs=dict(quiet=True)),
+            post("p6", "Scheduled digest", refs=dict(automation="s1", by_run="t9")), now]
+    outside = ["bot:assistant [p4]: Reminder from a schedule", "bot:assistant [p5]: Relayed answer",
+               "bot:assistant [p6]: Scheduled digest"]
+    shows(prompt(base, history=rows), outside, ["Watching it now", "Filed the outline", "Watch the calendar"])
+    shows(prompt(base, history=rows, resumed=False, _replaced=True),
+          outside + ["bot:assistant [p2]: Watching it now", "[p3]: Filed the outline"], ["Watch the calendar"])
+
+    # An explicit answer from the hub wins over the references in both directions.
+    morning = dict(refs=dict(morning="2026-11-06", by_run="t8"))
+    parked = dict(refs=dict(quiet=True, by_run="t0"))
+    rows = [first, post("p2", "Morning summary", same_session=False, **morning),
+            post("p3", "Parked on a reply", same_session=True, **parked),
+            post("p4", "Plain words", same_session=True),
+            post("p5", "Other session", same_session=False, refs=dict(run="t7")), now]
+    shows(prompt(base, history=rows), ["[p2]: Morning summary", "[p5]: Other session"],
+          ["Parked on a reply", "Plain words"])
+    for missing in ({}, dict(same_session=None)):
+        older = [{k: v for k, v in row.items() if k != "same_session"} | missing for row in rows]
+        shows(prompt(base, history=older), ["[p2]: Morning summary", "[p4]: Plain words"],
+              ["Parked on a reply", "Other session"])
+    print("PASS prompt posts made outside the session")
+
+
+def pages(prompt):
+    # pinned prompt.rs:1319 and 2087
+    header = "Header for this run:\nCard: Outline, version 3."
+    ask = dict(id="ask", from_actor="human:lee", body="Turn the outline into a page", refs=dict(assistant=True))
+    claim = dict(id="page-run", bot="assistant", config=dict(session="bot", shared=True), message=ask, history=[ask],
+                 conversation=dict(id="private-room", kind="chat", scope="personal", owner_actor="human:lee"),
+                 make_page=dict(task=dict(id="outline", title="Outline")),
+                 learned=dict(personal=["preference-label"], company=dict(vision="vision-label")),
+                 _session=dict(path="projects/x", branch="tico-session/x", upstream="origin/main"),
+                 _cloud_machine=dict(systemd=True), branch_sync_problem="it diverged",
+                 repo_sync_problem="repository-problem-label",
+                 _proxied_tools=[dict(name="demo", env="DEMO_KEY", url_env="DEMO_URL")])
+    bare = prompt(claim)
+    shows(bare, ["scratch directory", "tico page publish", "normal rights", "preference-label", "$DEMO_URL/<path>"],
+          ["tico conversation", "tico thread", "Read AGENT", "This turn's run is", "privately assisting",
+           "tico-session/x", "cloud machine", "it diverged", "repository-problem-label", "Every branch"])
+    text = prompt(claim, run_header=header)
+    check(text == bare + "\n\n" + header, "page header moved another line")
+    check(text.index("Make a page for task outline") < text.index("Current message from") < text.index(header),
+          "page order")
+    noted = prompt(claim, run_header=header, session_notice="notice-label")
+    check(noted == bare + "\n\nnotice-label\n\n" + header, "page header is last after a notice")
+    print("PASS prompt page scratch rights, proxied tools and tail")
+
+
+def checkouts(prompt):
+    # pinned prompt.rs:2261, 2329 and the sync line of 2212
+    claim = dict(id="run-one", bot="ops", conversation=dict(id="room", kind="task"), config=dict(runtime="claude"),
+                 message=dict(id="ask", from_actor="human:lee", body="Read the terms"),
+                 task=dict(id="job", title="Terms", requester="human:lee", checkpoint="Read once"),
+                 _session=dict(path="projects/bot-ops-job", branch="tico-session/job", upstream="origin/main"))
+    kept = "committed for you when the turn ends"
+    manuals = ["Read AGENT", "state.md", "memory/learnings.md", "working rule", "Use the tico CLI",
+               "Never wait inside a command", "HUB_DIR", "Download attached file IDs", "A task owner marks work done"]
+    shows(prompt(claim), ["You are ops", "This turn's run is run-one", "`Tico-Run: run-one`",
+          "tico conversation show room", "`projects/bot-ops-job` on branch `tico-session/job`",
+          "sends to `origin/main`", kept], manuals + ["Every branch", "could not sync"])
+    for runtime in ("", "codex", "pi"):
+        shows(prompt(claim, config=dict(runtime=runtime)), absent=["Read AGENTS.md first"])
+    shows(prompt(claim, config=dict(runtime="antigravity")), ["Read AGENTS.md first"])
+
+    shows(prompt(claim, config=dict(stateless=True)), ["This turn's run is run-one", "tico-session/job"],
+          manuals + ["memory/ or knowledge/", kept, "Tico-Run"])
+    failed = dict(branch_sync_problem="it diverged", repo_sync_problem="repository-problem-label")
+    shows(prompt(claim, **failed), ["repository-problem-label",
+          "could not sync before this turn (it diverged): commit or keep"], ["original repository"])
+    lessons = ["Every branch reads and writes", "Save only lessons", "keeping both sides' lessons",
+               "reading AGENTS.md and memory"]
+    original = "could not sync with the original repository (it diverged)"
+    own = ["before this turn (it diverged)", "repository-problem-label"]
+    shows(prompt(claim, config=dict(stateless=True, shared=True), **failed), [original, "before doing the work"],
+          lessons + own)
+    text = prompt(claim, config=dict(shared_from="origin-bot"), **failed)
+    shows(text, lessons + [original, "You run as `ops`, a branch of `origin-bot`"], own)
+    check(text.index("Every branch") < text.index(original) < text.index("You are ops"), "shared lines come first")
+    shows(prompt(claim, config=dict(memory_pass=True)), ["nightly memory tidy pass", "Do not commit or push"],
+          [kept, "Commit here"])
+    print("PASS prompt checkout, shared branch, stateless and memory pass facts")
+
+
+def machines(prompt):
+    # pinned prompt.rs:2379. The supervised cloud claims cover the session half.
+    claim = dict(id="run", bot="ops", conversation=dict(id="room", kind="task"), config=dict(runtime="claude"),
+                 message=dict(id="ask", from_actor="human:lee", body="Build"), task=dict(id="job", title="Build"))
+    shows(prompt(claim), absent=["cloud machine", "sudo"])
+    shows(prompt(claim, _cloud_machine=dict(systemd=True)), ["dedicated Linux cloud machine",
+          "`sudo` needs no password", "sudo apt-get install -y <package>", "systemd-run --user"])
+    shows(prompt(claim, _cloud_machine=dict(systemd=False)),
+          ["dedicated Linux cloud machine", "sudo apt-get install -y <package>"],
+          ["`sudo` needs no password", "systemd-run"])
+    print("PASS prompt cloud machine guidance")
+
+
 def run(root, binary, hub):
     (root / "fake").mkdir()
     for provider in ("pi", "claude", "codex"):
         (root / "fake" / (provider + ".py")).write_text(FIXTURE)
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="reuse", capacity=1,
                projects_dir="projects", token="synthetic", keep_warm=False)
+    if hub.cases == CLOUD:
+        sys.path.insert(0, str(ROOT / "tests/worktrees"))
+        from lanes import git
+        repo = root / "projects/bot-bot-cloud"
+        repo.mkdir(parents=True)
+        (repo / "AGENT.md").write_text("Fixed generated instructions\n")
+        git(root, repo.name, "init", "-q", "-b", "main")
+        git(root, repo.name, "add", "AGENT.md")
+        git(root, repo.name, "commit", "-qm", "instructions")
+        folder = root / "cloud-fixture"
+        folder.mkdir(mode=0o700)
+        marker = folder / "cloud-machine.json"
+        marker.write_text(json.dumps(dict(user="fixture")))
+        marker.chmod(0o600)
+        cfg.update(synthetic_session_checkouts=True, repos={"bot-cloud": "projects/bot-bot-cloud"},
+                   synthetic_machine=dict(owner=os.getuid(), user="fixture", systemd=True))
     (root / "runner.json").write_text(json.dumps(cfg))
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -272,7 +451,7 @@ def run(root, binary, hub):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-    for case in CASES:
+    for case in hub.cases:
         row = hub.done[case]
         validate_completion(row)
         if case in ("failed", "declined", "postfailed", "answered") or case.startswith("silent"):
@@ -311,9 +490,11 @@ def run(root, binary, hub):
             expected["stage"] = "held" if held and case != "moved" else "given"
         if case == "retired":
             expected["stage"] = "retracted"
-        omitted = case in ("older", "command", "declined") or case.startswith(("silent", "cost", "task"))
+        omitted = case in ("older", "command", "declined") or case.startswith(("silent", "cost", "task", "cloud"))
         check(row.get("notes") == (None if omitted else expected), "note report " + case)
         print("PASS prompt reuse", case)
+    if hub.cases == CLOUD:
+        return
     state = root / "state-reuse"
     flight = {row["attempt"]: row for row in map(json.loads, (state / "flight.ndjson").read_text().splitlines())
               if row["kind"] == "runner.turn"}
@@ -337,11 +518,18 @@ def run(root, binary, hub):
           "plaintext in digest store")
 
 
-if __name__ == "__main__":
+def supervised(cases):
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
+        hub.cases = cases
         hub.index, hub.done, hub.end, hub.events = 0, {}, Event(), {}
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
         finally:
             hub.shutdown()
+
+
+if __name__ == "__main__":
+    rendered(Path(sys.argv[1]).resolve())
+    supervised(CASES)
+    supervised(CLOUD)

@@ -222,6 +222,10 @@ impl Engine {
     }
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        // A claim cannot assert facts about the machine or a local checkout.
+        for key in ["_cloud_machine", "_session", "branch_sync_problem", "repo_sync_problem"] {
+            attempt.remove(key);
+        }
         let aid = attempt.get("id").text();
         if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
             return Err("invalid or duplicate attempt".to_string());
@@ -342,8 +346,8 @@ impl Engine {
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
-        if !disposable && !checkout.pending() && workspace.is_ok() {
-            worktrees::attach_rules(&self.config, &mut attempt);
+        if !disposable && !checkout.pending() {
+            if let Ok(cwd) = &workspace { checkouts::annotate(&self.config, &mut attempt, cwd); }
         }
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let tool = attempt.get("integrations").get("fixture_tool").flag();
@@ -403,7 +407,7 @@ impl Engine {
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
             login, program.unwrap_or(Json::Null),
             Json::Flag(tool),
-            attempt.get("fixture_environment").clone(),
+            crate::turn::environment::projected(&attempt),
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),
             attempt.get("synthetic_subscription").get("revision").clone(),

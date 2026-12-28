@@ -16,6 +16,27 @@ pub(super) struct Checkout {
 
 const CHANGED: &str = "The selected checkout changed before startup";
 
+pub(super) fn annotate(config: &Json, attempt: &mut Json, cwd: &str) {
+    crate::worktrees::attach_rules(config, attempt);
+    if crate::integrations::machine::detected(config) {
+        let mut machine = Json::new();
+        machine.set("systemd", Json::Flag(config.get("synthetic_machine").get("systemd").flag()));
+        attempt.set("_cloud_machine", machine);
+    }
+    if !config.get("synthetic_session_checkouts").flag() || attempt.get("personal").flag() { return; }
+    let lane = crate::worktrees::lane(attempt);
+    let Some(task) = lane.strip_prefix("task:") else { return };
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let memory = attempt.get("config").get("memory_pass").flag();
+    if !memory && cwd != format!("projects/sessions/bot-{bot}/{task}") { return; }
+    let mut session = Json::new();
+    session.set("path", Json::string(cwd));
+    session.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    session.set("local", Json::Flag(true));
+    session.set("notes", Json::Flag(crate::worktrees::notes::selected(config, attempt)));
+    attempt.set("_session", session);
+}
+
 fn observe(cwd: &str) -> Result<String, String> {
     if !crate::services::files::safe(cwd, false) { return Err(CHANGED.to_string()); }
     let folder = std::fs::symlink_metadata(cwd).map_err(|_| CHANGED.to_string())?;
@@ -104,7 +125,7 @@ pub(super) fn progress(w: &mut Worker, config: &Json, hub: &Hub, queue: &mut Vec
         Ok(Some(mut checkout)) => {
             checkout.waited = true;
             w.checkout = checkout;
-            crate::worktrees::attach_rules(config, &mut w.attempt);
+            annotate(config, &mut w.attempt, &w.cwd);
         }
         Err(reason) if reason == "TimeoutExpired" => waiting::timeout(w, now)?,
         Err(reason) => w.fail(&reason),

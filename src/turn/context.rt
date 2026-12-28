@@ -3,6 +3,12 @@
 use super::*;
 use super::labels::*;
 
+// SPDX-License-Identifier: Apache-2.0
+// Cloud machine notices adapted from runner-rs/src/prompt.rs at
+// ticoteam/tico c4cf6bd113. See LICENSE.
+const CLOUD_VM: &str = "This computer is a dedicated Linux cloud machine where `sudo` needs no password. If a system tool or package is missing, install it with `sudo apt-get install -y <package>` instead of working around it. Check `free -h` and `df -h` before large builds, and keep background work that must outlive a command under `systemd-run --user` (or `tico compute run` for heavy jobs).";
+const CLOUD_SANDBOX: &str = "This computer is a dedicated Linux cloud machine. If a system tool or package is missing and `sudo` is available, install it with `sudo apt-get install -y <package>` instead of working around it. Check `free -h` and `df -h` before large builds.";
+
 #[test]
 fn prompt_json_separators() {
     let text = r#"{"a": [1, "é"], "b": {"c": null}}"#;
@@ -39,7 +45,7 @@ fn speaker(m: &Json) -> String {
 }
 
 fn same_session(m: &Json) -> bool {
-    if m.has("same_session") { return m.get("same_session").flag(); }
+    if let Json::Flag(same) = m.get("same_session") { return *same; }
     let r = m.get("refs");
     !yes(r.get("automation")) && !yes(r.get("automation_run")) && !yes(r.get("morning")) &&
         (yes(r.get("run")) || yes(r.get("by_run")) || yes(r.get("turn_id")))
@@ -132,9 +138,13 @@ fn history(a: &Json, parts: &mut Vec<String>, page: bool) {
     }
 }
 
-fn task(a: &Json, parts: &mut Vec<String>) {
+// A checkpoint is news for this turn. Return only the task's own lines, so
+// a new checkpoint does not make a session read the same task again.
+fn task(a: &Json, parts: &mut Vec<String>) -> Vec<usize> {
     let task = a.get("task");
-    if !yes(task) { return; }
+    if !yes(task) { return Vec::new(); }
+    let start = parts.len();
+    let mut checkpoint = None;
     let mut shown = task.clone();
     for k in ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"] { shown.remove(k); }
     parts.push(format!("Assigned task:\n{}", pretty(&shown)));
@@ -142,6 +152,7 @@ fn task(a: &Json, parts: &mut Vec<String>) {
     if (!a.get("resumed").flag() || changed || yes(a.get("_side_ran")) || sessions::side(a)) &&
         yes(task.get("checkpoint")) {
         let at = present(text(task, "checkpoint_at"), "None");
+        checkpoint = Some(parts.len());
         parts.push(format!("Where this task stood after its last turn ({}):\n{}", at, text(task, "checkpoint")));
     }
     parts.push(WORKTREE.to_string());
@@ -150,6 +161,7 @@ fn task(a: &Json, parts: &mut Vec<String>) {
     if !objective.is_empty() { parts.push(GOAL.replace("@objective", objective)); }
     parts.push(QUESTION.to_string());
     if text(a, "bot") == "botops" { parts.push(MAINTAIN.to_string()); }
+    (start..parts.len()).filter(|i| Some(*i) != checkpoint).collect()
 }
 
 fn page_pointer(parts: &mut Vec<String>, m: &Json, assistant: bool) {
@@ -250,7 +262,35 @@ fn current(a: &Json, parts: &mut Vec<String>, assistant: bool) {
     }
 }
 
-fn opening(a: &Json, parts: &mut Vec<String>, page: bool, setup: bool, assistant: bool) {
+fn proxied(a: &Json) -> String {
+    let mut tools = Vec::new();
+    for tool in a.get("_proxied_tools").list() {
+        let env = text(tool, "env");
+        let url = text(tool, "url_env");
+        if !url.is_empty() && !env.is_empty() {
+            tools.push(format!("{}: call ${}/<path> and put ${} where the key goes (Tico adds the real key).", text(tool, "name"), url, env));
+        }
+    }
+    tools.join("\n")
+}
+
+#[derive(Default)]
+struct Opening {
+    identity: usize,
+    standing: Vec<usize>,
+}
+
+impl Opening {
+    fn stand(&mut self, parts: &mut Vec<String>, line: String) {
+        self.standing.push(parts.len());
+        parts.push(line);
+    }
+}
+
+// The identity line is repeated on every turn. The run line and a failed
+// sync belong to this turn alone. A session keeps the other lines.
+fn opening(a: &Json, parts: &mut Vec<String>, page: bool, setup: bool, assistant: bool) -> Opening {
+    let mut head = Opening::default();
     let company = named(a, "company_name", "the company");
     let app = named(a, "app_name", "Tico");
     let bot = text(a, "bot");
@@ -261,39 +301,51 @@ fn opening(a: &Json, parts: &mut Vec<String>, page: bool, setup: bool, assistant
         parts.push(PAGE_RIGHTS.to_string());
         parts.push(SCRATCH.to_string());
         parts.push(PUBLISH.to_string());
-        return;
+        let tools = proxied(a);
+        if !tools.is_empty() { parts.push(tools); }
+        head.standing.extend(0..parts.len());
+        return head;
     }
-    if yes(a.get("repo_sync_problem")) { parts.push(text(a, "repo_sync_problem").to_string()); }
+    let cfg = a.get("config");
+    let checkout = continuity::checkout(a);
+    for line in checkout.shared { head.stand(parts, line); }
+    if !checkout.shared_problem.is_empty() { parts.push(checkout.shared_problem); }
+    if !yes(cfg.get("shared")) && !yes(cfg.get("shared_from")) && yes(a.get("repo_sync_problem")) {
+        parts.push(text(a, "repo_sync_problem").to_string());
+    }
+    head.identity = parts.len();
     parts.push(format!("You are {}, an AI teammate at {}, working in {}.", bot, company, app));
-    if !matches!(text(a.get("config"), "runtime"), "" | "claude" | "pi" | "codex") {
-        parts.push("Read AGENTS.md first: it holds your instructions.".to_string());
+    if !matches!(text(cfg, "runtime"), "" | "claude" | "pi" | "codex") {
+        head.stand(parts, "Read AGENTS.md first: it holds your instructions.".to_string());
     }
-    if setup { parts.push(SETUP.to_string()); }
+    if setup { head.stand(parts, SETUP.to_string()); }
+    // Supplied by the runner after it checks the machine. No path is read here.
+    let cloud = a.get("_cloud_machine");
+    if matches!(cloud, Json::Object(_)) {
+        let note = if cloud.get("systemd").flag() { CLOUD_VM } else { CLOUD_SANDBOX };
+        head.stand(parts, note.to_string());
+    }
     let run = present(text(a, "id"), "this run");
     let room = text(c, "id");
     let mut run_line = format!("This turn's run is {}; its conversation is {} (`tico conversation show {}`).", run, room, room);
-    if !yes(a.get("config").get("stateless")) {
+    if !yes(cfg.get("stateless")) {
         run_line.push_str(&format!(" End each memory/ or knowledge/ commit message of this turn with the line `Tico-Run: {}`.", run));
     }
     parts.push(run_line);
-    let mut tools = Vec::new();
-    for tool in a.get("_proxied_tools").list() {
-        let env = text(tool, "env");
-        let url = text(tool, "url_env");
-        if !url.is_empty() && !env.is_empty() {
-            tools.push(format!("{}: call ${}/<path> and put ${} where the key goes (Tico adds the real key).", text(tool, "name"), url, env));
-        }
-    }
-    if !tools.is_empty() { parts.push(tools.join("\n")); }
+    let tools = proxied(a);
+    if !tools.is_empty() { head.stand(parts, tools); }
+    if checkout.own_problem { parts.push(checkout.own); }
+    else if !checkout.own.is_empty() { head.stand(parts, checkout.own); }
     let owner = present(text(c, "owner_actor"), text(a, "principal"));
     if assistant && text(c, "scope") == "personal" && !owner.is_empty() &&
        owner == text(m, "from_actor") && yes(m.get("refs").get("assistant")) {
-        parts.push(OWNER.replace("@actor", owner));
-        parts.push(PRIVATE.to_string());
-        parts.push(ACTING.replace("@actor", owner));
-        parts.push(IMAGE.to_string());
-        parts.push(BOOK.to_string());
+        head.stand(parts, OWNER.replace("@actor", owner));
+        head.stand(parts, PRIVATE.to_string());
+        head.stand(parts, ACTING.replace("@actor", owner));
+        head.stand(parts, IMAGE.to_string());
+        head.stand(parts, BOOK.to_string());
     }
+    head
 }
 
 #[derive(Default)]
@@ -320,10 +372,12 @@ pub fn sections(a: &Json) -> Sections {
         matches!(text(a, "onboarding"), "needs_setup" | "needs_onboarding");
     let page_task = a.get("make_page").get("task");
     let page = matches!(page_task, Json::Object(_));
-    opening(a, &mut parts, page, setup, assistant);
+    let head = opening(a, &mut parts, page, setup, assistant);
+    standing.extend(head.standing);
     let data_start = parts.len();
     metadata(a, &mut parts);
-    standing.extend(data_start..parts.len());
+    let data = data_start..parts.len();
+    standing.extend(data.clone());
     page_pointer(&mut parts, m, assistant);
     sources(a, &mut parts);
     if page {
@@ -338,31 +392,87 @@ pub fn sections(a: &Json) -> Sections {
     if !page { parts.push(ATTACH.replace("@room", present(text(conversation, "id"), "<conversation>"))); }
     if text(conversation, "scope") == "shared" { parts.push(SHARED.to_string()); }
     if !setup && !assistant && !assigned && !page && human { parts.push(FILE_ASK.to_string()); }
+    standing.extend(rules_start..parts.len());
+    // How to answer aloud and an old playbook are facts of this turn.
     let spoken = yes(m.get("refs").get("voice"));
     if spoken { parts.push(VOICE.to_string()); }
-    let mut instructions = Vec::new();
-    if !page {
-        instructions.push(if yes(a.get("repo_sync_problem")) { 1 } else { 0 });
-        instructions.extend(rules_start..parts.len());
-    }
     if yes(a.get("routine")) {
+        standing.push(parts.len());
         parts.push(ROUTINE.to_string());
         if yes(a.get("_stale_playbook")) { parts.push(text(a, "_stale_playbook").to_string()); }
     }
-    standing.extend(rules_start..parts.len());
-    let task_start = parts.len();
-    task(a, &mut parts);
-    let task = (task_start..parts.len()).collect();
+    let task = task(a, &mut parts);
     if yes(a.get("_repo_rules")) && (!yes(a.get("resumed")) || yes(a.get("_repo_rules_changed"))) {
         parts.push(text(a, "_repo_rules").to_string());
     }
     history(a, &mut parts, page);
     current(a, &mut parts, assistant);
     if !setup && (human || assigned) && (kind == "chat" || (kind == "task" && assigned)) {
+        standing.push(parts.len());
         parts.push(PLAIN.to_string());
     }
     if human && !setup && !spoken && matches!(kind, "chat" | "task") { parts.push(LENGTH.to_string()); }
-    if human && !setup && kind == "chat" { parts.push(CHAT.to_string()); }
+    if human && !setup && kind == "chat" {
+        standing.push(parts.len());
+        parts.push(CHAT.to_string());
+    }
     if !text(a, "run_header").trim().is_empty() { parts.push(text(a, "run_header").to_string()); }
+    // People edit the goals, preferences and finance lines. They are never
+    // given to a provider as instructions of their own.
+    let mut instructions = Vec::new();
+    if !page {
+        instructions.push(head.identity);
+        instructions.extend(standing.iter().copied().filter(|i| !data.contains(i)));
+    }
     Sections { parts, standing, task, instructions }
+}
+
+#[cfg(test)]
+fn holds(plan: &Sections, group: &[usize], label: &str) -> bool {
+    group.iter().any(|i| plan.parts[*i].contains(label))
+}
+
+#[test]
+fn facts_of_one_turn_leave_the_standing_group_unchanged() {
+    let mut a = Json::parse(r#"{"id":"one","bot":"assistant","config":{"shared":true},
+        "conversation":{"id":"room","kind":"chat","scope":"personal","owner_actor":"human:lee"},
+        "learned":{"strategy":"goal-label"},
+        "message":{"id":"a","from_actor":"human:lee","body":"Hello","refs":{"assistant":true}}}"#).unwrap();
+    let first = sections(&a);
+    a.set("id", Json::string("two"));
+    a.set("branch_sync_problem", Json::string("histories differ"));
+    a.set("run_header", Json::string("header-label"));
+    a.set("message", Json::parse(r##"{"id":"b","from_actor":"human:lee","body":"Again","refs":{"assistant":true,
+        "voice":true,"page":{"path":"#/docs/demo","title":"Demo"}}}"##).unwrap());
+    let next = sections(&a);
+    let lines = |plan: &Sections| -> Vec<String> {
+        plan.standing.iter().map(|i| plan.parts[*i].clone()).collect()
+    };
+    assert_eq!(lines(&first), lines(&next));
+    assert_eq!(next.standing[0], 0);
+    for label in ["privately assisting", "Human chat response contract", "goal-label"] {
+        assert!(holds(&next, &next.standing, label), "{label}");
+    }
+    let turn: Vec<usize> = (0..next.parts.len()).filter(|i| !next.standing.contains(i)).collect();
+    for label in ["Spoken turn:", "repository (histories differ)", "Currently viewing", "run is two", "header-label"] {
+        assert!(holds(&next, &turn, label) && !holds(&next, &next.instructions, label), "{label}");
+    }
+    assert!(!holds(&next, &next.instructions, "goal-label"));
+    assert!(holds(&next, &next.instructions, "You are assistant"));
+}
+
+#[test]
+fn cloud_guidance_stands_for_the_session_and_stays_off_pages() {
+    let mut a = Json::parse(r#"{"id":"one","bot":"ops","conversation":{"id":"room","kind":"task"},
+        "task":{"id":"job","checkpoint":"progress-label"},"message":{"from_actor":"human:lee","body":"Build"}}"#).unwrap();
+    assert!(!render(&a).contains("cloud machine"));
+    a.set("_cloud_machine", Json::parse(r#"{"systemd":true}"#).unwrap());
+    let plan = sections(&a);
+    assert!(holds(&plan, &plan.standing, CLOUD_VM) && holds(&plan, &plan.instructions, CLOUD_VM));
+    assert!(render(&a).contains("progress-label") && !holds(&plan, &plan.task, "progress-label"));
+    a.set("_cloud_machine", Json::new());
+    let small = render(&a);
+    assert!(small.contains(CLOUD_SANDBOX) && !small.contains("systemd-run") && !small.contains("needs no password"));
+    a.set("make_page", Json::parse(r#"{"task":{"id":"job"}}"#).unwrap());
+    assert!(!render(&a).contains("cloud machine"));
 }
