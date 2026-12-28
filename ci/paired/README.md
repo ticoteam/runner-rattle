@@ -53,3 +53,28 @@ counter change. An absent compiler sample cannot establish peak RSS.
 Keep unavailable samples and malformed pressure data visible separately
 from measured command failures. Host-wide changes cannot establish why
 a runner disconnected.
+
+## Recovery selection
+
+At 22:19:20 UTC on 2026-12-28 GitHub reported lost communication with
+[pair 2](https://github.com/ticoteam/runner-rattle/actions/runs/52389152318/job/162048979872)
+after 3,120 seconds and
+[pair 5](https://github.com/ticoteam/runner-rattle/actions/runs/52389152318/job/162048979865)
+after 3,121 seconds. Neither had a debug checkpoint. No observation identifies
+the command that was executing when contact was lost.
+
+The [separate recovery](https://github.com/ticoteam/runner-rattle/actions/runs/52398118923)
+uses trigger 0a1af11 and the same pinned 28ceb1f application. The workflow
+checks the Git blob IDs of pair.py, the composite action, resources.py,
+stamp.py and watch_unit.py against fa97879 before measurement.
+The report expects each run's actual SHA in the resource records.
+It identifies both replacement jobs by ID and accepts only complete pairs
+with successful command exits. A cold leg from one run can never seed a
+reported warm leg from the other.
+
+In the trusted reporting job, after both attempts finish, use
+`python3 ci/pair_report.py --recovery 52398118923`. Without that option
+the report selects only the original jobs, writes the incomplete data to
+`paired-results.json` and fails the five-pair check. The loss ledger keeps
+both failed jobs' times and any available billing records separate. For
+a replacement, the trigger interval starts with the recovery run.

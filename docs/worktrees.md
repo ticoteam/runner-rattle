@@ -433,6 +433,7 @@ report uncommitted changes and name AGENT.md when both sides changed it
 to different contents. This is a three-blob comparison. It makes no claim
 about whether a merge could resolve those changes. The fixture also checks
 the next clean fast-forward after the writer restores its draft.
-These follow-up cases await execution. Checkouts selected through a
+The [b5e61e9 storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52395124205/job/162069260910)
+passed the conflicting instruction and intervening draft cases. Checkouts selected through a
 different bot's shared_from field, arbitrary filenames, rebase and publication
 after rejection remain outside this diagnostic.

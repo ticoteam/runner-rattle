@@ -121,3 +121,12 @@ reference rows. These are counts of evidence links, with equivalence unknown.
 The [28ceb1f inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52387324121)
 has 1,420 partial links, 132 individual gaps, six unmapped and three
 exclusions. Its results belong to a separate candidate.
+
+The [b5e61e9 development inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52395124386)
+has 1,427 partial links, 125 individual gaps, six unmapped cases and three
+exclusions. It still covers 1,561 attributes with no extraction gaps.
+The [storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52395124205/job/162069260910)
+confirmed execution of the shared instruction conflict, adjacent draft,
+clone replacement and initial history groups. The [managed Pi data](performance.md)
+cover a different revision, 28ceb1f, with real process overlap and long
+streams. Neither result certifies the other source.

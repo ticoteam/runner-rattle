@@ -1,4 +1,5 @@
-"""Read a single fixed study as data. Never execute artifacts or publish logs."""
+"""Read explicitly pinned study jobs as data. Never execute artifacts or publish logs."""
+import argparse
 import json
 import math
 import os
@@ -7,12 +8,18 @@ import re
 import subprocess
 import tempfile
 
-from report import job_data, reduce_group
+from report import elapsed, job_data, reduce_group
 
 REPO = "ticoteam/runner-rattle"
 RUN = 52389152318
 DRIVER = "fa97879e195c0e740b13ae5eeba5af2f5e98a8b8"
 APP = "28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f"
+REFERENCE = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+TOOLCHAIN = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+ORIGINAL = {1: 162048979871, 2: 162048979872, 3: 162048979515, 4: 162048980040, 5: 162048979865}
+RECOVERY = 52398118923
+RECOVERY_REV = "0a1af11a3863ca1ddfa10689c85c7d50c4274ead"
+REPLACEMENTS = {2: 162079373831, 5: 162079373225}
 COMPILER = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
 STAGES = ["debug", "unit", "tests", "edit", "proof", "optimized", "validation", "opt-edit"]
 BUILDS = ("debug", "debug-noop", "debug-edit", "unit", "proofs",
@@ -130,11 +137,12 @@ def check_binary(folder, item, mode, number, leg, source_id):
             assert (folder / f"{mode}-{label}-{flag}.txt").read_text().strip() == expected
 
 
-def read_leg(folder, number, leg):
+def read_leg(folder, number, leg, run):
     data = json.loads((folder / "pair.json").read_text())
     info = data["identity"]
-    assert info["revision"] == DRIVER and info["app_revision"] == APP
-    assert info["run"] == str(RUN) and info["attempt"] == "1"
+    assert info["revision"] == run["head_sha"] and info["app_revision"] == APP
+    assert info["run"] == str(run["id"]) and info["attempt"] == "1"
+    assert info["reference"] == REFERENCE and info["toolchain"] == TOOLCHAIN
     assert info["round"] == number and info["cache"] == leg
     assert info["compiler"] == COMPILER and info["bazel"] == "9.3.1"
     assert info["flags"] == ["--jobs=3", "--sandbox_default_allow_network=false"]
@@ -152,8 +160,8 @@ def read_leg(folder, number, leg):
     phases, ram = {}, set()
     for line in (folder / "phases.jsonl").read_text().splitlines():
         row = json.loads(line)
-        assert row["revision"] == DRIVER and row["app_revision"] == APP
-        assert row["run"] == str(RUN) and row["attempt"] == "1"
+        assert row["revision"] == run["head_sha"] and row["app_revision"] == APP
+        assert row["run"] == str(run["id"]) and row["attempt"] == "1"
         assert row["cache"] == leg and row["round"] == str(number)
         assert row["architecture"] == "x86_64" and row["cores"] == 4
         assert type(row["exit_code"]) is int and row["exit_code"] == 0
@@ -177,16 +185,16 @@ def read_leg(folder, number, leg):
     return data
 
 
-def collect_job(job, number, timing):
-    assert job["run_attempt"] == 1 and job["name"] == f"Checked pair {number}"
+def collect_job(job, number, timing, run):
+    assert job["run_attempt"] == 1 and job["run_id"] == run["id"]
     counts = read_counts(api(f"jobs/{job['id']}/logs").decode(errors="replace").splitlines())
-    result = dict(job=job["id"], timing=timing)
+    result = dict(job=job["id"], run=run["id"], driver=run["head_sha"], timing=timing)
     for leg in LEGS:
         suffix = "transfer" if leg == "cold" else "opt-edit"
         with tempfile.TemporaryDirectory() as temp:
-            subprocess.run(["gh", "run", "download", str(RUN), "-R", REPO, "-D", temp,
+            subprocess.run(["gh", "run", "download", str(run["id"]), "-R", REPO, "-D", temp,
                             "-n", f"pair-{number}-1-{leg}-{suffix}"], check=True)
-            data = result[leg] = read_leg(Path(temp), number, leg)
+            data = result[leg] = read_leg(Path(temp), number, leg, run)
         data["actions"] = {stage: counts[leg, stage] for stage in BUILDS}
     for mode in MODES:
         assert result["cold"]["builds"][mode]["original"] == result["warm"]["builds"][mode]["original"]
@@ -217,31 +225,84 @@ def summarize(samples):
     return summary
 
 
-def main():
-    if not __debug__ or os.environ.get("GITHUB_ACTIONS") != "true":
-        raise SystemExit("Requires a trusted measurement job with assertions enabled")
-    counts_controls()
-    pressure_controls()
-    run = json.loads(api(f"runs/{RUN}/attempts/1"))
-    assert run["head_sha"] == DRIVER and run["head_branch"] == "mchusma/runner-rattle"
-    assert run["path"] == ".github/workflows/paired.yml" and run["event"] == "push"
-    assert run["head_repository"]["full_name"] == REPO and run["actor"]["login"] == "mchusma"
+def workflow(run_id, revision, path, expected):
+    run = json.loads(api(f"runs/{run_id}/attempts/1"))
+    assert run["id"] == run_id and run["run_attempt"] == 1
+    assert run["head_sha"] == revision and run["head_branch"] == "mchusma/runner-rattle"
+    assert run["path"] == ".github/workflows/" + path and run["event"] == "push"
+    assert run["head_repository"]["full_name"] == REPO
+    assert run["actor"]["login"] == run["triggering_actor"]["login"] == "mchusma"
     assert run["status"] == "completed"
-    jobs = json.loads(api(f"runs/{RUN}/attempts/1/jobs"))["jobs"]
-    assert len(jobs) == 5
+    jobs = json.loads(api(f"runs/{run_id}/attempts/1/jobs"))["jobs"]
+    assert len(jobs) == len(expected)
+    by_id = {job["id"]: job for job in jobs}
+    for n, job_id in expected.items():
+        job = by_id[job_id]
+        assert job["name"] == f"Checked pair {n}" and job["run_id"] == run_id
+        assert job["run_attempt"] == 1 and job["head_sha"] == revision
     try:
-        billing = json.loads(api(f"runs/{RUN}/timing")).get("billable", {})
+        billing = json.loads(api(f"runs/{run_id}/timing")).get("billable", {})
     except subprocess.CalledProcessError:
         billing = {}
     charged = {j["job_id"]: j["duration_ms"] for b in billing.values() for j in b.get("job_runs", [])}
-    rows, gaps = {}, []
+    return run, by_id, charged
+
+
+def select(number, job, recover):
+    assert job["id"] == ORIGINAL[number]
+    if recover and number in REPLACEMENTS:
+        assert job["conclusion"] == "failure"
+        return RECOVERY, REPLACEMENTS[number]
+    return RUN, job["id"]
+
+
+def selection_controls():
     for n in NUMBERS:
-        job, = [j for j in jobs if j["name"] == f"Checked pair {n}"]
+        job = dict(id=ORIGINAL[n], conclusion="failure")
+        assert select(n, job, False) == (RUN, ORIGINAL[n])
+        want = (RECOVERY, REPLACEMENTS[n]) if n in REPLACEMENTS else (RUN, ORIGINAL[n])
+        assert select(n, job, True) == want
+        if n in REPLACEMENTS:
+            try:
+                select(n, dict(job, conclusion="success"), True)
+            except AssertionError:
+                continue
+            raise ValueError("Replaced a successful original sample")
+
+
+def main():
+    if not __debug__ or os.environ.get("GITHUB_ACTIONS") != "true":
+        raise SystemExit("Requires a trusted measurement job with assertions enabled")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--recovery", type=int, choices=[RECOVERY])
+    options = parser.parse_args()
+    counts_controls()
+    pressure_controls()
+    selection_controls()
+    studies = {RUN: workflow(RUN, DRIVER, "paired.yml", ORIGINAL)}
+    if options.recovery:
+        studies[RECOVERY] = workflow(RECOVERY, RECOVERY_REV, "paired-recovery.yml", REPLACEMENTS)
+    rows, gaps, losses = {}, [], []
+    for n in NUMBERS:
+        original_run, jobs, original_charges = studies[RUN]
+        first = jobs[ORIGINAL[n]]
+        run_id, job_id = select(n, first, options.recovery is not None)
+        if n in REPLACEMENTS:
+            assert first["conclusion"] == "failure"
+            losses.append(dict(pair=n, run=RUN, job=first["id"], result="lost communication",
+                               created_to_start_s=elapsed(first["created_at"], first["started_at"]),
+                               duration_s=elapsed(first["started_at"], first["completed_at"]),
+                               trigger_to_result_s=elapsed(original_run["created_at"], first["completed_at"]),
+                               billed_ms=original_charges.get(first["id"]),
+                               replacement=job_id if run_id == RECOVERY else None))
+        run, selected, charged = studies[run_id]
+        job = selected[job_id]
         try:
-            rows[n] = collect_job(job, n, job_data(job, run, charged))
-        except (AssertionError, ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
-            gaps.append(dict(pair=n, job=job["id"], result=job["conclusion"], issue=type(error).__name__))
-    result = dict(run=RUN, revision=DRIVER, app_revision=APP, samples=rows, rejected=gaps)
+            rows[n] = collect_job(job, n, job_data(job, run, charged), run)
+        except (AssertionError, ValueError, TypeError, OSError, KeyError, subprocess.CalledProcessError) as error:
+            gaps.append(dict(pair=n, run=run_id, job=job_id, result=job["conclusion"], issue=type(error).__name__))
+    result = dict(run=RUN, revision=DRIVER, app_revision=APP, recovery=options.recovery,
+                  original_losses=losses, samples=rows, rejected=gaps)
     try:
         result["summary"] = summarize(rows)
     finally:
