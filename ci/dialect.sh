@@ -13,7 +13,8 @@ rustc --version
 TICO_BUILD_ID=$(python3 ci/stamp.py)
 export TICO_BUILD_ID
 flags=(--edition=2024 --remap-path-prefix="$out=diagnostic" -A dead_code)
-rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
-"$out/unit" --test-threads=1
-rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
-bash ci/test.sh "$out/runner" "$PWD/reference"
+export MEASURE_FLAVOR=diagnostic
+python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
+python3 ci/resources.py unit "$out/unit" --test-threads=1
+python3 ci/resources.py compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
+python3 ci/resources.py suite bash ci/test.sh "$out/runner" "$PWD/reference"

@@ -22,9 +22,15 @@ jobs:
             formal
             runner-rs
           persist-credentials: false
-      - run: python3 ci/inventory.py reference/runner-rs
+      - run: python3 ci/resources.py inventory python3 ci/inventory.py reference/runner-rs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: reference-inventory
           path: inventory/
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-inventory
+          path: measurements/
+          if-no-files-found: warn

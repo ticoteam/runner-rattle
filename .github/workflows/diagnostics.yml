@@ -25,3 +25,12 @@ jobs:
           persist-credentials: false
       - name: Exercise common syntax and synthetic tests
         run: bash ci/dialect.sh
+      - name: Verify phase accounting and expected failure capture
+        if: always()
+        run: python3 ci/check_resources.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-diagnostics
+          path: measurements/
+          if-no-files-found: warn

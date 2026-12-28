@@ -6,6 +6,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
+from resources import metrics
 
 binary, mode = sys.argv[1:3]
 args = [binary, "--delivery"]
@@ -41,4 +45,5 @@ row.update(
     system_cpu_s=cost.ru_stime,
     peak_rss_kib=cost.ru_maxrss,
 )
+row.update(metrics(cost, elapsed_us / 1e6), exit_code=0)
 print(json.dumps(row, sort_keys=True))

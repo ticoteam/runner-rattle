@@ -11,4 +11,4 @@ curl --fail --location --silent --show-error --retry 3 \
 echo "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  $RUNNER_TEMP/bazel" | sha256sum --check --status
 chmod +x "$RUNNER_TEMP/bazel"
 echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-"$RUNNER_TEMP/bazel" version
+"$RUNNER_TEMP/bazel" --batch version

@@ -23,7 +23,7 @@ jobs:
           path: toolchain
           persist-credentials: false
       - name: Compare source spellings with pinned toolchain
-        run: python3 ci/compatibility.py toolchain/rattle
+        run: python3 ci/resources.py compatibility python3 ci/compatibility.py toolchain/rattle
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: compatibility
@@ -31,7 +31,7 @@ jobs:
           if-no-files-found: error
       - run: bash ci/bazel.sh
       - name: Resolve checked rules and test harness
-        run: bazel query 'deps(//:runner_test) + deps(//:optimized)' --output=label_kind | wc -l
+        run: python3 ci/resources.py graph bazel --batch query 'deps(//:runner_test) + deps(//:optimized)' --output=label_kind | wc -l
         shell: bash
       - name: Check compiler availability
         id: cache
@@ -46,6 +46,12 @@ jobs:
           echo '::warning::Compiler unavailable. Graph only. All Rattle builds, tests and proofs skipped.'
           echo '## GRAPH ONLY — no Rattle verdict' >> "$GITHUB_STEP_SUMMARY"
           echo 'Compiler bootstrap cache missing. Compilation, tests and proofs were skipped.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-graph
+          path: measurements/
+          if-no-files-found: warn
   checked:
     name: Checked Rattle builds, proofs and functional tests
     needs: graph
@@ -79,3 +85,9 @@ jobs:
           fail-on-cache-miss: true
       - run: bash ci/bazel.sh
       - run: bash ci/checked.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-checked
+          path: measurements/
+          if-no-files-found: warn
