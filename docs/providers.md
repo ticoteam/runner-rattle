@@ -347,4 +347,6 @@ provider is queried.
 
 ### Antigravity ownership, D119
 
-[Lifetime checks](../tests/providers/agy_lifetime.py) use blank lines, a truncated provider message, ignored termination signals and process-owned file locks. The protocol harness exercises reuse of a single plan home. The managed fixture still launches separate processes for successive plan or personal turns. It checks lifetime and room cleanup. Warm managed plan reuse and preserving the room inode across a refresh remain open.
+[Lifetime checks](../tests/providers/agy_lifetime.py) use blank lines, a truncated provider message, ignored termination signals and process-owned file locks. [D119 diagnostics](https://github.com/ticoteam/runner-rattle/actions/runs/52366389844/job/161971039286) passed the direct protocol reuse case and cold managed turns.
+
+D123 adds a five-turn managed case. A reusable thread with a prevalidated synthetic Antigravity payer label can keep the same home across matching turns. Revision, encoding and plan changes must each replace the process. The runner checks the home receipt before selection and again after start acknowledgment. An orderly stop waits for retirement receipts up to the existing shutdown deadline. No real sign-in data enters the fixture. Plans awaiting delivery, scoped shell slots and personal room copies remain cold.

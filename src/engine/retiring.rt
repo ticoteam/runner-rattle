@@ -8,6 +8,8 @@ pub(super) struct Retiring {
 }
 
 impl Retiring {
+    pub fn pending(&self) -> bool { !self.children.is_empty() }
+
     pub fn retire(&mut self, mut old: Parked) {
         old.host.poll_gateway(None);
         old.stop();

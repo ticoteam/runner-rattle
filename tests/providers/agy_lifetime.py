@@ -90,6 +90,8 @@ for line in sys.stdin:
         if case.startswith("plan-"):
             kept = home / "fixture-format"
             row["format"] = kept.read_text()
+            row["inode"] = home.stat().st_ino
+            row["homes"] = len(list(home.parent.glob("acp-plan-*")))
         if case.startswith("room-"):
             kept = Path.cwd() / ".git/HEAD"
             row.update(room())
@@ -156,8 +158,18 @@ class Hub(Handler):
     def job(self, case):
         attempt = dict(id=case, bot="fixture", prompt=case, config=dict(runtime="antigravity"), lease_seconds=90)
         if case.startswith("plan-"):
-            attempt.update(subscriptions=[dict(PLAN, source="agent")], attempt_credential_required=True,
-                           attempt_credential=dict(PLAN, billing="subscription", encoding="unified"))
+            plan = dict(PLAN)
+            encoding = "unified"
+            if case.startswith("plan-warm"):
+                attempt["thread_id"] = self.server.thread
+                if case in ("plan-warm3", "plan-warm4", "plan-warm5"):
+                    plan["revision"] += 1
+                if case in ("plan-warm4", "plan-warm5"):
+                    encoding = "legacy"
+                if case == "plan-warm5":
+                    plan["id"] = "other"
+            attempt.update(subscriptions=[dict(plan, source="agent")], attempt_credential_required=True,
+                           attempt_credential=dict(plan, billing="subscription", encoding=encoding))
         elif case.startswith("room-"):
             attempt.update(bot="assistant", personal=True, conversation=dict(
                 id="chat", kind="chat", scope="personal", owner_actor="human:fixture"))
@@ -277,6 +289,17 @@ def plans(root):
     assert not homes(root) and not list((root / STATE).glob(".rattle-slot-*")), "plan home retained"
 
 
+def kept_plans(root):
+    first, same, changed, legacy, other = rows(root / "prompts")
+    assert first["pid"] == same["pid"] and first["home"] == same["home"]
+    assert first["inode"] == same["inode"]
+    assert [r["format"] for r in (first, same, changed, legacy, other)] == ["unified"] * 3 + ["legacy"] * 2
+    launches = (first, changed, legacy, other)
+    assert len({row["pid"] for row in launches}) == len({row["home"] for row in launches}) == 4
+    assert all(row["homes"] == 1 for row in (*launches, same)), "older process home not released"
+    assert not homes(root) and not list((root / STATE).glob(".rattle-slot-*"))
+
+
 def rooms(root):
     one, two = rows(root / "prompts")
     # The pin keeps one process and folder here. The engine does not park a
@@ -294,7 +317,7 @@ def partial(root):
     assert not (root / "prompts").exists()
 
 
-CHECKS = {"partial": partial, "one": warm, "plan-one": plans, "room-one": rooms}
+CHECKS = {"partial": partial, "one": warm, "plan-one": plans, "room-one": rooms, "plan-warm1": kept_plans}
 
 
 def output(binary):
@@ -359,4 +382,5 @@ if __name__ == "__main__":
     supervised(program, "partial")
     supervised(program, "one", "two", "three")
     supervised(program, "plan-one", "plan-two")
+    supervised(program, *(f"plan-warm{i}" for i in range(1, 6)))
     supervised(program, "room-one", "room-two")

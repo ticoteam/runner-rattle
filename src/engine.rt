@@ -389,10 +389,11 @@ impl Engine {
             logical.as_str()
         } else { attempt.get("thread_id").text() };
         let program = resume::program(&self.config, &attempt);
+        let keeper_plan = crate::accounts::activation::keeper_plan(&attempt);
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty() && program.is_some()
             && !worktrees::notes::selected(&self.config, &attempt)
             && !attempt.get("config").get("memory_pass").flag()
-            && !attempt.get("_managed_plans").flag()
+            && (!attempt.get("_managed_plans").flag() || (plans_ok && keeper_plan.is_some()))
             && matches!(attempt.get("browser_exit"), Json::Null)
             && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
@@ -416,6 +417,7 @@ impl Engine {
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),
             attempt.get("synthetic_subscription").get("revision").clone(),
+            keeper_plan.cloned().unwrap_or(Json::Null),
             launch, Json::Text(crate::turn::key(&attempt)),
             attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
             attempt.get("bot_session_epoch").clone(),
@@ -426,7 +428,7 @@ impl Engine {
         if keep {
             let mut index = 0;
             while index < self.parked.len() {
-                if self.parked[index].host.transcript_current() &&
+                if self.parked[index].host.plan_intact() && self.parked[index].host.transcript_current() &&
                     self.parked[index].host.quiet_child(&self.parked[index].child) { index += 1; }
                 else {
                     let old = self.parked.remove(index);
@@ -1465,6 +1467,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         crate::flight::flush_git(&runner.flight, &runner.directory);
         advanced?;
         if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&
+            runner.parked.is_empty() && !runner.retiring.pending() &&
             runner.workers.iter().all(|w| w.exited && w.sealed) {
             // A sealed worker has committed its terminal payload. Drain normally
             // while the hub is reachable. Leave failed uploads to startup replay.

@@ -26,6 +26,14 @@ pub(super) struct History {
     home: Option<fixture::Home>,
 }
 
+impl Host {
+    pub(crate) fn plan_intact(&self) -> bool {
+        if !self.config.has("_acp_plan_encoding") { return true; }
+        self.acp_history.home.as_ref().is_some_and(|home|
+            home.intact(self.config.get("_acp_plan_encoding").text()))
+    }
+}
+
 pub(super) fn plan_home(h: &mut Host) -> Option<String> {
     let root = h.config.get("home").text();
     if !h.config.has("_acp_plan_encoding") { return Some(root.to_string()); }

@@ -54,6 +54,18 @@ pub fn prepare(config: &Json, a: &mut Json) -> bool {
     true
 }
 
+// Only a fully matched, pre-delivered Antigravity label has a stable
+// identity before keeper selection. Never lend a pending or routed plan,
+// a command slot, or a plan for which the hub supplied no revision.
+pub fn keeper_plan(a: &Json) -> Option<&Json> {
+    if !a.get("_managed_plans").flag() || a.get("_attempt_shell").flag() ||
+        a.get("config").get("runtime").text() != "antigravity" { return None; }
+    let [row] = a.get("_paid_labels").list() else { return None };
+    if row.get("source").text() == "attempt" && row.get("runtime").text() == "antigravity" &&
+        row.get("revision").number() > 0 && matches!(row.get("encoding").text(), "legacy" | "unified") &&
+        plans::valid(row) { Some(row) } else { None }
+}
+
 pub fn available(a: &Json, runtime: &str) -> bool {
     a.get("_managed_plans").flag() && a.get("subscriptions").list().iter()
         .any(|row| metadata(row) && row.get("runtime").text() == runtime)

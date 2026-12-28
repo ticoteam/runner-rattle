@@ -272,6 +272,12 @@ impl Worker {
     }
 
     pub(super) fn resume(&mut self, parked: Parked, retiring: &mut super::retiring::Retiring, now: u64) -> Result<(), String> {
+        if !parked.host.plan_intact() {
+            retiring.retire(parked);
+            self.interrupted = true;
+            self.exited = true;
+            return Err("Plan home changed during start. Held for review".to_string());
+        }
         if !parked.host.transcript_current() {
             retiring.retire(parked);
             self.interrupted = true;
