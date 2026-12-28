@@ -1,0 +1,36 @@
+name: Pre-fix copy receipt control (dialect only)
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/copy-control.yml']
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 1f17e5c4d672c240c6b2ef08a927a301d9d0513b
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          sparse-checkout: |
+            ci
+            tests/worktrees
+          persist-credentials: false
+      - name: Require the specific duplicate launch on the unmodified prior runner
+        env:
+          DIALECT_LANE: lock-control
+        run: |
+          cp control/tests/worktrees/copy_{overlap,retry}.py tests/worktrees/
+          git diff --exit-code -- src supervisor.py child_reaper.c
+          bash control/ci/dialect.sh
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pre-fix-copy-${{ github.run_attempt }}
+          path: measurements/

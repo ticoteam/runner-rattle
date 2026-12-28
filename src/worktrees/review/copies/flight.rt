@@ -59,9 +59,11 @@ impl Flight {
     }
 
     // Never attach a late receipt to a recovered checkout, even at the same path.
-    pub fn finish(&self, success: bool) -> Answer<()> {
-        let _held = storage::lock(&self.root)?;
-        let _gate = crate::repositories::guard(&self.base)?;
+    pub fn finish(&self, success: bool) -> Answer<bool> {
+        // A sibling update-ref may briefly own a lock in this same base.
+        // No receipt is safe to apply or discard until we can inspect it.
+        let Ok(_held) = storage::lock(&self.root) else { return Ok(false) };
+        let Ok(_gate) = crate::repositories::guard(&self.base) else { return Ok(false) };
         let mut row = storage::read(&self.marker)?.ok_or_else(|| CHANGED.to_string())?;
         if row.stringify() != self.registration ||
             row.get("expected_base").text() != storage::identity(&self.base)? { return Err(CHANGED.to_string()); }
@@ -74,6 +76,6 @@ impl Flight {
             row.set("backup_head", Json::string(&self.head));
             storage::store(&self.root, &self.marker, &row)?;
         }
-        Ok(())
+        Ok(true)
     }
 }

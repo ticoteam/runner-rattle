@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 
 from copy_retry import Fixture, WIP, wrapped
 from maintenance import Hub
@@ -85,7 +86,10 @@ def check(fix, count):
                 wait(proc, lambda: any(all("in time" in r.get(name, {}).get("backup_error", "")
                                            for name in slow) for r in hub.reports), 20)
                 assert all(fix.ref(WIP + name) is None for name in slow)
-            assert sorted(line.split()[0] for line in record.read_text().splitlines()) == slow
+                assert (fix.root / "lock-released").exists()
+                assert not (fix.base / ".git/probe.lock").exists()
+            counts = Counter(line.split()[0] for line in record.read_text().splitlines())
+            assert counts == Counter(slow), ("stalled copy starts", counts)
             print(f"copy overlap: {count} stalled, healthy verified, {hub.passes} passes, "
                   f"{len(hub.reports)} reports in {time.monotonic() - start:.3f}s")
         finally:

@@ -32,6 +32,17 @@ if [[ ${DIALECT_LANE:-all} == core || ${DIALECT_LANE:-all} == all ]]; then
     python3 ci/resources.py unit "$out/unit" --test-threads=1 || failed=1
 fi
 python3 ci/resources.py compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
+if [[ ${DIALECT_LANE:-all} == lock-control ]]; then
+    # Only used on the separately checked-out pre-fix sources. Retain the
+    # command's failing exit code. No other assertion is the target failure.
+    if python3 ci/resources.py pre-fix-copy python3 tests/worktrees/copy_overlap.py "$out/runner" 2>&1 | tee "$out/control.log"; then
+        echo "The pre-fix runner did not reproduce duplicate starts"
+        exit 1
+    fi
+    grep -F 'copy lock held at timeout' "$out/control.log"
+    grep -E "AssertionError: .*stalled copy starts.*slow[0-8]': [2-9]" "$out/control.log"
+    exit 0
+fi
 python3 ci/resources.py suite bash ci/test.sh "$out/runner" "$PWD/reference" || failed=1
 if [[ ${PACE_CONTROL:-false} == true && ${DIALECT_LANE:-all} == core ]]; then
     for size in 1 10 30 0; do

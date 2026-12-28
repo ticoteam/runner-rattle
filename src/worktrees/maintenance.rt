@@ -269,6 +269,7 @@ impl Maintenance {
         }
         if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
         self.copies.waiting = false;
+        self.copies.listed(reply.body.get("worktrees"));
         let mut reports = Vec::new();
         let mut held = Vec::new();
         for link in reply.body.get("worktrees").list() {

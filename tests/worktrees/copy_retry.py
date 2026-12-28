@@ -48,7 +48,44 @@ def wrapped():
         return capture(proc, cancelled, **kw)
 
     supervisor.git_capture = limited
-    return supervisor.main()
+    if not (root / "short").exists():
+        return supervisor.main()
+
+    # Let a completed write encounter another writer's lock. It stays
+    # through receipt delivery and leaves on the next supervisor request.
+    action = supervisor.Processes.action
+    lock = root / "projects/repos/app/.git/probe.lock"
+    receipt = root / "lock-released"
+    held = None
+
+    def release():
+        nonlocal held
+        if held is not None:
+            import os
+            with held:
+                info = lock.lstat()
+                assert info.st_nlink == 1 and os.path.samestat(info, os.fstat(held.fileno()))
+                lock.unlink()
+            held = None
+            receipt.touch()
+
+    def probe(self, req):
+        nonlocal held
+        release()
+        reply = action(self, req)
+        if req["op"] == "poll" and not receipt.exists():
+            ids = [e["id"] for e in reply["events"] if e["op"] == "exit"
+                   and e.get("timed_out") and e["id"].startswith("svc-copy-")]
+            if ids:
+                held = lock.open("x")
+                print("copy lock held at timeout", ids, file=sys.stderr, flush=True)
+        return reply
+
+    supervisor.Processes.action = probe
+    try:
+        return supervisor.main()
+    finally:
+        release()
 
 
 class Reports(Hub):

@@ -47,6 +47,7 @@ impl Attempt {
 pub(crate) struct Copies {
     seen: Vec<(String, Option<Attempt>)>,
     running: Vec<Flight>,
+    receipts: Vec<(Flight, &'static str, u64)>,
     serial: u64,
     pub waiting: bool,
 }
@@ -99,6 +100,10 @@ fn save(place: &Place, path: &str, attempt: &Attempt, reason: &str, now: u64) ->
 impl Copies {
     pub fn pending(&self) -> bool { !self.running.is_empty() }
 
+    pub fn listed(&mut self, links: &Json) {
+        self.receipts.retain(|(job, _, _)| links.list().iter().any(|link| link.get("id").text() == job.id));
+    }
+
     pub fn event(&mut self, event: &Json, now: u64, report: &mut Json) -> bool {
         if event.get("op").text() != "exit" { return false; }
         let Some(index) = self.running.iter().position(|job| job.key == event.get("id").text())
@@ -107,12 +112,24 @@ impl Copies {
         let reason = if event.get("timed_out").flag() { DEADLINE }
             else if matches!(event.get("code"), Json::Num(n) if n == "0") { "" }
             else { "Git copy failed" };
-        if job.finish(reason.is_empty()).is_err() {
-            self.seen.retain(|entry| entry.0 != job.id);
-            return false;
+        self.confirm(job, reason, now, now, report)
+    }
+
+    fn confirm(&mut self, job: Flight, reason: &'static str, noted: u64, now: u64, report: &mut Json) -> bool {
+        match job.finish(reason.is_empty()) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.receipts.push((job, reason, noted));
+                self.waiting = true;
+                return false;
+            }
+            Err(_) => {
+                self.seen.retain(|entry| entry.0 != job.id);
+                return false;
+            }
         }
         let error = if reason.is_empty() { String::new() } else { describe(reason) };
-        let attempt = Attempt { noted: now, age: 0, timed_out: reason == DEADLINE, error };
+        let attempt = Attempt { noted, age: 0, timed_out: reason == DEADLINE, error };
         let _ = save(&job.place(), &job.path, &attempt, reason, now);
         let mut changed = false;
         if let Json::List(rows) = report {
@@ -137,6 +154,20 @@ impl Copies {
     /// or the commits reach the base.
     pub(crate) fn pass(&mut self, place: &Place, row: &Json, allowed: bool, now: u64,
         result: &mut Json) {
+        if let Some(index) = self.receipts.iter().position(|(job, _, _)| job.id == place.id) {
+            let (job, reason, noted) = self.receipts.swap_remove(index);
+            if job.path != row.get("workspace_path").text() || job.place().base != place.base ||
+                job.place().root != place.root || row.get("state").text() != "present" {
+                self.seen.retain(|entry| entry.0 != place.id);
+                return;
+            }
+            let mut reports = Json::List(vec![result.clone()]);
+            if self.confirm(job, reason, noted, now, &mut reports) {
+                if let Some(report) = reports.list().first() { *result = report.clone(); }
+                return;
+            }
+            if self.receipts.iter().any(|(job, _, _)| job.id == place.id) { return; }
+        }
         if row.get("state").text() != "present" {
             // A restored checkout has a new Git folder and its own record.
             self.seen.retain(|entry| entry.0 != place.id);
