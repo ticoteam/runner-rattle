@@ -285,6 +285,12 @@ impl Accounts {
         if !self.enabled { return; }
         self.now = now;
         let id = event.get("id").text();
+        if id == "svc-auth-agy-usage" {
+            for window in self.after_usage.event(event, self.epoch.saturating_add(now / 1000)) {
+                self.remember(window, now);
+            }
+            return;
+        }
         if id.starts_with("svc-auth-profile-") {
             if let Some(named) = &mut self.named { named.event(event, now); }
             return;
@@ -360,6 +366,7 @@ impl Accounts {
         self.now = now;
         self.expire(now);
         self.plans.sweep(now);
+        self.after_usage.tick(config, now, closed, actions);
         self.jobs.retain(|job| !job.finished() || now.saturating_sub(job.received) <
             if matches!(job.kind.as_str(), "usage" | "recheck") { 1_800_000 } else { 3_600_000 });
         for (i, tag, path, every) in [

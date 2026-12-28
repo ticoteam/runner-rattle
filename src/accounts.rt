@@ -11,6 +11,7 @@ mod credits;
 pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
+mod after_usage;
 mod named;
 pub(crate) mod profile;
 pub(crate) mod activation;
@@ -173,6 +174,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Accounts {
+    after_usage: after_usage::Queue,
     catalog: catalog::Catalog,
     gates: windows::Gates,
     marks: marks::Marks,
@@ -560,8 +562,9 @@ impl Accounts {
         config.set("account_profiles", Json::List(result));
     }
 
-    pub fn busy(&self) -> bool { self.jobs.iter().any(|w| !w.finished()) }
+    pub fn busy(&self) -> bool { self.after_usage.running() || self.jobs.iter().any(|w| !w.finished()) }
     pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        self.after_usage.stop(actions);
         if let Some(named) = &mut self.named { named.shutdown(actions); }
         for row in &self.jobs { if row.live() { actions.push(kill(&row.id)); } }
     }

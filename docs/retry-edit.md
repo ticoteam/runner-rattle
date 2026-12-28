@@ -2,7 +2,7 @@
 
 This is the maintenance edit in item 5 of the [comparison plan](../COMPARISON.md). A fresh agent made it after the baseline freeze, on top of `1b85743`.
 
-**Nothing here has been compiled, proved or run yet.** The author ran no parser, build, test or lint. Hosted results belong to the coordinator and should be added with their run links.
+The worker ran no local checks. The [hosted diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497526) for `a9ae845` measured shortest gaps of 1.006 s by default, 0.206 s at 200 ms and 2.506 s at 2,500 ms. All 14 invalid cases and restart replay passed. The [core diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497443) passed deterministic deadlines. [Checked Rattle](https://github.com/ticoteam/runner-rattle/actions/runs/52360665486) is pending.
 
 ## Setting
 

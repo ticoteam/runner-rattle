@@ -21,7 +21,7 @@ REAPER = Path(__file__).resolve().with_name(".fixture-reaper")
 REAPER_SIGNALS = {signal.SIGCHLD, signal.SIGINT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2}
 
 PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
-             "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite"}
+             "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite", "agy_usage"}
 CLONE_DIRS = {".rattle-personal", ".rattle-fetch"}
 GIT = {"status", "rev-parse", "worktree", "check-ref-format",
        "symbolic-ref", "ls-files", "rev-list"}
@@ -786,6 +786,14 @@ class Processes:
                 return dict(error="provider file absent before allocation")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] == "agy_usage":
+                relative = req["cwd"]
+                if (key != "svc-auth-agy-usage" or req["args"] != ["--log-file", "usage.log", "usage", "--json"]
+                        or not re.fullmatch(r"state-[a-zA-Z0-9._-]{1,194}/agy-scratch/usage-[0-9a-f-]{36}", relative)
+                        or cwd != self.root / relative or not cwd.is_dir()
+                        or cwd.stat().st_mode & 0o777 != 0o700):
+                    raise ValueError("invalid synthetic usage home")
+                env.update(HOME=str(cwd), AGY_CLI_DISABLE_AUTO_UPDATE="true")
             if req["provider"] in ("pi", "codex", "claude", "antigravity", "login"):
                 temp = self.root / "computer-tmp"
                 if temp.is_dir() and below(self.root, temp) == temp:

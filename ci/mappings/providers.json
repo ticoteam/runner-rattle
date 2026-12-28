@@ -1,4 +1,8 @@
 {
+  "src/agy_usage.rs:311": ["tests/accounts/after_usage.py","per-plan unit boundary and duplicate suppression"],
+  "src/agy_usage.rs:320": ["tests/accounts/after_usage.py","private copy of label and revision only"],
+  "src/agy_usage.rs:367": ["tests/accounts/after_usage.py","timeout with detached child then reuse"],
+  "src/agy_usage.rs:411": ["tests/accounts/after_usage.py","synthetic HOME and clean reader environment"],
   "src/hosts/claude.rs:6651": ["tests/afterwatch/claude_stop.py","selected shell and unlisted stray"],
   "src/hosts/claude.rs:6695": ["tests/afterwatch/claude_stop.py","interrupt and stubborn"],
   "src/hosts/claude.rs:6768": ["tests/afterwatch/claude_stop.py","ended with unrelated bystander"],

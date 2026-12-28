@@ -135,6 +135,9 @@ impl Services {
         self.accounts.hint(key);
     }
     pub fn account_start(&mut self, attempt: &Json) -> bool { self.accounts.start(attempt) }
+    pub fn after_usage(&mut self, config: &Json, attempt: &Json, now: u64) {
+        self.accounts.after_usage(config, attempt, now);
+    }
     pub fn host_identity(&self, config: &Json, attempt: &mut Json) -> Json {
         self.accounts.host(config, attempt)
     }

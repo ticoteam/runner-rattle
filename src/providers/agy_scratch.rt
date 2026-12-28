@@ -11,7 +11,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 const FOLDER: &str = "agy-scratch";
-const KINDS: [&str; 3] = ["check", "login", "run"];
+const KINDS: [&str; 4] = ["check", "login", "run", "usage"];
 const ENTRIES: u64 = 200_000;
 const DEPTH: u64 = 64;
 
@@ -25,6 +25,16 @@ pub(crate) struct Scratch {
 impl Scratch {
     // Relative to the disposable supervisor root.
     pub(crate) fn path(&self) -> &str { self.path.as_str() }
+
+    // The generated marker identifies a synthetic plan revision only.
+    pub(crate) fn usage_marker(&self, marker: &str) -> Option<()> {
+        if !self.name.starts_with("usage-") || !self.intact() { return None; }
+        let directory = folder(&under(&self.root, &self.name))?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(under(&directory, "fixture-plan")).ok()?;
+        file.write_all(marker.as_bytes()).ok()?;
+        if self.intact() { Some(()) } else { None }
+    }
 
     pub(crate) fn intact(&self) -> bool {
         if !original(&self.lock, &under(&self.root, &format!("{}.lock", self.name))) { return false; }
@@ -286,7 +296,7 @@ mod tests {
         let early = format!("{dir}/{FOLDER}/check-{}", crate::engine::id().unwrap());
         fs::create_dir(&early).unwrap();
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(format!("{early}.lock")).unwrap();
-        assert_eq!(sweep_in(&state), 5);
+        assert_eq!(sweep_in(&state), KINDS.len() as u64 + 2);
         assert_eq!(count(&dir), 0);
         let mode = fs::metadata(format!("{dir}/{FOLDER}")).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o711);

@@ -1,0 +1,147 @@
+//! Serialize synthetic Antigravity usage reads without waiting on the turn.
+//! A queued item snapshots only the held plan label and revision. No provider
+//! response or fixture text is written to the journal or included in errors.
+use super::{Accounts, Json, Window, kill, report, window};
+use crate::providers::agy_scratch::{self, Scratch};
+use std::collections::VecDeque;
+
+const ID: &str = "svc-auth-agy-usage";
+const INTERVAL: u64 = 600_000;
+
+struct Read {
+    attempt: Json,
+    marker: String,
+}
+
+struct Child {
+    job: Read,
+    home: Scratch,
+    output: String,
+    deadline: u64,
+    stopped: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Queue {
+    recent: Vec<(String, u64)>,
+    pending: VecDeque<Read>,
+    child: Option<Child>,
+}
+
+impl Accounts {
+    pub(crate) fn after_usage(&mut self, config: &Json, attempt: &Json, now: u64) {
+        if !self.enabled || !config.get("synthetic_agy_usage").flag() ||
+            attempt.get("config").get("runtime").text() != "antigravity" { return; }
+        let aid = attempt.get("id").text();
+        let spec = attempt.get("synthetic_subscription");
+        let id = spec.get("id").text();
+        let Some(revision) = self.plans.agy_revision(aid, id) else { return };
+        if !super::subscribed(attempt, "antigravity") || !self.after_usage.reserve(id, now) { return; }
+        let mut snapshot = Json::new();
+        snapshot.set("id", Json::string(aid));
+        let mut runtime = Json::new();
+        runtime.set("runtime", Json::string("antigravity"));
+        snapshot.set("config", runtime);
+        let mut marker = Json::new();
+        marker.set("id", Json::string(id));
+        marker.set("revision", Json::uint(revision));
+        let mut plan = marker.clone();
+        plan.set("synthetic", Json::Flag(true));
+        plan.set("runtime", Json::string("antigravity"));
+        plan.set("kind", Json::string("antigravity_login"));
+        snapshot.set("synthetic_subscription", plan);
+        self.after_usage.pending.push_back(Read { attempt: snapshot, marker: marker.stringify() });
+    }
+}
+
+impl Queue {
+    pub(super) fn running(&self) -> bool { self.child.is_some() }
+
+    fn reserve(&mut self, id: &str, now: u64) -> bool {
+        self.recent.retain(|(_, at)| now.saturating_sub(*at) < INTERVAL);
+        if self.recent.iter().any(|(name, _)| name == id) { return false; }
+        self.recent.push((id.to_string(), now));
+        true
+    }
+
+    pub(super) fn stop(&mut self, actions: &mut Vec<Json>) {
+        self.pending.clear();
+        if let Some(child) = &mut self.child {
+            if !child.stopped { actions.push(kill(ID)); }
+            child.stopped = true;
+        }
+    }
+
+    pub(super) fn tick(&mut self, config: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
+        if closed { self.stop(actions); return; }
+        if let Some(child) = &mut self.child {
+            if now >= child.deadline && !child.stopped {
+                actions.push(kill(ID));
+                child.stopped = true;
+            }
+            return;
+        }
+        let Some(job) = self.pending.pop_front() else { return };
+        let base = format!("state-{}", config.get("runner_id").text());
+        let Some(home) = agy_scratch::create(&base, "usage") else { return };
+        if home.usage_marker(&job.marker).is_none() { return; }
+        let mut action = Json::op("spawn");
+        action.set("id", Json::string(ID));
+        action.set("provider", Json::string("agy_usage"));
+        action.set("cwd", Json::string(home.path()));
+        action.set("args", Json::List(vec![Json::string("--log-file"), Json::string("usage.log"),
+            Json::string("usage"), Json::string("--json")]));
+        let timeout = match config.get("synthetic_agy_timeout_ms").number() {
+            n if (100..=30_000).contains(&n) => n,
+            _ => 30_000,
+        };
+        self.child = Some(Child { job, home, output: String::new(),
+            deadline: now.saturating_add(timeout), stopped: false });
+        actions.push(action);
+    }
+
+    pub(super) fn event(&mut self, event: &Json, epoch: u64) -> Vec<Window> {
+        let mut result = Vec::new();
+        match event.get("op").text() {
+            "in" => {
+                if let Some(child) = &mut self.child {
+                    let line = event.get("line").text();
+                    if child.output.len().saturating_add(line.len()) >= 1 << 20 {
+                        child.deadline = 0;
+                    } else if child.deadline != 0 {
+                        child.output.push_str(line);
+                        child.output.push('\n');
+                    }
+                }
+            }
+            "exit" => {
+                let Some(child) = self.child.take() else { return result };
+                if child.stopped || child.deadline == 0 || !matches!(event.get("code"), Json::Num(n) if n == "0") ||
+                    !child.home.intact() { return result; }
+                let mut fixture = Json::new();
+                fixture.set("runtime", Json::string("antigravity"));
+                fixture.set("synthetic", Json::Flag(true));
+                fixture.set("agy_usage", Json::Text(child.output));
+                let readings = report::windows(&fixture, epoch);
+                for (field, minutes) in [("weekly", 10080), ("five_hour", 300)] {
+                    if !readings.has(field) { continue; }
+                    let mut item = readings.get(field).clone();
+                    item.set("window_minutes", Json::uint(minutes));
+                    if let Some(value) = window(&child.job.attempt, &item) { result.push(value); }
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+#[test]
+fn reservation_is_per_plan_even_on_a_failed_read() {
+    let mut queue = Queue::default();
+    assert!(queue.reserve("first", 2));
+    assert!(queue.reserve("second", 3));
+    assert!(!queue.reserve("first", 600_001));
+    assert!(queue.reserve("first", 600_002));
+    assert!(!queue.reserve("second", 600_002));
+}

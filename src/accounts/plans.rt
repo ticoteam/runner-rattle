@@ -31,6 +31,11 @@ pub struct Plans {
 }
 
 impl Plans {
+    pub(super) fn agy_revision(&self, aid: &str, id: &str) -> Option<u64> {
+        self.rows.iter().find(|r| r.aid == aid && r.id == id &&
+            r.kind == "antigravity_login" && r.expiry.is_none()).map(|r| r.revision)
+    }
+
     pub fn trim_parked(&mut self, parked: &Json) -> bool {
         let before = self.rows.len();
         self.rows.retain(|r| r.expiry.is_none() ||

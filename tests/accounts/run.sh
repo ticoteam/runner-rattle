@@ -8,6 +8,7 @@ python3 ci/resources.py accounts-rejected python3 "$(dirname "$0")/rejected.py" 
 python3 ci/resources.py accounts-marks python3 "$(dirname "$0")/marks.py" "$1" || failed=1
 python3 ci/resources.py accounts-windows python3 "$(dirname "$0")/windows.py" "$1" || failed=1
 python3 ci/resources.py accounts-agy python3 "$(dirname "$0")/agy.py" "$1" || failed=1
+python3 ci/resources.py accounts-after-usage python3 "$(dirname "$0")/after_usage.py" "$1" || failed=1
 python3 ci/resources.py accounts-receipts python3 "$(dirname "$0")/receipts.py" "$1" || failed=1
 python3 ci/resources.py accounts-progress python3 "$(dirname "$0")/progress.py" "$1" || failed=1
 python3 ci/resources.py accounts-offers python3 "$(dirname "$0")/offers.py" "$1" || failed=1
