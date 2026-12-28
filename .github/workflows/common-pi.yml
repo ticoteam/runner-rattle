@@ -48,7 +48,7 @@ jobs:
         with:
           repository: ticoteam/runner-rust
           path: study
-          ref: 4754540e92273f08be2725b222328bf939219b66
+          ref: 883ffe3863f298f4b1a0737a4bbffd3742402c85
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
