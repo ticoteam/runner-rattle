@@ -1,0 +1,79 @@
+name: Matched Pi process comparison
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/common-pi.yml']
+permissions:
+  contents: read
+jobs:
+  trial:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['rattle blood rust']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 5b4aea18445531a5493dec32e2b2fc0fa044c623
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Verify fixed point compiler and stage pinned dependencies
+        run: |
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          bash ci/bazel.sh
+      - run: bash ci/checked.sh prepare
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
+      - name: Build checked optimized Rattle runner
+        run: |
+          bash ci/checked.sh std
+          bash ci/checked.sh optimized
+          cp bazel-bin/runner.optimized "$RUNNER_TEMP/pipe-rattle"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/runner-rust
+          path: study
+          ref: 4754540e92273f08be2725b222328bf939219b66
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/runner-rust
+          path: study/rust
+          ref: 6fde18e3248a281c0f1354bd563060f1ac20ae2c
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/runner-blood
+          path: study/blood
+          ref: 3f236cd0658cab8f583eb495e5956f61cf9e78f1
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 5b4aea18445531a5493dec32e2b2fc0fa044c623
+          path: study/rattle
+          persist-credentials: false
+      - run: bash study/common-pi/build.sh blood
+      - run: bash study/common-pi/build.sh rust
+      - name: Exercise the same fake Pi peer and hub on all three runners
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          cp .fixture-reaper study/rattle/
+          sha256sum "$RUNNER_TEMP"/pipe-{rust,blood,rattle} study/common-pi/pi.py
+          read -ra labels <<< "$ORDER"
+          bash study/common-pi/run.sh "${labels[@]}"
