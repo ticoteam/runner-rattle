@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 mod download;
 mod divergence;
+mod heal;
 mod publication;
 
 struct Failure {
@@ -280,7 +281,7 @@ impl Stage {
     }
 }
 
-fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> {
+fn prepared(source: &str, owner: &Stage, sync: bool) -> Option<String> {
     let repo = format!("{}/repo", owner.dir);
     let stage = repo.as_str();
     if !owner.pristine(stage, source) { return None; }
@@ -289,13 +290,19 @@ fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> 
     let revision = head.trim();
     if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|c| c.is_ascii_hexdigit()) ||
         !files::safe(&format!("{}/.git", stage), false) ||
-        files::instructions(stage).is_none() || fs::symlink_metadata(dest).is_ok() {
+        files::instructions(stage).is_none() {
         return None;
     }
     if sync && (!path_ok(source) || !stamp(stage, source, revision)) { return None; }
-    if !owner.pristine(stage, source) || fs::symlink_metadata(dest).is_ok() { return None; }
-    fs::rename(stage, dest).ok()?;
-    Some(revision.to_string())
+    owner.pristine(stage, source).then(|| revision.to_string())
+}
+
+fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> {
+    if fs::symlink_metadata(dest).is_ok() { return None; }
+    let revision = prepared(source, owner, sync)?;
+    if !owner.owns() || !heal::absent(dest) { return None; }
+    fs::rename(format!("{}/repo", owner.dir), dest).ok()?;
+    Some(revision)
 }
 
 impl Fetches {
@@ -459,11 +466,18 @@ impl Fetches {
             Json::Object(_) => config.get("sync_problems").clone(),
             _ => Json::new(),
         };
-        let stage = config.get("synthetic_turn_fetch").flag();
+        let healing = heal::needed(&bot, source, folder);
+        let stage = !healing && config.get("synthetic_turn_fetch").flag();
         let keep_edits = !stage && config.get("synthetic_dirty_fetch").flag();
-        if let Some(head) = update(source, folder, stage, "", keep_edits) {
+        let result = if healing {
+            self.repair(&bot, source, folder, now)
+        } else {
+            update(source, folder, stage, "", keep_edits).ok_or("Local checkout could not fast-forward safely")
+        };
+        if let Ok(head) = result {
             for p in &mut self.placements {
                 if p.bot == bot && p.source == source && p.folder == folder {
+                    if healing { p.invalidate(); p.turns.clear(); }
                     if stage { p.staged = head.clone(); }
                     p.note("", now);
                 }
@@ -475,14 +489,16 @@ impl Fetches {
                 config.set("revisions", revisions);
             }
             errors.remove(&bot);
-        } else if !source.is_empty() {
+        } else if let Err(why) = result {
+            if source.is_empty() { return false; }
             // A failed or skipped refresh never stands for a later chat.
             for p in &mut self.placements {
                 if p.bot == bot { p.invalidate(); }
             }
-            errors.set(&bot, Json::string("Local checkout could not fast-forward safely"));
-            self.pending.push((bot, now.saturating_add(120_000)));
-        } else { return false; }
+            errors.set(&bot, Json::string(why));
+            let retry = if why == heal::BUSY { 2_000 } else { 120_000 };
+            self.pending.push((bot, now.saturating_add(retry)));
+        }
         config.set("sync_problems", errors);
         true
     }
@@ -496,8 +512,8 @@ impl Fetches {
             Json::Object(_) => config.get("revisions").clone(),
             _ => Json::new(),
         };
-        // Do bounded local work on a heartbeat. Previously existing paths,
-        // including empty directories, remain owned by the fixture.
+        // Queue missing instructions for the idle refresh gate. Never move
+        // or repair an existing checkout from a heartbeat during a turn.
         let background = config.get("synthetic_background_fetch").flag();
         let mut done = self.ended();
         let mut budget = 3usize.saturating_sub(self.downloads.len());
@@ -510,7 +526,12 @@ impl Fetches {
             }
             let source = sources.get(bot).text();
             let dest = files::repo(config, bot);
-            if fs::symlink_metadata(dest.as_str()).is_ok() { continue; }
+            if fs::symlink_metadata(dest.as_str()).is_ok() {
+                if config.get("sync_bots").flag() && heal::needed(bot, source, &dest) {
+                    self.pushed(vec![bot.to_string()]);
+                }
+                continue;
+            }
             if let Some(index) = done.iter().position(|d| d.serves(bot, source, &dest)) {
                 if let Some(head) = done.remove(index).finish() {
                     revisions.set(bot, Json::Text(head));

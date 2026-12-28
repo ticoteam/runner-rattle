@@ -303,6 +303,34 @@ folder behind. The optional `synthetic_background_fetch` flag applies to
 missing checkouts only. Existing checkouts still refresh synchronously.
 No external repository or network transport participates.
 
+### Recovering missing bot instructions
+
+With `sync_bots`, a heartbeat can queue [instruction repair](../src/services/fetch/heal.rt)
+for a marked `projects/bot-NAME` checkout whose configured local source
+matches the marker. Both instruction paths must be absent. An unreadable
+entry or symlink does not count as absence. The scheduler waits until
+there are no active workers, parked or retiring children or pending
+claims. A busy repository gate causes a retry after two seconds.
+
+The runner first tries an in-place fast-forward. When that cannot bring
+back the instructions, the runner prepares a fresh clone under the existing
+staging checks. Before moving anything it rechecks the old tip, marker,
+instructions and task state. The original directory moves intact to a
+sibling named with `.set-aside-`. Nothing in it is deleted. The managed
+[cases](../tests/worktrees/freshness.py) cover the original inode, commit,
+untracked text and ignored binary draft, a source missing its own
+instructions, a packed backup ref, a relative task registration, the busy
+gate and instructions returning during a held clone.
+
+This path requires an ordinary generated source and a main or master
+checkout descended from its recorded revision. It refuses even stale
+worktree registrations and does not use a bare receiver or external
+remote. The clone is synchronous. The two renames assume cooperating
+writers. If placement fails the runner tries to restore the old directory
+only while the destination remains absent. A crash between renames can
+leave the full original beside a missing destination. The runner does
+not merge or automatically delete a recovery copy.
+
 For [the interrupted clone case](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L2183),
 both clone paths retain open handles to the generated staging directory
 and its initially empty repo child. The supervisor checks both identities

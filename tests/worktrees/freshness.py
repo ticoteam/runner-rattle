@@ -391,6 +391,95 @@ def busy(binary):
     print("busy checkout left unfetched and refreshed once free passed")
 
 
+def heal(binary):
+    """Repair only missing instructions on an idle runner-owned checkout."""
+    leaf, source = "bot-demo", "source"
+    for case in ("aside", "missing", "relative", "saved", "busy", "returned"):
+        with Fixture(binary, "heal-" + case, ["demo"], "pi", repos=dict(demo="projects/bot-demo"),
+                     bot_sources=dict(demo="projects/source")) as f:
+            f.seed(source)
+            initial = f.commit(source, "keep.md")
+            if case == "busy":
+                git(f.root, source, "rm", "-q", "AGENT.md")
+                git(f.root, source, "commit", "-qm", "temporarily absent")
+                initial = f.revision(source)
+            git(f.root, source, "clone", "-q", "--no-local", "--", ".", "../" + leaf)
+            git(f.root, leaf, "remote", "remove", "origin")
+            tree = f.root / "projects" / leaf
+            inode = tree.stat().st_ino
+            admin = tree / ".git"
+            mark = admin / "rattle-managed"
+            mark.write_text(f"projects/{source}\n{initial}\n")
+            instructions = tree / "AGENT.md"
+            copies = lambda: list(tree.parent.glob(leaf + ".set-aside-*"))
+            if case == "busy":
+                restored = f.commit(source, "AGENT.md")
+                with (admin / "tico-lock-recovery").open("ab") as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    f.start()
+                    wait(lambda: f.says("demo", "warnings", "Checkout busy"), lambda: f.hub.bots[-1:])
+                    assert not instructions.exists() and not f.traced("fetch projects/bot-demo")
+                    assert not copies() and not f.traced("clone start")
+                wait(lambda: instructions.is_file() and not f.says("demo", "warnings", "Checkout busy"))
+                assert f.revision(leaf) == restored and tree.stat().st_ino == inode
+                assert not copies() and not f.traced("clone start")
+                f.fetched("demo", 1)
+                continue
+
+            if case == "relative":
+                task = f.root / "tasks/t1/bot-demo"
+                task.parent.mkdir(parents=True)
+                git(f.root, leaf, "worktree", "add", "-q", "-b", "task/t1", str(task))
+                (admin / "worktrees/bot-demo/gitdir").write_text("../../../../../tasks/t1/bot-demo/.git\n")
+            git(f.root, leaf, "rm", "-q", "AGENT.md")
+            git(f.root, leaf, "commit", "-qm", "local wipe")
+            tip = f.revision(leaf)
+            assert tip != initial
+            (admin / "info").mkdir(exist_ok=True)
+            (admin / "info/exclude").write_text("private.txt\n")
+            drafts = {"scratch.txt": b"keep this\n", "private.txt": b"\xff\x00draft"}
+            for name, data in drafts.items():
+                (tree / name).write_bytes(data)
+            if case == "saved":
+                git(f.root, leaf, "update-ref", "refs/rattle/wip/t1", tip)
+                git(f.root, leaf, "pack-refs", "--all")
+            if case == "missing":
+                git(f.root, source, "rm", "-q", "AGENT.md")
+                git(f.root, source, "commit", "-qm", "absent upstream too")
+            if case == "returned":
+                (f.root / "hold-receipt").touch()
+            f.start()
+            if case == "returned":
+                wait(lambda: f.traced("clone finished"))
+                instructions.write_bytes(b"new instructions during checkout")
+                (f.root / "hold-receipt").unlink()
+            if case == "aside":
+                wait(lambda: instructions.is_file() and len(copies()) == 1, lambda: f.hub.bots[-1:])
+                old, = copies()
+                assert f.revision(leaf) == initial and tree.stat().st_ino != inode
+                assert mark.read_text() == f"projects/{source}\n{initial}\n"
+                assert instructions.read_bytes() == b"AGENT.md\n"
+                assert all(not (tree / name).exists() for name in drafts)
+                assert not (old / "AGENT.md").exists()
+            else:
+                warning = "task worktrees" if case in ("relative", "saved") else "safely repair"
+                wait(lambda: f.says("demo", "warnings", warning), lambda: f.hub.bots[-1:])
+                assert not copies()
+                old = tree
+                if case == "relative":
+                    assert git(f.root, str(task), "rev-parse", "HEAD").strip() == initial
+                if case == "saved":
+                    assert f.revision(leaf, "refs/rattle/wip/t1") == tip
+                if case == "returned":
+                    assert instructions.read_bytes() == b"new instructions during checkout"
+                else:
+                    assert not instructions.exists()
+            assert old.stat().st_ino == inode and f.revision(old.name) == tip
+            assert all((old / name).read_bytes() == data for name, data in drafts.items())
+            assert f.traced("clone start") == int(case not in ("relative", "saved"))
+    print("idle checkout healing, set-aside history, saved work and concurrent instructions passed", flush=True)
+
+
 def dirty(binary):
     leaf, source = "bot-demo", "source"
     draft = b"unrelated edit\r\nno final newline"
@@ -628,6 +717,7 @@ def shared(binary):
 def exercise(binary):
     published(binary)
     busy(binary)
+    heal(binary)
     dirty(binary)
     divergence(binary)
     shared(binary)
