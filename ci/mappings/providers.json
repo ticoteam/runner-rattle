@@ -1,4 +1,9 @@
 {
+  "src/hosts/antigravity.rs:4753": ["tests/providers/agy_scratch.py","turn and shell keep separate TMPDIR from checks"],
+  "src/hosts/antigravity.rs:4793": ["tests/providers/agy_scratch.py","startup cleanup with issued receipts only"],
+  "src/hosts/antigravity.rs:4812": ["tests/providers/agy_scratch.py","live lock held during startup"],
+  "src/hosts/antigravity.rs:4837": ["tests/providers/agy_scratch.py","replaced lock identity unit plus managed refusal"],
+  "src/hosts/antigravity.rs:4852": ["tests/providers/agy_scratch.py","redirected root retained"],
   "src/hosts/codex.rs:6107": ["tests/lifecycle/handoff.py","handoff loses the old lease after reuse"],
   "src/hosts/codex.rs:5821": ["tests/lifecycle/handoff.py","held exit receipt gates the successor, EOF alone is insufficient"],
   "src/hosts/replay.rs:570": ["tests/providers/replay.py","replay_rules, replay_frames and replay_altered check wildcard positions and refusal controls"],

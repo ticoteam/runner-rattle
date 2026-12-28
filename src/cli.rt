@@ -164,7 +164,27 @@ pub(crate) fn locked(path: &str, id: &str) -> ResultDoc {
     Ok(config)
 }
 
+// A changed entry cannot keep the sign-in status or billing label of the
+// profile it replaced. Status rows without a registration stay as they are.
+fn forget_changed_profiles(config: &mut Json, fresh: &Json) {
+    let changed: Vec<String> = config.get("profiles").fields().iter()
+        .filter(|(name, spec)| fresh.get("profiles").get(name).stringify() != spec.stringify())
+        .map(|(name, _)| name.clone()).collect();
+    if changed.is_empty() { return; }
+    let mut runtimes = config.get("runtimes").clone();
+    for kind in ["codex", "claude", "antigravity", "pi"] {
+        let mut probe = runtimes.get(kind).clone();
+        let mut group = probe.get("profiles").clone();
+        if !matches!(group, Json::Object(_)) { continue; }
+        for name in &changed { group.remove(name); }
+        probe.set("profiles", group);
+        runtimes.set(kind, probe);
+    }
+    config.set("runtimes", runtimes);
+}
+
 fn profiles_from(config: &mut Json, fresh: &Json) {
+    forget_changed_profiles(config, fresh);
     for field in ["profiles", "bot_profiles", "default_profile"] {
         if fresh.has(field) { config.set(field, fresh.get(field).clone()); }
         else { config.remove(field); }
@@ -187,6 +207,18 @@ fn selective_profile_reload() {
     assert_eq!(source.get("capacity").number(), 10);
     assert!(source.get("profiles").has("new") && !source.has("default_profile"));
     assert_eq!(source.get("bot_profiles").get("bot").text(), "new");
+}
+
+#[test]
+fn changed_profiles_lose_only_their_own_status() {
+    let mut source = Json::parse(r#"{"profiles":{"gone":{"dir":"profiles/gone"},"same":{"dir":"profiles/same"},"shared":{"dir":"profiles/shared","share_operator":false}},"runtimes":{"claude":{"installed":true,"profiles":{"gone":{"authenticated":"missing"},"same":{"authenticated":"ready"},"shared":{"authenticated":"ready"},"legacy":{"authenticated":"ready"}}},"codex":{"installed":true}}}"#).unwrap();
+    let fresh = Json::parse(r#"{"profiles":{"same":{"dir":"profiles/same"},"shared":{"dir":"profiles/shared","share_operator":true}},"runtimes":{}}"#).unwrap();
+    profiles_from(&mut source, &fresh);
+    let claude = source.get("runtimes").get("claude");
+    assert!(claude.get("installed").flag() && source.get("runtimes").get("codex").get("installed").flag());
+    assert!(!claude.get("profiles").has("gone") && !claude.get("profiles").has("shared"));
+    assert!(claude.get("profiles").has("same") && claude.get("profiles").has("legacy"));
+    assert!(!source.get("profiles").has("gone"));
 }
 
 fn simulate(path: &str, args: &[String]) -> ResultDoc {

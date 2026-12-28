@@ -20,4 +20,5 @@ python3 ci/resources.py accounts-slots python3 "$(dirname "$0")/slots.py" "$1" |
 python3 ci/resources.py accounts-connect python3 "$(dirname "$0")/connect.py" "$1" || failed=1
 python3 ci/resources.py accounts-profile python3 "$(dirname "$0")/profile.py" "$1" || failed=1
 python3 ci/resources.py accounts-named python3 "$(dirname "$0")/named.py" "$1" || failed=1
+python3 ci/resources.py accounts-live-profiles python3 "$(dirname "$0")/live_profiles.py" "$1" || failed=1
 exit "$failed"

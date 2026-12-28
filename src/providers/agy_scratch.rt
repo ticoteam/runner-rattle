@@ -1,0 +1,389 @@
+//! Private folders for short fake Antigravity checks. A turn never runs
+//! here because its own temporary folder must outlive the provider.
+//!
+//! Each folder has a lock file beside it, held for the life of the owner.
+//! The lock also names the inodes it was issued for. Cleanup needs a free
+//! lock and a matching receipt. Anything else stays for a person to review.
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+const FOLDER: &str = "agy-scratch";
+const KINDS: [&str; 3] = ["check", "login", "run"];
+const ENTRIES: u64 = 200_000;
+const DEPTH: u64 = 64;
+
+pub(crate) struct Scratch {
+    name: String,
+    path: String,
+    root: File,
+    lock: File,
+}
+
+impl Scratch {
+    // Relative to the disposable supervisor root.
+    pub(crate) fn path(&self) -> &str { self.path.as_str() }
+
+    pub(crate) fn intact(&self) -> bool {
+        if !original(&self.lock, &under(&self.root, &format!("{}.lock", self.name))) { return false; }
+        let Some(saved) = issued(&self.root, &self.lock) else { return false };
+        let path = under(&self.root, &self.name);
+        let Some(directory) = folder(&path) else { return false };
+        original(&directory, &path) &&
+            receipt(&self.root, &self.lock, &directory, &self.name).as_deref() == Some(saved.as_str())
+    }
+}
+
+// Drop only after the child's exit. If a late writer defeats the removal,
+// the receipt remains and the next startup finishes the job.
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = clear(&self.root, &self.name, &self.lock); }
+}
+
+fn under(parent: &File, leaf: &str) -> PathBuf {
+    Path::new(&format!("/proc/self/fd/{}", parent.as_raw_fd())).join(leaf)
+}
+
+// Linux O_DIRECTORY | O_NOFOLLOW.
+fn folder(path: &Path) -> Option<File> {
+    OpenOptions::new().read(true).custom_flags(0x30000).open(path).ok()
+}
+
+// A file can lose its name to a sweep between its creation and its lock.
+fn original(file: &File, path: &Path) -> bool {
+    let Ok(held) = file.metadata() else { return false };
+    let Ok(named) = fs::symlink_metadata(path) else { return false };
+    held.dev() == named.dev() && held.ino() == named.ino()
+}
+
+fn valid(name: &str) -> bool {
+    let Some((kind, tag)) = name.split_once('-') else { return false };
+    KINDS.iter().any(|known| *known == kind) && tag.len() == 36 && tag.bytes().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+    })
+}
+
+fn open_state(directory: &str) -> Option<File> {
+    if !directory.starts_with("state-") || !crate::engine::safe(directory) { return None; }
+    folder(Path::new(directory))
+}
+
+// Others may pass through to a folder of their own, never list or write.
+fn open_root(state: &File, make: bool) -> Option<File> {
+    let base = state.metadata().ok()?;
+    let path = under(state, FOLDER);
+    let mut made = false;
+    if make {
+        match fs::create_dir(&path) {
+            Ok(()) => made = true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    let root = folder(&path)?;
+    // Our own umask says nothing about someone else's existing folder.
+    if made { root.set_permissions(Permissions::from_mode(0o711)).ok()?; }
+    let info = root.metadata().ok()?;
+    if info.uid() != base.uid() || info.dev() != base.dev() || info.mode() & 0o022 != 0 { return None; }
+    root.set_permissions(Permissions::from_mode(0o711)).ok()?;
+    if original(&root, &path) { Some(root) } else { None }
+}
+
+fn prefix(root: &File, lock: &File, name: &str) -> Option<String> {
+    let base = root.metadata().ok()?;
+    let leaf = lock.metadata().ok()?;
+    Some(format!("agy-scratch-1 {name} {} {} {} {} ", base.dev(), base.ino(), leaf.dev(), leaf.ino()))
+}
+
+fn receipt(root: &File, lock: &File, directory: &File, name: &str) -> Option<String> {
+    let base = root.metadata().ok()?;
+    let dir = directory.metadata().ok()?;
+    if !dir.is_dir() || dir.uid() != base.uid() || dir.dev() != base.dev() || dir.mode() & 0o777 != 0o700 {
+        return None;
+    }
+    Some(format!("{}{} {}", prefix(root, lock, name)?, dir.dev(), dir.ino()))
+}
+
+// The text comes from the locked inode, whatever its name now points to.
+fn issued(root: &File, lock: &File) -> Option<String> {
+    let owner = root.metadata().ok()?.uid();
+    let info = lock.metadata().ok()?;
+    if !info.is_file() || info.nlink() != 1 || info.uid() != owner ||
+        info.mode() & 0o777 != 0o600 || info.len() > 512 { return None; }
+    fs::read_to_string(format!("/proc/self/fd/{}", lock.as_raw_fd())).ok()
+}
+
+pub(crate) fn create(directory: &str, kind: &str) -> Option<Scratch> {
+    let mut scratch = make(&open_state(directory)?, kind)?;
+    scratch.path = format!("{directory}/{FOLDER}/{}", scratch.name);
+    Some(scratch)
+}
+
+fn make(state: &File, kind: &str) -> Option<Scratch> {
+    if !KINDS.iter().any(|known| *known == kind) { return None; }
+    for _ in 0..3 {
+        let root = open_root(state, true)?;
+        let name = format!("{kind}-{}", crate::engine::id().ok()?);
+        let leaf = under(&root, &format!("{name}.lock"));
+        let lock = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+            .custom_flags(0x20000).open(&leaf).ok()?;
+        // A sweep that won this lock also removes it. Take another name.
+        if lock.try_lock().is_err() || !original(&lock, &leaf) { continue; }
+        let mut scratch = Scratch { name, path: String::new(), root, lock };
+        let path = under(&scratch.root, &scratch.name);
+        fs::create_dir(&path).ok()?;
+        let directory = folder(&path)?;
+        directory.set_permissions(Permissions::from_mode(0o700)).ok()?;
+        let saved = receipt(&scratch.root, &scratch.lock, &directory, &scratch.name)?;
+        scratch.lock.write_all(saved.as_bytes()).ok()?;
+        scratch.lock.sync_all().ok()?;
+        scratch.root.sync_all().ok()?;
+        return if scratch.intact() { Some(scratch) } else { None };
+    }
+    None
+}
+
+// Refuse a whole tree before removing any of it. Links count as entries
+// and are never followed.
+fn survey(directory: &File, owner: u32, device: u64, depth: u64, left: &mut u64) -> bool {
+    if depth > DEPTH { return false; }
+    let Ok(entries) = fs::read_dir(under(directory, ".")) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if *left == 0 { return false; }
+        *left -= 1;
+        let path = entry.path();
+        let Ok(info) = fs::symlink_metadata(&path) else { return false };
+        if info.uid() != owner || info.dev() != device { return false; }
+        if info.is_dir() {
+            let Some(child) = folder(&path) else { return false };
+            if !original(&child, &path) || !survey(&child, owner, device, depth + 1, left) { return false; }
+        }
+    }
+    true
+}
+
+fn erase(directory: &File, owner: u32, device: u64, depth: u64) -> bool {
+    if depth > DEPTH { return false; }
+    let Ok(info) = directory.metadata() else { return false };
+    if info.uid() != owner || info.dev() != device { return false; }
+    // An unpacked runtime can contain read-only folders.
+    if info.mode() & 0o700 != 0o700 &&
+        directory.set_permissions(Permissions::from_mode(0o700)).is_err() { return false; }
+    let Ok(entries) = fs::read_dir(under(directory, ".")) else { return false };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        paths.push(entry.path());
+    }
+    for path in paths {
+        let Ok(info) = fs::symlink_metadata(&path) else { return false };
+        let removed = if info.is_dir() {
+            let Some(child) = folder(&path) else { return false };
+            erase(&child, owner, device, depth + 1) && original(&child, &path) && fs::remove_dir(&path).is_ok()
+        } else { fs::remove_file(&path).is_ok() };
+        if !removed { return false; }
+    }
+    true
+}
+
+// The caller holds the lock. The folder goes first, so an interrupted
+// removal still has its receipt.
+fn clear(root: &File, name: &str, lock: &File) -> bool {
+    let leaf = under(root, &format!("{name}.lock"));
+    if !original(lock, &leaf) { return false; }
+    let Some(saved) = issued(root, lock) else { return false };
+    let path = under(root, name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Some(expected) = prefix(root, lock, name) else { return false };
+            if !saved.is_empty() && !saved.starts_with(expected.as_str()) { return false; }
+        }
+        Err(_) => return false,
+        // Stopped before the receipt was written. No child had the path,
+        // and this call only succeeds on an empty folder.
+        Ok(_) if saved.is_empty() => {
+            if fs::remove_dir(&path).is_err() { return false; }
+        }
+        Ok(_) => {
+            let Some(directory) = folder(&path) else { return false };
+            if receipt(root, lock, &directory, name).as_deref() != Some(saved.as_str()) { return false; }
+            let Ok(info) = directory.metadata() else { return false };
+            let mut left = ENTRIES;
+            if !survey(&directory, info.uid(), info.dev(), 0, &mut left) ||
+                !erase(&directory, info.uid(), info.dev(), 0) ||
+                !original(&directory, &path) || fs::remove_dir(&path).is_err() { return false; }
+        }
+    }
+    original(lock, &leaf) && fs::remove_file(&leaf).is_ok()
+}
+
+// Called once under the registration lock, before any check can start.
+pub(crate) fn sweep(directory: &str) -> u64 {
+    let Some(state) = open_state(directory) else { return 0 };
+    sweep_in(&state)
+}
+
+fn sweep_in(state: &File) -> u64 {
+    let Some(root) = open_root(state, false) else { return 0 };
+    let Ok(entries) = fs::read_dir(under(&root, ".")) else { return 0 };
+    let mut names = Vec::new();
+    for entry in entries.take(8192) {
+        let Ok(entry) = entry else { continue };
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|s| s.strip_suffix(".lock")) else { continue };
+        if valid(name) { names.push(name.to_string()); }
+    }
+    let mut cleared = 0;
+    for name in names {
+        let leaf = under(&root, &format!("{name}.lock"));
+        // Linux O_NOFOLLOW | O_NONBLOCK.
+        let Ok(lock) = OpenOptions::new().read(true).custom_flags(0x20800).open(&leaf) else { continue };
+        if issued(&root, &lock).is_none() || lock.try_lock().is_err() { continue; }
+        if clear(&root, &name, &lock) { cleared += 1; }
+    }
+    cleared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> (String, File) {
+        let dir = format!("/tmp/runner-rattle-agy-{}", crate::engine::id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let state = folder(Path::new(&dir)).unwrap();
+        (dir, state)
+    }
+
+    fn count(dir: &str) -> usize { fs::read_dir(format!("{dir}/{FOLDER}")).unwrap().count() }
+
+    // Same bytes on disk as a killed owner, with no one holding the lock.
+    fn abandoned(dir: &str, state: &File, kind: &str) -> String {
+        let root = open_root(state, true).unwrap();
+        let name = format!("{kind}-{}", crate::engine::id().unwrap());
+        let path = format!("{dir}/{FOLDER}/{name}");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        let mut lock = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(format!("{path}.lock")).unwrap();
+        let text = receipt(&root, &lock, &folder(Path::new(&path)).unwrap(), &name).unwrap();
+        lock.write_all(text.as_bytes()).unwrap();
+        fs::create_dir_all(format!("{path}/runtime/lib")).unwrap();
+        fs::write(format!("{path}/runtime/lib/blob"), b"unpacked").unwrap();
+        path
+    }
+
+    #[test]
+    fn startup_clears_folders_left_by_a_killed_owner() {
+        let (dir, state) = base();
+        for kind in KINDS.iter() { abandoned(&dir, &state, *kind); }
+        // One owner died after removing its folder, one before writing.
+        let gone = abandoned(&dir, &state, "run");
+        fs::remove_dir_all(&gone).unwrap();
+        let early = format!("{dir}/{FOLDER}/check-{}", crate::engine::id().unwrap());
+        fs::create_dir(&early).unwrap();
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(format!("{early}.lock")).unwrap();
+        assert_eq!(sweep_in(&state), 5);
+        assert_eq!(count(&dir), 0);
+        let mode = fs::metadata(format!("{dir}/{FOLDER}")).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o711);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_leaves_a_live_owner_alone() {
+        let (dir, state) = base();
+        let live = make(&state, "run").unwrap();
+        let starting = make(&state, "login").unwrap();
+        let kept = format!("{dir}/{FOLDER}/{}", live.name);
+        fs::create_dir(format!("{kept}/runtime")).unwrap();
+        fs::write(format!("{kept}/runtime/blob"), b"in use").unwrap();
+        let left = abandoned(&dir, &state, "run");
+        assert_eq!(sweep_in(&state), 1);
+        assert!(fs::symlink_metadata(&left).is_err());
+        assert!(live.intact() && starting.intact());
+        assert_eq!(fs::read_to_string(format!("{kept}/runtime/blob")).unwrap(), "in use");
+        drop(live);
+        drop(starting);
+        assert_eq!(count(&dir), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_removed_before_it_was_held_is_not_ours() {
+        let (dir, _state) = base();
+        let path = format!("{dir}/raced.lock");
+        let name = Path::new(&path);
+        let file = File::create(&path).unwrap();
+        assert!(original(&file, name));
+        fs::remove_file(&path).unwrap();
+        assert!(!original(&file, name));
+        fs::write(&path, b"").unwrap();
+        assert!(!original(&file, name));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_linked_or_shared_root_is_never_used_or_cleared() {
+        let (dir, state) = base();
+        let elsewhere = format!("{dir}/elsewhere");
+        let root = format!("{dir}/{FOLDER}");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(format!("{elsewhere}/keep"), b"theirs").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        assert!(make(&state, "run").is_none());
+        assert_eq!(sweep_in(&state), 0);
+        assert_eq!(fs::read_to_string(format!("{elsewhere}/keep")).unwrap(), "theirs");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+        fs::remove_file(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o777)).unwrap();
+        assert!(make(&state, "run").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removal_stays_inside_and_ambiguous_folders_stay() {
+        let (dir, state) = base();
+        let outside = format!("{dir}/outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(format!("{outside}/keep"), b"theirs").unwrap();
+        let owned = make(&state, "check").unwrap();
+        let path = format!("{dir}/{FOLDER}/{}", owned.name);
+        std::os::unix::fs::symlink(&outside, format!("{path}/link")).unwrap();
+        fs::create_dir(format!("{path}/fixed")).unwrap();
+        fs::write(format!("{path}/fixed/blob"), b"x").unwrap();
+        fs::set_permissions(format!("{path}/fixed"), Permissions::from_mode(0o500)).unwrap();
+        drop(owned);
+        assert_eq!(count(&dir), 0);
+        assert_eq!(fs::read_to_string(format!("{outside}/keep")).unwrap(), "theirs");
+
+        let owned = make(&state, "check").unwrap();
+        let path = format!("{dir}/{FOLDER}/{}", owned.name);
+        fs::rename(&path, format!("{dir}/moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        fs::write(format!("{path}/keep"), b"replacement").unwrap();
+        assert!(!owned.intact());
+        drop(owned);
+        assert_eq!(sweep_in(&state), 0);
+        assert_eq!(fs::read_to_string(format!("{path}/keep")).unwrap(), "replacement");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_generated_state_folder_and_a_known_kind_are_accepted() {
+        for name in ["", ".", "state", "/tmp", "state-a/b", "state-a/../b", "../state-a"] {
+            assert!(create(name, "check").is_none());
+            assert_eq!(sweep(name), 0);
+        }
+        let (dir, state) = base();
+        for kind in ["", "turn", "../check"] { assert!(make(&state, kind).is_none()); }
+        assert!(!valid("check-short") && !valid("other-00000000-0000-4000-8000-000000000000"));
+        assert!(valid("check-00000000-0000-4000-8000-000000000000"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

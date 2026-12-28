@@ -6,6 +6,7 @@ use crate::accounts::slot;
 #[derive(Default)]
 pub(super) struct Connect {
     home: Option<slot::Home>,
+    scratch: Option<crate::providers::agy_scratch::Scratch>,
     legacy: bool,
     unsupported: bool,
     prepared: bool,
@@ -40,6 +41,14 @@ impl Connect {
         let kind = if self.step > 0 { "verify" } else if self.legacy { "connect-legacy" } else { "connect" };
         let mut row = child(id, kind, "antigravity", "");
         row.set("cwd", Json::Text(format!("{base}/{}", home.name)));
+        if self.checking() {
+            if self.scratch.is_none() {
+                self.scratch = Some(crate::providers::agy_scratch::create(&base, "check")?);
+            }
+            let scratch = self.scratch.as_ref()?;
+            if !scratch.intact() { return None; }
+            row.set("scratch", Json::string(scratch.path()));
+        }
         Some(row)
     }
 

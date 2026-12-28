@@ -1358,6 +1358,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
     crate::accounts::slot::sweep(&directory);
+    crate::providers::agy_scratch::sweep(&directory);
     worktrees::sweep_personal(&config)?;
     worktrees::relationship::sweep(&directory);
     let (flight, _recorder) = crate::flight::begin(&directory);

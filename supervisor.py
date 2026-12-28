@@ -779,6 +779,21 @@ class Processes:
                 return dict(error="provider file absent before allocation")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] in ("pi", "codex", "claude", "antigravity", "login"):
+                temp = self.root / "computer-tmp"
+                if temp.is_dir() and below(self.root, temp) == temp:
+                    env["TMPDIR"] = str(temp)
+            if "scratch" in req:
+                value = req["scratch"]
+                if (req["provider"] != "login" or req["args"] != ["verify", "antigravity", ""]
+                        or not isinstance(value, str)
+                        or not re.fullmatch(r"state-[a-zA-Z0-9._-]{1,194}/agy-scratch/check-[0-9a-f-]{36}", value)
+                        or cwd.parent != self.root / Path(value).parts[0]
+                        or below(self.root, value) != self.root / value
+                        or not (self.root / value).is_dir()
+                        or (self.root / value).stat().st_mode & 0o777 != 0o700):
+                    raise ValueError("invalid synthetic check scratch")
+                env["TICO_FIXTURE_AGY_SCRATCH"] = str(self.root / value)
             if req["provider"] == "tool" and req.get("env"):
                 argv = req["args"]
                 if (cwd != self.root or not re.fullmatch(r"svc-runtime-[0-9]+", key)
@@ -823,6 +838,8 @@ class Processes:
                                 re.fullmatch(r"state-[a-zA-Z0-9._-]+/tmp/relationship-runs/[a-zA-Z0-9._-]+", value))):
                             raise ValueError("invalid disposable directory")
                         env[name] = str(cwd)
+                    elif name == "TICO_FIXTURE_AGY_SCRATCH":
+                        raise ValueError("check scratch cannot be supplied by a turn")
                     elif name == "HUB_BOT" or re.fullmatch(r"TICO_FIXTURE_[A-Z0-9_]+", name):
                         if not isinstance(value, str) or len(value) > 4096 or "\0" in value:
                             raise ValueError("invalid fixture environment")

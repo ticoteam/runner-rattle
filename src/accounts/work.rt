@@ -33,7 +33,7 @@ pub struct Work {
 
 impl Work {
     fn login(&self) -> bool { !matches!(self.kind.as_str(), "refresh" | "usage" | "recheck") }
-    pub fn live(&self) -> bool { matches!(self.stage, "running" | "cancel" | "kill") }
+    pub fn live(&self) -> bool { matches!(self.stage, "running" | "cancel" | "cancelling" | "kill") }
     pub fn finished(&self) -> bool { self.stage == "done" }
 
     fn answer(&mut self, event: &Json, now: u64, epoch: u64) {
@@ -105,7 +105,7 @@ impl Work {
                     self.connect = None;
                 }
                 self.verified &= ok;
-                self.stage = if self.stage == "cancel" { "done" } else if self.verified && self.kind == "switch" {
+                self.stage = if matches!(self.stage, "cancel" | "cancelling") { "done" } else if self.verified && self.kind == "switch" {
                     self.until = now.saturating_add(30_000);
                     "confirm"
                 } else { "report" };
@@ -312,7 +312,7 @@ impl Accounts {
             if index == 0 {
                 let wanted = body.get("logins").list();
                 for job in &mut self.jobs {
-                    if job.login() && !job.committed && !job.confirmed &&
+                    if job.login() && job.stage != "cancelling" && !job.committed && !job.confirmed &&
                         !wanted.iter().any(|j| j.get("id").text() == job.request) {
                         job.stage = if job.live() { "cancel" } else { "done" };
                     }
@@ -459,7 +459,9 @@ impl Accounts {
             }
             if job.stage == "cancel" || (job.stage == "running" && now >= job.until) {
                 actions.push(kill(&job.id));
-                job.stage = if job.stage == "cancel" { "done" } else { "kill" };
+                // Keep the check home and scratch lock through the exit receipt.
+                job.stage = if job.stage != "cancel" { "kill" }
+                    else if job.connect.is_some() { "cancelling" } else { "done" };
             }
             if job.stage == "running" {
                 if let Some(connect) = &mut job.connect { connect.flush(&job.id, actions); }

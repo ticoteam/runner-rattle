@@ -31,6 +31,7 @@ phase core objectives python3 tests/providers/objectives.py "$bin" || fail=1
 phase core claude-wait python3 tests/providers/claude_wait.py "$bin" || fail=1
 phase core reporting python3 tests/providers/reporting.py "$bin" || fail=1
 phase core acp python3 tests/providers/acp.py "$bin" || fail=1
+phase core agy-scratch python3 tests/providers/agy_scratch.py "$bin" || fail=1
 phase core expiry python3 tests/providers/expiry.py "$bin" || fail=1
 phase core interrupted python3 tests/providers/interrupted.py "$bin" || fail=1
 phase core children python3 tests/providers/children.py "$bin" || fail=1

@@ -73,6 +73,8 @@ fn update(row: &mut Entry, response: Option<(bool, Json)>, seconds: u64) -> bool
 }
 
 impl Reports {
+    pub(super) fn rescan(&mut self) { self.inputs.clear(); }
+
     pub(super) fn event(&mut self, e: &Json, now: u64) {
         if e.get("id").text().starts_with("svc-auth-profile-read-") {
             self.reads.event(e, now);

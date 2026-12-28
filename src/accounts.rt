@@ -492,14 +492,27 @@ impl Accounts {
                     entry.account = Json::Null;
                 }
             }
+            let mut added = false;
             for name in &names {
                 if self.configured.contains(name) { continue; }
+                added = true;
                 for kind in ["codex", "claude"] {
                     if config.get("runtimes").has(kind) {
                         let i = self.ensure(kind, name);
-                        self.rows[i].removed = false;
+                        let row = &mut self.rows[i];
+                        row.removed = false;
+                        if self.named.is_some() && !self.shared.contains(name) &&
+                            label(config.get("runtimes").get(kind).get("probe").text()) &&
+                            !row.signed && !row.signed_out {
+                            row.unknown = true;
+                        }
                     }
                 }
+            }
+            // A claim can refresh configuration before this heartbeat creates
+            // the account rows. A probe plan cached in that interval is stale.
+            if added {
+                if let Some(named) = &mut self.named { named.rescan(); }
             }
             self.configured = names;
             self.changed = true;

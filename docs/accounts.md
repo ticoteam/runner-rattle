@@ -112,3 +112,23 @@ bytes. A Docker sample, placeholder or unrecognized identifier gives no
 label. A sampled label survives an enrollment refusal for later heartbeat
 negotiation. The legacy constant marker records only an accepted label.
 An ioreg string tests parsing on Linux and does not establish Mac support.
+
+### Registration edits and check directories
+
+D102 exercises Claude profile registration while the managed runner stays up.
+A heartbeat rebuilds the account rows. A claim can observe a new registration
+earlier. When a row is added, the runner invalidates the named probe plan and
+marks an untested, non-shared login unknown. A changed or removed registration
+loses its cached runtime status. This covers neither a same-name replacement
+between heartbeat observations nor an inode change with identical registration.
+
+Only the Antigravity Connect verification child receives a temporary scratch
+label. The runner holds the lock through the exit receipt, including cancellation.
+The Linux supervisor checks the verify arguments, state directory, resolved path
+and mode. Ordinary turns and shells keep the fixture's separate temporary folder.
+Startup only reclaims an abandoned check with a recognized name and verifiable
+receipt, or an empty interrupted creation with its original lock. Unlocked
+folders missing their receipt, changed identities, unfamiliar owners, different
+devices and oversized trees stay for review. State directories are per runner.
+Descriptor and inode checks assume a cooperating writer, no adversarial mounts
+and supervisor cleanup of orphans. The test uses fake processes only.

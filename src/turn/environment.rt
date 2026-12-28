@@ -15,7 +15,7 @@ const SETTING: &str = "TICO_FIXTURE_SETTING_";
 
 // The claim's own fields decide these labels. A raw fixture cannot.
 fn owned(name: &str) -> bool {
-    name == HUB_TOOLS || name == REPOSITORY || name.starts_with(SETTING)
+    name == HUB_TOOLS || name == REPOSITORY || name == "TICO_FIXTURE_AGY_SCRATCH" || name.starts_with(SETTING)
 }
 
 // Names the runner or the computer uses. A setting cannot replace one.
