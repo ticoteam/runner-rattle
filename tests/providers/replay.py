@@ -351,7 +351,7 @@ def legacy(program, path):
             if path.stem == "quota":
                 failed = next(e for e in host.events if e["kind"] == "turn_failed")
                 reset = datetime.fromisoformat(failed.pop("resets_at"))
-                compare(reset.timestamp(), now + 3600, "quota reset")
+                compare(reset.timestamp(), float(now + 3600), "quota reset")
             if path.stem in ("turn", "question"):
                 answers = [f["result"]["outcome"] for f in host.frames if "result" in f]
                 want = [{"outcome": "selected", "optionId": "allow" if path.stem == "turn" else "once"}]

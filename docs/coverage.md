@@ -78,3 +78,15 @@ Accounts, lifecycle and service scripts now record nested process costs
 and keep running independent cases after an earlier failure. Their parent
 measurements already include those children. Do not sum parent and child
 rows. The job remains red after any failure.
+
+## D102 inventory checkpoint
+
+[2c879ae](https://github.com/ticoteam/runner-rattle/actions/runs/52357575223)
+has 1,345 partial links, 207 individual gaps, the same six unmapped tests and
+three fresh-install exclusions across 1,561 pinned tests. This is 49 new fixture
+links since D82. No claim of test equivalence follows from the mapping. The
+largest remaining sets are Git worktree behavior (42), gateway relay (14),
+redaction (12), Codex (11), Claude (10), the CLI contract (10) and browser
+exit (10). Run-specific execution belongs to the checked workflow artifacts.
+D101 and later retain an early resource checkpoint for the checked binary
+before the optimized build.
