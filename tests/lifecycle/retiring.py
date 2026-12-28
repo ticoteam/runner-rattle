@@ -38,9 +38,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({})
             bot = "other" if name == "parallel" or (scarce and name == "replacement") else "fixture"
             attempt = dict(id=name, bot=bot, prompt=name, thread_id=bot + "-kept",
-                           config=dict(runtime="pi"), lease_seconds=60)
+                           config=dict(runtime=runtime), lease_seconds=60)
             if name == "replacement":
-                attempt["fixture_environment"] = dict(TICO_FIXTURE_FRESH="changed")
+                if runtime == "claude":
+                    attempt["config"]["reasoning_effort"] = "high"
+                else:
+                    attempt["fixture_environment"] = dict(TICO_FIXTURE_FRESH="changed")
             claimed.append(name)
             return self.reply(dict(attempt=attempt))
         if op == "heartbeat":
@@ -109,9 +112,22 @@ for line in sys.stdin:
     print(json.dumps(dict(type="agent_settled")), flush=True)
 """
 
+CLAUDE = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    name = req["message"]["content"][0]["text"]
+    flag = "--resume" if name == "replacement" else "--session-id"
+    session = sys.argv[sys.argv.index(flag) + 1]
+    print(json.dumps(dict(type="system", subtype="init", session_id=session)))
+    print(json.dumps(dict(type="user", isReplay=True, uuid=req["uuid"], session_id=session)))
+    print(json.dumps(dict(type="result", subtype="success", result=name)), flush=True)
+"""
+
 supervisor.Processes = DelayedExit
 binary = str(Path(sys.argv[1]).resolve())
-for cancel, scarce in ((False, False), (True, False), (False, True)):
+for runtime, cancel, scarce in (("pi", False, False), ("pi", True, False), ("pi", False, True),
+                                ("claude", False, False), ("claude", True, False)):
     # With a single synthetic turn label a different thread needs the
     # retiring process's resource, even when their inputs are independent.
     count = 2 if scarce else 3
@@ -121,7 +137,8 @@ for cancel, scarce in ((False, False), (True, False), (False, True)):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-stop-", dir="/tmp") as tmp:
         root = Path(tmp)
         (root / "fake").mkdir()
-        (root / "fake" / "pi.py").write_text("scarce = " + repr(scarce) + "\n" + FAKE)
+        script = CLAUDE if runtime == "claude" else "scarce = " + repr(scarce) + "\n" + FAKE
+        (root / "fake" / (runtime + ".py")).write_text(script)
         with HTTPServer(("127.0.0.1", 0), Handler) as hub:
             cfg = dict(runner_id="demo", projects_dir="projects", synthetic_renew_ms=75,
                        capacity=3, keep_warm=True, url=f"http://127.0.0.1:{hub.server_port}")
@@ -150,5 +167,5 @@ for cancel, scarce in ((False, False), (True, False), (False, True)):
     else:
         wanted.update(parallel="completed")
     assert outcomes == wanted, outcomes
-print("Same-thread exit barrier, unrelated progress, concurrent renewal and stop passed")
+print("Pi and Claude same-thread exit barrier, unrelated progress, concurrent renewal and stop passed")
 print("Single synthetic turn label remained reserved until confirmed exit")

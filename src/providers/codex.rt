@@ -406,9 +406,44 @@ fn expired(details: &Json) -> Json {
     event
 }
 
+// Codex may keep running a turn after its retry budget is spent. The failure
+// is its only ending, and its process is never offered to another turn.
+fn stalled(h: &mut Host, out: &mut Vec<Json>) {
+    h.retry_since = None;
+    // Neither a late goal answer nor its next turn can reopen this one.
+    h.goal_check = None;
+    h.goal_active = false;
+    let thread = h.thread.clone();
+    let turn = h.turn.clone();
+    h.first(format!("terminal:{turn}"));
+    let event = expired(&h.retry_error);
+    if terminals::hold(h, out, &thread, &turn, &event) {
+        // Stop the model now. The process stays up to list its commands.
+        h.first(format!("stalled:{turn}"));
+        h.next_control += 1;
+        send(out, rpc("turn/interrupt", obj(vec![("threadId", s(&thread)), ("turnId", s(&turn))]),
+            h.next_control));
+        return;
+    }
+    publish(out, &thread, &turn, event);
+    h.active = false;
+    h.interrupted = true;
+    control(h, out, &Json::Null);
+    h.stop(out, true);
+}
+
+fn retire_stalled(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.active && !h.commands.pending() && h.seen.contains(&format!("stalled:{}", h.turn)) {
+        h.stop(out, true);
+    }
+}
+
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     if roots::tick(h, out) { return; }
-    if terminals::poll(h, out) { return; }
+    if terminals::poll(h, out) {
+        retire_stalled(h, out);
+        return;
+    }
     if h.goal_check.is_some_and(|(_, start)| h.elapsed_ms.saturating_sub(start) >= 120000) {
         goal_failed(h, out);
         return;
@@ -437,13 +472,7 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     }
     for thread in elapsed { h.child_retries.remove(&thread); }
     let Some(start) = h.retry_since else { return };
-    if h.elapsed_ms.saturating_sub(start) < 600000 { return; }
-    h.retry_since = None;
-    publish(out, &h.thread, &h.turn, expired(&h.retry_error));
-    h.active = false;
-    h.interrupted = true;
-    control(h, out, &Json::Null);
-    h.stop(out, true);
+    if h.elapsed_ms.saturating_sub(start) >= 600000 { stalled(h, out); }
 }
 
 fn tool(info: &Json) -> (String, String) {
@@ -641,7 +670,8 @@ fn goal_status(h: &mut Host, out: &mut Vec<Json>, goal: &Json) -> bool {
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let method = frame.get("method").text();
     if method.is_empty() {
-        if !terminals::response(h, out, frame) { response(h, out, frame); }
+        if terminals::response(h, out, frame) { retire_stalled(h, out); }
+        else { response(h, out, frame); }
         return;
     }
     if !null(frame.get("id")) { respond(h, out, frame); return; }

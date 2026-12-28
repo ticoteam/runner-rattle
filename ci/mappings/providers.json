@@ -1,4 +1,5 @@
 {
+  "src/hosts/codex.rs:5959": ["tests/providers/retry.py","Supervised logical retry deadline and late endings, managed early recovery only"],
   "src/hosts/antigravity.rs:5191": ["tests/providers/acp.py","browser sign-in prompts under synthetic plan, OAuth, key and cloud method choices"],
   "src/hosts/antigravity.rs:5321": ["src/providers/acp_steps.rt","verification_requires_the_structured_refusal with reserved domains"],
   "src/hosts/antigravity.rs:5364": ["tests/providers/acp.py","verification with synthetic step database, capture and hub assertions"],

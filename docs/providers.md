@@ -267,3 +267,18 @@ The host only models synthetic settings. Unverified areas include binary version
 ### Antigravity verification
 
 D82 distinguishes a browser sign-in prompt from a structured account-service refusal. Synthetic OAuth and plan methods fail on the former. A key or cloud method ignores it and continues. The capture path replaces a bare ACP sign-in prompt with an omission notice. Only a complete verification refusal sets the event's `verify_url`, left empty for an absent or refused URL. Tests supply a reserved `synthetic_verify_host`, use generated step databases and check both the failure event and the completion. No browser is opened. Unrecognized, truncated or oversized step data, real account hosts, explicit URL ports, arbitrary split frames and environment-driven authentication selection remain outside this evidence.
+
+### Retry expiry and keeper replacement
+
+With ten minutes of continuous Codex retries the host invalidates goal checks,
+requests an interrupt and settles open commands before its single failure.
+The process is retired even if a late completion arrives. Without commands
+TERM may beat the interrupt to the child. The supervised provider fixture
+advances a logical clock for expiry. The managed loopback case exercises
+recovery before expiry and subsequent reuse on the real clock.
+
+The Linux Claude replacement fixtures use an advisory lock held for the
+lifetime of each fake child and a delayed exit receipt. They check effort,
+same-commit checkout replacement, an inert plan revision and a result racing
+with interrupt. They do not establish real login rotation, in-place changes
+within a revision, or the timing of other result and stop interleavings.
