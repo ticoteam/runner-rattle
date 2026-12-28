@@ -1,4 +1,4 @@
-name: Recover disconnected checked pairs 2 and 5
+name: Recover disconnected checked pair 5
 on:
   push:
     branches: [mchusma/runner-rattle]
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [2, 5]
+        sample: [5]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
