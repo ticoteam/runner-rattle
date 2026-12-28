@@ -1,0 +1,97 @@
+name: Measure Rattle theorem thread and memory settings
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/unit-pressure.yml']
+permissions:
+  contents: read
+jobs:
+  unit:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    name: Unit pressure ${{ matrix.arm }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [default, large]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: diagnostics
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Validate frozen compiler and source
+        run: |
+          test "$(git rev-parse HEAD)" = 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+          test "$(git -C driver rev-parse HEAD)" = "$GITHUB_SHA"
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\):'
+          bash ci/bazel.sh
+      - name: Stage compiler and fetch dependencies
+        run: bash ci/checked.sh prepare
+      - name: Restore checked standard library actions
+        id: std
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          fail-on-cache-miss: true
+          key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
+      - name: Check the pinned standard library
+        id: dependencies
+        run: |
+          echo 'CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }}' >> "$GITHUB_ENV"
+          CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }} bash ci/checked.sh std
+          du -sh "$RUNNER_TEMP/stdlib-actions"
+      - name: Measure proofs
+        id: proofs
+        timeout-minutes: 35
+        run: python3 driver/diagnostics/unit_pressure.py "${{ matrix.arm }}" proofs
+      - name: Preserve proofs pressure and resource measurements
+        if: ${{ !cancelled() && (steps.proofs.outcome == 'success' || steps.proofs.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pressure-${{ matrix.arm }}-${{ github.run_attempt }}-proofs
+          path: measurements/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Measure unit
+        id: unit
+        timeout-minutes: 31
+        run: python3 driver/diagnostics/unit_pressure.py "${{ matrix.arm }}" unit
+      - name: Preserve unit pressure and resource measurements
+        if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pressure-${{ matrix.arm }}-${{ github.run_attempt }}-unit
+          path: measurements/
+          if-no-files-found: error
+          retention-days: 30
