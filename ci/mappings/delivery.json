@@ -1,4 +1,8 @@
 {
+  "src/gittests.rs:4708": ["tests/worktrees/copy_overlap.py","eligible removal during update in local fixtures"],
+  "src/gittests.rs:4757": ["tests/worktrees/copy_retry.py","intermediate report with one copy in local fixtures"],
+  "src/gittests.rs:4821": ["tests/worktrees/copy_overlap.py","healthy copy beside one stall in local fixtures"],
+  "src/gittests.rs:4871": ["tests/worktrees/copy_overlap.py","ninth stalled copy and healthy copy behind eight slots in local fixtures"],
   "src/gittests.rs:4412": ["tests/worktrees/copy_retry.py","retries, local persistence and timeout, synchronous copy"],
   "src/gittests.rs:4570": ["tests/worktrees/copy_retry.py","ownership, refusal before redirected local writes"],
   "src/gittests.rs:4647": ["tests/worktrees/copy_retry.py","ownership, fetched backup does not count as publication"],

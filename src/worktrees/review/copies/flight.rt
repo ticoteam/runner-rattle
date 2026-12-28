@@ -1,0 +1,79 @@
+//! Capture an immutable commit and the checkout registration under the same
+//! gates as foreground backup. Only Git's conditional ref write outlives them.
+use super::{Answer, Json, Place, git, prior, process, storage};
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const CHANGED: &str = "Checkout changed while saving a copy";
+
+pub(super) struct Flight {
+    pub key: String,
+    pub id: String,
+    pub path: String,
+    pub head: String,
+    root: String,
+    base: String,
+    marker: String,
+    registration: String,
+    admin: File,
+}
+
+fn folder(base: &str, path: &str) -> Answer<File> {
+    let directory = git::metadata(base, path)?;
+    File::options().read(true).custom_flags(0x30800).open(directory)
+        .map_err(|_| CHANGED.to_string())
+}
+
+impl Flight {
+    pub fn place(&self) -> Place<'_> { Place { id: &self.id, root: &self.root, base: &self.base } }
+
+    pub fn launch(place: &Place, row: &Json, serial: u64) -> Answer<Flight> {
+        let _held = storage::lock(place.root)?;
+        let _gate = crate::repositories::guard(place.base)?;
+        let task = row.get("task_id").text();
+        let repo = row.get("repo").text();
+        let path = row.get("workspace_path").text();
+        let marker = storage::marker(place.root, task, repo)?;
+        let saved = storage::read(&marker)?.ok_or_else(|| CHANGED.to_string())?;
+        crate::worktrees::verify(&saved, task, repo, place.base)?;
+        let rel = saved.get("path").text();
+        storage::exclusive(place.root, &marker, rel)?;
+        if saved.get("checkout_state").text() != "ready" || saved.get("link_id").text() != place.id ||
+            storage::place(place.root, place.base, rel)? != path { return Err(CHANGED.to_string()); }
+        let admin = folder(place.base, path)?;
+        let info = git::inspect(place.base, path, saved.get("branch").text())?;
+        let head = info.get("head").text();
+        if info.get("operation_in_progress").flag() || info.get("unpushed").number() == 0 ||
+            head != row.get("head").text() { return Err(CHANGED.to_string()); }
+        let mut old = prior(place.base, task, head, saved.get("backup_head").text())?;
+        if old.is_empty() { old = "0".repeat(head.len()); }
+        let key = format!("svc-copy-{serial}");
+        let mut request = Json::op("copy_ref");
+        request.set("id", Json::string(&key));
+        request.set("cwd", Json::string(place.base));
+        request.set("args", Json::List(vec![Json::string("update-ref"), Json::Text(git::backup_ref(task)?),
+            Json::string(head), Json::Text(old)]));
+        process::exchange(&request)?;
+        Ok(Flight { key, id: place.id.to_string(), path: path.to_string(), head: head.to_string(),
+            root: place.root.to_string(), base: place.base.to_string(), marker, registration: saved.stringify(), admin })
+    }
+
+    // Never attach a late receipt to a recovered checkout, even at the same path.
+    pub fn finish(&self, success: bool) -> Answer<()> {
+        let _held = storage::lock(&self.root)?;
+        let _gate = crate::repositories::guard(&self.base)?;
+        let mut row = storage::read(&self.marker)?.ok_or_else(|| CHANGED.to_string())?;
+        if row.stringify() != self.registration ||
+            row.get("expected_base").text() != storage::identity(&self.base)? { return Err(CHANGED.to_string()); }
+        let now = folder(&self.base, &self.path)?.metadata().map_err(|_| CHANGED.to_string())?;
+        let start = self.admin.metadata().map_err(|_| CHANGED.to_string())?;
+        if now.ino() != start.ino() || now.dev() != start.dev() { return Err(CHANGED.to_string()); }
+        if success {
+            let task = row.get("task_id").text();
+            if prior(&self.base, task, &self.head, &self.head)? != self.head { return Err(CHANGED.to_string()); }
+            row.set("backup_head", Json::string(&self.head));
+            storage::store(&self.root, &self.marker, &row)?;
+        }
+        Ok(())
+    }
+}

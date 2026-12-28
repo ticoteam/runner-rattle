@@ -1229,6 +1229,10 @@ impl Engine {
         }
         for row in poll.get("events").list() {
             let key = row.get("id").text();
+            if key.starts_with("svc-copy-") {
+                if self.worktree_maintenance.copy_event(row, now) { self.beat = now; }
+                continue;
+            }
             if key.starts_with("svc-") { self.services.event(row); continue; }
             if row.get("op").text() == "exit" { self.retiring.exited(key); }
             if row.get("op").text() == "exit" && !self.workers.iter().any(|w| w.child == key) {

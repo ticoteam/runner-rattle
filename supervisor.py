@@ -669,18 +669,31 @@ class Processes:
             tail = tail.partition(b"\n")[2]
         self.events.put(dict(op="exit", id=key, code=code, stderr=tail.decode("utf8", "replace")))
 
-    def clone(self, key, cwd, args):
+    def background_git(self, key, proc):
         code = 1
+        timed_out = False
         try:
-            proc = subprocess.Popen(["/usr/bin/git", *args], cwd=cwd, env=self.env,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True)
             code = git_capture(proc, lambda: self.stopping or
                                (self.caller is not None and self.caller.poll() is not None),
                                cap=4096, err_cap=4096)[0]
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except (OSError, ValueError):
             pass
-        self.events.put(dict(op="exit", id=key, code=0 if code == 0 else 1))
+        self.events.put(dict(op="exit", id=key, code=0 if code == 0 else 1, timed_out=timed_out))
+
+    def launch_git(self, key, cwd, args):
+        # Open the working directory while the caller still owns its gates.
+        proc = subprocess.Popen(["/usr/bin/git", *args], cwd=cwd, env=self.env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            threading.Thread(target=self.background_git, args=(key, proc), daemon=False).start()
+        except RuntimeError as error:
+            proc.kill()
+            proc.wait()
+            raise OSError("cannot monitor fixture git") from error
+        return {}
 
     def action(self, req):
         op, key = req["op"], req.get("id", "")
@@ -727,19 +740,22 @@ class Processes:
                     or dest.exists() or Path(os.path.abspath(cwd / args[5])) != dest):
                 raise ValueError("invalid temporary checkout")
             # A pending git_capture must finish reaping even during shutdown.
-            threading.Thread(target=self.clone, args=(key, cwd, args), daemon=False).start()
-            return {}
-        if op == "git":
+            return self.launch_git(key, cwd, args)
+        if op in ("git", "copy_ref"):
             def cancelled():
                 return self.stopping or (self.caller is not None and self.caller.poll() is not None)
             if cancelled():
                 return dict(error="fixture stopped")
             args = req["args"]
             cwd = below(self.root, req["cwd"])
+            if op == "copy_ref" and (self.reaping or not re.fullmatch(r"svc-copy-[0-9]+", key)
+                    or cwd != self.root / req["cwd"] or len(args) != 4 or args[0] != "update-ref"
+                    or not args[1].startswith("refs/rattle/wip/")):
+                raise ValueError("invalid background copy")
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args):
+            if op == "git" and (fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args)):
                 pass
             elif args in INSTRUCTION_READS or args == ALIAS_PROBE:
                 raise ValueError("expected generated base for instruction probe")
@@ -752,6 +768,10 @@ class Processes:
                         and int(args[2], 16) and len(args[2]) == len(args[3])
                         and re.fullmatch(r"[0-9a-f]+", args[3])):
                     raise ValueError("expected conditional local fixture backup")
+                # A concurrent symbolic ref must never redirect this update.
+                args = ["update-ref", "--no-deref", *args[1:]]
+                if op == "copy_ref":
+                    return self.launch_git(key, cwd, args)
             elif sync or advance:
                 marker = cwd / ".git" / "rattle-managed"
                 if (not cwd.name.startswith("bot-") or marker.is_symlink() or

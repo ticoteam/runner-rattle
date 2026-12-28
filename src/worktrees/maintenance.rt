@@ -43,7 +43,15 @@ impl Maintenance {
         self.listing.is_some() && (!self.actions.is_empty() || matches!(self.report, Json::Null))
     }
 
-    pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() || self.review.pending() }
+    pub fn pending(&self) -> bool {
+        self.listing.is_some() || !self.actions.is_empty() || self.review.pending() || self.copies.pending()
+    }
+
+    pub fn copy_event(&mut self, row: &Json, now: u64) -> bool {
+        let changed = self.copies.event(row, now, &mut self.report);
+        if self.copies.waiting { self.next = 0; }
+        changed
+    }
 
     pub fn disk_budget(&mut self, budget: Option<&crate::disk::SessionBudget>) {
         self.review.disk_budget(budget);
@@ -186,7 +194,7 @@ impl Maintenance {
                     base: config.get("repos").get(repo).text(),
                 };
                 let allowed = idle && !release_requested && (!closed || open_review);
-                self.copies.pass(&place, row, allowed, now, || invoke("backup"), &mut result);
+                self.copies.pass(&place, row, allowed, now, &mut result);
             }
         }
         // Report only fixed descriptions. A fresh inspection is more useful
@@ -215,7 +223,8 @@ impl Maintenance {
     }
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
-        if active.is_empty() && self.departures.ready(now) && !self.pending() {
+        if active.is_empty() && self.departures.ready(now) && self.listing.is_none() &&
+            self.actions.is_empty() && !self.review.pending() {
             self.departures.step(config, now);
             return false;
         }
@@ -240,6 +249,7 @@ impl Maintenance {
             }
         }
         if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
+        self.copies.waiting = false;
         let mut reports = Vec::new();
         let mut held = Vec::new();
         for link in reply.body.get("worktrees").list() {

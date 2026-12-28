@@ -30,15 +30,24 @@ def wrapped():
     root = Path(sys.argv[sys.argv.index("--root") + 1])
 
     def delayed(args, **kw):
-        if (args[:2] == ["/usr/bin/git", "update-ref"] and args[2].startswith(WIP)
-                and (root / "stall").exists()):
+        if (args[:3] == ["/usr/bin/git", "update-ref", "--no-deref"] and args[3].startswith(WIP)
+                and (root / "stall").exists() and not args[3].endswith("/healthy")):
             kw["stdin"] = subprocess.PIPE
             child = original(args[:2] + ["--stdin"], **kw)
-            (root / "stalled").touch()
+            with (root / "stalled").open("a") as out:
+                print(args[3].removeprefix(WIP), child.pid, file=out)
             return child
         return original(args, **kw)
 
     supervisor.subprocess.Popen = delayed
+    capture = supervisor.git_capture
+
+    def limited(proc, cancelled, **kw):
+        if proc.args[-1] == "--stdin" and (root / "short").exists():
+            kw["timeout"] = 5
+        return capture(proc, cancelled, **kw)
+
+    supervisor.git_capture = limited
     return supervisor.main()
 
 
@@ -55,7 +64,8 @@ class Reports(Hub):
             return self.answer({})
         if body.get("worktrees"):
             self.server.rows.append(body["worktrees"][0])
-            self.server.reported.set()
+            if self.server.accept(body["worktrees"][0]):
+                self.server.reported.set()
         self.answer(dict(turns_at_once=1))
 
 
@@ -115,10 +125,11 @@ class Fixture:
         path.write_text(json.dumps(row))
         return row
 
-    def once(self, during=None):
-        """Start a runner, return its first inspected report and stop it."""
+    def once(self, during=None, accept=lambda row: True):
+        """Keep intermediate reports while awaiting the requested outcome."""
         with ThreadingHTTPServer(("127.0.0.1", 0), Reports) as hub:
             hub.link, hub.rows, hub.reported = self.link("retry"), [], threading.Event()
+            hub.accept = accept
             self.config(url=f"http://127.0.0.1:{hub.server_port}",
                         synthetic_worktree_links=dict(retry=self.link("retry")))
             threading.Thread(target=hub.serve_forever, daemon=True).start()
@@ -128,7 +139,11 @@ class Fixture:
                 if during:
                     during()
                 assert hub.reported.wait(60), runner.poll()
-                row = hub.rows[0]
+                row = next(row for row in hub.rows if accept(row))
+                if during:
+                    assert any(r.get("last_commit") == row["last_commit"] and "backup_error" not in r
+                               for r in hub.rows[:-1]), hub.rows
+                    assert len((self.root / "stalled").read_text().splitlines()) == 1
                 assert row["link_id"] == "retry" and row["state"] == "present", row
                 assert "error" not in row, row
                 return row
@@ -170,7 +185,7 @@ def retries(fix):
     assert row["backup_error"] == shown and row["last_commit"] == second, row
     assert fix.ref(wip) is None and json.loads(fix.mark("retry").read_text()) == before
     fix.age(60)
-    row = fix.once()
+    row = fix.once(accept=lambda r: r.get("backed_up") == second)
     assert row["backed_up"] == second == fix.ref(wip) and "backup_error" not in row, row
     assert json.loads(fix.mark("retry").read_text())["reason"] == ""
 
@@ -180,7 +195,7 @@ def retries(fix):
     row = fix.once()
     assert row["backed_up"] == second == fix.ref(wip) and "backup_error" not in row, row
     fix.age(5)
-    assert fix.once()["backed_up"] == third == fix.ref(wip)
+    assert fix.once(accept=lambda r: r.get("backed_up") == third)["backed_up"] == third == fix.ref(wip)
 
     # Git is stopped at its deadline. The copy stays where it was, unrelated
     # Git work in the checkout continues, and the next try is in five minutes.
@@ -195,7 +210,7 @@ def retries(fix):
             time.sleep(.05)
         assert fix.git(tree, "status", "--porcelain") == ""
 
-    row = fix.once(held)
+    row = fix.once(held, accept=lambda r: "backup_error" in r)
     (fix.root / "stall").unlink()
     late = row["backup_error"]
     assert late.startswith(PREFIX) and "in time" in late and row["backed_up"] == third, row
@@ -204,7 +219,7 @@ def retries(fix):
     fix.age(4)
     assert fix.once()["backup_error"] == late and fix.ref(wip) == third
     fix.age(5)
-    row = fix.once()
+    row = fix.once(accept=lambda r: r.get("backed_up") == fourth)
     assert row["backed_up"] == fourth == fix.ref(wip) and "backup_error" not in row, row
 
     # Work that reached the base needs no copy and clears an old failure.

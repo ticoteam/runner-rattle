@@ -1,7 +1,9 @@
 //! Retry times and ownership of a task's saved copy, refs/rattle/wip/<task>
 //! in its own base. The outcome is kept in the worktree's private Git folder,
 //! so a restarted runner keeps the wait and Git drops it with the worktree.
-//! This module never writes a ref. The caller's conditional update does that.
+//! Only the conditional update runs outside the scheduler.
+mod flight;
+use flight::Flight;
 use crate::bot_files::regular;
 use crate::json::Json;
 use crate::process;
@@ -42,7 +44,12 @@ impl Attempt {
 }
 
 #[derive(Default)]
-pub(crate) struct Copies { seen: Vec<(String, Option<Attempt>)> }
+pub(crate) struct Copies {
+    seen: Vec<(String, Option<Attempt>)>,
+    running: Vec<Flight>,
+    serial: u64,
+    pub waiting: bool,
+}
 
 fn wall() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -90,11 +97,46 @@ fn save(place: &Place, path: &str, attempt: &Attempt, reason: &str, now: u64) ->
 }
 
 impl Copies {
+    pub fn pending(&self) -> bool { !self.running.is_empty() }
+
+    pub fn event(&mut self, event: &Json, now: u64, report: &mut Json) -> bool {
+        if event.get("op").text() != "exit" { return false; }
+        let Some(index) = self.running.iter().position(|job| job.key == event.get("id").text())
+            else { return false };
+        let job = self.running.swap_remove(index);
+        let reason = if event.get("timed_out").flag() { DEADLINE }
+            else if matches!(event.get("code"), Json::Num(n) if n == "0") { "" }
+            else { "Git copy failed" };
+        if job.finish(reason.is_empty()).is_err() {
+            self.seen.retain(|entry| entry.0 != job.id);
+            return false;
+        }
+        let error = if reason.is_empty() { String::new() } else { describe(reason) };
+        let attempt = Attempt { noted: now, age: 0, timed_out: reason == DEADLINE, error };
+        let _ = save(&job.place(), &job.path, &attempt, reason, now);
+        let mut changed = false;
+        if let Json::List(rows) = report {
+            for row in rows {
+                if row.get("link_id").text() != job.id || row.get("state").text() != "present" { continue; }
+                if reason.is_empty() {
+                    row.remove("backup_error");
+                    row.set("backed_up", Json::string(&job.head));
+                } else if row.get("ahead").number() > 0 {
+                    row.set("backup_error", Json::string(&attempt.error));
+                }
+                changed = true;
+            }
+        }
+        self.seen.retain(|entry| entry.0 != job.id);
+        self.seen.push((job.id, Some(attempt)));
+        changed
+    }
+
     /// Copy a freshly inspected checkout when it is due, then add the latest
     /// outcome to its report. A failure stays reported until a copy succeeds
     /// or the commits reach the base.
     pub(crate) fn pass(&mut self, place: &Place, row: &Json, allowed: bool, now: u64,
-        copy: impl FnOnce() -> Answer<Json>, result: &mut Json) {
+        result: &mut Json) {
         if row.get("state").text() != "present" {
             // A restored checkout has a new Git folder and its own record.
             self.seen.retain(|entry| entry.0 != place.id);
@@ -125,22 +167,21 @@ impl Copies {
             return;
         }
         let ready = match last { Some(old) => old.ready(now), None => true };
-        if allowed && ready {
-            let mut reason = String::new();
-            match copy() {
-                Ok(done) => {
-                    if !done.get("backup_head").text().is_empty() {
-                        result.set("backed_up", done.get("backup_head").clone());
+        if allowed && ready && !self.running.iter().any(|job| job.id == place.id) {
+            if self.running.len() >= 8 {
+                self.waiting = true;
+            } else {
+                self.serial += 1;
+                match Flight::launch(place, row, self.serial) {
+                    Ok(job) => self.running.push(job),
+                    Err(reason) => {
+                        let attempt = Attempt { noted: now, age: 0, timed_out: reason == DEADLINE,
+                            error: describe(&reason) };
+                        let _ = save(place, path, &attempt, &reason, now);
+                        *last = Some(attempt);
                     }
                 }
-                Err(failure) => reason = failure,
             }
-            let error = if reason.is_empty() { String::new() } else { describe(&reason) };
-            let attempt = Attempt { noted: now, age: 0, timed_out: reason == DEADLINE, error };
-            // This process keeps the wait even when the record cannot be
-            // written. Only a restart would then try again early.
-            let _ = save(place, path, &attempt, &reason, now);
-            *last = Some(attempt);
         }
         if let Some(old) = last {
             if !old.error.is_empty() { result.set("backup_error", Json::string(&old.error)); }
