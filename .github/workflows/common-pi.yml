@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: ['rattle blood rust']
+        order: ['rattle blood rust', 'rattle rust blood', 'rust rattle blood', 'rust blood rattle', 'blood rattle rust', 'blood rust rattle']
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -48,19 +48,19 @@ jobs:
         with:
           repository: ticoteam/runner-rust
           path: study
-          ref: 6d8d4db462222cd25b5b19769b5bb48b2ab5b72f
+          ref: 401756c189729738f981fd5f10671db51390da0d
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ticoteam/runner-rust
           path: study/rust
-          ref: 49dc9b140c92899d8d9e3d5d6b7ec0cc1822e458
+          ref: c10612f597df11025cf7ea3414bdce96b41347b7
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ticoteam/runner-blood
           path: study/blood
-          ref: 1de93d1d51e129da2cdb754e220086bfc0f010fd
+          ref: 4c2e391835399b202e399f77e825210274062d54
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
