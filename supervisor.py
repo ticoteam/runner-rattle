@@ -655,7 +655,17 @@ class Processes:
     def monitor(self, key, proc, pipes, observe_eof):
         output = threading.Thread(target=self.output, args=(key, proc, pipes, observe_eof), daemon=True)
         output.start()
-        code = proc.wait()
+        reported = False
+        while True:
+            try:
+                code = proc.wait()
+                break
+            except OSError:
+                # A failed wait does not discharge ownership of the child.
+                if not reported:
+                    self.events.put(dict(op="reap_failed", id=key))
+                    reported = True
+                time.sleep(.25)
         pipes.exited.set()
         pipes.closed.set()
         try:

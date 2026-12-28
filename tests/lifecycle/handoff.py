@@ -110,6 +110,9 @@ class Hub(BaseHTTPRequestHandler):
         if op == "started":
             state.starts.append((aid, state.released))
         if op == "events":
+            for event in data["events"]:
+                if aid == "first" and event["kind"] == "diagnostic" and "Timed out" in event["payload"].get("text", ""):
+                    state.cleanup[event["seq"]] = event["payload"]
             if any(e["kind"] == "status" and e["payload"].get("state") == "active" for e in data["events"]):
                 state.active.add(aid)
             return self.reply(dict(ack_seq=data["events"][-1]["seq"]))
@@ -129,6 +132,7 @@ class State:
         self.claimed, self.starts, self.active, self.done = [], [], set(), {}
         self.refused, self.lost, self.since_loss, self.waits, self.last = 0, False, 0, 0, 0
         self.delayed = self.released = self.finished = False
+        self.cleanup = {}
         self.launches, self.signals = [], []
         self.deadline = time.monotonic() + 30
 
@@ -229,8 +233,9 @@ class DelayedExit(supervisor.Processes):
         # The receipt follows the reaper's exit, so the worker and its helper
         # have both been collected and the label was cleared beforehand.
         assert self.old.returncode is not None
-        # Cleanup never held the attempt open. Its result was already accepted.
-        assert "first" in state.done, state.case
+        # A lost lease or an already parked result no longer waits here.
+        # For a closed host we hold the exit past the cleanup deadline.
+        assert ("first" in state.done) == (state.case != "closed"), state.case
         _, _, worker, helper = next(row for row in state.trace() if row[:2] == ["main", "start"])
         for pid in (self.old.pid, worker, helper):
             assert not Path("/proc", str(pid)).exists(), (state.case, "process outlived its receipt")
@@ -265,6 +270,7 @@ def verify(s):
         assert ["eof", pids[0], ""] in rows, (s.case, rows)
     if s.case == "closed":
         assert ["interrupt", pids[0], "first"] in rows, rows
+        assert len(s.cleanup) == 1 and "leftover_processes" not in next(iter(s.cleanup.values())), s.cleanup
     assert s.lost == (s.case == "lost")
 
 

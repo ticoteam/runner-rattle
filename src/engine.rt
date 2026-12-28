@@ -1,6 +1,7 @@
 //! One scheduler owns the admission, lease and upload state. HTTP requests
 //! progress independently of the child stream and of other attempts.
 mod worker;
+mod cleanup;
 mod retiring;
 mod admission;
 mod users;
@@ -1040,7 +1041,9 @@ impl Engine {
                 } else if (memory || (w.watch && !w.keep) || worktrees::notes::selected(&self.config, &w.attempt)) &&
                     w.completion.has("outcome") && !w.exited {
                     // Keep renewing while the provider releases its private checkout.
-                    if w.stopping == 0 {
+                    if w.owns_codex() {
+                        w.reap_codex(now)?;
+                    } else if w.stopping == 0 {
                         w.close()?;
                         w.stopping = now.saturating_add(2000);
                     } else if now >= w.stopping {
@@ -1058,15 +1061,18 @@ impl Engine {
                         }
                         w.sweep_deadline = 0;
                     }
-                    if permitted { w.settle_model_exit(now)?; }
-                    if w.auth_refused && permitted && !w.interrupted &&
-                        w.completion.get("outcome").text() == "failed" {
-                        if let Some(summary) = self.services.refused(&w.attempt, now) {
-                            w.completion.set("auth_rejected", summary);
+                    let clearing = w.cleanup.begun(&w.child);
+                    if !clearing || memory || (w.watch && !w.keep) || worktrees::notes::selected(&self.config, &w.attempt) {
+                        if permitted { w.settle_model_exit(now)?; }
+                        if w.auth_refused && permitted && !w.interrupted &&
+                            w.completion.get("outcome").text() == "failed" {
+                            if let Some(summary) = self.services.refused(&w.attempt, now) {
+                                w.completion.set("auth_rejected", summary);
+                            }
                         }
+                        crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
+                            permitted && !w.interrupted, &mut w.completion);
                     }
-                    crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
-                        permitted && !w.interrupted, &mut w.completion);
                     let outcome = w.completion.get("outcome").text();
                     let settled_stop = s.get("stopped").flag() && w.interrupted && w.started &&
                         outcome == "interrupted" && s.get("return_reason").text().is_empty() &&
@@ -1074,10 +1080,17 @@ impl Engine {
                         !crate::turn::sessions::side(&w.attempt) &&
                         crate::lifecycle::stop_window(now, s.get("deadline_ms").number(), w.stopping,
                             w.host.settled_codex_stop(), s.get("lost").flag());
-                    let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
+                    let park = !clearing && w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
                         !self.stopping && !state.get("draining").flag() &&
                         (settled_stop || (!s.get("stopped").flag() && outcome == "completed")) &&
                         w.host.quiet_child(&w.child);
+                    if !park && !s.get("lost").flag() && w.owns_codex() && w.reap_codex(now)? {
+                        // Keep streaming journaled output while cleanup owns
+                        // the child. The independent lease stays active.
+                        w.upload(&self.hub, &mut self.load, now * 1000);
+                        if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+                        continue;
+                    }
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
                     self.services.limits(&w.attempt, &mut w.completion, now);
@@ -1262,6 +1275,10 @@ impl Engine {
                 continue;
             }
             if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
+                if row.get("op").text() == "reap_failed" {
+                    w.cleanup.reap_failed(key);
+                    continue;
+                }
                 let mut req = row.clone();
                 if matches!(row.get("op").text(), "in" | "eof") { req.set("elapsed_ms", Json::uint(now)); }
                 if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }

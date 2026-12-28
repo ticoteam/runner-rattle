@@ -1,0 +1,148 @@
+//! A Codex turn that is not parked ends its app-server before the attempt
+//! reports. The wait is bounded. Giving up only adds a diagnostic: the child,
+//! its lane and its thread stay owned until the supervisor's exit receipt.
+use crate::json::Json;
+use super::worker::Worker;
+
+const LIMIT_MS: u64 = 6000;
+const KILL_MS: u64 = 2000;
+
+// Public diagnostics from the pinned runner's Codex finish.
+const TIMED_OUT: &str =
+    "Codex process cleanup incomplete. Timed out waiting for the Codex app-server to be reaped.";
+const NOT_REAPED: &str = "Codex process cleanup incomplete. Could not reap the Codex app-server.";
+
+enum Step {
+    Close,
+    Kill,
+    Wait,
+    Report(&'static str),
+    Done,
+}
+
+#[derive(Default)]
+pub(super) struct Cleanup {
+    child: String,
+    since: Option<u64>,
+    kill_at: u64,
+    failed: String,
+    reported: bool,
+}
+
+impl Cleanup {
+    /// The supervisor could not wait for this child. This is not an exit. It
+    /// may arrive before the turn ends, so it is kept with the child's id.
+    pub fn reap_failed(&mut self, child: &str) { self.failed = child.to_string(); }
+
+    pub fn begun(&self, child: &str) -> bool { self.since.is_some() && self.child == child }
+
+    fn step(&mut self, child: &str, exited: bool, now: u64) -> Step {
+        if exited { return Step::Done; }
+        if !self.begun(child) {
+            self.child = child.to_string();
+            self.since = Some(now);
+            self.kill_at = now.saturating_add(KILL_MS);
+            self.reported = false;
+            return Step::Close;
+        }
+        if !self.reported {
+            let failed = !child.is_empty() && self.failed == child;
+            let expired = self.since.is_some_and(|start| now.saturating_sub(start) >= LIMIT_MS);
+            if failed || expired {
+                self.reported = true;
+                return Step::Report(if failed { NOT_REAPED } else { TIMED_OUT });
+            }
+        }
+        if now >= self.kill_at {
+            self.kill_at = now.saturating_add(KILL_MS);
+            return Step::Kill;
+        }
+        if self.reported { Step::Done } else { Step::Wait }
+    }
+}
+
+// No process count here: nothing was swept, so none is known.
+fn incomplete(text: &str) -> Json {
+    let mut note = Json::new();
+    note.set("text", Json::string(text));
+    note
+}
+
+impl Worker {
+    pub(super) fn owns_codex(&self) -> bool {
+        self.started && !self.child.is_empty() && !self.voice.enabled() &&
+            self.host.codex_process()
+    }
+
+    /// True while the attempt must wait for its app-server. False after the
+    /// real exit, or once the diagnostic is journaled. `exited` never changes.
+    pub(super) fn reap_codex(&mut self, now: u64) -> Result<bool, String> {
+        match self.cleanup.step(&self.child, self.exited, now) {
+            Step::Close => { self.close()?; Ok(true) }
+            Step::Kill => { self.kill(); Ok(!self.cleanup.reported) }
+            Step::Wait => Ok(true),
+            Step::Report(text) => {
+                if !self.outbox.append("diagnostic", &incomplete(text), now.saturating_mul(1000)) {
+                    return Err("cannot journal process cleanup".to_string());
+                }
+                Ok(false)
+            }
+            Step::Done => Ok(false),
+        }
+    }
+}
+
+#[test]
+fn an_unfinished_reaper_is_reported_once_at_six_seconds() {
+    let mut state = Cleanup::default();
+    assert!(!state.begun("a"));
+    // The engine's clock starts at zero, so zero is a valid start.
+    assert!(matches!(state.step("a", false, 0), Step::Close));
+    assert!(state.begun("a") && !state.begun("b"));
+    assert!(matches!(state.step("a", false, 1999), Step::Wait));
+    assert!(matches!(state.step("a", false, 2000), Step::Kill));
+    assert!(matches!(state.step("a", false, 4000), Step::Kill));
+    assert!(matches!(state.step("a", false, 5999), Step::Wait));
+    let Step::Report(text) = state.step("a", false, 6000) else { panic!("no report at the deadline") };
+    assert!(text.contains("Timed out"));
+    // The child is still owned, so it is still killed, but never reported again.
+    assert!(matches!(state.step("a", false, 6001), Step::Kill));
+    assert!(matches!(state.step("a", false, 6002), Step::Done));
+    assert!(state.begun("a"));
+}
+
+#[test]
+fn a_failed_wait_is_reported_without_an_exit_or_a_count() {
+    let mut state = Cleanup::default();
+    assert!(matches!(state.step("a", false, 50), Step::Close));
+    state.reap_failed("a");
+    let Step::Report(text) = state.step("a", false, 51) else { panic!("no report for the failed wait") };
+    assert!(text.contains("Could not reap"));
+    let note = incomplete(text);
+    assert_eq!(note.get("text").text(), text);
+    assert!(!note.has("leftover_processes"));
+    assert!(state.begun("a"));
+}
+
+#[test]
+fn a_failed_wait_before_the_end_still_closes_first_and_matches_its_child() {
+    let mut state = Cleanup::default();
+    state.reap_failed("old");
+    assert!(!state.begun("old"));
+    assert!(matches!(state.step("new", false, 10), Step::Close));
+    assert!(matches!(state.step("new", false, 11), Step::Wait));
+    let mut early = Cleanup::default();
+    early.reap_failed("a");
+    assert!(matches!(early.step("a", false, 10), Step::Close));
+    assert!(matches!(early.step("a", false, 11), Step::Report(_)));
+}
+
+#[test]
+fn a_real_exit_settles_without_a_diagnostic() {
+    let mut state = Cleanup::default();
+    assert!(matches!(state.step("a", true, 5), Step::Done));
+    assert!(!state.begun("a"));
+    assert!(matches!(state.step("a", false, 5), Step::Close));
+    // A receipt seen on the deadline poll wins over the timeout.
+    assert!(matches!(state.step("a", true, 6005), Step::Done));
+}

@@ -195,3 +195,9 @@ checks are separate from compilation proofs and synthetic process tests.
 ### Stop while handing off a process
 
 [D120 race fixtures](../tests/lifecycle/claude_race.py) synchronize the fake supervisor with two stop renewals during the quiet check, during session persistence and at a compaction restart. Run the controls alongside the existing settled Codex stop and warm Claude cases. Before the completion is sealed the worker checks queued renewals again. A new stop at this point changes the outcome to interrupted. A later stop observed at keeper registration retires the process without changing the already durable bytes. There is no atomic transaction between the hub, local journal and child exit. The restart case measures prompt order and the session change only.
+
+### Codex cleanup before delivery
+
+An ordinary started Codex worker that cannot park closes its input and revokes its label before sealing the completion. The cleanup clock starts here. Every two seconds the engine escalates against the owned child. On the first scheduler observation at or after six seconds, a still missing receipt yields one timeout diagnostic. A reported wait error without an exit produces a distinct incomplete-cleanup diagnostic. Neither claims a count of remaining processes. The independent lease and pending uploads can progress throughout.
+
+A timeout permits reporting. Only the child exit receipt releases ownership. A real exit on the deadline poll takes precedence. A parked process, transferred voice work and lease loss follow separate paths. A checkout whose files need memory, notes or watch settlement still needs the child to exit before touching those files, even after the diagnostic. A permanently absent real exit can hold that workspace and delay shutdown. The external supervisor retries OS wait errors and preserves its live entry. The OS and Python wait semantics are outside the proof target.

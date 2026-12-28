@@ -106,6 +106,7 @@ pub struct Worker {
     pub tool: bool,
     pub watch: bool,
     pub sweep_deadline: u64,
+    pub(super) cleanup: super::cleanup::Cleanup,
     pub watch_note: String,
 }
 
@@ -143,6 +144,7 @@ impl Worker {
             windows: Vec::new(),
             keeper_thread: String::new(),
             tool: false, sweep_deadline: 0,
+            cleanup: super::cleanup::Cleanup::default(),
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -376,7 +378,7 @@ impl Worker {
     pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
         if req.get("op").text() == "exit" { self.exited = true; }
         if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
-        if self.sealed || self.recovery.restarting { return Ok(()); }
+        if self.sealed || self.recovery.restarting || self.cleanup.begun(&self.child) { return Ok(()); }
         let actions = providers::dispatch(&mut self.host, req);
         self.codex_diagnostics(req, &actions);
         self.actions(actions, req.get("op").text() == "exit", now)?;
@@ -815,7 +817,7 @@ impl Worker {
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;
-        if !park && !(self.watch && self.exited) { self.close()?; }
+        if !park && !self.cleanup.begun(&self.child) && !(self.watch && self.exited) { self.close()?; }
         Ok(event(if park { "finish" } else { "exit" }, &self.aid, now))
     }
 
