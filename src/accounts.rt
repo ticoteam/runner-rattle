@@ -12,6 +12,7 @@ pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
 pub(crate) mod activation;
+pub(crate) mod slot;
 mod work;
 mod progress;
 pub use plans::binding;

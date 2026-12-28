@@ -38,6 +38,7 @@ pub(crate) fn claude_windows(info: &Json) -> Vec<Json> {
 pub struct Host {
     provider: String,
     config: Json,
+    pub(crate) masks: crate::flight::Masks,
     session: String,
     thread: String,
     effort: String,
@@ -143,17 +144,6 @@ impl Host {
     pub fn child_turn(&self, thread: &str) -> bool {
         self.provider == "codex" && !thread.is_empty() && self.children.has(thread)
     }
-    pub fn lend_masks(&mut self, masks: &[String]) -> Vec<String> {
-        let mut all: Vec<String> = self.config.get("redact_values").list().iter()
-            .map(|v| v.text().to_string()).collect();
-        for mask in masks {
-            if !all.contains(mask) { all.push(mask.clone()); }
-        }
-        if !masks.is_empty() {
-            self.config.set("redact_values", Json::List(all.iter().map(|v| s(v)).collect()));
-        }
-        all
-    }
     pub fn is_active(&self) -> bool { self.active }
 
     pub fn missing_prompts(&self) -> Vec<Json> {
@@ -199,7 +189,7 @@ impl Host {
 
     pub fn new() -> Host {
         Host {
-            provider: String::new(), config: Json::Null, session: String::new(),
+            provider: String::new(), config: Json::Null, masks: crate::flight::Masks::default(), session: String::new(),
             thread: String::new(), effort: String::new(), running: false,
             closing: false, interrupted: false, active: false, confirmed: false,
             prestart: false, thread_requested: false, prepared: false, setup_since: None,
@@ -412,6 +402,7 @@ fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     *h = Host::new();
     h.provider = if name == "claude-code" { "claude".to_string() } else { name.to_string() };
     h.config = req.clone();
+    h.masks.include(req);
     h.config.remove("_restore_prompts");
     h.session = req.get("session_id").text().to_string();
     if h.provider == "claude" {
@@ -559,11 +550,18 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let stderr = req.get("stderr").text().trim();
     let detail = if stderr.is_empty() { h.error.trim() } else { stderr };
     let mut text = crate::flight::diagnostics::reason(code);
-    if !h.config.get("supervised").flag() && !detail.is_empty() { text.push_str(": "); text.push_str(detail); }
+    if h.provider != "claude" && !h.config.get("supervised").flag() && !detail.is_empty() {
+        text.push_str(": "); text.push_str(detail);
+    }
     let mut event = failure(&text);
     event.set("process_exit", Json::Flag(true));
     event.set("exit_code", code.clone());
-    if h.provider == "antigravity" {
+    if h.provider == "claude" {
+        if let Some(label) = claude::startup_failure(code, stderr) {
+            event.set("error", s(label));
+            event.set("limit", Json::Flag(false));
+        }
+    } else if h.provider == "antigravity" {
         acp_limit::exited(&mut event, &h.error, stderr, h.config.get("now").number());
     } else if text.contains("401") {
         event.set("class", s("permission_error"));
@@ -617,11 +615,9 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         }
         _ => reject(&mut out, "unsupported operation"),
     }
-    let granted = h.config.get("redact_values").list();
-    if !granted.is_empty() {
-        let values: Vec<String> = granted.iter().map(|v| v.text().to_string()).collect();
+    if !h.masks.empty() {
         for action in &mut out {
-            if action.get("op").text() == "event" { mask(action, &values); }
+            if action.get("op").text() == "event" { mask(action, &h.masks, 0); }
         }
     }
     out
@@ -636,14 +632,14 @@ pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 
-fn mask(value: &mut Json, values: &[String]) {
+fn mask(value: &mut Json, values: &crate::flight::Masks, depth: usize) {
     match value {
-        Json::Text(raw) => *raw = crate::flight::redact(raw, values),
-        Json::List(items) => { for item in items { mask(item, values); } }
+        Json::Text(raw) => *raw = values.apply(raw),
+        Json::List(items) => { for item in items { mask(item, values, depth + 1); } }
         Json::Object(fields) => {
             for (key, field) in fields {
-                if !matches!(key.as_str(), "op" | "kind" | "state" | "class" | "code" | "status" | "delta_kind") {
-                    mask(field, values);
+                if depth > 1 || !matches!(key.as_str(), "op" | "kind" | "state" | "class" | "code" | "status" | "delta_kind") {
+                    mask(field, values, depth + 1);
                 }
             }
         }

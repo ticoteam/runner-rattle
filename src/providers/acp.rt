@@ -459,8 +459,7 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
 }
 
 fn scrub(h: &Host, text: &str, limit: usize) -> String {
-    let masks: Vec<String> = h.config.get("redact_values").list().iter().map(|v| v.text().to_string()).collect();
-    crate::flight::diagnostics::clean(text, &masks).chars().take(limit).collect()
+    crate::flight::diagnostics::clean(text, &h.masks).chars().take(limit).collect()
 }
 
 fn transport(raw: &str) -> bool {

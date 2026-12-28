@@ -14,6 +14,7 @@ The comparison surfaces are [repositories.rs](https://github.com/ticoteam/tico/b
 | adopt | Require explicit local adoption and verify origin. Release the management marker and leave the person's checkout in place. | The synthetic marker layout records only key, revision and adoption. Existing installations and arbitrary repository formats are unsupported. |
 | independent | A busy per-key gate permits a second repository to refresh. Retry delays double from five minutes through a six-hour cap. Special markers and malformed mirrors are retained. | The short index lock may refuse a concurrent write. There is no automatic config reconstruction, relocation or rebuilding. The manager runs a single update in the scheduling thread. |
 | managed_runner | Opt in via runner.json, verify the heartbeat report, reject a hub-supplied source and inspect the actual working directory of a synthetic Pi process. | Local Git work runs only while idle. No upstream credentials or external access. Shell launch and Git behavior belong to the supervisor and are outside Rattle proof coverage. |
+| managed_assignments | A held sync gate leaves two other repositories available on the first listing. A missing, held or withdrawn managed assignment blocks provider startup. | A single Git operation can still delay an idle loop. No checkout is fetched or opened outside the generated root. |
 
 The pure policy fixture uses `--repositories`. The separate `--repositories-git` command reads repository-fixture.json inside a disposable runner root, freeing the standard streams for the process supervisor. Tests construct every checkout and use only the file transport. The group policy never modifies actual user or group state. Each status report exposes a name, state, last fetch, size and optional error. The manager keeps its retry counters, ownership data and internal timestamps locally.
 
@@ -22,6 +23,18 @@ On 2026-12-28 the [group policy fixture](../tests/repositories/run.py) added fau
 On 2026-12-28 at approximately 12:08 UTC the delivery contributor began this pass. Initial repository cases were ready around 12:14 UTC and the engine integration around 12:17 UTC. The most important distinction in the reference was between the shared gate and Git's own lock files. A gate serializes cooperating runner commands while the Git locks themselves remain untouched. No additional delegation took place. Per-agent costs and token splits remain unknown.
 
 [Hosted syntax diagnostic 52292944085](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the repository fixtures included at that revision. [Diagnostic 52293426788](https://github.com/ticoteam/runner-rattle/actions/runs/52293426788) also passed the managed runner integration. A checked Rattle verdict is pending.
+
+## Managed admission and listing changes
+
+On 2026-12-28 around 15:20 UTC the [manager](../src/repositories/manager.rt) gained a bounded queue for one local Git refresh per idle pass. One listing may contain up to 256 names and select up to 32 local sources. A failed or ambiguous listing clears the temporary bot bindings without marking the bases for retirement. A bot named in synthetic_repository_bots needs the exact active binding and a valid local management marker matching HEAD before an ordinary or personal turn starts.
+
+[The loopback assignment fixture](../tests/repositories/assignment.py) holds the first repository's gate throughout, requires both remaining clones before a second listing and runs a fake Pi turn in the second ready checkout. A case-insensitive duplicate in the next listing withdraws both bindings. The fixture checks that both originals stay in place with no retirement timestamp. The ten-second listing interval remains in effect. The queue serializes Git updates, so this evidence does not establish concurrent clone throughput.
+
+## Managed checkout contents
+
+The local main-branch refresh and retirement checks reject hidden entries reported by Git ls-files. When a prior management marker is present, the runner also verifies tracked content directly against the stage-zero object IDs using the same bounded read-only helper as task cleanup. Only the two explicitly supported instruction aliases may be symlinks. The alias text must equal the committed target name. A fresh clone has no prior marker and still uses Git status plus the index flags before registration.
+
+[The editor fixture](../tests/repositories/edits.py) sets assume-unchanged and skip-worktree on a real local tracked file. It also makes a same-size edit while preserving the modification time, once after fetching and again just before retirement. Each failed operation must leave the existing revision, marker and edited bytes in place. These checks use the supervisor outside the Rattle proof boundary. An independent writer can still act between the last comparison and the Git operation. This pass began around 15:23 UTC on 2026-12-28.
 
 ## Git command limits
 

@@ -50,6 +50,7 @@ fn clear(config: &Json, root: &str, runner: &str, bot: &str, room: &str, attempt
 }
 
 pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<String> {
+    crate::repositories::Manager::require(config, bot)?;
     create(config, bot, room, attempt, false)
 }
 

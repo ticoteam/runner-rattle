@@ -1,6 +1,7 @@
 //! Diagnostic side channel. The worker never copies tool output or stderr
 //! into the ordered attempt event stream. Only the loopback hub can opt in.
 use super::{safe, Call, Hub, Json, Worker};
+use crate::flight::Masks;
 use crate::flight::diagnostics::{clean, stderr, tool};
 use crate::state::diagnostics as db;
 use std::cell::Cell;
@@ -10,7 +11,6 @@ std::thread_local! {
 }
 
 pub struct Capture {
-    masks: Vec<String>,
     open: Json,
     tasks: Json,
 }
@@ -25,12 +25,11 @@ fn rendered(value: &Json) -> String {
 }
 
 impl Capture {
-    pub fn new(a: &Json) -> Capture {
-        let masks = a.get("redact_values").list().iter().map(|v| v.text().to_string()).collect();
-        Capture { masks, open: Json::new(), tasks: Json::new() }
+    pub fn new() -> Capture {
+        Capture { open: Json::new(), tasks: Json::new() }
     }
 
-    fn begin(&mut self, id: &str, name: &str, args: &Json, values: &[String]) {
+    fn begin(&mut self, id: &str, name: &str, args: &Json, values: &Masks) {
         if id.is_empty() || self.open.fields().len() >= 128 { return; }
         let body = args.get("command").text();
         let command = if matches!(name, "Agent" | "Task") || name.starts_with("mcp__") {
@@ -40,14 +39,14 @@ impl Capture {
         self.open.set(id, entry);
     }
 
-    fn end(&mut self, id: &str, failed: bool, output: String, code: &Json, values: &[String]) -> Option<Json> {
+    fn end(&mut self, id: &str, failed: bool, output: String, code: &Json, values: &Masks) -> Option<Json> {
         let entry = self.open.get(id).clone();
         self.open.remove(id);
         if !failed || id.is_empty() { return None; }
         Some(tool(id, entry.get("tool").text(), entry.get("command").text(), &output, code, values))
     }
 
-    fn inspect(&mut self, frame: &Json, values: &[String]) -> Vec<Json> {
+    fn inspect(&mut self, frame: &Json, values: &Masks) -> Vec<Json> {
         let mut rows = Vec::new();
         match frame.get("type").text() {
             "assistant" | "user" => {
@@ -124,8 +123,8 @@ impl Capture {
 
 #[test]
 fn background_failure_gets_the_declared_task_without_its_prompt() {
-    let mut capture = Capture::new(&Json::Null);
-    let masks = vec!["fixture-mask".to_string()];
+    let mut capture = Capture::new();
+    let masks = Masks::new(&["fixture-mask".to_string()]);
     for line in [
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c","name":"Agent","input":{"prompt":"fixture work"}}]}}"#,
         r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"c"}"#,
@@ -144,21 +143,17 @@ fn background_failure_gets_the_declared_task_without_its_prompt() {
 }
 
 impl Worker {
-    pub fn trace_masks(&mut self) -> Vec<String> {
-        self.host.lend_masks(&self.diagnostic.masks)
-    }
-
     pub fn capture(&mut self, req: &Json) {
-        let values = self.trace_masks();
-        if req.get("op").text() == "in" { self.stream.frame("in", req.get("line").text(), &values); }
+        let values = &self.host.masks;
+        if req.get("op").text() == "in" { self.stream.frame("in", req.get("line").text(), values); }
         let raw = req.get("stderr").text();
         if !raw.is_empty() {
-            let snapshot = stderr(raw, &values);
+            let snapshot = stderr(raw, values);
             if !snapshot.is_empty() && db::stderr(&self.directory, &self.aid, &snapshot).is_ok() {
                 DIRTY.with(|flag| flag.set(true));
             }
         }
-        for row in self.diagnostic.inspect(req.get("frame"), &values) {
+        for row in self.diagnostic.inspect(req.get("frame"), values) {
             if db::failed(&self.directory, &self.aid, &row).is_ok() { DIRTY.with(|flag| flag.set(true)); }
         }
     }
@@ -184,13 +179,13 @@ impl Queue {
         if !safe(aid) { return; }
         let mut body = Json::new();
         if first.has("revision") {
-            body.set("tail", Json::Text(stderr(first.get("tail").text(), &[])));
+            body.set("tail", Json::Text(stderr(first.get("tail").text(), &Masks::default())));
         } else {
             let mut details = Vec::new();
             for row in &rows {
                 let Some(mut detail) = Json::parse(row.get("detail").text()) else { return };
                 for field in ["command", "output_tail", "item_id", "tool"] {
-                    detail.set(field, Json::Text(clean(detail.get(field).text(), &[])));
+                    detail.set(field, Json::Text(clean(detail.get(field).text(), &Masks::default())));
                 }
                 details.push(detail);
             }

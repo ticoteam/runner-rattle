@@ -10,7 +10,7 @@ import time
 
 assert __debug__
 binary = Path(sys.argv[1]).resolve()
-supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
+supervisor = Path(__file__).with_name("activation_host.py")
 primary = dict(synthetic=True, runtime="codex", id="blue")
 candidate = dict(synthetic=True, runtime="claude", id="green")
 direct = dict(primary, kind="codex_login", revision=2)
@@ -48,7 +48,7 @@ class Hub(BaseHTTPRequestHandler):
             return self.reply(dict(subscriptions=rows))
         if self.path.endswith("/credential-runtime?subscription_runtime=claude"):
             hub.fetch.append("activate")
-            if hub.case != "held" and not (hub.root / "finished").exists():
+            if hub.case != "held" and not (hub.root / "primary-exit").is_file():
                 hub.early = True
             accepted = dict(subscriptions=[next_plan], subscription_activated=True)
             if hub.case == "rollback":
@@ -179,7 +179,15 @@ def exercise(root, hub, case):
     finally:
         worker.terminate()
         worker.wait(timeout=10)
-    assert not worker.returncode and not hub.early and hub.beats, case
+    assert worker.returncode == 0, (case, "supervisor exit", worker.returncode)
+    status = root / "primary-exit"
+    how = status.read_text() if status.is_file() else "absent"
+    eof = (root / "finished").exists()
+    assert hub.beats, (case, "missing heartbeat")
+    assert not hub.early, (case, "activation before primary exit", how, eof)
+    if "activate" in hub.fetch and case != "held":
+        assert how in ("ok", "signal"), (case, "primary shutdown", how)
+        print("plan handoff", case, "primary exit", how, "observed EOF", eof, flush=True)
     assert [name for name in hub.beats[0] if name in offers] == ([] if case == "off" else offers), case
     if case == "rejected":
         assert len(hub.beats) >= 2

@@ -1,9 +1,11 @@
 //! A private format marker for a fake child. Session receipts stay in
 //! the shared runner state. This directory never contains a login.
-use super::{fs, File, OpenOptions, MetadataExt, OpenOptionsExt, PermissionsExt, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 
-pub(super) struct Home {
+pub(crate) struct Home {
     pub name: String,
     root: File,
     directory: File,
@@ -33,11 +35,15 @@ impl Drop for Home {
     }
 }
 
-pub(super) fn create(root: &str, encoding: &str) -> Option<Home> {
-    if !root.starts_with("state-") || !crate::engine::safe(root) ||
-        !matches!(encoding, "legacy" | "unified") { return None; }
+pub(crate) fn create(root: &str, encoding: &str) -> Option<Home> {
+    if !root.starts_with("state-") || !crate::engine::safe(root) { return None; }
+    let prefix = match encoding {
+        "legacy" | "unified" => "acp",
+        "attempt" => "attempt",
+        _ => return None,
+    };
     let root = OpenOptions::new().read(true).custom_flags(0x30000).open(root).ok()?;
-    let name = format!("acp-plan-{}", crate::engine::id().ok()?);
+    let name = format!("{prefix}-plan-{}", crate::engine::id().ok()?);
     let path = under(&root, &name);
     fs::create_dir(&path).ok()?;
     let directory = OpenOptions::new().read(true).custom_flags(0x30000).open(&path).ok()?;

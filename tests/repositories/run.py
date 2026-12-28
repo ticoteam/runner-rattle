@@ -25,6 +25,16 @@ import formats
 import mirrors
 import configuration
 import partial
+import assignment
+import edits
+
+
+def managed_assignments(root, work):
+    assignment.exercise(root, work, create, BINARY)
+
+
+def local_changes(root, work):
+    edits.exercise(root, work, create, commit, git, fixture, BINARY)
 
 
 def boundaries(root, work):
@@ -448,7 +458,7 @@ groups()
 mirrors.exercise(BINARY, create, git, fixture)
 configuration.exercise(BINARY, create, git, fixture)
 partial.exercise(BINARY, create, git, fixture)
-for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities,
+for test in (gates, synchronize, adopt, independent, managed_runner, managed_assignments, local_changes, gitrun.exercise, identities,
              boundaries, placement, catch_up, instruction_links, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)

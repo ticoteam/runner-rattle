@@ -786,6 +786,48 @@ def claude_meter(program, case):
                 "cache write split")
 
 
+def claude_saved_cost(program, case):
+    source = {"fork_from" if case == "fork" else "session_id": "before"}
+    with fake(program, "claude", home="state-cost", supervised=True,
+              synthetic_claude_transcript=True, **source) as host:
+        folder = host.folder / "state-cost"
+        folder.mkdir(mode=0o700)
+        path = folder / "fixture-claude-before.ndjson"
+        counts = dict(sample=dict(inputTokens=1000, cacheReadInputTokens=12))
+        current = dict(type="cost-state", modelUsage=counts, totalCostUSD=1.25)
+        earlier = dict(current, totalCostUSD=0.25)
+        content = json.dumps(earlier) + "\n" + json.dumps(current)
+        if case == "split":
+            content += "\n" + json.dumps(dict(type="user", text="x" * (65536 - 90)))
+        if case == "huge":
+            content += "\n" + json.dumps(dict(type="assistant", text="x" * (3 << 20)))
+        if case == "far":
+            content += "\n" + "x" * (8 << 20)
+        if case == "malformed":
+            content += '\n{"type":"cost-state",'
+        if case == "not_numeric":
+            content += "\n" + json.dumps(dict(current, totalCostUSD="1.5"))
+        if case == "absent":
+            content = json.dumps(dict(type="user", text="cost-state"))
+        if case != "missing":
+            path.write_text(content)
+            path.chmod(0o644 if case == "public" else 0o600)
+        if case == "symlink":
+            other = path.rename(folder / "other")
+            path.symlink_to(other.name)
+        host.send("turn", prompt="hello")
+        restored = dict(sample=dict(inputTokens=1005, cacheReadInputTokens=12))
+        if case == "decrease":
+            restored["sample"]["cacheReadInputTokens"] = 1
+        host.incoming(dict(type="result", result="ok", total_cost_usd=1.75,
+                           usage=dict(input_tokens=5), modelUsage=restored))
+        host.send("exit", code=0)
+        tokens, = [e for e in host.events if e["kind"] == "tokens"]
+        expected = 1.75 if case == "absent" else 0.5 if case in ("split", "huge", "fork", "eof") else None
+        compare(tokens["cost_usd"], expected, "saved cost-state")
+        compare(tokens["input"], 5, "retain observed usage")
+
+
 def permissions(program, provider):
     with fake(program, provider, fixture_elicitation=True) as host:
         host.send("turn", prompt="hello")
@@ -2181,6 +2223,9 @@ def main(program, fixtures=None):
               ("", "0.170.2", "0.171.0", "1.0.0")]
     cases += [("claude/meter/" + k, claude_meter, k) for k in
               ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
+    cases += [("claude/saved-cost/" + k, claude_saved_cost, k) for k in
+              ("split", "huge", "far", "eof", "fork", "absent", "decrease", "malformed", "not_numeric",
+               "missing", "public", "symlink")]
     cases += [("claude/failure/" + k, claude_failure, k) for k in
               ("credit", "balance", "wrapped", "busy", "size", "size_words", "version", "auth", "wording",
                "rejected", "empty", "errors", "status", "valid", "past", "distant", "unordered")]

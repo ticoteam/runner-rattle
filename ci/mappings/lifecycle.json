@@ -195,6 +195,7 @@
   "src/mcp.rs:1002": ["tests/services/cases.py","declarations reserves the built-in tico name"],
   "src/mcp.rs:1042": ["tests/services/cases.py","declarations checks required variable and unsupported transport"],
   "src/mcp.rs:1122": ["tests/services/cases.py","mcp_probes uses one simulated status without following a redirect"],
+  "src/model_subscriptions.rs:1653": ["tests/accounts/attempts.py","two private per-attempt format markers with independent release"],
   "src/model_subscriptions.rs:1749": ["tests/accounts/cases.py","plans"],
   "src/model_subscriptions.rs:1814": ["tests/accounts/cases.py","plans"],
   "src/model_subscriptions.rs:1880": ["tests/accounts/cases.py","plans"],

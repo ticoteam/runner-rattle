@@ -1,5 +1,5 @@
 //! Bounded diagnostics for disposable child processes only.
-use super::{redact, Json};
+use super::{Masks, Json};
 
 const REDACTED: &str = "[redacted]";
 const OVERSIZED: &str = "[oversized stderr line omitted]";
@@ -38,18 +38,18 @@ fn private(line: &str) -> bool {
         .any(shaped)
 }
 
-pub fn clean(text: &str, values: &[String]) -> String {
-    let masked = redact(text, values);
+pub fn clean(text: &str, values: &Masks) -> String {
+    let masked = values.apply(text);
     let lines: Vec<&str> = masked.lines().map(|line| if private(line) { REDACTED } else { line }).collect();
     lines.join("\n")
 }
 
 // Retain whole lines only. A partial or malformed encoded value must never
 // be exposed after clipping. The supervisor may already have cut the front.
-pub fn stderr(text: &str, values: &[String]) -> String {
+pub fn stderr(text: &str, values: &Masks) -> String {
     let mut kept = Vec::new();
     let mut bytes = 0usize;
-    let scrubbed = redact(text, values);
+    let scrubbed = values.apply(text);
     let count = if text.len() >= 131072 { scrubbed.lines().count() } else { 0 };
     for (i, line) in scrubbed.lines().rev().take(200).enumerate() {
         let row = if line.len() > 8192 { OVERSIZED }
@@ -75,7 +75,7 @@ fn failed_tail(cleaned: &str) -> String {
     tail.join("\n")
 }
 
-pub fn tool(id: &str, name: &str, command: &str, output: &str, code: &Json, values: &[String]) -> Json {
+pub fn tool(id: &str, name: &str, command: &str, output: &str, code: &Json, values: &Masks) -> Json {
     let mut row = Json::new();
     row.set("item_id", Json::Text(clean(id, values).chars().take(256).collect()));
     row.set("tool", Json::Text(clean(name, values).chars().take(128).collect()));

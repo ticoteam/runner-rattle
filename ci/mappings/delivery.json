@@ -1,4 +1,5 @@
 {
+  "src/repositories.rs:3282": ["tests/repositories/assignment.py", "a held per-key gate leaves two independent repositories ready from one loopback listing, held and withdrawn bots cannot start in the generic workspace"],
   "src/repositories.rs:3441": ["tests/repositories/mirrors.py", "opt-in generated bare mirror with missing refs and a single published packed main is retained before cloning, with repeat refusal"],
   "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],
   "src/repositories.rs:3592": ["tests/repositories/formats.py", "conditional real Git reftable case preserves branches, stash, index and linked worktree on config refusal if the hosted Git supports it"],

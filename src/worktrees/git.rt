@@ -231,7 +231,7 @@ pub(super) fn relocate(base: &str, marker: &str, source: &str, destination: &str
 
 // Check tracked bytes directly. Git status can trust cached size and time.
 // Refuse special modes, unmerged entries or oversized synthetic checkouts.
-fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
+pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
     let err = "Cannot confirm all tracked worktree contents";
     let listing = git(path, &["ls-files", "--stage", "-z"])?;
     let mut expected = String::new();
@@ -240,11 +240,23 @@ fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
         if entry.is_empty() { continue; }
         let (metadata, file) = entry.split_once('\t').ok_or_else(|| err.to_string())?;
         let fields: Vec<&str> = metadata.split(' ').collect();
-        if fields.len() != 3 || !matches!(fields[0], "100644" | "100755") || fields[2] != "0" ||
+        if fields.len() != 3 || fields[2] != "0" ||
             !matches!(fields[1].len(), 40 | 64) || !fields[1].bytes().all(|b| b.is_ascii_hexdigit()) ||
             args.len() >= 67 || storage::relative(file).is_err() {
             return Err(err.to_string());
         }
+        // Managed bases may have the root instruction alias repaired by
+        // the instruction guard. Compare that link's text, never its target.
+        if marker.is_empty() && fields[0] == "120000" && matches!(file, "AGENTS.md" | "CLAUDE.md") {
+            let target = git(path, &["cat-file", "blob", &format!("HEAD:{file}")])?;
+            let link = fs::read_link(format!("{path}/{file}")).map_err(|_| err.to_string())?;
+            if !matches!(target.as_str(), "AGENTS.md" | "CLAUDE.md") || target == file ||
+                link.to_str() != Some(target.as_str()) {
+                return Err(err.to_string());
+            }
+            continue;
+        }
+        if !matches!(fields[0], "100644" | "100755") { return Err(err.to_string()); }
         expected.push_str(fields[1]);
         expected.push('\n');
         args.push(Json::string(file));

@@ -55,6 +55,10 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
     let enabled = config.get("synthetic_session_checkouts").flag();
     let source = settings.get("shared_from").text().trim_start_matches("bot:");
     let owner = if source.is_empty() { bot } else { source };
+    if owner != bot && config.get("synthetic_repository_bots").has(bot) {
+        return Err("A managed bot cannot substitute a different checkout".to_string());
+    }
+    crate::repositories::Manager::require(config, owner)?;
     let explicit = config.get("repos").get(owner).text();
     let folder = leaf(settings, !source.is_empty());
     for link in attempt.get("worktrees").list() {

@@ -60,6 +60,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
         // A new process may have restored a different transcript balance.
         // An earlier process's last result is not a saved cost-state receipt.
         if h.turns > 1 { h.cost_state = Json::Null; }
+        transcript::restore_cost(h);
         version::environment(h);
         let argv = args(h);
         h.start(out, argv);
@@ -392,6 +393,25 @@ fn release(h: &mut Host, out: &mut Vec<Json>) {
         !h.interrupted && h.error.is_empty() {
         exited(h, out, false);
     } else { h.stop(out, false); }
+}
+
+// Match the two startup conditions in runner-rs/src/hosts/claude.rs
+// and runner-rs/src/reap.rs (c4cf6bd113). Never quote a path or stderr.
+pub(super) fn startup_failure(code: &Json, stderr: &str) -> Option<&'static str> {
+    if stderr.contains("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons") {
+        return Some("Claude Code cannot run a bypass permission turn as root. Run the Tico runner as a user other than root.");
+    }
+    if code.number() == 2 {
+        for line in stderr.lines() {
+            if line.starts_with("tico-runner --reap: could not open status file ") {
+                if line.contains("Disk quota exceeded") {
+                    return Some("Could not open the process status file. Disk quota exceeded.");
+                }
+                return Some("Could not open the process status file.");
+            }
+        }
+    }
+    None
 }
 
 pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {

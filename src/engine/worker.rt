@@ -117,7 +117,7 @@ impl Worker {
         let goal = super::goals::Goal::new(&attempt);
         let voice = super::voice::Voice::new(&attempt);
         let material = super::material::Material::new(&attempt);
-        let diagnostic = super::diagnostics::Capture::new(&attempt);
+        let diagnostic = super::diagnostics::Capture::new();
         Ok(Worker {
             stream: super::capture::Stream::new(&attempt, directory, recovering),
             timings: super::timings::Timings::new(),
@@ -241,6 +241,13 @@ impl Worker {
         open.set("home", Json::string(&self.directory));
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
+        for key in ["redact_values", "synthetic_login_masks", "synthetic_code_masks"] {
+            if !self.attempt.get(key).list().is_empty() {
+                let mut entries = open.get(key).list().to_vec();
+                entries.extend_from_slice(self.attempt.get(key).list());
+                open.set(key, Json::List(entries));
+            }
+        }
         self.prepare_material(&mut open)?;
         self.stream.attached(provider);
         self.handle(&open, now)?;
@@ -260,6 +267,8 @@ impl Worker {
         self.mark("started", now);
         self.timings.harness(true);
         self.host = parked.host;
+        self.host.masks.include(self.attempt.get("config"));
+        self.host.masks.include(&self.attempt);
         self.child = parked.child;
         self.started = true;
         self.exited = false;
@@ -462,8 +471,7 @@ impl Worker {
                     if action.get("op").text() == "out" {
                         let line = self.host.line(action.get("frame"));
                         if self.stream.enabled() {
-                            let values = self.trace_masks();
-                            self.stream.frame("out", &line, &values);
+                            self.stream.frame("out", &line, &self.host.masks);
                         }
                         action.remove("frame");
                         action.set("encoded", Json::Text(line));

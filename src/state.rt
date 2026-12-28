@@ -36,11 +36,13 @@ fn query(directory: &str, name: &str, params: Vec<Json>) -> Result<Vec<Json>, St
 pub fn claim(directory: &str, attempt: &Json) -> Result<(), String> {
     let mut receipt = attempt.clone();
     receipt.remove("attempt_credential");
-    receipt.remove("redact_values");
-    if receipt.get("config").has("redact_values") {
-        let mut config = receipt.get("config").clone();
-        config.remove("redact_values");
-        receipt.set("config", config);
+    for key in ["redact_values", "synthetic_login_masks", "synthetic_code_masks"] {
+        receipt.remove(key);
+        if receipt.get("config").has(key) {
+            let mut config = receipt.get("config").clone();
+            config.remove(key);
+            receipt.set("config", config);
+        }
     }
     query(directory, "insert", vec![attempt.get("id").clone(),
         Json::Text(receipt.stringify()), Json::string("claimed")])?;

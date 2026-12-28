@@ -86,6 +86,19 @@ def test_redaction(exe, root):
     check(results[-3] == "•••• ••••" and results[-2] == "localhost abc", "longest match or exclusions")
     tail = results[-1]
     check(tail.endswith("••••") and len(tail.splitlines()) == 200 and len(tail.encode()) <= 65536, "stderr bounds")
+    codes = [str(510000 + i) for i in range(32)]
+    typed = run(exe, root, [
+        dict(op="redact", synthetic_code_masks=[" 671234 ", "67890", "67x123", "１２３４５６"],
+             text="α671234β 6712349 0671234 671234 67890 67x123 １２３４５６"),
+        dict(op="redact", synthetic_code_masks=codes + [codes[0], "888888"],
+             text="510000 510001 510031 888888"),
+        dict(op="redact", values=["ab56"], synthetic_login_masks=["ab78", "cd9", "αβγδ"],
+             text="ab56 ab78 cd9 αβγδ"),
+        dict(op="redact", values=["prefix-long", "long-suffix"], text="prefix-long-suffix"),
+    ])
+    check(typed == ["α••••β 6712349 0671234 •••• 67890 67x123 １２３４５６",
+                    "•••• 510001 •••• ••••", "ab56 •••• cd9 ••••", "••••"], "typed mask boundaries")
+    print("PASS whole ASCII codes, last 32 distinct codes, short logins and overlapping values")
     print("PASS synthetic grant masking and bounded stderr")
 
 

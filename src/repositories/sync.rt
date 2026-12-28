@@ -50,10 +50,16 @@ fn clean(base: &str) -> R<()> {
     if !git(base, &["status", "--porcelain=v1", "--untracked-files=all", "--ignored"])?.is_empty() {
         return Err("checkout has local changes".to_string());
     }
+    if git(base, &["ls-files", "-v", "-z"])?.split('\0').any(|file| !file.is_empty() && !file.starts_with("H ")) {
+        return Err("checkout has hidden index entries".to_string());
+    }
+    if safety::exists(&format!("{base}/.git/tico-managed"))? {
+        crate::worktrees::verify_tracked(base, "")?;
+    }
     Ok(())
 }
 
-fn marker(base: &str, key: &str) -> R<Json> {
+pub(super) fn marker(base: &str, key: &str) -> R<Json> {
     let path = format!("{base}/.git/tico-managed");
     let row = Json::parse(&safety::read(&path)?).ok_or("invalid management marker".to_string())?;
     if row.get("name").text() != key || row.get("revision").text() != head(base)? {

@@ -21,6 +21,9 @@ pub struct Window {
 pub fn subscribed(attempt: &Json, kind: &str) -> bool {
     let spec = attempt.get("synthetic_subscription");
     if spec.get("runtime").text() == kind && !super::binding(attempt).is_empty() {
+        if attempt.get("_managed_plans").flag() && spec.has("billing") {
+            return spec.get("billing").text() == "subscription";
+        }
         return !spec.get("kind").text().ends_with("_key");
     }
     attempt.get("_billing").get(kind).text() == "subscription"

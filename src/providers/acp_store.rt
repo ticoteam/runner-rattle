@@ -4,7 +4,7 @@ use super::{Host, Json, tag};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-mod fixture;
+use crate::accounts::slot as fixture;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -32,7 +32,9 @@ pub(super) fn plan_home(h: &mut Host) -> Option<String> {
     if !h.config.get("synthetic_acp_plan").flag() || !h.config.get("supervised").flag() {
         return None;
     }
-    let home = fixture::create(root, h.config.get("_acp_plan_encoding").text())?;
+    let encoding = h.config.get("_acp_plan_encoding").text();
+    if !matches!(encoding, "legacy" | "unified") { return None; }
+    let home = fixture::create(root, encoding)?;
     let path = format!("{root}/{}", home.name);
     h.acp_history.home = Some(home);
     Some(path)

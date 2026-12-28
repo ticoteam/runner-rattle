@@ -199,6 +199,14 @@ def fixture_git(root, cwd, args):
                     below(root, cwd / path) == cwd / path for path in paths)
     if args in INSTRUCTION_READS:
         return role == "bases"
+    if args[:3] == ["hash-object", "--no-filters", "--"] and role == "bases":
+        marker = cwd / ".git/tico-managed"
+        if (below(cwd, marker) != marker or not marker.is_file() or marker.stat().st_nlink != 1 or
+                marker.stat().st_size > 4096):
+            return False
+        data = json.loads(marker.read_text())
+        return (isinstance(data, dict) and isinstance(data.get("name"), str) and
+                data["name"].replace("/", "__") == name and regular_blobs(cwd, args))
     if args == ["remote", "get-url", "origin"]:
         return role in ("sources", "mirrors", "bases")
     if args == ["for-each-ref", "--format=%(refname)"]:

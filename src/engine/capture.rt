@@ -1,7 +1,7 @@
 //! Optional, private frame traces of synthetic providers. Only the scheduler
 //! writes this file. The capture is best effort and never enters the event log.
 use super::{safe, Call, Hub, Json};
-use crate::flight::redact;
+use crate::flight::Masks;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -25,11 +25,11 @@ pub struct Stream {
     posting: Option<Call>,
 }
 
-fn scrub(value: &mut Json, masks: &[String]) {
+fn scrub(value: &mut Json, masks: &Masks) {
     match value {
-        Json::Text(s) => *s = redact(s, masks),
+        Json::Text(s) => *s = masks.apply(s),
         Json::Object(fields) => for (key, item) in fields {
-            *key = redact(key, masks);
+            *key = masks.apply(key);
             scrub(item, masks);
         },
         Json::List(items) => for item in items { scrub(item, masks); },
@@ -125,11 +125,11 @@ impl Stream {
 
     pub fn enabled(&self) -> bool { self.file.is_some() }
 
-    pub fn frame(&mut self, dir: &str, line: &str, masks: &[String]) {
+    pub fn frame(&mut self, dir: &str, line: &str, masks: &Masks) {
         let Some(log) = &mut self.file else { return };
         if line.trim().is_empty() { return; }
-        let raw = redact(line.trim(), masks);
-        let mut frame = Json::parse(&raw).unwrap_or(Json::Text(raw));
+        let raw = line.trim();
+        let mut frame = Json::parse(raw).unwrap_or_else(|| Json::string(raw));
         scrub(&mut frame, masks);
         if !log.write(dir, "frame", frame) { self.file = None; }
     }

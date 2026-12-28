@@ -18,6 +18,7 @@ pub use turns::{for_turn, lane};
 pub use maintenance::Maintenance;
 pub use rooms::{personal, page, clear_personal, sweep_personal};
 pub(crate) use git::rebuildable;
+pub(crate) use git::verify_tracked;
 
 use crate::json::Json;
 

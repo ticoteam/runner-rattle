@@ -6,7 +6,7 @@ mod report;
 mod writer;
 pub use writer::begin;
 
-pub use redaction::{redact, tail};
+pub use redaction::{Masks, redact};
 use crate::json::Json;
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
@@ -199,9 +199,11 @@ pub fn request(req: &Json) -> Json {
         }
         "tail" | "redact" => {
             let values: Vec<String> = req.get("values").list().iter().map(|v| v.text().to_string()).collect();
-            let text = req.get("text").text();
-            if req.get("op").text() == "tail" { Json::Text(tail(text, &values)) }
-            else { Json::Text(redact(text, &values)) }
+            let mut masks = Masks::new(&values);
+            masks.include(req);
+            let clean = masks.apply(req.get("text").text());
+            if req.get("op").text() == "tail" { Json::Text(redaction::clipped(&clean)) }
+            else { Json::Text(clean) }
         }
         _ => Json::Null,
     }

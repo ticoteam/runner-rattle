@@ -1,6 +1,6 @@
 //! Resolve only synthetic plan labels at the boundary of a provider
 //! switch. A pending candidate never serves as an already delivered plan.
-use super::{Json, label, plans};
+use super::{Json, label, plans, slot};
 use crate::{hub::{Call, Hub}, services::Services};
 
 const MISSING: &str = "Synthetic subscription is unavailable";
@@ -13,17 +13,22 @@ fn metadata(row: &Json) -> bool {
         row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "activate"))
 }
 
-fn delivery(row: &Json) -> bool {
+fn delivery(row: &Json, attempts: bool) -> bool {
     let acp = row.get("runtime").text() == "antigravity";
     let encoding = if acp { matches!(row.get("encoding").text(), "legacy" | "unified") }
         else { !row.has("encoding") };
-    plans::valid(row) && encoding &&
+    let scoped = attempts && row.get("source").text() == "attempt" &&
+        row.get("kind").text() == "codex_login";
+    plans::valid(row) && encoding && (!row.has("source") || scoped) &&
+        (!row.has("billing") || matches!(row.get("billing").text(), "api" | "subscription")) &&
         matches!(row.get("revision"), Json::Num(raw) if raw.parse::<i64>().is_ok_and(|n| n > 0)) &&
-        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "kind" | "revision" | "encoding"))
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(),
+            "synthetic" | "id" | "runtime" | "kind" | "revision" | "encoding" | "billing" | "source"))
 }
 
 pub fn prepare(config: &Json, a: &mut Json) -> bool {
     a.remove("_managed_plans");
+    a.remove("_attempt_plans");
     let managed = config.get("synthetic_plans").flag();
     let supplied = a.get("subscriptions");
     if matches!(supplied, Json::Null) { return true; }
@@ -43,6 +48,7 @@ pub fn prepare(config: &Json, a: &mut Json) -> bool {
         return false;
     }
     a.set("_managed_plans", Json::Flag(true));
+    a.set("_attempt_plans", Json::Flag(config.get("synthetic_attempt_plans").flag()));
     true
 }
 
@@ -56,13 +62,15 @@ fn matches_request(request: &Json, row: &Json) -> bool {
         request.get("id").text() == row.get("id").text()
 }
 
-fn read(reply: &Json, activation: bool) -> Option<Vec<Json>> {
+fn read(reply: &Json, activation: bool, attempts: bool) -> Option<Vec<Json>> {
     if activation && !reply.get("subscription_activated").flag() { return None; }
     if !reply.fields().iter().all(|(k, _)| matches!(k.as_str(), "subscriptions" | "subscription_activated")) {
         return None;
     }
     let rows = reply.get("subscriptions").list();
-    if rows.is_empty() || rows.len() > 2 || !rows.iter().all(delivery) { return None; }
+    if rows.is_empty() || rows.len() > 2 || !rows.iter().all(|r| delivery(r, attempts)) { return None; }
+    if rows.len() == 2 && (rows[0].get("runtime").text() == rows[1].get("runtime").text() ||
+        rows[0].get("id").text() == rows[1].get("id").text()) { return None; }
     Some(rows.to_vec())
 }
 
@@ -72,13 +80,17 @@ pub(crate) struct Gate {
     direct: Vec<Json>,
     loaded: bool,
     active: String,
+    attempts: bool,
+    scoped: bool,
+    home: Option<slot::Home>,
 }
 
 impl Gate {
     pub fn new(a: &Json) -> Self {
         let expected = a.get("_managed_plans").flag();
         let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
-        Self { waiting: None, expected, direct: Vec::new(), loaded: !upfront, active: String::new() }
+        Self { waiting: None, expected, direct: Vec::new(), loaded: !upfront, active: String::new(),
+            attempts: a.get("_attempt_plans").flag(), scoped: false, home: None }
     }
 
     pub fn ready(&self) -> bool { !self.expected || !self.active.is_empty() }
@@ -95,7 +107,19 @@ impl Gate {
         let Some(reply) = call.poll() else { return Ok(None) };
         self.waiting = None;
         if !reply.ok() { return Err(reason); }
-        read(&reply.body, automatic).map(Some).ok_or(reason)
+        read(&reply.body, automatic, self.attempts).map(Some).ok_or(reason)
+    }
+
+    // One generated slot per process. It contains only the word "attempt".
+    // Ignore arbitrary slot references from caller-supplied fixture fields.
+    pub fn process(&mut self, directory: &str, env: &mut Json) -> Result<(), String> {
+        env.remove("TICO_FIXTURE_CODEX_SLOT");
+        self.home = None;
+        if !self.expected || !self.scoped { return Ok(()); }
+        let home = slot::create(directory, "attempt").ok_or(MISSING.to_string())?;
+        env.set("TICO_FIXTURE_CODEX_SLOT", Json::Text(format!("{directory}/{}", home.name)));
+        self.home = Some(home);
+        Ok(())
     }
 
     pub fn poll(&mut self, a: &mut Json, hub: &Hub, services: &mut Services, now: u64)
@@ -111,6 +135,7 @@ impl Gate {
         if !self.active.is_empty() {
             services.account_end(a.get("id").text(), false, now);
             self.active.clear();
+            self.home = None;
         }
         a.remove("synthetic_subscription");
         let declared = a.get("subscriptions").list();
@@ -124,6 +149,10 @@ impl Gate {
             self.direct = rows;
             self.loaded = true;
         }
+        // A Claude process can also receive a scoped Codex command label.
+        // That separate slot has no effect on the active runtime's billing.
+        self.scoped = runtime == "claude" &&
+            self.direct.iter().any(|row| row.get("source").text() == "attempt");
         if let Some(target) = declared.iter().find(|r| r.get("runtime").text() == runtime) {
             let automatic = target.get("activate").flag();
             let candidates = if automatic {
@@ -137,8 +166,10 @@ impl Gate {
             let failure = if automatic { REFUSED } else { MISSING };
             let selected = hits.next().ok_or(failure)?.clone();
             if hits.next().is_some() { return Err(failure); }
+            let one_turn = selected.get("source").text() == "attempt";
+            self.scoped |= one_turn;
             a.set("synthetic_subscription", selected);
-            if !services.account_start(a) { return Err(failure); }
+            if !one_turn && !services.account_start(a) { return Err(failure); }
         }
         self.active = runtime;
         Ok(true)

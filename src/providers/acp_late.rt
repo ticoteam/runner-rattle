@@ -5,7 +5,7 @@ use super::{Host, Json, acp, delta, null, obj, s};
 #[derive(Default)]
 pub(super) struct Late {
     enabled: bool,
-    masks: Vec<String>,
+    masks: crate::flight::Masks,
     text: String,
     asks: Vec<Json>,
     due: Option<u64>,
@@ -18,9 +18,8 @@ impl Host {
         if self.provider != "antigravity" { return; }
         self.acp_history.late = Late::default();
         self.acp_history.late.enabled = true;
-        for value in values.list().iter().chain(self.config.get("redact_values").list().iter()) {
-            if !value.text().is_empty() { self.acp_history.late.masks.push(value.text().to_string()); }
-        }
+        self.acp_history.late.masks = self.masks.clone();
+        for value in values.list() { self.acp_history.late.masks.add(value.text()); }
     }
 
     pub fn wake_due(&self, now: u64) -> bool {

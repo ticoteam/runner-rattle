@@ -15,7 +15,8 @@ CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
          "near", "unknown", "older", "lost", "afterlost", "shortagain", "failed",
          "command", "afterfailed", "pi-first", "pi-again", "pi-large", "pi-shrunk",
          "pi-reset", "pi-unknown", "pi-still", "modern", "legacy",
-         "declined", "postfailed", "silentexit")
+         "declined", "postfailed", "silentexit", "silentroot", "silentquota", "answered",
+         "coststart", "costagain")
 CODEX = ("modern", "legacy", "declined", "postfailed")
 FIXTURE = r'''
 import json, sys, os
@@ -27,8 +28,35 @@ def read():
     return json.loads(sys.stdin.readline())
 
 case = os.environ["TICO_FIXTURE_CASE"]
-if case == "silentexit":
-    sys.exit(1)
+if case in ("silentexit", "silentroot", "silentquota", "answered"):
+    read()
+    print("fixture-private-stderr", file=sys.stderr)
+    if case in ("silentroot", "answered"):
+        print("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
+              file=sys.stderr)
+    if case == "silentquota":
+        print("tico-runner --reap: could not open status file fixture-private-stderr: Disk quota exceeded (os error 122)",
+              file=sys.stderr)
+    if case == "answered":
+        send(type="result", result="ok")
+    sys.exit(2 if case == "silentquota" else 1)
+if case in ("coststart", "costagain"):
+    from pathlib import Path
+    read()
+    cost = 1.5 if case == "coststart" else 1.75
+    cumulative = 1000 if case == "coststart" else 1005
+    usage = dict(sample=dict(inputTokens=cumulative))
+    if case == "coststart":
+        doc = Path(os.environ["HOME"]) / "state-reuse" / "fixture-claude-cost-demo.ndjson"
+        doc.write_text(json.dumps(dict(type="cost-state", totalCostUSD=cost, modelUsage=usage)))
+        doc.chmod(0o600)
+    else:
+        assert sys.argv[sys.argv.index("--resume") + 1] == "cost-demo"
+    send(type="system", subtype="init", session_id="cost-demo")
+    send(type="result", result="ok", total_cost_usd=cost, modelUsage=usage,
+         usage=dict(input_tokens=1000 if case == "coststart" else 5))
+    sys.stdin.read()
+    sys.exit(0)
 if case in ("modern", "legacy", "declined", "postfailed"):
     version = "0.172.0" if case == "modern" else "0.170.0"
     send(id=read()["id"], result=dict(userAgent="tico-keeper/" + version))
@@ -177,10 +205,14 @@ class Handler(BaseHTTPRequestHandler):
                 ])
             if case == "command":
                 claim["message"].update(body="/context", refs=dict(command="context"))
-            if case == "silentexit":
-                claim["bot"] = "bot-silent"
+            if case.startswith("silent") or case == "answered":
+                claim["bot"] = "bot-" + case
+            if case.startswith("cost"):
+                claim.update(bot="bot-cost", thread_id="cost-demo", run_notes=False)
+                claim["config"]["synthetic_claude_transcript"] = True
             self.reply(dict(attempt=claim))
         elif self.path.endswith("/events"):
+            server.events.setdefault(self.path.split("/")[-2], []).extend(data["events"])
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
         elif self.path.endswith("/complete"):
             server.done[self.path.split("/")[-2]] = data
@@ -222,13 +254,24 @@ def run(root, binary, hub):
     for case in CASES:
         row = hub.done[case]
         validate_completion(row)
-        if case in ("failed", "declined", "postfailed", "silentexit"):
+        if case in ("failed", "declined", "postfailed") or case.startswith("silent"):
             check(row["outcome"] == "failed", "failure outcome " + case)
         else:
             check(row["outcome"] == "completed" and (case in CODEX or row["text"] == "ok"),
                   "prompt content " + case)
         if case == "lost":
             check(row["session"]["why"] == "not_found", "missing session replacement")
+        events = hub.events.get(case, [])
+        check("fixture-private-stderr" not in json.dumps([events, row]), "private stderr in event")
+        if case.startswith("silent"):
+            errors = [e["payload"] for e in events if e["kind"] == "error"]
+            expected_reason = {"silentexit": "exit code 1", "silentroot": "user other than root",
+                               "silentquota": "Disk quota exceeded"}[case]
+            check(len(errors) == 1 and expected_reason in errors[0]["error"], "startup reason " + case)
+            check(not row.get("limited") and not errors[0]["limit"], "local startup treated as quota")
+        if case.startswith("cost"):
+            prices = [e["payload"]["cost_usd"] for e in events if e["kind"] == "tokens"]
+            check(prices == ([1.5] if case == "coststart" else [0.25]), "cold cost " + case)
         held = case in ("again", "moved", "retired", "changed", "shortagain", "failed",
                         "pi-again", "pi-shrunk", "pi-still")
         expected = dict(pipeline="held" if held else "given")
@@ -236,7 +279,7 @@ def run(root, binary, hub):
             expected["stage"] = "held" if held and case != "moved" else "given"
         if case == "retired":
             expected["stage"] = "retracted"
-        omitted = case in ("older", "command", "declined", "silentexit")
+        omitted = case in ("older", "command", "declined") or case.startswith(("silent", "cost"))
         check(row.get("notes") == (None if omitted else expected), "note report " + case)
         print("PASS prompt reuse", case)
     state = root / "state-reuse"
@@ -251,7 +294,7 @@ def run(root, binary, hub):
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
-        hub.index, hub.done, hub.end = 0, {}, Event()
+        hub.index, hub.done, hub.end, hub.events = 0, {}, Event(), {}
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)

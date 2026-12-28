@@ -16,8 +16,12 @@ fn enabled(h: &Host) -> bool {
 }
 
 fn open(h: &Host) -> Option<File> {
-    let home = h.config.get("home").text();
     let sid = if h.session.is_empty() { &h.thread } else { &h.session };
+    session_file(h, sid)
+}
+
+fn session_file(h: &Host, sid: &str) -> Option<File> {
+    let home = h.config.get("home").text();
     if !home.starts_with("state-") || !crate::engine::safe(home) || !acp_store::conversation(sid) {
         return None;
     }
@@ -29,6 +33,61 @@ fn open(h: &Host) -> Option<File> {
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 { return None; }
     Some(file)
+}
+
+// Read backwards so a recent receipt is cheap. Skip giant messages without
+// retaining their contents. A corrupt receipt makes the baseline unknown.
+fn cost_record(reversed: &mut [u8]) -> Option<Json> {
+    reversed.reverse();
+    if !reversed.windows(10).any(|part| part == b"cost-state") { return Some(Json::Null); }
+    let row = Json::parse(std::str::from_utf8(reversed).ok()?)?;
+    if row.get("type").text() != "cost-state" { return Some(Json::Null); }
+    Some(super::obj(vec![("totalCostUSD", row.get("totalCostUSD").clone()),
+                         ("modelUsage", row.get("modelUsage").clone())]))
+}
+
+fn cost_receipt(file: &mut File, mut end: u64) -> Option<Json> {
+    let floor = end.saturating_sub(8 << 20);
+    let mut page = vec![0u8; 65536];
+    let mut row = Vec::new();
+    let mut skip = false;
+    while end > floor {
+        let begin = end.saturating_sub(page.len() as u64).max(floor);
+        let length = (end - begin) as usize;
+        file.seek(SeekFrom::Start(begin)).ok()?;
+        file.read_exact(&mut page[..length]).ok()?;
+        for byte in page[..length].iter().rev() {
+            if *byte == b'\n' {
+                if !skip {
+                    let state = cost_record(&mut row)?;
+                    if !matches!(state, Json::Null) { return Some(state); }
+                }
+                row.clear();
+                skip = false;
+            } else if row.len() < (256 << 10) { row.push(*byte); }
+            else { skip = true; }
+        }
+        end = begin;
+    }
+    if floor != 0 { return None; }
+    if !skip {
+        let state = cost_record(&mut row)?;
+        if !matches!(state, Json::Null) { return Some(state); }
+    }
+    // A fully examined transcript without any receipt starts at zero.
+    Some(super::obj(vec![("totalCostUSD", Json::uint(0)), ("modelUsage", Json::new())]))
+}
+
+pub(super) fn restore_cost(h: &mut Host) {
+    if !enabled(h) { return; }
+    let fork = h.config.get("fork_from").text();
+    let session = if fork.is_empty() { h.session.as_str() } else { fork };
+    if session.is_empty() { return; }
+    h.cost_state = session_file(h, session).and_then(|mut file| {
+        let len = file.metadata().ok()?.len();
+        let state = cost_receipt(&mut file, len)?;
+        if len == file.metadata().ok()?.len() { Some(state) } else { None }
+    }).unwrap_or(Json::Null);
 }
 
 fn tail(file: &mut File, end: u64, limit: u64) -> Option<Vec<u8>> {

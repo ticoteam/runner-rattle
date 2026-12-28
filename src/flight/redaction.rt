@@ -58,7 +58,6 @@ fn add(forms: &mut Vec<String>, value: String) {
 }
 
 fn variants(forms: &mut Vec<String>, value: &str) {
-    if !eligible(value) { return; }
     add(forms, value.to_string());
     let mut url = String::new();
     for b in value.bytes() {
@@ -92,41 +91,93 @@ fn variants(forms: &mut Vec<String>, value: &str) {
     }
 }
 
-pub fn redact(text: &str, values: &[String]) -> String {
-    let mut forms = Vec::new();
-    for value in values {
-        let raw = value.trim();
-        if !eligible(raw) { continue; }
-        variants(&mut forms, raw);
-        if !raw.contains('\n') {
-            if let Some((_, tail)) = raw.split_once(':') { variants(&mut forms, tail); }
-        }
-    }
-    if forms.is_empty() { return text.to_string(); }
-    let mut output = String::new();
-    let mut rest = text;
-    // Select the earliest match. At equal offsets prefer the longest form.
-    while !rest.is_empty() {
-        let mut start = rest.len();
-        let mut length = 0;
-        for pattern in &forms {
-            if let Some(i) = rest.find(pattern.as_str()) {
-                if i < start || (i == start && pattern.len() > length) {
-                    start = i;
-                    length = pattern.len();
-                }
-            }
-        }
-        output.push_str(&rest[..start]);
-        if length == 0 { break; }
-        output.push_str(MASK);
-        rest = &rest[start + length..];
-    }
-    output
+// Build escaped spellings once for a host, including when it is reused.
+// Numeric codes are a separate class and never become substring patterns.
+#[derive(Default, Clone)]
+pub struct Masks {
+    forms: Vec<String>,
+    codes: Vec<String>,
 }
 
-pub fn tail(text: &str, values: &[String]) -> String {
-    let clean = redact(text, values);
+impl Masks {
+    pub fn new(values: &[String]) -> Masks {
+        let mut result = Masks::default();
+        for value in values { result.add(value); }
+        result
+    }
+
+    pub fn add(&mut self, value: &str) {
+        let raw = value.trim();
+        if !eligible(raw) { return; }
+        variants(&mut self.forms, raw);
+        if !raw.contains('\n') {
+            if let Some((_, tail)) = raw.split_once(':') {
+                if eligible(tail) { variants(&mut self.forms, tail); }
+            }
+        }
+    }
+
+    pub fn include(&mut self, config: &Json) {
+        for value in config.get("redact_values").list() { self.add(value.text()); }
+        for value in config.get("synthetic_login_masks").list() {
+            let raw = value.text().trim();
+            self.add(raw);
+            if raw.chars().count() >= 4 && !raw.contains('\n') {
+                variants(&mut self.forms, raw);
+            }
+        }
+        for value in config.get("synthetic_code_masks").list() {
+            let raw = value.text().trim();
+            if raw.len() < 6 || !raw.bytes().all(|b| b.is_ascii_digit()) { continue; }
+            self.codes.retain(|prior| prior != raw);
+            self.codes.push(raw.to_string());
+            if self.codes.len() > 32 { self.codes.remove(0); }
+        }
+    }
+
+    pub fn empty(&self) -> bool { self.forms.is_empty() && self.codes.is_empty() }
+
+    // Coalesce overlapping spans on the original text. Rewriting one
+    // spelling first could expose the tail of another or split a digit run.
+    pub fn apply(&self, text: &str) -> String {
+        if self.empty() { return text.to_string(); }
+        let mut spans = Vec::new();
+        if !self.codes.is_empty() {
+            let mut begin = 0;
+            for (at, byte) in text.bytes().chain(std::iter::once(0)).enumerate() {
+                if byte.is_ascii_digit() { continue; }
+                if at >= begin + 6 && self.codes.iter().any(|v| v.as_str() == &text[begin..at]) {
+                    spans.push((begin, at));
+                }
+                begin = at + 1;
+            }
+        }
+        for pattern in &self.forms {
+            for (start, matched) in text.match_indices(pattern.as_str()) {
+                spans.push((start, start + matched.len()));
+            }
+        }
+        if spans.is_empty() { return text.to_string(); }
+        spans.sort_unstable();
+        let mut output = String::new();
+        let mut cursor = 0;
+        for (start, end) in spans {
+            if start >= cursor {
+                output.push_str(&text[cursor..start]);
+                output.push_str(MASK);
+            }
+            cursor = cursor.max(end);
+        }
+        output.push_str(&text[cursor..]);
+        output
+    }
+}
+
+pub fn redact(text: &str, values: &[String]) -> String {
+    Masks::new(values).apply(text)
+}
+
+pub(super) fn clipped(clean: &str) -> String {
     let mut rows = Vec::new();
     let mut remaining = 65536usize;
     for line in clean.lines().rev().take(200) {
