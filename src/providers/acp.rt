@@ -67,6 +67,18 @@ fn configure(h: &mut Host, out: &mut Vec<Json>) {
     emit(out, status("active"));
     let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input(&h.prompt))]);
     h.call(out, "session/prompt", params);
+    h.acp_wait.push(h.rpc);
+}
+
+pub fn steerable(h: &Host) -> bool {
+    if h.waiting != "session/prompt" || h.acp_wait.is_empty() { return false; }
+    let raw = h.acp_init.get("agentInfo").get("version").text().trim();
+    let version = raw.strip_prefix("agy_acp_server_").or_else(|| raw.strip_prefix('v')).unwrap_or(raw);
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let Some(patch) = parts.next() else { return false };
+    patch.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && (major > 1 || (major == 1 && minor >= 5))
 }
 
 pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
@@ -77,11 +89,11 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let mut params = tag("sessionId", &h.session);
     if h.interrupted {
         send(out, rpc("session/cancel", params, 0));
-    } else {
+    } else if steerable(h) {
         params.set("prompt", input(req.get("prompt").text()));
-        h.next_control += 1;
-        send(out, rpc("session/prompt", params, h.next_control));
-    }
+        h.call(out, "session/prompt", params);
+        h.acp_wait.push(h.rpc);
+    } else { reject(out, "ACP session does not accept another prompt"); }
 }
 
 fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
@@ -231,7 +243,28 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         else if f.get("method").text() == "session/update" { update(h, out, f.get("params")); }
         return;
     }
-    if f.get("id").number() != h.rpc { return; }
+    let id = f.get("id").number();
+    if h.waiting == "session/prompt" {
+        if !h.acp_wait.contains(&id) { return; }
+        h.acp_wait.retain(|held| *held != id);
+        if id == h.rpc { h.acp_answer = f.clone(); }
+        let counts = f.get("result").get("usage");
+        for key in ["inputTokens", "outputTokens", "cachedReadTokens"] {
+            let amount = usage::count(counts, &[key]);
+            if amount > 0 { h.acp_usage.set(key, n(h.acp_usage.get(key).number().saturating_add(amount))); }
+        }
+        if !h.acp_wait.is_empty() { return; }
+        let last = h.acp_answer.clone();
+        if !null(last.get("error")) { failed(h, out, last.get("error").get("message").text()); return; }
+        let mut result = last.get("result").clone();
+        let mut combined = result.get("usage").clone();
+        if !matches!(combined, Json::Object(_)) { combined = Json::new(); }
+        for (key, amount) in h.acp_usage.fields() { combined.set(key, amount.clone()); }
+        result.set("usage", combined);
+        settle(h, out, &result);
+        return;
+    }
+    if id != h.rpc { return; }
     if !null(f.get("error")) { failed(h, out, f.get("error").get("message").text()); return; }
     let result = f.get("result");
     match h.waiting.as_str() {
@@ -254,7 +287,6 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
             if !null(result.get("configOptions")) { h.acp_options = result.get("configOptions").clone(); }
             configure(h, out);
         }
-        "session/prompt" => settle(h, out, result),
         _ => {}
     }
 }

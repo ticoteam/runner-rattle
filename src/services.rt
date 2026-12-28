@@ -7,6 +7,7 @@ mod gzip;
 mod files;
 mod inbox;
 mod jobs;
+mod probes;
 mod ready;
 mod side;
 mod watch;
@@ -81,6 +82,10 @@ impl Services {
     pub fn running(&self) -> Json { self.jobs.running() }
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
+        if config.has("job_probe") {
+            let report = self.jobs.compute(config);
+            config.set("compute", report);
+        }
     }
     pub fn resident(&self) -> u64 { self.side.resident() }
     pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() || self.inbox.busy() }
@@ -183,10 +188,13 @@ pub fn request(input: &Json) -> Json {
     let mut settings = input.get("config").clone();
     // Only the integrated supervisor can execute a local Git request.
     settings.remove("job_repos");
-    let config = &settings;
     let assignments = input.get("assignments");
     let mut out = Json::new();
-    out.set("readiness", readiness(config, assignments));
+    if settings.has("job_probe") {
+        let report = state.jobs.compute(&settings);
+        settings.set("compute", report);
+    }
+    out.set("readiness", readiness(&settings, assignments));
     let mut published = Json::new();
     let mut page = Json::new();
     let mut rows = Vec::new();
@@ -196,12 +204,16 @@ pub fn request(input: &Json) -> Json {
         match e.get("op").text() {
             "beat" => state.listed(e),
             "instructions" => {
-                page = instructions(config, assignments, &published);
+                page = instructions(&settings, assignments, &published);
                 actions.push(page.clone());
             }
             "accepted" => publish(&mut published, &page),
-            "mcp" => actions.push(mcp_for_run(config, e.get("assignment"))),
-            "tick" => actions = state.plan(config, assignments),
+            "mcp" => actions.push(mcp_for_run(&settings, e.get("assignment"))),
+            "probe" => {
+                if e.has("job_probe") { settings.set("job_probe", e.get("job_probe").clone()); }
+                actions.push(state.jobs.compute(&settings));
+            }
+            "tick" => actions = state.plan(&settings, assignments),
             "close" => { state.close(e.get("closed").flag()); }
             "shutdown" => actions = state.stop(),
             _ => state.event(e),

@@ -1,0 +1,88 @@
+// The fixture supplies the observations a machine probe would have made.
+// Only a job-owned object can be considered cleaned by the fake daemon.
+use crate::json::Json;
+use super::files;
+
+const STATE: &str = "docker-jobs";
+
+fn objects(probe: &Json, owner: &str) -> Option<Vec<Json>> {
+    let Json::List(items) = probe.get("objects") else { return None };
+    if items.len() > 4096 { return None; }
+    let mut result = Vec::new();
+    let project = format!("tico-{}", owner);
+    for item in items {
+        if item.get("probe").flag() { continue; }
+        let id = item.get("id").text();
+        let kind = item.get("kind").text();
+        if id.is_empty() || id.len() > 256 || !matches!(kind, "container" | "network" | "volume") {
+            return None;
+        }
+        let owned = !owner.is_empty() &&
+            (item.get("job").text() == owner || item.get("project").text() == project);
+        if owned && !item.get("cleanup_failed").flag() { continue; }
+        let name = format!("{} {}", kind, id);
+        if !result.iter().any(|v: &Json| v.text() == name) { result.push(Json::Text(name)); }
+    }
+    Some(result)
+}
+
+fn leftovers(probe: &Json) -> Option<u64> {
+    let Some(record) = files::record(STATE) else {
+        objects(probe, "")?;
+        return Some(0);
+    };
+    if !matches!(record, Json::Object(_)) { return None; }
+    let owner = record.get("job").text();
+    let now = objects(probe, owner)?;
+    let mut left = Vec::new();
+    for item in now {
+        let carried = record.get("left").list().iter().any(|v| v.text() == item.text());
+        let fresh = !owner.is_empty() &&
+            !record.get("before").list().iter().any(|v| v.text() == item.text());
+        if carried || fresh { left.push(item); }
+    }
+    let count = left.len() as u64;
+    if left.is_empty() {
+        files::forget(STATE);
+        if files::record(STATE).is_some() { return None; }
+    } else if !owner.is_empty() || count as usize != record.get("left").list().len() {
+        let mut next = Json::new();
+        next.set("left", Json::List(left));
+        if !files::save(STATE, &next) { return None; }
+    }
+    Some(count)
+}
+
+pub fn report(config: &Json, closing: bool, active: bool) -> Json {
+    let probe = config.get("job_probe");
+    let mut out = Json::new();
+    let work = probe.get("work_bytes").number();
+    let why = if work == 0 { "No shared work limit" }
+        else if probe.get("different_user").flag() { "Job user differs from runner" }
+        else if probe.get("docker_access").flag() { "The job can reach Docker" }
+        else { "" };
+    out.set("plain", Json::Flag(why.is_empty()));
+    out.set("why", Json::string(why));
+    out.set("closing", Json::Flag(closing));
+    out.set("work_bytes", if work > 0 { Json::uint(work) } else { Json::Null });
+    let limit = probe.get("docker_bytes").number();
+    let capped = limit > 0 && (probe.get("in_slice").flag() ||
+        (probe.get("no_image").flag() && probe.get("configured_slice").flag()));
+    let offered = work > 0 && config.get("fake_docker").flag() &&
+        (capped || probe.get("cloud_fixture").flag());
+    let residue = if active { Some(0) } else { leftovers(probe) };
+    out.set("residue", Json::uint(residue.unwrap_or(0)));
+    out.set("docker", Json::Flag(offered && residue == Some(0)));
+    out.set("docker_bytes", if capped && offered { Json::uint(limit) } else { Json::Null });
+    out
+}
+
+pub fn admit(config: &Json, id: &str) -> bool {
+    if !config.has("job_probe") { return config.get("fake_docker").flag(); }
+    if !report(config, false, false).get("docker").flag() { return false; }
+    let Some(items) = objects(config.get("job_probe"), "") else { return false; };
+    let mut saved = Json::new();
+    saved.set("before", Json::List(items));
+    saved.set("job", Json::string(id));
+    files::save(STATE, &saved)
+}

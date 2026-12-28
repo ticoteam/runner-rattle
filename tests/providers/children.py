@@ -52,6 +52,7 @@ if provider == "pi":
     if prompt == "steer":
         steer = json.loads(sys.stdin.readline())
         assert steer["type"] == "steer" and "fixture update" in steer["message"]
+        emit(type="response", command="steer", id=steer["id"], success=True)
     emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=prompt))
     emit(type="message_end", message=dict(role="assistant", content=prompt, usage=dict(input=5, output=1)))
     emit(type="agent_end")
@@ -122,7 +123,7 @@ elif provider == "codex":
     emit(method="turn/completed", params=dict(threadId=session, turn=dict(id=common["turnId"], status="completed")))
 else:
     assert provider == "antigravity" and "acp" in args
-    rpc("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+    rpc("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})), agentInfo=dict(version="1.5.0"))
     rpc("authenticate")
     request = json.loads(sys.stdin.readline())
     assert request["method"] in ("session/new", "session/resume")
@@ -137,10 +138,11 @@ else:
         steer = receive("session/prompt")
         assert steer["params"]["sessionId"] == session
         assert "fixture update" in steer["params"]["prompt"][0]["text"]
-        emit(id=steer["id"], result={})
+        emit(id=steer["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=3, outputTokens=1)))
     emit(method="session/update", params=dict(sessionId=session, update=dict(
         sessionUpdate="agent_message_chunk", messageId="m", content=dict(type="text", text=prompt))))
-    emit(id=req["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=5, outputTokens=1)))
+    usage = dict(inputTokens=2, outputTokens=0) if prompt == "steer" else dict(inputTokens=5, outputTokens=1)
+    emit(id=req["id"], result=dict(stopReason="end_turn", usage=usage))
 
 sys.stdin.read()
 '''

@@ -245,6 +245,52 @@ def pressure(root):
     print("Services disk pressure, stale cleanup and admission barrier passed")
 
 
+def probes(root):
+    # The fake daemon supplies object listings and memory observations.
+    # Real Docker is never run, queried or required.
+    before = dict(kind="network", id="existing")
+    plain = dict(work_bytes=2**32, objects=[before])
+    docker = dict(plain, docker_access=True, docker_bytes=2**31, in_slice=True)
+    options = dict(config, job_probe=docker, fake_docker=True)
+    spec = dict(job, docker=True, restartable=True)
+    begin = [event("beat", compute_jobs=[listed]), tick(), answer("fetch", spec), tick(),
+             answer("start", dict(stop=False)), tick()]
+    added = [before, dict(kind="container", id="job-owned", job=jid),
+             dict(kind="network", id="from-compose", project="tico-" + jid),
+             dict(kind="volume", id="unmarked"), dict(kind="container", id="probe", probe=True)]
+    after = dict(docker, objects=added)
+    view = run(root, [*begin, event("probe", job_probe=after), event("exit", "svc-job-1", code=0),
+                      tick(), answer("end", {}), event("probe")], options)
+    assert view["readiness"]["compute"]["docker"] and not view["readiness"]["compute"]["plain"]
+    assert view["states"][6]["actions"][0]["residue"] == 0
+    residue = view["states"][-1]["actions"][0]
+    assert residue["residue"] == 1 and not residue["docker"]
+    # A restart must preserve the residue gate, and it opens on a clean report.
+    rows = run(root, [*begin[:4], event("probe", job_probe=docker), tick(10_000),
+                      answer("start", dict(stop=True)), tick(10_001), answer("end", {})],
+               dict(options, job_probe=after))["states"]
+    assert not rows[3]["actions"] and rows[4]["actions"][0]["docker"]
+    assert rows[5]["actions"][0]["tag"] == "start"
+    rows = run(root, [event("close", closed=True), event("probe", job_probe=plain),
+                      event("probe", job_probe=dict(docker, objects=None))], options)["states"]
+    closed = rows[1]["actions"][0]
+    assert closed["plain"] and not closed["docker"] and closed["closing"]
+    assert not rows[2]["actions"][0]["docker"]
+    start = [*begin[:2], answer("fetch", dict(job, restartable=True)), *begin[3:]]
+    rows = run(root, [*start, event("in", "svc-job-1", line="🙂" * 5000 + "ok\0"),
+                      tick(60_000), tick(1_500_000), event("exit", "svc-job-1", code=-9),
+                      tick(1_500_001)])["states"]
+    log = rows[7]["actions"][0]["body"]["log"]
+    assert len(log.encode()) <= 16_000 and log.endswith("ok")
+    assert rows[8]["actions"][0]["signal"] == "KILL" and not rows[-1]["actions"]
+    assert (root / "jobs" / jid / "work").is_dir()
+    rows = run(root, [*start[:4], answer("end", {}), tick()])["states"]
+    assert rows[3]["actions"][0]["body"]["failure_kind"] == "runner_restart"
+    assert (root / "jobs" / jid / "work").is_dir()
+    run(root, [event("beat", compute_jobs=[])])
+    print("Services simulated compute probes, residue gate, bounded log and silence cutoff passed")
+
+
 def side(root):
     rows = run(root, [
         event("beat", relay_hints_v1=True), tick(),
@@ -463,6 +509,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     archives(root)
     jobs(root)
     pressure(root)
+    probes(root)
     side(root)
     inbox(root)
     loopback(root, repository)

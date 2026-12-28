@@ -30,6 +30,11 @@ pub struct Host {
     acp_init: Json,
     acp_options: Json,
     acp_step: u8,
+    acp_wait: Vec<u64>,
+    acp_answer: Json,
+    acp_usage: Json,
+    pi_queue: Vec<String>,
+    pi_clear: Option<u64>,
     waiting: String,
     turns: u64,
     turn: String,
@@ -59,7 +64,7 @@ impl Host {
         if self.config.has("steer") && !self.config.get("steer").flag() { return false; }
         match self.provider.as_str() {
             "codex" => self.accepted_turn,
-            "antigravity" => self.waiting == "session/prompt",
+            "antigravity" => acp::steerable(self),
             "claude" => !self.config.has("echo") || self.config.get("echo").flag(),
             "pi" => true,
             _ => false,
@@ -69,7 +74,7 @@ impl Host {
     pub fn accepted(&self) -> bool { self.provider != "codex" || self.accepted_turn }
 
     pub fn steer_read(&self, mid: &str) -> bool {
-        self.provider != "codex" || self.recorded.iter().any(|seen| seen == mid)
+        !matches!(self.provider.as_str(), "codex" | "pi") || self.recorded.iter().any(|seen| seen == mid)
     }
 
     pub fn refused(&self, mid: &str) -> bool {
@@ -84,6 +89,8 @@ impl Host {
             steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
+            acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(),
+            pi_queue: Vec::new(), pi_clear: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
@@ -100,6 +107,11 @@ impl Host {
         self.recorded.clear();
         self.refused.clear();
         self.accepted_turn = false;
+        self.acp_wait.clear();
+        self.acp_answer = Json::Null;
+        self.acp_usage = Json::new();
+        self.pi_queue.clear();
+        self.pi_clear = None;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
         self.elapsed_ms = 0;
@@ -323,6 +335,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "in" => receive(h, req, &mut out),
         "tick" => {
             if h.active && h.provider == "codex" { codex::tick(h, &mut out); }
+            if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
         }
         "interrupt" | "steer" | "background" => control(h, req, &mut out),
         "timeout" if h.interrupted && h.active => h.stop(&mut out, true),

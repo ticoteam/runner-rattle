@@ -246,7 +246,9 @@ def session(program, provider):
                           {"type": "text_delta", "delta": "synthetic-mask-value"}})
             compare(host.events[-1]["text"], "••••", "event masking")
             host.send("steer", prompt="follow")
-            compare(host.frames[-1], {"type": "steer", "message": "follow"}, "pi steer")
+            key = host.frames[-1]["id"]
+            compare(host.frames[-1], {"type": "steer", "id": key, "message": "follow"}, "pi steer")
+            host.incoming(dict(type="response", command="steer", id=key, success=True))
             host.incoming({"type": "agent_end"})
             check(len(host.events) == 2, "premature completion")
             host.incoming({"type": "agent_settled"})
@@ -287,6 +289,14 @@ def session(program, provider):
             host.incoming({"id": host.frames[-2]["id"], "result": {"stopReason": "end_turn"}})
         compare(len(host.events), count, "stale response")
         host.send("interrupt")
+        if provider == "pi":
+            clear = host.frames[-1]
+            compare(clear["type"], "clear_queue", "clear before abort")
+            host.incoming(dict(type="response", id=clear["id"], command="clear_queue", success=True,
+                          data=dict(steering=["pending synthetic-mask-value"], followUp=["next"])))
+            compare(host.events[-1], dict(kind="diagnostic",
+                    text="Stop cleared 2 queued messages the agent had not read:\n\npending ••••\n\nnext"),
+                    "Pi queue diagnostic")
         last = host.frames[-1]
         actual = last.get("method", last.get("type"))
         compare(actual, {"pi": "abort", "claude": "control_request", "codex": "turn/interrupt",
@@ -339,10 +349,67 @@ def codex_retry(program, case):
         compare(host.send("tick", elapsed_ms=first + 700000), [], "repeated timeout")
 
 
+def pi_controls(program, case):
+    with fake(program, "pi") as host:
+        host.send("turn", prompt="/compact" if case == "compact" else "start")
+        if case == "compact":
+            host.incoming(dict(type="agent_settled"))
+            compare(len(host.events), 1, "manual compaction still pending")
+            host.incoming(dict(type="compaction_end", reason="manual", result=dict(
+                estimatedTokensAfter=8, usage=dict(input=5, output=3))))
+            terminal = [event for event in host.events if event["kind"] == "turn_completed"]
+            compare([e["compacted"] for e in terminal], [True], "manual compaction")
+            compare(host.events[-3]["total"], 8, "compaction usage")
+        elif case == "clear_timeout":
+            host.send("interrupt", elapsed_ms=300)
+            compare(host.send("tick", elapsed_ms=2299), [], "early abort")
+            host.send("tick", elapsed_ms=2300)
+            compare(host.frames[-1], dict(type="abort"), "abort grace")
+            compare(host.send("tick", elapsed_ms=2400), [], "second abort")
+        else:
+            host.incoming(dict(type="queue_update", steering=["one", ""], followUp=["two"]))
+            host.incoming(dict(type="agent_settled"))
+            compare([f["type"] for f in host.frames], ["prompt", "clear_queue", "prompt"], "continue queue")
+            compare(host.frames[-1]["message"], "one\n\ntwo", "queue order")
+            host.incoming(dict(type="agent_settled"))
+            compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "one completion")
+
+
+def acp_steer(program, version):
+    with fake(program, "antigravity") as host:
+        host.send("turn", prompt="start")
+        host.ack("initialize", agentInfo=dict(version=version))
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="saved")
+        first = host.frames[-1]["id"]
+        if version == "1.4.9":
+            try:
+                host.send("steer", prompt="unavailable")
+            except Mismatch as e:
+                compare(str(e), "unexpected host action", "earlier version rejection")
+            else:
+                raise Mismatch("steer accepted on earlier version")
+            compare(first, host.frames[-1]["id"], "earlier version wrote a steer")
+            return
+        host.send("steer", prompt="continue")
+        second = host.frames[-1]["id"]
+        check(first < second, "ACP prompt id")
+        host.incoming(dict(id=second, result=dict(stopReason="end_turn", usage=dict(
+            inputTokens=4, outputTokens=3, cachedReadTokens=1))))
+        compare(host.incoming(dict(id=second, error=dict(message="stale"))), [], "duplicate result")
+        host.incoming(dict(id=first, result=dict(stopReason="cancelled", usage=dict(
+            inputTokens=2, outputTokens=1, cachedReadTokens=2))))
+        compare((host.events[-3]["input"], host.events[-3]["output"], host.events[-3]["cached"]),
+                (9, 4, 3), "ACP summed usage")
+        compare(host.events[-2]["status"], "completed", "latest ACP prompt wins")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
     cases += [("codex/" + k, codex_retry, k) for k in ("recovery", "deadline", "quota", "capacity")]
+    cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
+    cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

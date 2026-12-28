@@ -41,11 +41,42 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
 }
 
 pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    h.next_control += 1;
+    let id = format!("control-{}", h.next_control);
     if h.interrupted {
-        send(out, tag("type", "clear_queue"));
-        send(out, tag("type", "abort"));
+        h.pi_clear = Some(h.elapsed_ms);
+        send(out, obj(vec![("type", s("clear_queue")), ("id", s(&id))]));
     } else {
-        send(out, obj(vec![("type", s("steer")), ("message", req.get("prompt").clone())]));
+        h.steer_ids.set(&id, req.get("uuid").clone());
+        send(out, obj(vec![("type", s("steer")), ("id", s(&id)), ("message", req.get("prompt").clone())]));
+    }
+}
+
+fn queued(f: &Json) -> Vec<String> {
+    let mut lines = Vec::new();
+    for key in ["steering", "followUp"] {
+        for msg in f.get(key).list() { lines.push(msg.text().to_string()); }
+    }
+    lines
+}
+
+fn abort(h: &mut Host, out: &mut Vec<Json>, reply: &Json) {
+    h.pi_clear = None;
+    let rows = queued(reply.get("data"));
+    if !rows.is_empty() {
+        let noun = if rows.len() == 1 { "message" } else { "messages" };
+        let mut body = format!("Stop cleared {} queued {} the agent had not read:", rows.len(), noun);
+        for row in rows {
+            if !row.is_empty() { body.push_str("\n\n"); body.push_str(&row); }
+        }
+        emit(out, obj(vec![("kind", s("diagnostic")), ("text", s(&body))]));
+    }
+    send(out, tag("type", "abort"));
+}
+
+pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if let Some(started) = h.pi_clear {
+        if h.elapsed_ms.saturating_sub(started) >= 2000 { abort(h, out, &Json::Null); }
     }
 }
 
@@ -132,16 +163,50 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
                 else if !e.text().is_empty() { e.text().to_string() }
                 else { f.get("message").text().to_string() };
         }
-        "compaction_end" => h.compacted = !null(f.get("result")),
+        "queue_update" => {
+            h.pi_queue = queued(f);
+            h.pi_queue.retain(|line| !line.is_empty());
+        }
+        "compaction_end" => {
+            let detail = f.get("errorMessage").text();
+            h.compacted = matches!(f.get("result"), Json::Object(_)) || detail.contains("Already compacted");
+            if h.prompt == "/compact" && f.get("reason").text() == "manual" {
+                if h.compacted { meter(out, f.get("result").get("usage"), true); }
+                else if f.get("aborted").flag() { h.interrupted = true; }
+                else {
+                    h.error = if detail.is_empty() { "pi could not compact the session".to_string() }
+                        else { detail.to_string() };
+                }
+                end(h, out);
+            }
+        }
         "agent_settled" => {
+            if h.prompt == "/compact" { return; }
             if f.get("aborted").flag() { h.interrupted = true; }
+            if !h.interrupted && !h.pi_queue.is_empty() {
+                h.next_control += 1;
+                h.turn = format!("queued-{}", h.next_control);
+                send(out, tag("type", "clear_queue"));
+                send(out, obj(vec![("type", s("prompt")), ("id", s(&h.turn)),
+                    ("message", s(&h.pi_queue.join("\n\n")))]));
+                h.pi_queue.clear();
+                return;
+            }
             end(h, out);
+        }
+        "response" if h.pi_clear.is_some() &&
+            f.get("id").text() == format!("control-{}", h.next_control).as_str() => abort(h, out, f),
+        "response" if h.steer_ids.has(f.get("id").text()) => {
+            let mid = h.steer_ids.get(f.get("id").text()).text().to_string();
+            h.steer_ids.remove(f.get("id").text());
+            if f.get("success").flag() { h.recorded.push(mid); }
+            else { reject(out, "pi refused the input"); }
         }
         "response" if f.get("id").text() == h.turn.as_str() => {
             if !f.get("success").flag() {
                 h.error = f.get("error").text().to_string();
                 end(h, out);
-            } else if f.get("command").text() == "compact" { end(h, out); }
+            }
         }
         _ => {}
     }

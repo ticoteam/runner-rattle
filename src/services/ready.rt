@@ -136,6 +136,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     doc.set("runtimes", runtime_rows);
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
+    if config.has("compute") { doc.set("compute", config.get("compute").clone()); }
     for key in ["worktrees", "worktree_waits", "worktree_recovery"] {
         doc.set(key, Json::Flag(true));
     }

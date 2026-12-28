@@ -1,5 +1,5 @@
 use crate::json::Json;
-use super::{archive, files, http, signal, spawn, tail};
+use super::{archive, files, http, probes, signal, spawn};
 
 fn uuid(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
@@ -28,6 +28,7 @@ struct Job {
     log: String,
     stopped: bool,
     docker: bool,
+    taken: bool,
     pid: u64,
     resident: u64,
     sample_at: u64,
@@ -41,7 +42,7 @@ impl Job {
         Self {
             id: id.to_string(), cwd: String::new(), child, at: String::new(), stage: "fetch", next: 0,
             started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, log: String::new(),
-            stopped: false, docker: false, holds: false,
+            stopped: false, docker: false, taken: false, holds: false,
             pid: 0, resident: 0, sample_at: 0, disk: 0, disk_at: 0,
         }
     }
@@ -162,7 +163,10 @@ impl Job {
         if self.stopped {
             self.finish("stopped", Json::Null, "Stopped", "");
         } else if now.saturating_sub(self.heard) >= 1_500_000 {
-            self.finish("failed", Json::Null, "The hub did not answer", "runner_restart");
+            // The hub may have reassigned this job. Keep its start receipt
+            // and working directory until a new authoritative list arrives.
+            self.stage = "cutoff";
+            actions.push(signal(&self.child, "KILL"));
         } else if elapsed >= units(self.spec.get("hours"), 3_600_000.0) {
             self.finish("failed", Json::Null, "Time limit reached", "");
         } else if used > units(self.spec.get("memory_gb"), 1_073_741_824.0) {
@@ -195,6 +199,13 @@ impl Job {
             }
         }
         if self.stage == "ready" && allowed {
+            if self.docker && !self.at.is_empty() && !self.taken {
+                if !probes::admit(config, &self.id) {
+                    self.next = now.saturating_add(10_000);
+                    return;
+                }
+                self.taken = true;
+            }
             self.holds = !self.at.is_empty() && !self.spec.get("restartable").flag();
             let mut message = self.body("running");
             message.set("starting", Json::Flag(true));
@@ -249,9 +260,15 @@ impl Job {
                 }
             }
             "in" => {
-                self.log.push_str(e.get("line").text());
+                self.log.push_str(&e.get("line").text().replace('\0', ""));
                 self.log.push('\n');
-                self.log = tail(&self.log, 16_000);
+                let mut start = self.log.len().saturating_sub(16_000);
+                while !self.log.is_char_boundary(start) { start += 1; }
+                if start > 0 { self.log = self.log[start..].to_string(); }
+            }
+            "exit" if self.stage == "cutoff" => {
+                self.holds = false;
+                self.stage = "done";
             }
             "exit" if self.stage == "stopping" => {
                 self.capture();
@@ -305,6 +322,9 @@ impl Jobs {
     }
 
     pub fn holds(&self) -> bool { self.rows.iter().any(|job| job.holds) }
+    pub fn compute(&self, config: &Json) -> Json {
+        probes::report(config, self.closing, self.rows.iter().any(|j| j.taken))
+    }
     pub fn busy(&self) -> bool { self.rows.iter().any(|job| job.stage != "done" && job.stage != "ready") }
 
     pub fn running(&self) -> Json {
@@ -342,7 +362,7 @@ impl Jobs {
         let free = disk.get("free_bytes").number();
         if !disk.has("free_bytes") || (free >= 8_589_934_592 &&
             free >= disk.get("total_bytes").number() / 100 * 8) ||
-            self.rows.iter().any(|j| j.stage == "stopping") {
+            self.rows.iter().any(|j| matches!(j.stage, "stopping" | "cutoff")) {
             return (String::new(), "");
         }
         let mut winner = String::new();
@@ -370,15 +390,20 @@ impl Jobs {
     pub fn tick(&mut self, config: &Json, now: u64, actions: &mut Vec<Json>) {
         self.rows.retain(|j| j.stage != "done");
         let (offender, kind) = self.offender(config, now);
-        let mut docker = self.rows.iter().any(|j| j.docker && j.stage != "ready");
+        let mut docker = self.rows.iter().any(|j| j.taken);
         for job in &mut self.rows {
             if job.stage == "running" {
                 let reason = if job.id == offender { kind } else { "" };
                 job.monitor(config, now, reason, actions);
             } else {
-                let allowed = !self.closing && !(job.docker && docker);
+                let allowed = !self.closing && !(job.docker && docker && !job.taken);
                 job.advance(config, now, allowed, actions);
-                docker |= job.docker && job.stage != "ready";
+                if job.taken && (job.stage == "ready" ||
+                    (job.stage == "pending" && matches!(job.receipt, Json::Object(_)))) {
+                    job.taken = false;
+                    if config.has("job_probe") { let _ = probes::report(config, self.closing, false); }
+                }
+                docker |= job.taken;
             }
         }
     }
