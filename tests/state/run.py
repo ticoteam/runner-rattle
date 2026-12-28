@@ -213,8 +213,8 @@ def wait_for(condition, proc, timeout=12):
 
 
 @contextlib.contextmanager
-def running(root):
-    args = [sys.executable, TESTS.parent / "supervisor.py", "--root", root,
+def running(root, host=None):
+    args = [sys.executable, host or TESTS.parent / "supervisor.py", "--root", root,
             "--binary", BINARY, "run"]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL)
     try:
@@ -708,6 +708,36 @@ def queued_recovery(root, hub):
     assert not hub.launches and not (root / "starts").exists()
 
 
+def conditional_prune(root, hub):
+    import sqlite_bridge
+    hub.claimed = True
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    done = dict(outcome="completed", text="saved", last_seq=0)
+    with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        for key in ("active", "replacement", "remove"):
+            db.execute("INSERT INTO attempts(id,payload,phase) VALUES(?,'{}','synced')", (key,))
+            db.execute("INSERT INTO events VALUES(?,1,'status','{}')", (key,))
+            db.execute("INSERT INTO inputs VALUES(?,'old','done')", (key,))
+        db.executemany("INSERT INTO attempts(id,payload,phase) VALUES(?,'{}','synced')",
+                       [(f"recent-{n}",) for n in range(200)])
+        db.execute("INSERT INTO attempts(id,payload,phase,completion) VALUES('trigger','{}','uploading',?)",
+                   (json.dumps(done),))
+        db.commit()
+    with running(root, Path(__file__).with_name("interleave.py")) as proc:
+        wait_for(lambda: (root / "selected").exists() and
+                 not select(state, "SELECT 1 FROM attempts WHERE id='remove'"), proc)
+        assert in_flight(state) == 1
+    assert select(state, "SELECT id,phase FROM attempts WHERE id IN ('replacement','active') ORDER BY id") == [
+        ("active", "running"), ("replacement", "synced")]
+    assert select(state, "SELECT attempt_id,payload FROM events ORDER BY attempt_id") == [
+        ("active", "{}"), ("replacement", '{"text":"new"}')]
+    assert select(state, "SELECT attempt_id,message_id FROM inputs ORDER BY attempt_id") == [
+        ("active", "old"), ("replacement", "new")]
+    assert hub.completed == dict(trigger=[done]) and not hub.launches
+
+
 def validate_recovery(root, hub):
     """Invalid late pages and completions must not commit a partial repair."""
     import sqlite_bridge
@@ -880,6 +910,8 @@ def exercise(root, hub, case):
             queued_recovery(root, hub)
         elif case == "repair":
             validate_recovery(root, hub)
+        elif case == "prune":
+            conditional_prune(root, hub)
         else:
             active(root, hub, case)
         wire_checks(hub)
@@ -901,7 +933,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tempora
     storage_guards(Path(temporary))
 
 for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash",
-                 "sessions", "aborted", "pressure", "repair", "slow-inputs", "drain-failure"):
+                 "sessions", "aborted", "pressure", "repair", "prune", "slow-inputs", "drain-failure"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

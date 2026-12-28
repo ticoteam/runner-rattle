@@ -570,9 +570,9 @@ impl Worker {
     pub fn can_continue(&self) -> bool {
         let a = &self.attempt;
         let beside_saved = turn::sessions::release(a) && !a.get("_save_release").flag();
-        !self.completion.has("fallback") && !a.get("fallback_side").flag() &&
-            !turn::sessions::side(a) && !beside_saved && !a.get("one_off").flag() &&
-            (self.voice.enabled() || !turn::sessions::stateless_chat(a))
+        crate::lifecycle::drain_resume(self.completion.has("fallback") || a.get("fallback_side").flag(),
+            turn::sessions::side(a), beside_saved || a.get("one_off").flag(),
+            turn::sessions::stateless_chat(a), self.voice.enabled())
     }
 
     pub fn hand_back(&mut self, now: u64, waiting: bool) -> Result<(), String> {

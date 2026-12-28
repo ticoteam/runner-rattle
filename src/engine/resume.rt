@@ -105,7 +105,7 @@ impl Worker {
 
     fn replace(&mut self, reason: &str, detail: &str) {
         self.recovery.replacement = reason.to_string();
-        self.recovery.detail = detail.to_string();
+        self.recovery.detail = continuity::report_detail(detail);
         self.restart();
     }
 
@@ -138,9 +138,7 @@ impl Worker {
         let mut message = format!("The previous session could not be {why_text}");
         if !detail.is_empty() { message.push_str(" ("); message.push_str(detail); message.push(')'); }
         message.push_str(". Starting a new session.");
-        let notice = if !self.recovery.claude_thread.is_empty() {
-            "New session: your previous session here was not on this computer. Review the recent conversation below.".to_string()
-        } else { format!("New session: {message}") };
+        let notice = continuity::replacement_prompt(&self.attempt, why);
         self.attempt.set("session_notice", Json::Text(notice));
         let mut diagnostic = Json::new();
         diagnostic.set("text", Json::Text(message));

@@ -85,10 +85,12 @@ fn prune(directory: &str) -> Result<(), String> {
     let old = query(directory, "old", vec![synced.clone(), Json::uint(200), Json::uint(3)])?;
     let mut commands = Vec::new();
     for row in old {
-        let id = row.get("id");
-        commands.push(statement("drop-events", vec![id.clone()]));
-        commands.push(statement("drop-inputs", vec![id.clone()]));
-        commands.push(statement("drop-attempt", vec![id.clone(), synced.clone()]));
+        // Recheck the same receipt inside every delete. A replacement with
+        // a reused public ID does not inherit the old row's retention age.
+        let owner = vec![row.get("id").clone(), row.get("position").clone(), synced.clone()];
+        commands.push(statement("drop-events", owner.clone()));
+        commands.push(statement("drop-inputs", owner.clone()));
+        commands.push(statement("drop-attempt", owner));
     }
     if !commands.is_empty() {
         transaction(directory, commands)?;

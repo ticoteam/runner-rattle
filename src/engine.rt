@@ -16,6 +16,7 @@ mod material;
 mod diagnostics;
 mod faults;
 mod negotiation;
+mod heartbeat;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
 use crate::lifecycle::Lifecycle;
@@ -73,6 +74,7 @@ struct Engine {
     assignment_wait: u64,
     published: Json,
     restart_since: Json,
+    reports: heartbeat::History,
     negotiation: negotiation::Negotiation,
     diagnostics: diagnostics::Queue,
     faults: faults::HealthLog,
@@ -111,7 +113,7 @@ impl Engine {
         self.requests.iter().any(|r| r.purpose == purpose && r.aid == aid)
     }
 
-    fn heartbeat(&mut self, now: u64) {
+    fn heartbeat(&mut self, now: u64, sample: bool) {
         self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
         self.repositories.catalog.bootstrap(&mut self.config, &self.assignments, now);
         self.repositories.backlog(&self.config, &self.assignments);
@@ -139,7 +141,6 @@ impl Engine {
             let ids = entries.iter().filter(|id| safe(id.text())).take(256).cloned().collect();
             body.set("kept_sessions", Json::List(ids));
         }
-        self.repositories.report(&mut body);
         self.worktree_maintenance.report(&mut body);
         if self.config.has("account_profiles") {
             body.set("profiles", self.config.get("account_profiles").clone());
@@ -150,9 +151,14 @@ impl Engine {
         body.set("readiness", readiness);
         body.set("compute_running", self.services.running());
         self.lifecycle.update_fields(&mut body);
+        let stable = body.clone();
+        if !sample { self.repositories.report(&mut body); }
         let mut cfg = self.config.clone();
         cfg.set("heartbeat_bytes", Json::uint(body.stringify().len() as u64 + 64));
         self.page = services::instructions(&cfg, &self.assignments, &self.published);
+        let instructing = !self.page.get("agent_instructions").fields().is_empty() ||
+            !self.page.get("mail_agent_instructions").fields().is_empty();
+        if !self.reports.send(&stable, now, sample, instructing) { return; }
         body.set("agent_instructions", self.page.get("agent_instructions").clone());
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         self.negotiation.begin(body, now);
@@ -419,6 +425,7 @@ impl Engine {
         match r.purpose {
             "faults" => {}
             "heartbeat" if reply.ok() => {
+                self.reports.accept(now);
                 self.negotiation.accepted(body);
                 let mut grants = Json::new();
                 for key in ["voice_inputs_v1", "relay_hints_v1"] {
@@ -474,7 +481,7 @@ impl Engine {
             "assignments" if reply.ok() && matches!(body, Json::List(_)) => {
                 self.assignments = body.clone();
                 self.assignment_wait = 1000;
-                if !self.stopping { self.heartbeat(now); }
+                if !self.stopping { self.heartbeat(now, false); }
             }
             "assignments" => {
                 self.worktree_maintenance.assigned(&self.config, &Json::Null, now);
@@ -671,6 +678,11 @@ impl Engine {
             if self.events.take("heartbeat") | self.events.take("sync") { self.beat = now; }
             if self.events.take("importers") { self.services.hint(); }
             self.services.relays(self.events.relays());
+        }
+        if !self.stopping && self.ready && self.events.live() && now < self.beat &&
+            now >= self.reports.sample_at && !self.has("heartbeat", "") && !self.has("assignments", "") &&
+            !self.has("faults", "") && matches!(self.assignments, Json::List(_)) {
+            self.heartbeat(now, true);
         }
         if !self.stopping && now >= self.beat && !self.has("heartbeat", "") &&
             !self.has("assignments", "") && !self.has("faults", "") {
@@ -1152,6 +1164,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         users: users::Pool::new(&config),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000,
         page: Json::new(), published: Json::new(), restart_since: Json::Null,
+        reports: heartbeat::History::default(),
         negotiation: negotiation::Negotiation::new(),
         diagnostics: diagnostics::Queue::new(),
         faults,
@@ -1161,7 +1174,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);
-    if matches!(runner.assignments, Json::List(_)) { runner.heartbeat(0); }
+    if matches!(runner.assignments, Json::List(_)) { runner.heartbeat(0, false); }
     else { runner.beat = 1000; }
     let mut flush_since = None;
     loop {

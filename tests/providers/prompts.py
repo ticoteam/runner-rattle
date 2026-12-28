@@ -16,7 +16,7 @@ CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
          "command", "afterfailed", "pi-first", "pi-again", "pi-large", "pi-shrunk",
          "pi-reset", "pi-unknown", "pi-still", "modern", "legacy",
          "declined", "postfailed", "silentexit", "silentroot", "silentquota", "answered",
-         "coststart", "costagain")
+         "coststart", "costagain", "taskfirst", "tasklost", "taskagain")
 CODEX = ("modern", "legacy", "declined", "postfailed")
 FIXTURE = r'''
 import json, sys, os
@@ -86,6 +86,22 @@ pi = case.startswith("pi-")
 session = "stored-pi" if pi else "stored-claude"
 msg = read()["message"]
 text = msg if pi else msg["content"][0]["text"]
+if case.startswith("task"):
+    assert "memory/" not in text and "state.md" not in text
+    assert text.endswith("header-" + case)
+    resumed = "--resume" in sys.argv
+    assert sys.argv[sys.argv.index("--resume" if resumed else "--session-id") + 1] == "stateless-thread"
+    if case == "tasklost" and resumed:
+        send(type="result", is_error=True, errors=["No conversation found with session ID: stateless-thread"])
+        sys.exit(1)
+    assert resumed == (case == "taskagain")
+    assert ("Read the task's chat before acting" in text) == (case == "tasklost")
+    if case == "tasklost":
+        assert "task checkpoint" in text and "task-progress" in text
+    send(type="system", subtype="init", session_id="stateless-thread")
+    send(type="result", result="ok")
+    sys.stdin.read()
+    sys.exit(0)
 if case == "lost":
     if "--resume" in sys.argv:
         assert "pipeline-data" not in text and "repo-rules" not in text
@@ -97,6 +113,7 @@ if case == "lost":
     assert "New session: your previous session here was not on this computer" in text
     assert "own-history" in text and "other-history" in text and "old-history" not in text
     assert "checkpoint-replay" in text
+    assert "Read the task's chat and memory/ before acting" in text
     assert text.index("body-lost") < text.index("New session:") < text.index("header-lost")
 if case == "command":
     assert text == "/context"
@@ -210,6 +227,10 @@ class Handler(BaseHTTPRequestHandler):
             if case.startswith("cost"):
                 claim.update(bot="bot-cost", thread_id="cost-demo", run_notes=False)
                 claim["config"]["synthetic_claude_transcript"] = True
+            if case.startswith("task"):
+                claim.update(bot="stateless", thread_id="stateless-thread", run_notes=False, run_session=True)
+                claim["config"].update(stateless=True, session="task")
+                claim["task"].update(checkpoint="task-progress")
             self.reply(dict(attempt=claim))
         elif self.path.endswith("/events"):
             server.events.setdefault(self.path.split("/")[-2], []).extend(data["events"])
@@ -261,6 +282,11 @@ def run(root, binary, hub):
                   "prompt content " + case)
         if case == "lost":
             check(row["session"]["why"] == "not_found", "missing session replacement")
+        if case.startswith("task"):
+            reason = {"taskfirst": "none_saved", "tasklost": "not_found", "taskagain": None}[case]
+            check(row["session"]["why"] == reason, "task session reason " + case)
+            check(row["session"]["kind"] == ("resumed" if case == "taskagain" else "new"),
+                  "task session kind " + case)
         events = hub.events.get(case, [])
         check("fixture-private-stderr" not in json.dumps([events, row]), "private stderr in event")
         if case.startswith("silent"):
@@ -279,7 +305,7 @@ def run(root, binary, hub):
             expected["stage"] = "held" if held and case != "moved" else "given"
         if case == "retired":
             expected["stage"] = "retracted"
-        omitted = case in ("older", "command", "declined") or case.startswith(("silent", "cost"))
+        omitted = case in ("older", "command", "declined") or case.startswith(("silent", "cost", "task"))
         check(row.get("notes") == (None if omitted else expected), "note report " + case)
         print("PASS prompt reuse", case)
     state = root / "state-reuse"

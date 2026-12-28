@@ -80,10 +80,12 @@ SQL = {
     "first-rows": "SELECT seq,kind,payload FROM events WHERE attempt_id=? ORDER BY seq LIMIT ?",
     "rows": "SELECT seq,kind,payload FROM events WHERE attempt_id=? AND seq>? ORDER BY seq LIMIT ?",
     "append": "INSERT INTO events(attempt_id,seq,kind,payload) VALUES(?,?,?,?)",
-    "old": "SELECT id FROM attempts WHERE phase=? AND rowid<=(SELECT max(rowid) FROM attempts)-? ORDER BY rowid LIMIT ?",
-    "drop-events": "DELETE FROM events WHERE attempt_id=?",
-    "drop-inputs": "DELETE FROM inputs WHERE attempt_id=?",
-    "drop-attempt": "DELETE FROM attempts WHERE id=? AND phase=?",
+    "old": "SELECT id,rowid AS position FROM attempts WHERE phase=? AND rowid<=(SELECT max(rowid) FROM attempts)-? ORDER BY rowid LIMIT ?",
+    "drop-events": ("DELETE FROM events WHERE attempt_id=?1 AND EXISTS("
+                    "SELECT 1 FROM attempts WHERE id=?1 AND rowid=?2 AND phase=?3)"),
+    "drop-inputs": ("DELETE FROM inputs WHERE attempt_id=?1 AND EXISTS("
+                    "SELECT 1 FROM attempts WHERE id=?1 AND rowid=?2 AND phase=?3)"),
+    "drop-attempt": "DELETE FROM attempts WHERE id=? AND rowid=? AND phase=?",
     "input-set": "INSERT OR REPLACE INTO inputs(attempt_id,message_id,phase) VALUES(?,?,?)",
     "input-get": "SELECT message_id,phase FROM inputs WHERE attempt_id=?",
     "session-set": "INSERT OR REPLACE INTO sessions(bot,conversation,runtime,thread) VALUES(?,?,?,?)",

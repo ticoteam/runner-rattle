@@ -33,6 +33,9 @@ turn-guards-may_repeat = grind_qf
 pub lifecycle-guards-retain_lease {𝓁} : needs.lifecycle-guards-retain_lease-needs {𝓁}
 lifecycle-guards-retain_lease = grind_qf
 
+pub lifecycle-guards-drain_resume {𝓁} : needs.lifecycle-guards-drain_resume-needs {𝓁}
+lifecycle-guards-drain_resume = grind_qf
+
 pub lifecycle-guards-new_claim {𝓁} : needs.lifecycle-guards-new_claim-needs {𝓁}
 lifecycle-guards-new_claim = grind_qf
 

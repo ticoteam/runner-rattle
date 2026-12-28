@@ -1,0 +1,64 @@
+//! A live event stream replaces most ordinary posts. Still sample local
+//! state every fifteen seconds. Full and explicitly requested reports bypass
+//! this comparison and only an accepted report updates the saved value.
+use super::Json;
+
+fn steady(row: &Json) -> Json {
+    match row {
+        Json::List(items) => Json::List(items.iter().map(steady).collect()),
+        Json::Object(fields) => {
+            let mut kept: Vec<(String, Json)> = fields.iter()
+                .filter(|(name, _)| !matches!(name.as_str(),
+                    "free_bytes" | "checked_at" | "reported_at" | "at" | "mono" | "server_time"))
+                .map(|(name, value)| (name.clone(), steady(value))).collect();
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Object(kept)
+        }
+        _ => row.clone(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    pub sample_at: u64,
+    pending: String,
+    accepted: String,
+    since: u64,
+}
+
+impl History {
+    pub fn send(&mut self, body: &Json, now: u64, sample: bool, instructing: bool) -> bool {
+        self.sample_at = now.saturating_add(15_000);
+        let printed = steady(body).stringify();
+        if sample && !instructing && now.saturating_sub(self.since) < 60_000 && self.accepted == printed {
+            return false;
+        }
+        self.pending = printed;
+        true
+    }
+
+    pub fn accept(&mut self, now: u64) {
+        self.since = now;
+        self.accepted = std::mem::take(&mut self.pending);
+    }
+}
+
+#[test]
+fn volatile_heartbeats_do_not_delay_changes_or_forced_reports() {
+    let mut beats = History::default();
+    let first = Json::parse(r#"{"b":1,"a":{"free_bytes":5,"total_bytes":9},"at":3}"#).unwrap();
+    let later = Json::parse(r#"{"a":{"total_bytes":9,"checked_at":10},"b":1}"#).unwrap();
+    assert_eq!(steady(&first).stringify(), r#"{"a":{"total_bytes":9},"b":1}"#);
+    let array = Json::parse(r#"[{"mono":1,"server_time":0,"reported_at":4,"n":1},2]"#).unwrap();
+    assert_eq!(steady(&array).stringify(), r#"[{"n":1},2]"#);
+    assert!(beats.send(&first, 0, false, false));
+    assert!(beats.send(&later, 15_000, true, false));
+    beats.accept(15_010);
+    assert!(!beats.send(&first, 30_010, true, false));
+    assert_eq!(beats.sample_at, 45_010);
+    assert!(beats.send(&later, 45_010, true, true));
+    assert!(beats.send(&later, 45_020, false, false));
+    assert!(beats.send(&array, 45_030, true, false));
+    assert!(!beats.send(&later, 75_009, true, false));
+    assert!(beats.send(&later, 75_010, true, false));
+}

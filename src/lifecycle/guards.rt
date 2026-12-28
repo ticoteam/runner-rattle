@@ -57,6 +57,24 @@ pub fn retain_lease(active: bool, uploading: bool) -> bool
     uploading
 }
 
+// A drain may requeue work after it acted only when resumption is
+// meaningful. A voice call can be taken up again without chat history.
+#[total]
+pub fn drain_resume(fallback: bool, side: bool, displaced: bool, stateless: bool, voice: bool) -> bool
+    ensures primary { result ≡ true → fallback ≡ false }
+    ensures main { result ≡ true → side ≡ false }
+    ensures kept { result ≡ true → displaced ≡ false }
+    ensures chat { result ≡ true → voice ≡ false → stateless ≡ false }
+    ensures ordinary { fallback ≡ false → side ≡ false → displaced ≡ false → stateless ≡ false → result ≡ true }
+    ensures call { fallback ≡ false → side ≡ false → displaced ≡ false → voice ≡ true → result ≡ true }
+{
+    if fallback { return false; }
+    if side { return false; }
+    if displaced { return false; }
+    if voice { return true; }
+    !stateless
+}
+
 // Replay of an unanswered request is handled before this admission
 // decision. Draining may require resolving a claim that the hub took.
 #[total]

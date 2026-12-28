@@ -32,11 +32,42 @@ pub fn notice(a: &Json, dir: &str, session: &str) -> String {
     if first.is_empty() { next } else if next.is_empty() { first } else { format!("{first}\n\n{next}") }
 }
 
+pub fn replacement_prompt(a: &Json, reason: &str) -> String {
+    let why = match reason {
+        "not_found" => "was not on this computer",
+        "compact_failed" => "could not be compacted",
+        "interrupted" => "could not continue after an interruption",
+        "resume_failed" => "could not be resumed",
+        _ => return String::new(),
+    };
+    let seed = if yes(a.get("task").get("checkpoint")) {
+        "This prompt includes the task checkpoint and the conversation since that turn."
+    } else {
+        "This prompt includes the recent conversation and your own replies."
+    };
+    let read = if yes(a.get("config").get("stateless")) {
+        "Read the task's chat before acting."
+    } else {
+        "Read the task's chat and memory/ before acting."
+    };
+    format!("New session: your previous session here {why}. This turn starts without its transcript. {seed} {read} Use `tico task show` and `tico conversation show` for older context.")
+}
+
+// Called only on runner-owned labels. Keep raw provider errors out of
+// session reports even when the provider includes additional detail.
+pub fn report_detail(label: &str) -> String {
+    let one = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = one.chars();
+    let mut value: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() { value.push_str("..."); }
+    value
+}
+
 fn continuity_notice(a: &Json, dir: &str, session: &str) -> String {
     let saved = sessions::record(a, dir);
     if session.is_empty() {
         return if text(&saved, "refused") == "resume_failed" {
-            "New session: your previous session here could not be resumed because the provider refused its transcript. Review the replies below before continuing.".to_string()
+            replacement_prompt(a, "resume_failed")
         } else { String::new() };
     }
     if session != text(&saved, "session") { return String::new(); }
@@ -111,4 +142,28 @@ fn fallback_handoff_distinguishes_availability_from_quota() {
     assert!(fallback_notice(&limited).contains("model demo because codex hit its usage limit"));
     limited.set("_fallback_primary", Json::string("invalid\nsecond line"));
     assert!(fallback_notice(&limited).is_empty());
+}
+
+#[test]
+fn refusal_labels_and_replacement_scope() {
+    for reason in ["no rollout found for thread id fixture", "No conversation found with session ID: demo"] {
+        assert_eq!(refusal(reason), "not_found");
+    }
+    for reason in ["invalid_request_error thinking signature", "invalid_encrypted_content"] {
+        assert_eq!(refusal(reason), "resume_failed");
+    }
+    for reason in ["app server exited", "internal error", "usage limit", "attachment does not exist"] {
+        assert_eq!(refusal(reason), "");
+    }
+    assert_eq!(report_detail("  app\n server  busy  "), "app server busy");
+    let label = report_detail(&"α".repeat(500));
+    assert!(label.chars().count() == 203 && label.ends_with("..."));
+    let attempt = Json::parse(r#"{"config":{"stateless":true},"task":{"checkpoint":"demo"}}"#).unwrap();
+    for reason in ["not_found", "resume_failed", "compact_failed", "interrupted"] {
+        let note = replacement_prompt(&attempt, reason);
+        assert!(!note.contains("memory") && !note.contains("state.md"));
+        assert!(note.contains("task checkpoint") && note.contains("task's chat before acting"));
+    }
+    assert!(replacement_prompt(&attempt, "fallback_side").is_empty());
+    assert!(replacement_prompt(&attempt, "none_saved").is_empty());
 }
