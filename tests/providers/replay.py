@@ -1505,6 +1505,8 @@ def claude_flags(program, case):
         for key in ("--mcp-config", "--strict-mcp-config"):
             compare(key in args, case != "managed", "managed integration")
         scope = spawned["env"]
+        compare(scope.get("TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING"),
+                "0" if case in ("fork", "resume") else None, "cold session MCP wait")
         compare(scope.get("TICO_FIXTURE_ENABLE_TOOL_SEARCH"), "false" if case == "managed" else "true", "search")
         compare(scope.get("TICO_FIXTURE_CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
                 "150000" if case == "display" else None, "compact threshold")

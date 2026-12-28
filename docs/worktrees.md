@@ -123,6 +123,10 @@ Each pass checks up to twenty candidates in oldest-first order and removes up to
 
 [Hosted storage job 161826835613](https://github.com/ticoteam/runner-rattle/actions/runs/52324345887/job/161826835613) passed the worktree fixtures through the departure sweep, including both recovery suites. [Job 161827640685](https://github.com/ticoteam/runner-rattle/actions/runs/52324574920/job/161827640685) passed the open release, pre-existing and concurrent edits, rollback, reoccupied path, merged paths and closed cleanup cases. Neither of these runs included the later resolved-commit comparison.
 
+## Session capacity
+
+The [capacity fixture](../tests/worktrees/capacity.py) creates 30 empty folders and a parked folder before starting a managed task. Only direct sibling directories with a Git entry count toward the 30-session cap. Directory aliases are skipped. An unreadable inventory or more than 4,096 siblings blocks new checkout creation. The synthetic 5 GiB floor and the cap apply to new worktrees. An existing registered checkout can still start at 4 GiB free and at the cap. The fixture uses 27 detached linked worktrees and three runner-created sessions. The free-space readings are injected. No disk was filled.
+
 ## Session checkout sizes
 
 The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_sizes.rs comparison](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/session_sizes.rs) for generated trees under `projects_dir/sessions`. Opt in with `synthetic_session_sizes`. A background thread counts real, immediate session directories for each valid bot, totals allocated 512-byte blocks on the same device, and counts each multiply linked file once per bot. The heartbeat includes the 200 largest bot totals, ordered by bot name for ties. The measurement timestamp travels with the totals. A missing sessions directory produces an empty report. An unreadable subtree or a traversal exceeding the synthetic 200,000-entry budget preserves the previous report.

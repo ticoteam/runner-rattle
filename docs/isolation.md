@@ -17,3 +17,9 @@ Two operations use [real temporary files](../src/isolation/workspace.rt) with th
 The [test entry point](../tests/isolation/run.py) uses the synthetic protocol, private files and a loopback supervisor. The ignored 20,000-file performance comparison remains open. The initial policy work began around 12:34 UTC on 2026-12-28. Reviewing the asynchronous engine led to separate busy and settling cases around 12:39 UTC. The file fixtures followed around 12:43 UTC. No additional agents or local checks were used.
 
 The initial isolation scenarios passed in [diagnostic 52296820869](https://github.com/ticoteam/runner-rattle/actions/runs/52296820869). The filesystem fixture passed in [diagnostic 52297611277](https://github.com/ticoteam/runner-rattle/actions/runs/52297611277). That job also reported a failure in a separate state test. Neither run supplies a checked compiler verdict.
+
+## Turn memory attribution
+
+An optional `synthetic_turn_limits` object supplies RAM, cores and overrides to [Scope](../src/isolation/scope.rt). The supervisor asks the existing Linux reaper for the generated child PID and passes it back when a scope is active. A parked worker retains its original process identity. The runner reads a bounded, single-link, regular fixture file named for that unit when the provider fails. A positive kill count replaces a misleading provider limit and produces an explanatory diagnostic. The structured failure depends on feature negotiation.
+
+[Managed cases](../tests/turn_limits.py) exercise this with a warm Pi child, wrong PID, link rejection, feature hold and invalid configuration. No real cgroups, user manager, host counters or kernel resource limits are used. This does not cover stale files after PID recycling, multiple kept units or helper processes. The PID transfer and file effects are outside proof coverage.

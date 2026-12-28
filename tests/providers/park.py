@@ -242,7 +242,7 @@ class ParkHub(Handler):
 
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
-         "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
+         "claude1", "claude2", "claude3", "claude4", "claude16", "claude17", "claude18", "claude5", "claude6",
          "claude13", "claude14", "claude15", "claude7", "claude8", "claude9", "claude10",
          "claude11", "claude12", "codex2",
          "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
@@ -358,6 +358,11 @@ for line in sys.stdin:
         name = req["message"]["content"][0]["text"]
         if name in ("claude13", "claude14", "claude15"):
             assert revision == ("old" if name == "claude13" else "new")
+        if name in ("claude1", "claude2", "claude4", "claude16", "claude17", "claude18"):
+            wait = os.environ.get("TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING")
+            assert wait == (None if name in ("claude1", "claude2") else "1" if name == "claude17" else "0")
+        if name == "claude16":
+            assert sys.argv[sys.argv.index("--model") + 1] == "demo-other"
         if name not in ("claude1", "claude2", "claude5"):
             assert sys.argv[sys.argv.index("--resume") + 1] == thread
         else:
@@ -421,6 +426,10 @@ class LifecycleHub(Handler):
             if provider == "claude" and case != "claude5":
                 claim.update(synthetic_subscription=dict(synthetic=True, kind="claude_token",
                              runtime="claude", revision=1, id="plan-b" if case == "claude3" else "plan-a"))
+            if case == "claude16":
+                config["model"] = "demo-other"
+            if case == "claude17":
+                claim["fixture_environment"] = dict(TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING="1")
             self.reply(dict(attempt=claim))
             return
         if op == "events":
@@ -518,6 +527,7 @@ def run(root, binary, hub):
         assert not list((root / "state-park").glob("pi-agent-*"))
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
+            "launch", "claude16", "launch", "claude17", "launch", "claude18",
             "launch", "claude5", "launch", "claude6", "claude13", "launch", "claude14", "claude15",
             "claude7", "launch", "claude8", "launch", "claude9", "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [

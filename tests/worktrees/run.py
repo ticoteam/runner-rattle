@@ -332,3 +332,5 @@ import copy_owners
 copy_owners.exercise(BINARY, HOST)
 import notes
 notes.exercise(BINARY, HOST)
+import capacity
+capacity.exercise(BINARY, HOST)

@@ -1,0 +1,134 @@
+//! Generated Linux resource fixtures only. No cgroup creation or access to
+//! the host's process table. A warm worker carries its original launch ID.
+use crate::json::Json;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const GIB: u64 = 1 << 30;
+
+#[derive(Default)]
+pub struct Scope {
+    memory: u64,
+    quota: Option<u64>,
+    unit: String,
+}
+
+fn bytes(label: &str, ram: u64) -> Option<u64> {
+    let raw = label.trim();
+    let end = raw.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(raw.len());
+    let size = raw[..end].parse::<f64>().ok()?;
+    if !size.is_finite() || size <= 0.0 { return None; }
+    let suffix = raw[end..].trim().to_ascii_uppercase();
+    let value = if suffix == "%" && size <= 100.0 { ram as f64 * size / 100.0 }
+        else {
+            let shift = match suffix.strip_suffix('B').unwrap_or(&suffix) {
+                "" => 0, "K" => 10, "M" => 20, "G" => 30, "T" => 40, _ => return None,
+            };
+            size * ((1u64 << shift) as f64)
+        };
+    if value < (256 << 20) as f64 || value >= u64::MAX as f64 { return None; }
+    Some(value as u64)
+}
+
+fn key(aid: &str) -> String {
+    let name: String = aid.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    format!("tico-turn-{name}")
+}
+
+fn killed(events: &str) -> bool {
+    events.lines().find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0) > 0
+}
+
+impl Scope {
+    pub fn parse(row: &Json) -> Result<Self, &'static str> {
+        if matches!(row, Json::Null) { return Ok(Self::default()); }
+        let ram = row.get("ram_bytes").number();
+        let cores = row.get("cores").number().max(1);
+        if ram < 256 << 20 || cores > u64::MAX / 750_000 { return Err("Invalid synthetic machine size"); }
+        let mut memory = (ram / 10 * 6).max(4 * GIB).min(ram / 10 * 9);
+        let mut quota = Some(cores * 750_000);
+        let limit = row.get("TICO_TURN_MEMORY_MAX").text().trim();
+        if !limit.is_empty() {
+            memory = bytes(limit, ram).ok_or("TICO_TURN_MEMORY_MAX must be a size of at least 256M")?;
+        }
+        let cpu = row.get("TICO_TURN_CPU_QUOTA").text().trim();
+        if cpu == "0" || cpu.eq_ignore_ascii_case("off") { quota = None; }
+        else if !cpu.is_empty() {
+            let usec = cpu.strip_suffix('%').and_then(|s| s.trim().parse::<f64>().ok())
+                .map(|v| v * 10000.0).filter(|v| *v >= 1.0 && *v < u64::MAX as f64)
+                .ok_or("TICO_TURN_CPU_QUOTA must be a percentage or off")?;
+            quota = Some(usec as u64);
+        }
+        Ok(Self { memory, quota, unit: String::new() })
+    }
+
+    pub fn active(&self) -> bool { self.memory > 0 }
+
+    pub fn project(&self, aid: &str, env: &mut Json) {
+        for name in ["TICO_FIXTURE_SCOPE", "TICO_FIXTURE_MEMORY_MAX", "TICO_FIXTURE_CPU_USEC"] {
+            env.remove(name);
+        }
+        if !self.active() { return; }
+        env.set("TICO_FIXTURE_SCOPE", Json::Text(key(aid)));
+        env.set("TICO_FIXTURE_MEMORY_MAX", Json::Text(self.memory.to_string()));
+        if let Some(value) = self.quota { env.set("TICO_FIXTURE_CPU_USEC", Json::Text(value.to_string())); }
+    }
+
+    pub fn launched(&mut self, aid: &str, pid: u64) {
+        self.unit.clear();
+        if self.active() && pid > 0 && pid <= u32::MAX as u64 {
+            self.unit = format!("{}-{pid}.scope", key(aid));
+        }
+    }
+
+    pub fn failure(&self, directory: &str) -> Option<String> {
+        if self.unit.is_empty() { return None; }
+        let path = format!("{directory}/{}.events", self.unit);
+        let file = OpenOptions::new().read(true).custom_flags(0x20800).open(path).ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > 4096 { return None; }
+        let mut text = String::new();
+        file.take(4097).read_to_string(&mut text).ok()?;
+        if text.len() > 4096 || !killed(&text) { return None; }
+        Some(format!("This turn used more than {:.1} GB of memory and was stopped: that is the most one turn may use on this computer. Run fewer or smaller processes at once (for example, fewer test workers).", self.memory as f64 / GIB as f64))
+    }
+}
+
+#[test]
+fn linux_turn_budget_and_unit_identity() {
+    let mut row = Json::new();
+    assert!(!Scope::parse(&Json::Null).unwrap().active());
+    for (gib, cores, max, cpu) in [(16, 8, 16 * GIB / 10 * 6, 6_000_000),
+        (6, 2, 4 * GIB, 1_500_000), (4, 0, 4 * GIB / 10 * 9, 750_000)] {
+        row.set("ram_bytes", Json::uint(gib * GIB));
+        row.set("cores", Json::uint(cores));
+        let caps = Scope::parse(&row).unwrap();
+        assert_eq!(caps.memory, max);
+        assert_eq!(caps.quota, Some(cpu));
+    }
+    row.set("ram_bytes", Json::uint(16 * GIB));
+    for (size, expected) in [("12G", 12), ("6144M", 6), ("50%", 8), ("0.5T", 512)] {
+        row.set("TICO_TURN_MEMORY_MAX", Json::string(size));
+        assert_eq!(Scope::parse(&row).unwrap().memory, expected * GIB);
+    }
+    for size in ["lots", "1M", "0", "101%", "NaN"] {
+        row.set("TICO_TURN_MEMORY_MAX", Json::string(size));
+        assert!(Scope::parse(&row).is_err());
+    }
+    row.remove("TICO_TURN_MEMORY_MAX");
+    for quota in ["6", "NaN%", "-1%", "0%"] {
+        row.set("TICO_TURN_CPU_QUOTA", Json::string(quota));
+        assert!(Scope::parse(&row).is_err());
+    }
+    for (quota, expected) in [("400%", Some(4_000_000)), ("off", None), ("0", None)] {
+        row.set("TICO_TURN_CPU_QUOTA", Json::string(quota));
+        let mut caps = Scope::parse(&row).unwrap();
+        assert_eq!(caps.quota, expected);
+        caps.launched("a1b2-c3/../x y", 42);
+        assert_eq!(caps.unit, "tico-turn-a1b2c3xy-42.scope");
+    }
+    assert!(!killed("oom 1\noom_group_kill 1\n"));
+    assert!(killed("high 0\noom 1\noom_kill 2\n"));
+}

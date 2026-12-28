@@ -23,6 +23,7 @@ pub struct Work {
     unavailable: bool,
     progress: super::progress::Progress,
     connect: Option<connect::Connect>,
+    workspace: Option<super::profile::Profile>,
     received: u64,
     models: bool,
     version: Option<String>,
@@ -272,6 +273,7 @@ impl Accounts {
             connect: if kind == "connect" && rt == "antigravity" {
                 Some(connect::Connect::default())
             } else { None },
+            workspace: None,
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
             version: None,
@@ -439,7 +441,15 @@ impl Accounts {
                     actions.push(launch);
                 } else {
                     job.until = now.saturating_add(limit);
-                    actions.push(child(&job.id, &job.kind, &job.runtime, &job.profile));
+                    let Ok(workspace) = super::profile::Profile::for_job(
+                        config, &job.profile, &job.runtime, &job.kind) else {
+                        job.stage = "report";
+                        continue;
+                    };
+                    let mut launch = child(&job.id, &job.kind, &job.runtime, &job.profile);
+                    if let Some(profile) = &workspace { launch.set("cwd", Json::string(&profile.directory)); }
+                    job.workspace = workspace;
+                    actions.push(launch);
                 }
                 job.stage = "running";
             }
@@ -462,6 +472,11 @@ impl Accounts {
                 job.stage = "confirming";
             }
             if job.stage == "report" {
+                if !job.committed {
+                    if let Some(workspace) = job.workspace.take() {
+                        job.verified &= workspace.current(config);
+                    }
+                }
                 if !job.committed && job.login() {
                     self.probe_requested = true;
                     self.changed = true;
@@ -543,7 +558,10 @@ impl Accounts {
             }
         }
         for job in &mut self.jobs {
-            if job.finished() && job.connect.is_some() { job.connect = None; }
+            if job.finished() {
+                job.connect = None;
+                job.workspace = None;
+            }
         }
     }
 }

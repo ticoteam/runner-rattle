@@ -10,9 +10,21 @@ from threading import Thread, Event
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("codex", "restart", "cancel", "closed", "missing", "lost",
-         "other", "idle", "resume", "stop", "replace", "fresh", "partial", "afterpartial")
+         "other", "idle", "resume", "stop", "replace", "fresh", "partial", "afterpartial", "resident")
 CLAUDE = r'''
 import json, sys
+from pathlib import Path
+
+folder = Path(__file__).parent
+resident = (folder / "case").read_text() == "resident"
+if resident:
+    def option(name):
+        return sys.argv[sys.argv.index(name) + 1]
+    assert option("--model") == "synthetic-voice-model"
+    assert option("--effort") == "low"
+    assert json.loads(option("--settings"))["outputStyle"] == "Concise"
+    with (folder / "launches").open("a") as log:
+        print("launch", file=log)
 
 def emit(**kwargs):
     print(json.dumps(kwargs), flush=True)
@@ -33,6 +45,8 @@ for line in sys.stdin:
         continue
     assert "Participant utterance:" in text
     assert ("Updated call notes" in text) == (stage == "first")
+    if resident:
+        assert text.endswith("Participant utterance:\n" + stage)
     model = "demo"
     emit(type="stream_event", event=dict(type="content_block_delta",
          delta=dict(type="thinking_delta", thinking="not spoken")))
@@ -41,7 +55,8 @@ for line in sys.stdin:
     emit(type="stream_event", event=dict(type="content_block_stop"))
     emit(type="assistant", message=dict(model=model, content=[]))
     emit(type="result", result="Hello there",
-         usage={"input_tokens": 24001 if stage == "first" else 12, "output_tokens": 1})
+         usage={"input_tokens": 24001 if stage == "first" and not resident else 12, "output_tokens": 1})
+    stage = "next"
 '''
 
 CODEX = r'''
@@ -170,12 +185,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             case = CASES[hub.index]
             hub.index += 1
-            runtime = "claude" if case in ("restart", "missing") else "codex"
+            runtime = "claude" if case in ("restart", "missing", "resident") else "codex"
+            config = dict(runtime=runtime)
+            if case == "resident":
+                config.update(model="synthetic-voice-model", reasoning_effort="low", output_style="Concise")
             (hub.fake / "case").write_text(case)
             meeting = dict(voice_call="synthetic", notes_stamp=hashlib.sha256(b"agenda").hexdigest()
                            if case == "resume" else "")
             self.reply(dict(attempt=dict(id=case, bot="voice", job_id="other" if case == "other" else "same",
-                       config=dict(runtime=runtime),
+                       config=config,
                        lease_seconds=90, run_header="run header", message=dict(sender_id="keeper",
                        body="primer\n\nwarmup", refs=dict(live_meeting=meeting)))))
         elif path == "runners/heartbeat":
@@ -257,7 +275,7 @@ def run(root, binary, hub):
         result = hub.done[case]
         phases = hub.phases[case]
         check(phases[0] == ("restart" if case == "replace" else "busy"), case + " start")
-        if case not in ("restart", "missing"):
+        if case not in ("restart", "missing", "resident"):
             thread = "call-" + ("lost" if case in ("resume", "idle") else case)
             check(hub.starts[case].get("thread_id") == thread and
                   hub.starts[case].get("harness_allocated") is True, case + " prepared identity")
@@ -277,17 +295,20 @@ def run(root, binary, hub):
               case + " muted, thought or primer text")
         if case in ("restart", "missing"):
             check("restart" in phases, "context refresh")
+        if case == "resident":
+            check("restart" not in phases and (fake / "launches").read_text().splitlines() == ["launch"],
+                  "Claude resident voice process")
         if case in ("stop", "lost"):
             check(case in hub.stopped, case + " renewal")
         final = [row["payload"] for row in rows if row["kind"] == "message"]
-        ids = ["question-1", "question-2"] if case in ("restart", "codex", "other", "resume", "replace", "fresh", "afterpartial") else (
+        ids = ["question-1", "question-2"] if case in ("resident", "restart", "codex", "other", "resume", "replace", "fresh", "afterpartial") else (
             ["question-2"] if case == "cancel" else ["question-1"] if case == "missing" else [])
         check([v["voice_turn"] for v in final] == ids, case + " question sequence")
         for row in final:
             check(row["text"] == "Hello there" and row["final"], "voice final")
             timing = row["timing"]
             check(timing["poll_ms"] >= 0 and timing["first_text_ms"] >= timing["first_frame_ms"], "voice clock")
-            if case == "restart":
+            if case in ("restart", "resident"):
                 check(row["model"] == "demo", "Claude model")
         print("PASS voice", case)
 

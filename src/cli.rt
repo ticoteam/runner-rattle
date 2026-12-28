@@ -178,7 +178,7 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     Ok(out)
 }
 
-fn profile_name(name: &str) -> bool {
+pub(crate) fn profile_name(name: &str) -> bool {
     name.len() <= 80 && name.split('-').all(|part| !part.is_empty() &&
         part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
@@ -239,6 +239,8 @@ fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
                 !matches!(runtime, "codex" | "claude" | "antigravity" | "pi") {
                 return Err("unsupported synthetic login".to_string());
             }
+            let home = crate::accounts::profile::Profile::open(config, name, runtime)
+                .ok_or_else(|| "invalid fixture profile".to_string())?;
             let mut start = Json::op("spawn");
             start.set("id", Json::string("login"));
             start.set("provider", Json::string("login"));
@@ -249,7 +251,9 @@ fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
                 let reply = process::poll(100)?;
                 for e in reply.get("events").list() {
                     if e.get("op").text() == "exit" {
-                        if e.get("code").stringify() != "0" { return Err("fixture sign-in failed".to_string()); }
+                        if e.get("code").stringify() != "0" || !home.current(config) {
+                            return Err("fixture sign-in failed".to_string());
+                        }
                         out.set("runtime", Json::string(runtime));
                         return Ok(out);
                     }
@@ -317,6 +321,13 @@ fn workspace() -> bool {
 pub(crate) fn running_path() -> Option<String> {
     let (path, args) = arguments(std::env::args().skip(1).collect()).ok()?;
     if args.len() == 1 && args[0] == "run" && workspace() { Some(path) } else { None }
+}
+
+pub(crate) fn login_path() -> Option<String> {
+    let (path, args) = arguments(std::env::args().skip(1).collect()).ok()?;
+    if args.len() == 4 && args[0] == "profile" && args[1] == "login" && workspace() {
+        Some(path)
+    } else { None }
 }
 
 pub fn command(raw: Vec<String>) -> ResultDoc {

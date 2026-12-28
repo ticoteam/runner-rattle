@@ -1,0 +1,36 @@
+//! Admission limits for a new sibling. Existing checkouts need no new slot.
+use super::{Answer, storage};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const LIMIT: usize = 30;
+const UNREADABLE: &str = "Cannot inspect session checkout capacity";
+
+fn siblings(root: &str, bot: &str, task: &str) -> Answer<Vec<(i64, i64, String)>> {
+    let parent = format!("{root}/sessions/bot-{bot}");
+    let mut occupied = Vec::new();
+    if !storage::exists(&parent)? { return Ok(occupied); }
+    for (index, item) in fs::read_dir(parent).map_err(|_| UNREADABLE.to_string())?.enumerate() {
+        if index >= 4096 { return Err(UNREADABLE.to_string()); }
+        let item = item.map_err(|_| UNREADABLE.to_string())?;
+        if !item.file_type().map_err(|_| UNREADABLE.to_string())?.is_dir() { continue; }
+        let name = item.file_name();
+        let leaf = name.to_str().ok_or_else(|| UNREADABLE.to_string())?;
+        if leaf == task || leaf.starts_with(".evicted-") { continue; }
+        match fs::symlink_metadata(item.path().join(".git")) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(UNREADABLE.to_string()),
+            Ok(_) => {}
+        }
+        let info = item.metadata().map_err(|_| UNREADABLE.to_string())?;
+        occupied.push((info.mtime(), info.mtime_nsec(), leaf.to_string()));
+    }
+    Ok(occupied)
+}
+
+pub(super) fn require(root: &str, bot: &str, task: &str) -> Answer<()> {
+    if siblings(root, bot, task)?.len() >= LIMIT {
+        return Err("This bot already has 30 session worktrees and no verified free slot".to_string());
+    }
+    Ok(())
+}

@@ -1,0 +1,90 @@
+//! Keep a named synthetic account on its registered directory across
+//! launch, verification and a possible switch confirmation.
+use super::Json;
+use crate::bot_files::regular;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+pub(crate) struct Profile {
+    pub directory: String,
+    name: String,
+    kind: String,
+    registration: String,
+    nodes: Vec<(String, File)>,
+}
+
+fn pin(path: &str, file: bool, owner: u32) -> Option<File> {
+    let first = fs::symlink_metadata(path).ok()?;
+    if (file && !first.is_file()) || (!file && !first.is_dir()) { return None; }
+    let flags = if file { 0x20800 } else { 0x30000 };
+    let handle = OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let m = handle.metadata().ok()?;
+    if m.dev() != first.dev() || m.ino() != first.ino() || m.uid() != owner ||
+        (file && (m.nlink() != 1 || m.len() > regular::SMALL || m.mode() & 0o777 != 0o600)) ||
+        (!file && m.mode() & 0o777 != 0o700) {
+        return None;
+    }
+    Some(handle)
+}
+
+impl Profile {
+    pub(crate) fn open(config: &Json, name: &str, kind: &str) -> Option<Self> {
+        let spec = config.get("profiles").get(name);
+        let directory = format!("profiles/{name}");
+        if !crate::cli::profile_name(name) || !super::runtime(kind) ||
+            spec.get("share_operator").flag() || spec.get("dir").text() != directory { return None; }
+        let owner = fs::metadata(".").ok()?.uid();
+        let mut nodes = Vec::new();
+        let path = format!("{directory}/profile.json");
+        for key in ["profiles".to_string(), directory.clone(), format!("{directory}/{kind}"), path.clone()] {
+            let handle = pin(&key, key == path, owner)?;
+            nodes.push((key, handle));
+        }
+        let doc = Json::parse(&regular::text(&path, regular::SMALL).ok()?)?;
+        if doc.get("name").text() != name || !matches!(doc.get("share_operator"), Json::Flag(false)) {
+            return None;
+        }
+        let mut fields = Json::new();
+        for key in ["runner_id", "operator", "environment", "url"] {
+            fields.set(key, config.get(key).clone());
+        }
+        fields.set("profile", spec.clone());
+        Some(Self { directory, name: name.to_string(), kind: kind.to_string(),
+            registration: fields.stringify(), nodes })
+    }
+
+    pub(crate) fn current(&self, config: &Json) -> bool {
+        let fresh;
+        let source = if let Some(path) = crate::cli::running_path().or_else(crate::cli::login_path) {
+            let Ok(body) = regular::text(&path, regular::CONTENT) else { return false };
+            let Some(current) = Json::parse(&body) else { return false };
+            fresh = current;
+            &fresh
+        } else { config };
+        let Some(next) = Self::open(source, &self.name, &self.kind) else { return false };
+        if next.registration != self.registration { return false; }
+        self.nodes.iter().zip(next.nodes.iter()).all(|((a, left), (b, right))| {
+            let (Ok(p), Ok(q)) = (left.metadata(), right.metadata()) else { return false };
+            a == b && p.dev() == q.dev() && p.ino() == q.ino()
+        })
+    }
+
+    pub(super) fn for_job(config: &Json, name: &str, kind: &str, op: &str) -> Result<Option<Self>, ()> {
+        if name.is_empty() || crate::cli::running_path().is_none() { return Ok(None); }
+        if !crate::cli::profile_name(name) { return Err(()); }
+        // A legacy status row can exist on its own with no filesystem
+        // registration. It never gets access to an arbitrary directory.
+        if matches!(op, "remove" | "refresh") && !config.get("profiles").get(name).has("share_operator") {
+            for path in ["profiles".to_string(), format!("profiles/{name}")] {
+                match fs::symlink_metadata(path) {
+                    Ok(dir) if dir.is_dir() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    _ => return Err(()),
+                }
+            }
+        }
+        let home = Self::open(config, name, kind).ok_or(())?;
+        if !home.current(config) { return Err(()); }
+        Ok(Some(home))
+    }
+}

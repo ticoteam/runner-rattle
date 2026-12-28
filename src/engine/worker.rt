@@ -28,6 +28,7 @@ fn tool_start_belongs_to_this_turn() {
 }
 
 pub struct Parked {
+    pub scope: crate::isolation::scope::Scope,
     pub child: String,
     pub handle: u64,
     pub owner: String,
@@ -61,6 +62,7 @@ impl Parked {
 }
 
 pub struct Worker {
+    pub scope: crate::isolation::scope::Scope,
     pub aid: String,
     pub claimed: u64,
     timings: super::timings::Timings,
@@ -119,6 +121,7 @@ impl Worker {
         let material = super::material::Material::new(&attempt);
         let diagnostic = super::diagnostics::Capture::new();
         Ok(Worker {
+            scope: crate::isolation::scope::Scope::default(),
             stream: super::capture::Stream::new(&attempt, directory, recovering),
             timings: super::timings::Timings::new(),
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
@@ -270,6 +273,7 @@ impl Worker {
         self.host.masks.include(self.attempt.get("config"));
         self.host.masks.include(&self.attempt);
         self.child = parked.child;
+        self.scope = parked.scope;
         self.started = true;
         self.exited = false;
         self.attempt.set("resumed", Json::Flag(true));
@@ -364,6 +368,22 @@ impl Worker {
                     if kind == "turn_failed" && self.host.child_turn(payload.get("thread_id").text()) {
                         rows.push((kind, payload));
                         continue;
+                    }
+                    if kind == "turn_failed" || (kind == "error" && payload.get("host_restart").flag()) {
+                        if let Some(message) = self.scope.failure(&self.directory) {
+                            let mut info = Json::new();
+                            info.set("category", Json::string("turn_memory_limit"));
+                            info.set("end_reason", Json::string(&message));
+                            rows.push(("diagnostic".to_string(), info));
+                            payload.set("error", Json::Text(message));
+                            payload.set("limit", Json::Flag(false));
+                            payload.set("class", if self.attempt.get("turn_memory_limit").flag() {
+                                Json::string("turn_memory_limit")
+                            } else { Json::Null });
+                            for key in ["code", "retryable", "auth_rejected", "auth_retry"] {
+                                payload.set(key, Json::Null);
+                            }
+                        }
                     }
                     if self.voice.enabled() {
                         if kind == "tokens" {
@@ -486,31 +506,37 @@ impl Worker {
                     if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
                         action.set("watch_directory", Json::string(&self.directory));
                     }
-                    if let Err(reason) = process::exchange(&action) {
-                        if action.get("op").text() == "spawn" && action.get("provider").text() == "claude" &&
-                            reason == "provider file absent before allocation" && self.started && self.exited &&
-                            !self.interrupted && !self.voice.enabled() && !self.recovery.progressed &&
-                            !self.recovery.compacting && !self.recovery.restarting &&
-                            !self.attempt.get("fallback_side").flag() {
-                            // The supervisor rejected the spawn before creating a
-                            // child. No other transport error proves this fact.
-                            self.recovery.cache.delivered = false;
-                            self.host = providers::Host::new();
-                            self.keep = false;
-                            self.fail("Claude unavailable before startup");
-                            let mut diagnostic = Json::new();
-                            diagnostic.set("error_type", Json::string("runtime"));
-                            diagnostic.set("runner_error", Json::string("Claude unavailable before startup"));
-                            if !self.outbox.append("diagnostic", &diagnostic, now.saturating_mul(1000)) {
-                                return Err("Cannot record unallocated provider".to_string());
+                    let spawn = action.get("op").text() == "spawn";
+                    if spawn && self.scope.active() { action.set("scope_pid", Json::Flag(true)); }
+                    let response = match process::exchange(&action) {
+                        Ok(row) => row,
+                        Err(reason) => {
+                            if action.get("op").text() == "spawn" && action.get("provider").text() == "claude" &&
+                                reason == "provider file absent before allocation" && self.started && self.exited &&
+                                !self.interrupted && !self.voice.enabled() && !self.recovery.progressed &&
+                                !self.recovery.compacting && !self.recovery.restarting &&
+                                !self.attempt.get("fallback_side").flag() {
+                                // The supervisor rejected the spawn before creating a
+                                // child. No other transport error proves this fact.
+                                self.recovery.cache.delivered = false;
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                                self.fail("Claude unavailable before startup");
+                                let mut diagnostic = Json::new();
+                                diagnostic.set("error_type", Json::string("runtime"));
+                                diagnostic.set("runner_error", Json::string("Claude unavailable before startup"));
+                                if !self.outbox.append("diagnostic", &diagnostic, now.saturating_mul(1000)) {
+                                    return Err("Cannot record unallocated provider".to_string());
+                                }
+                                self.fallback = turn::unallocated(&self.attempt, self.tools_ran);
+                                return Ok(());
                             }
-                            self.fallback = turn::unallocated(&self.attempt, self.tools_ran);
-                            return Ok(());
+                            return Err(reason);
                         }
-                        return Err(reason);
-                    }
-                    if action.get("op").text() == "spawn" {
+                    };
+                    if spawn {
                         self.exited = false;
+                        self.scope.launched(&self.aid, response.get("pid").number());
                         self.mark("harness_spawned", now);
                     }
                 }

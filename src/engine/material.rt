@@ -123,6 +123,7 @@ impl Worker {
 
     pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
         let mut env = environment::projected(&self.attempt);
+        self.scope.project(&self.aid, &mut env);
         self.material.exit.project(&mut env);
         self.material.model.project(&mut env);
         self.material.plans.process(&self.directory, &mut env)?;

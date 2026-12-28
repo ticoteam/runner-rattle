@@ -11,6 +11,7 @@ mod credits;
 pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
+pub(crate) mod profile;
 pub(crate) mod activation;
 pub(crate) mod slot;
 mod work;
@@ -101,8 +102,10 @@ pub fn cli(config: &mut Json, kind: &str, name: &str, op: &str) -> Result<Json, 
         || !matches!(op, "login" | "sign_out") {
         return Err("unsupported account fixture".to_string());
     }
+    let home = profile::Profile::open(config, name, kind)
+        .ok_or_else(|| "invalid fixture profile".to_string())?;
     let mut start = child("login", op, kind, name);
-    start.set("cwd", config.get("profiles").get(name).get("dir").clone());
+    start.set("cwd", Json::string(&home.directory));
     process::exchange(&start)?;
     let mut verified = false;
     let mut account = Json::Null;
@@ -115,7 +118,7 @@ pub fn cli(config: &mut Json, kind: &str, name: &str, op: &str) -> Result<Json, 
                 verified = answer.get("synthetic").flag() && answer.get("verified").flag();
                 account = report::account(kind, &answer);
             } else if item.get("op").text() == "exit" {
-                if item.get("code").stringify() != "0" || !verified {
+                if item.get("code").stringify() != "0" || !verified || !home.current(config) {
                     return Err("account fixture did not verify".to_string());
                 }
                 let mut out = Json::new();

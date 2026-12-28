@@ -82,6 +82,8 @@ From 14:44 to 15:16 UTC this worker added shared source selection, daily harness
 
 From 15:16 to 15:42 UTC this worker added per-attempt billing markers, a supervisor exit witness, payer checks and loopback browser and model state fixtures. D42 observed a successful child exit without a child EOF marker. D44 exercised per-bot browser labels. These fixtures use generated local state and do not operate an exit or deliver credentials. Per-agent token counts and cost remain unavailable.
 
+From 15:42 to 16:10 UTC the same worker added interactive inbox rewrite fixtures, additional payer cases, browser scheduling, linked-worktree publication, restart cleanup of known markers, synthetic Antigravity connection verification and named profile checks. D52 exercised cleanup after abrupt termination with both intact and replaced files. The service and account notes distinguish the hosted diagnostic results from pending checks.
+
 ### Pending completion lease regression
 
 At [the reference renewal incident](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lease.rs#L1-L6) the last model output preceded acceptance. [Settlement](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/turn.rs#L2297-L2382) waits for the completion operation before retiring renewal. The rewrite dropped a registration at host release. A distinct uploading phase now preserves it, including fallback to the ordinary scheduler if the renewal thread disconnects. A terminal outbox transition retires it. An attempt restored for upload alone does not acquire a new lease.

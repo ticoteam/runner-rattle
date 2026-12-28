@@ -258,7 +258,7 @@ impl Engine {
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
         for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
             "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at",
-            "attempt_thread", "source_continue"] {
+            "attempt_thread", "source_continue", "turn_memory_limit"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         crate::state::claim(&self.directory, &attempt)?;
@@ -407,6 +407,12 @@ impl Engine {
             crate::providers::failure::unavailable(&w.attempt, &reason, &mut w.completion);
         }
         else if let Err(reason) = workspace { w.fail(&reason); }
+        if !w.completion.has("outcome") {
+            match crate::isolation::scope::Scope::parse(self.config.get("synthetic_turn_limits")) {
+                Ok(scope) => w.scope = scope,
+                Err(reason) => w.fail(reason),
+            }
+        }
         self.workers.push(w);
         Ok(())
     }
@@ -947,6 +953,7 @@ impl Engine {
                     self.lifecycle.apply(&finished);
                     if park {
                         self.parked.push(Parked {
+                            scope: std::mem::take(&mut w.scope),
                             handle: s.get("handle").number(), owner: w.aid.clone(), busy,
                             child: std::mem::take(&mut w.child),
                             host: std::mem::replace(&mut w.host, crate::providers::Host::new()),

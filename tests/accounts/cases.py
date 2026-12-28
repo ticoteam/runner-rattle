@@ -592,10 +592,12 @@ def headers(records):
 
 def exercise(root):
     (root / "fake").mkdir()
-    (root / "profiles" / "demo").mkdir(parents=True)
     (root / "fake" / "login.py").write_text(
         "import sys, json\n"
+        "from pathlib import Path\n"
         "assert len(sys.argv) == 4 and sys.argv[2] == 'codex'\n"
+        "if sys.argv[3] == 'demo':\n"
+        "    assert Path.cwd() == Path.home() == Path(__file__).resolve().parents[1] / 'profiles/demo'\n"
         f"print(json.dumps({usage!r} if sys.argv[1] in ('usage', 'refresh') else {account!r}))\n")
     (root / "fake" / "claude.py").write_text("""
 import json, sys, time
@@ -618,13 +620,13 @@ for line in sys.stdin:
         hub.reports = []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
-        settings = dict(config, runner_id="sim", projects_dir="bots", url=f"http://127.0.0.1:{hub.server_port}",
-                        profiles=dict(demo=dict(dir="profiles/demo")), default_profile="demo")
+        settings = dict(config, runner_id="sim", projects_dir="bots", url=f"http://127.0.0.1:{hub.server_port}")
         runtime = dict(config["runtimes"]["codex"], **account)
         runtime.update(usage, key=dict(name="DEMO_API_KEY", source="computer", extra="omit-this"))
         settings["runtimes"] = {"codex": runtime}
         (root / "runner.json").write_text(json.dumps(settings))
         cmd = [sys.executable, supervisor, "--root", root, "--binary", binary]
+        subprocess.run([*cmd, "profile", "add", "demo"], timeout=10, check=True, stdout=subprocess.DEVNULL)
         registration(root, cmd, settings["url"])
         hub.doctor = False
         commands(root, cmd)

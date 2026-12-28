@@ -321,14 +321,14 @@ def stop(proc):
         proc.wait(timeout=2)
 
 
-def launch(root, cwd, script, args, env, record):
+def launch(root, cwd, script, args, env, record, scope_pid=False):
     # Keep children of separate attempts in separate subreaper trees. The
     # temporary signal mask belongs only to this thread across spawn.
     status = -1
     if record:
         status = os.open(record,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    read, notify = os.pipe() if script.name == "job.py" else (-1, -1)
+    read, notify = os.pipe() if script.name == "job.py" or scope_pid else (-1, -1)
     old = signal.pthread_sigmask(signal.SIG_BLOCK, REAPER_SIGNALS)
     try:
         proc = subprocess.Popen(
@@ -342,10 +342,11 @@ def launch(root, cwd, script, args, env, record):
         if notify >= 0:
             os.close(notify)
             notify = -1
-            # Only a background job needs a pid for its own RSS sampler.
+            # Background RSS samples and generated scope receipts refer
+            # to the child itself, not the per-child reaper.
             if not select.select([read], [], [], 2)[0] or not (pid := os.read(read, 32)):
                 stop(proc)
-                raise ValueError("job failed to start")
+                raise ValueError("child failed to start")
             proc.worker_pid = int(pid)
         return proc
     finally:
@@ -592,7 +593,13 @@ class Processes:
                                      r"state-[a-zA-Z0-9._-]+/acp-plan-[0-9a-f-]{36})", relative)
                         or cwd != self.root / relative or not cwd.is_dir()):
                     raise ValueError("invalid synthetic login directory")
-                env["HOME"] = str(cwd)
+                home = cwd
+                argv = req["args"]
+                if relative.startswith("profiles/") and (argv == ["claude"] or argv[1:2] == ["claude"]):
+                    home = cwd / "claude"
+                    if below(self.root, home) != home or not home.is_dir():
+                        raise ValueError("invalid synthetic profile home")
+                env["HOME"] = str(home)
             if req["provider"] in ("pi", "codex", "claude", "antigravity"):
                 for name, value in req.get("env", {}).items():
                     if name in ("TICO_LEASE_FILE", "TICO_SKILLS_DIR"):
@@ -640,11 +647,12 @@ class Processes:
                     raise ValueError("invalid synthetic watch")
                 record = self.root / folder / ("watch-" + key[5:] + ".status")
                 env.update(TICO_FIXTURE_WATCH_DIR=folder, TICO_FIXTURE_WATCH_ID=key[5:])
-            proc = launch(self.root, cwd, script, req["args"], env, record)
+            scope_pid = req.get("scope_pid") is True and req["provider"] in ("pi", "codex", "claude", "antigravity")
+            proc = launch(self.root, cwd, script, req["args"], env, record, scope_pid)
             self.live[key] = proc
             self.pipes[key] = Pipes(proc)
             threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
-            if req["provider"] == "job":
+            if req["provider"] == "job" or scope_pid:
                 return dict(pid=proc.worker_pid)
         elif op == "out":
             if "encoded" in req:

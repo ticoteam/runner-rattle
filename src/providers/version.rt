@@ -101,6 +101,10 @@ pub(super) fn environment(h: &mut Host) {
     if !matches!(env, Json::Object(_)) { env = Json::new(); }
     let search = "TICO_FIXTURE_ENABLE_TOOL_SEARCH";
     if !env.has(search) { env.set(search, s("true")); }
+    let wait = "TICO_FIXTURE_MCP_CONNECTION_NONBLOCKING";
+    if !env.has(wait) && (!h.session.is_empty() || !h.config.get("fork_from").text().is_empty()) {
+        env.set(wait, s("0"));
+    }
     let window = "TICO_FIXTURE_CLAUDE_CODE_AUTO_COMPACT_WINDOW";
     env.remove(window);
     let setting = h.config.get("compact_at");

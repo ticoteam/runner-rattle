@@ -1,4 +1,10 @@
 {
+  "src/turn_limits.rs:800": ["src/isolation/scope.rt", "machine thresholds in a synthetic fixture, including a zero CPU count"],
+  "src/turn_limits.rs:812": ["src/isolation/scope.rt", "synthetic percentage and size overrides, quota opt-out and invalid values"],
+  "src/turn_limits.rs:862": ["tests/turn_limits.py", "derive the synthetic unit from a filtered claim and the launched PID"],
+  "src/turn_limits.rs:875": ["tests/turn_limits.py", "reuse original process unit with competing sibling receipt"],
+  "src/turn_limits.rs:1073": ["tests/turn_limits.py", "generated memory.events counters and conditional error attribution only"],
+  "src/turn_limits.rs:1093": ["src/isolation/scope.rt", "absent synthetic configuration is inactive, no cloud detection"],
   "src/runner.rs:2316": ["src/engine/heartbeat.rt", "volatile fields, sorted nested keys, arrays, explicit and instruction changes and sixty-second limit"],
   "src/execute/tests.rs:5654": ["tests/drain_cap.py", "five simultaneous held reads and deadline, two yielded with saved Claude sessions. Native goal checks in tests/state/stops.py"],
   "src/runner.rs:2279": ["tests/lifecycle/cases.py", "old restart remains open at 1199999 ms and blocks at 1200000 ms, modern blocks immediately"],

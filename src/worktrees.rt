@@ -2,6 +2,7 @@
 // contains relative paths and immutable checkout identity. Every reuse rechecks
 // the Git association independently of the saved state.
 mod storage;
+mod capacity;
 mod kept;
 mod recovery;
 mod release;
@@ -341,6 +342,9 @@ fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json>
     if !present || preserve {
         if op == "setup" || op == "attach" {
             return Err("Task worktree does not exist".to_string());
+        }
+        if config.get("synthetic_session_checkouts").flag() && rel == format!("sessions/bot-{key}/{task}") {
+            capacity::require(&root, &key, task)?;
         }
         if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
             return Err("Insufficient disk for worktree".to_string());

@@ -218,6 +218,9 @@ impl Worker {
 
     fn voice_host(&mut self, now: u64, provider: &str, session: &str) -> Result<(), String> {
         let mut open = self.attempt.get("config").clone();
+        if provider == "claude" && open.has("reasoning_effort") {
+            open.set("effort", open.get("reasoning_effort").clone());
+        }
         self.host = crate::providers::Host::new();
         open.set("op", s("open"));
         open.set("provider", s(provider));
