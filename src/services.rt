@@ -2,6 +2,7 @@
 // the runner alongside turns. Tests can supply the same replies explicitly.
 mod access;
 mod archive;
+mod artifacts;
 mod fetch;
 mod gzip;
 mod files;
@@ -55,6 +56,7 @@ struct Pending {
 }
 
 pub struct Services {
+    artifacts: artifacts::Outbox,
     accounts: crate::accounts::Accounts,
     now: u64,
     jobs: jobs::Jobs,
@@ -68,6 +70,7 @@ pub struct Services {
 impl Services {
     pub fn new() -> Self {
         Self {
+            artifacts: artifacts::Outbox::default(),
             accounts: crate::accounts::Accounts::default(),
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
             inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
@@ -82,6 +85,9 @@ impl Services {
     }
 
     pub fn running(&self) -> Json { self.jobs.running() }
+    pub fn completed(&mut self, config: &Json, attempt: &Json) {
+        self.artifacts.completed(config, attempt);
+    }
     pub fn account_changed(&mut self) -> bool { self.accounts.changed() }
     pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
@@ -148,6 +154,7 @@ impl Services {
 
     pub fn tick(&mut self, config: &Json, assignments: &Json, hub: &Hub, now_ms: u64) {
         self.now = now_ms;
+        self.artifacts.tick(config, hub, self.now);
         self.side.preserve(config);
         let mut index = 0;
         while index < self.pending.len() {
@@ -231,6 +238,7 @@ pub fn request(input: &Json) -> Json {
         let report = state.jobs.compute(&settings);
         settings.set("compute", report);
     }
+    state.accounts.project(&mut settings, 0);
     out.set("readiness", readiness(&settings, assignments));
     let mut published = Json::new();
     let mut page = Json::new();

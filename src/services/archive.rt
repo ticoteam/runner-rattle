@@ -10,7 +10,7 @@ const MAX_ARCHIVE: usize = 10_000_000;
 const MAX_ENTRIES: usize = 4096;
 const B64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode(bytes: &[u8]) -> String {
+pub(super) fn encode(bytes: &[u8]) -> String {
     let table = B64.as_bytes();
     let mut out = String::new();
     for row in bytes.chunks(3) {

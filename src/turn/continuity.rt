@@ -35,7 +35,7 @@ pub fn report(a: &Json, dir: &str, session: &str) -> Json {
     row
 }
 
-fn refusal(error: &str) -> &str {
+pub fn refusal(error: &str) -> &str {
     let lower = error.to_lowercase();
     if lower.contains("invalid_encrypted_content") ||
         (lower.contains("signature") && (lower.contains("thinking") || lower.contains("invalid_request"))) {
@@ -54,7 +54,7 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     let mut changes = Json::new();
     let outcome = text(result, "outcome");
     if outcome == "interrupted" { changes.set("interrupted", Json::Flag(true)); }
-    if outcome == "failed" && yes(a.get("resumed")) {
+    if outcome == "failed" && yes(a.get("resumed")) && text(a, "continue_thread").is_empty() {
         let reason = refusal(text(result, "error"));
         if !reason.is_empty() { changes.set("refused", Json::string(reason)); }
     }

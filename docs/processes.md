@@ -1,0 +1,19 @@
+# Linux fixture process ownership
+
+The reference [Claude parent](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/reap.rs) records provider and descendant exits. The [turn sweep](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/turn_sweep.rs) also deals with sessions, protected processes and background jobs.
+
+## Process boundary
+
+Each fake provider or service launched through supervisor.py gets a separate child_reaper.py process. It registers as a Linux child subreaper, forks a single known fixture script and closes its copies of the provider's standard streams. When the script exits, this helper can see and wait only for its own children, including descendants adopted after the provider exited. It terminates remaining adopted children before returning the leader's status. The helper takes no pid or group to kill from the runner. Ordinary shutdown and escalation go to the recorded child handle. The runner never scans unrelated processes. Jobs return the fake worker's pid for the existing resident-memory sampler through a startup pipe.
+
+The supervisor waits for process exit independently from draining stdout and stderr. Separate pipe readers drain remaining bytes after exit, including a final line without a newline. The exit event follows the drained output. The stderr tail retains at most 128 KiB and drops a partial first line after truncation. A bounded per-child stdin queue isolates a fixture that stops reading. Output backpressure still depends on the runner polling for events.
+
+The Rattle entry point accepts `--reap fixture-reap.status -- claude` through the supervisor only. The temporary status file is exclusively created. The child identifies itself there before running its synthetic script. Subsequent entries identify reaped children and signed exit codes. The Rattle code reads the leader status, returning 128 plus the signal number on signal termination. Shutdown requests TERM or INT and escalates after two seconds. In this fixture only, a KEEP request terminates the fake Claude leader while allowing descendants to finish naturally. Blocking the control signals before launch lets the helper forward requests that arrive before the child exists.
+
+## Evidence and limitations
+
+The trusted GitHub-hosted ubuntu-24.04 x64 job runs `python3 tests/pipes.py` and `python3 tests/reap/run.py "$binary"`. Fixtures cover blocked input, independent progress, a bounded diagnostic tail, ordered output and exit, immediate termination, inherited pipes in an orphaned session, provider naming, early and ordinary stop, explicit signal forwarding, KEEP, escalation and refusal of a substituted status path. All scripts, status files and processes belong to a private test root.
+
+The helper's Linux system calls, Python runtime, signal masks, scheduling, launch, process lifetime, pipe buffering and file I/O are outside Rattle verification. Include their resource costs for full-runner comparisons. The explicit reaper is a synthetic fixture and cannot execute arbitrary shell commands. The regular provider path always sweeps leftover descendants. Production shell retention, external session marks, scanning a job left by a vanished supervisor, and UID-based or Docker sweeps remain gaps. There is no recovery guarantee after simultaneous unrecoverable OS or machine failure. The behavior on non-Linux platforms is untested.
+
+On 2026-12-28 at approximately 12:22 UTC the delivery contributor began this pass. The initial implementation reached central verification around 12:27 UTC. The key observation was that waiting for stdout EOF before waiting for the provider permitted a grandchild to hold the turn open indefinitely. Splitting wait and stream ownership also allowed separate tests for the final line and the parent's status. No new agents or local tests were used.

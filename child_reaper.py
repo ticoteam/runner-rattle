@@ -68,9 +68,13 @@ def collect(leader, status):
 def main():
     if os.environ.get("TICO_SYNTHETIC") != "1" or not sys.platform.startswith("linux"):
         return 125
-    parent, status = int(sys.argv[1]), int(sys.argv[2])
-    script = sys.argv[3]
-    if not script.startswith("/tmp/runner-rattle-") or "/fake/" not in script:
+    parent, status, notify = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    script = sys.argv[4]
+    folder = os.path.dirname(script)
+    root = os.path.dirname(folder)
+    if (os.path.dirname(root) != "/tmp" or not root.startswith("/tmp/runner-rattle-")
+            or folder != os.path.join(root, "fake") or os.path.realpath(script) != script
+            or os.stat(root).st_uid != os.getuid() or os.stat(root).st_mode & 0o077):
         return 125
     signal.pthread_sigmask(signal.SIG_BLOCK, MASK)
     prctl(PR_SET_CHILD_SUBREAPER, 1)
@@ -86,8 +90,13 @@ def main():
         record(status, "claude", os.getpid())
         if status >= 0:
             os.close(status)
+        if notify >= 0:
+            os.close(notify)
         signal.pthread_sigmask(signal.SIG_UNBLOCK, MASK)
-        os.execv(sys.executable, [sys.executable, "-I", *sys.argv[3:]])
+        os.execv(sys.executable, [sys.executable, "-I", *sys.argv[4:]])
+    if notify >= 0:
+        os.write(notify, str(leader).encode("ascii"))
+        os.close(notify)
     # The helper never holds open a provider pipe.
     for fd in (0, 1, 2):
         os.close(fd)

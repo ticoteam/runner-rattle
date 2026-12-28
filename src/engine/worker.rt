@@ -34,6 +34,7 @@ pub struct Worker {
     pub sealed: bool,
     pub stopping: u64,
     pub next_start: u64,
+    pub prepared_handle: Option<u64>,
     pub next_input: u64,
     pub outbox: Outbox,
     pub upload: Option<Call>,
@@ -45,6 +46,8 @@ pub struct Worker {
     pub voice: super::voice::Voice,
     pub material: super::material::Material,
     pub diagnostic: super::diagnostics::Capture,
+    pub recovery: super::resume::Recovery,
+    pub capacity: super::capacity::Capacity,
     pub fallback: Option<Json>,
     pub tools_ran: bool,
     pub keep: bool,
@@ -73,8 +76,11 @@ impl Worker {
         Ok(Worker {
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
+            prepared_handle: None,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
+            recovery: super::resume::Recovery::default(),
+            capacity: super::capacity::Capacity::default(),
             fallback: None, tools_ran: false, keep: false,
         })
     }
@@ -111,13 +117,23 @@ impl Worker {
             "" => "codex", other => other,
         };
         crate::state::continuity::restore(&self.attempt, &self.directory)?;
-        let session = turn::session(&self.attempt, &self.directory);
+        let session = if self.recovery.replacement.is_empty() { turn::session(&self.attempt, &self.directory) }
+            else {
+                self.attempt.remove("after");
+                self.attempt.remove("resumed");
+                self.attempt.remove("compact_first");
+                self.attempt.set("_replaced", Json::Flag(true));
+                String::new()
+            };
+        self.require_thread(&session)?;
         self.prepare_session(&session)?;
+        self.replacement_notice(now)?;
         open.set("goal", self.goal.request());
         if !session.is_empty() { self.attempt.set("resumed", Json::Flag(true)); }
         open.set("op", Json::string("open"));
         open.set("supervised", Json::Flag(true));
         open.set("keep", Json::Flag(self.keep));
+        open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
         open.set("thread_id", Json::string(&id()?));
@@ -126,7 +142,7 @@ impl Worker {
         open.set("effort", open.get("reasoning_effort").clone());
         self.prepare_material(&mut open)?;
         self.handle(&open, now)?;
-        self.begin(now)
+        self.compact_or_begin(now)
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
@@ -140,10 +156,10 @@ impl Worker {
         self.renew_material()?;
         let session = self.host.session_id().to_string();
         self.prepare_session(&session)?;
-        self.begin(now)
+        self.compact_or_begin(now)
     }
 
-    fn begin(&mut self, now: u64) -> Result<(), String> {
+    pub(super) fn begin(&mut self, now: u64) -> Result<(), String> {
         let mut begin = Json::op("turn");
         begin.set("goal", self.goal.request());
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
@@ -153,6 +169,8 @@ impl Worker {
     }
 
     pub fn tick(&mut self, now: u64) -> Result<(), String> {
+        self.compact_timeout(now);
+        if self.recovery.restarting { return Ok(()); }
         let actions = providers::tick(&mut self.host, now);
         if actions.is_empty() { return Ok(()); }
         self.actions(actions, false, now)
@@ -161,7 +179,7 @@ impl Worker {
     pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
         if req.get("op").text() == "exit" { self.exited = true; }
         if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
-        if self.sealed { return Ok(()); }
+        if self.sealed || self.recovery.restarting { return Ok(()); }
         let actions = providers::dispatch(&mut self.host, req);
         self.actions(actions, req.get("op").text() == "exit", now)
     }
@@ -178,6 +196,19 @@ impl Worker {
                         self.voice.event(&kind, &payload, now, &mut self.completion, &mut rows);
                         continue;
                     }
+                    if self.recovery.compacting && !self.interrupted {
+                        if kind == "turn_completed" && payload.get("status").text() == "completed" {
+                            self.recovery.compacting = false;
+                            self.recovery.ready = true;
+                            continue;
+                        }
+                        if !matches!(kind.as_str(), "turn_failed" | "turn_completed" | "tool" | "tokens") {
+                            continue;
+                        }
+                    }
+                    if matches!(kind.as_str(), "message" | "delta" | "tool") {
+                        self.recovery.progressed = true;
+                    }
                     match kind.as_str() {
                         "tool" => self.tools_ran = true,
                         "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
@@ -190,14 +221,29 @@ impl Worker {
                             }
                         }
                         "turn_failed" => {
-                            if !self.interrupted && !self.tools_ran {
+                            if !self.recovery.compacting && !self.host.resume_rpc() &&
+                                self.retry_busy(&payload, now) {
+                                if self.waiting_capacity() {
+                                    rows.push(("error".to_string(), self.busy_note()));
+                                    continue;
+                                }
+                                rows.push((kind, payload));
+                                continue;
+                            }
+                            if self.repair(&payload) { continue; }
+                            if !self.interrupted && !self.tools_ran && !self.capacity.message {
                                 self.fallback = turn::fallback(&self.attempt, &payload);
                             }
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
                             self.completion.set("error", payload.get("error").clone());
                             self.completion.set("limited", payload.get("limit").clone());
                         }
-                        "message" => self.completion.set("text", payload.get("text").clone()),
+                        "message" => {
+                            self.capacity.message = true;
+                            if !payload.get("progress").flag() {
+                                self.completion.set("text", payload.get("text").clone());
+                            }
+                        }
                         "tokens" => {
                             self.completion.set("tokens_in", payload.get("input").clone());
                             self.completion.set("tokens_out", payload.get("output").clone());
@@ -222,6 +268,7 @@ impl Worker {
             if exit { self.voice.exited(now, &mut self.completion); }
             return Ok(());
         }
+        if self.recovery.restarting { return Ok(()); }
         let session = self.host.session_id();
         if !session.is_empty() && self.completion.get("thread_id").text() != session {
             if !turn::remember(&self.attempt, &self.directory, session) {
@@ -264,11 +311,17 @@ impl Worker {
         }
         let Some(next) = self.fallback.take() else { return Ok(()) };
         self.attempt = next;
+        self.capacity = super::capacity::Capacity::default();
         self.host = providers::Host::new();
         self.stopping = 0;
         self.keep = false;
         self.completion = Json::new();
-        self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+        if self.recovery.restarting {
+            self.recovery.restarting = false;
+        } else {
+            self.recovery = super::resume::Recovery::default();
+            self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+        }
         self.start(now)
     }
 

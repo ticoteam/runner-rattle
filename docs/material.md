@@ -2,6 +2,8 @@
 
 The provider worker traced these paths from 12:08 UTC on 2026-12-28. No operator environment, real credential, vendor CLI, installed skill or account is used. The tests require a disposable root and the trusted GitHub-hosted worker.
 
+[Diagnostic run 52292944085](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the supervised material checks. Checked Rattle verification remains open.
+
 | Pinned reference and case | Rattle code | Trusted test |
 | --- | --- | --- |
 | fallback.rs configured_for, inherited effort, compact_at, named refusal and subscription override | turn.rt | tests/turn/check.py routes and fallback |

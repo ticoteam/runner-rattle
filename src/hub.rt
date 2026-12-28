@@ -36,7 +36,12 @@ impl Hub {
     }
 
     pub fn send(&self, path: &str, key: &str, body: &str) -> Call {
-        self.begin(path, key, body, "/api/v2/")
+        self.begin(path, key, body.as_bytes(), "/api/v2/", false)
+    }
+
+    pub fn raw(&self, path: &str, key: &str, body: &[u8]) -> Call {
+        let approved = path.starts_with("files/uploads?") && key.starts_with("file:");
+        self.begin(if approved { path } else { "" }, key, body, "/api/v2/", true)
     }
 
     pub fn sidecar(&self, path: &str, body: &str) -> Call {
@@ -45,10 +50,10 @@ impl Hub {
             "/update" if !body.is_empty() => "update",
             _ => "",
         };
-        self.begin(name, "", body, "/")
+        self.begin(name, "", body.as_bytes(), "/", false)
     }
 
-    fn begin(&self, path: &str, key: &str, body: &str, prefix: &str) -> Call {
+    fn begin(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool) -> Call {
         let mut call = Call {
             socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
         };
@@ -56,12 +61,13 @@ impl Hub {
             !path.bytes().chain(key.bytes()).all(|c| c.is_ascii_graphic()) {
             return call;
         }
-        let method = if body.is_empty() { "GET" } else { "POST" };
+        let post = raw || !body.is_empty();
+        let method = if post { "POST" } else { "GET" };
         let path = path.replace('#', "%23");
         let mut api = String::new();
         if prefix == "/api/v2/" {
             api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n");
-            if !body.is_empty() {
+            if post {
                 let key = if key.is_empty() {
                     let Ok(fresh) = crate::engine::id() else { return call };
                     fresh
@@ -69,11 +75,12 @@ impl Hub {
                 api.push_str(&format!("Idempotency-Key: {key}\r\n"));
             }
         }
-        if !body.is_empty() { api.push_str("Content-Type: application/json\r\n"); }
+        if raw { api.push_str("Content-Type: application/octet-stream\r\n"); }
+        else if post { api.push_str("Content-Type: application/json\r\n"); }
         let port = self.port;
         let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n{api}Content-Length: {}\r\n\r\n", body.len());
         call.bytes = head.into_bytes();
-        call.bytes.extend_from_slice(body.as_bytes());
+        call.bytes.extend_from_slice(body);
         if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {
             if socket.set_nonblocking(true).is_ok() { call.socket = Some(socket); }
         }

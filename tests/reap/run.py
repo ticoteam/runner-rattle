@@ -81,3 +81,16 @@ for mode, sig, expected in (("normal", None, 12), ("orphan", None, 12),
                             ("keep", signal.SIGUSR1, 137), ("stubborn", signal.SIGTERM, 137)):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         run(Path(tmp), mode, sig, expected)
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
+    root = Path(tmp)
+    (root / "fake").mkdir()
+    (root / "fake/claude.py").write_text(FAKE)
+    (root / "fixture-reap.status").symlink_to(root / "not-created")
+    for path, program in (("fixture-reap.status", "claude"), ("unapproved", "claude"),
+                          ("fixture-reap.status", "other")):
+        args = [sys.executable, HOST, "--root", root, "--binary", BINARY,
+                "--reap", path, "--", program, "normal"]
+        assert subprocess.run(args, timeout=6).returncode == 2
+    assert not (root/"not-created").exists() and not (root/"ready").exists()

@@ -62,6 +62,9 @@ pub struct Host {
 
 impl Host {
     pub fn session_id(&self) -> &str { self.session.as_str() }
+    pub fn resume_rpc(&self) -> bool {
+        matches!(self.waiting.as_str(), "thread/resume" | "session/resume" | "session/load")
+    }
     pub fn lend_masks(&mut self, masks: &[String]) -> Vec<String> {
         let mut all: Vec<String> = self.config.get("redact_values").list().iter()
             .map(|v| v.text().to_string()).collect();

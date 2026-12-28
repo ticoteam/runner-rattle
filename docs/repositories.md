@@ -18,4 +18,4 @@ The pure policy fixture uses `--repositories`. The separate `--repositories-git`
 
 On 2026-12-28 at approximately 12:08 UTC the delivery contributor began this pass. Initial repository cases were ready around 12:14 UTC and the engine integration around 12:17 UTC. The most important distinction in the reference was between the shared gate and Git's own lock files. A gate serializes cooperating runner commands while the Git locks themselves remain untouched. No additional delegation took place. Per-agent costs and token splits remain unknown.
 
-[Hosted syntax diagnostic 52292944085](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the repository fixtures included at that revision. Later manager and contention cases need separate results. A checked Rattle verdict is pending.
+[Hosted syntax diagnostic 52292944085](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the repository fixtures included at that revision. [Diagnostic 52293426788](https://github.com/ticoteam/runner-rattle/actions/runs/52293426788) also passed the managed runner integration. A checked Rattle verdict is pending.

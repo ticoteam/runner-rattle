@@ -62,6 +62,13 @@ else:
         assert rows[0]["line"] == "last line"
         assert rows[1]["code"] == 6 and rows[1]["stderr"] == "last error"
         assert not (Path("/proc") / (root/"child-id").read_text()).exists()
+        # A stop may race Python initialization and the provider fork.
+        host.action(dict(op="spawn", id="early", provider="pi", args=["blocked"]))
+        host.action(dict(op="signal", id="early", signal="KILL"))
+        while host.live:
+            assert time.monotonic() < end
+            for event in host.action(dict(op="poll", ms=50))["events"]:
+                assert event["id"] == "early" and event["op"] == "exit" and event["code"] == -9
     finally:
         for child in host.live.values():
             supervisor.stop(child)

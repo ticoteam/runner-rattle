@@ -1,5 +1,6 @@
 """Development process I/O, local Git, digest and fixed SQLite operations."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -96,19 +97,29 @@ def launch(root, cwd, script, args, env, record):
     if record:
         status = os.open(root / "fixture-reap.status",
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    read, notify = os.pipe() if script.name == "job.py" else (-1, -1)
     old = signal.pthread_sigmask(signal.SIG_BLOCK, child_reaper.MASK)
     try:
         proc = subprocess.Popen(
             [sys.executable, "-I", "-S", str(Path(child_reaper.__file__).resolve()),
-             str(os.getpid()), str(status), str(script), *args], cwd=cwd,
-            pass_fds=(status,) if record else (), env=env, stdin=subprocess.PIPE,
+             str(os.getpid()), str(status), str(notify), str(script), *args], cwd=cwd,
+            pass_fds=tuple(fd for fd in (status, notify) if fd >= 0), env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             text=True, encoding="utf8", errors="replace")
         proc.subreaper = True
+        if notify >= 0:
+            os.close(notify)
+            notify = -1
+            # Only a background job needs a pid for its own RSS sampler.
+            if not select.select([read], [], [], 2)[0] or not (pid := os.read(read, 32)):
+                stop(proc)
+                raise ValueError("job failed to start")
+            proc.worker_pid = int(pid)
         return proc
     finally:
-        if status >= 0:
-            os.close(status)
+        for fd in (status, notify, read):
+            if fd >= 0:
+                os.close(fd)
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
@@ -217,7 +228,8 @@ class Processes:
         if op == "sqlite":
             return sqlite_bridge.action(self.root, req, self.writer)
         if op == "sha256":
-            return dict(hex=hashlib.sha256(req["text"].encode("utf-8")).hexdigest())
+            data = base64.b64decode(req["base64"], validate=True) if "base64" in req else req["text"].encode("utf-8")
+            return dict(hex=hashlib.sha256(data).hexdigest())
         if op == "poll":
             batch = []
             for i in range(128):
@@ -335,7 +347,7 @@ class Processes:
             self.pipes[key] = Pipes(proc)
             threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
             if req["provider"] == "job":
-                return dict(pid=proc.pid)
+                return dict(pid=proc.worker_pid)
         elif op == "out":
             self.pipes[key].offer(req["frame"])
         elif op == "close":

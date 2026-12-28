@@ -235,7 +235,8 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     } else { h.answer = f.get("result").text().to_string(); }
     h.pending.push(f.clone());
     if background_running(h) || f.get("queued_turn_count").number() > 0 { return; }
-    if h.config.get("keep").flag() && !h.interrupted && h.error.is_empty() {
+    if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
+        !h.interrupted && h.error.is_empty() {
         exited(h, out);
     } else { h.stop(out, false); }
 }

@@ -206,6 +206,11 @@ impl Attempt {
         self.active && self.started && !self.lost && self.phase != "done"
     }
 
+    pub fn prepared(&self, keeper: &Keeper) -> Option<u64> {
+        if !self.started && !self.thread.is_empty() { keeper.available(&self.thread, &self.inputs) }
+        else { None }
+    }
+
     pub fn observe(&self, out: &mut Json, now: u64) {
         out.set("aid", Json::string(&self.id));
         out.set("started", Json::Flag(self.started));

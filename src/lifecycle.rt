@@ -167,6 +167,9 @@ impl Lifecycle {
         for a in &self.attempts {
             if a.id == aid {
                 a.observe(out, self.now);
+                if let Some(handle) = a.prepared(&self.keeper) {
+                    out.set("prepared_handle", Json::uint(handle));
+                }
             }
             if a.due(self.now) && !self.renewer.registered(&a.id) {
                 due.push(Json::string(&a.id));

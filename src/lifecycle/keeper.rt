@@ -67,6 +67,11 @@ impl Keeper {
         }
     }
 
+    pub fn available(&self, thread: &str, inputs: &str) -> Option<u64> {
+        let entry = &self.parked[self.find(thread)?];
+        if entry.inputs == inputs { Some(entry.handle) } else { None }
+    }
+
     pub fn acquire(&mut self, thread: &str, inputs: &str, lend: bool) -> u64 {
         if let Some(i) = self.find(thread) {
             let entry = self.parked.remove(i);

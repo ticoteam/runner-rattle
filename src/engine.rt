@@ -1,6 +1,8 @@
 //! One scheduler owns the admission, lease and upload state. HTTP requests
 //! progress independently of the child stream and of other attempts.
 mod worker;
+mod resume;
+mod capacity;
 mod inputs;
 mod goals;
 mod voice;
@@ -163,6 +165,10 @@ impl Engine {
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool) -> Result<(), String> {
         if replay { attempt.remove("start_reserved"); }
+        if !attempt.get("continue_thread").text().is_empty() {
+            attempt.set("continuing", Json::Flag(true));
+        }
+        attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
         if self.config.get("features").get("run_session").flag() {
             attempt.set("run_session", Json::Flag(true));
         }
@@ -190,6 +196,7 @@ impl Engine {
         }
         let thread = attempt.get("thread_id").text();
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
             && crate::events::voice_call(&attempt).is_empty()
             && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
@@ -308,7 +315,10 @@ impl Engine {
                             w.interrupt(now);
                         } else {
                             let handle = state.get("handle").number();
-                            let result = if let Some(index) = self.parked.iter().position(|p| p.handle == handle) {
+                            let parked = self.parked.iter().position(|p| p.handle == handle);
+                            let result = if w.prepared_handle.is_some_and(|picked| picked != handle || parked.is_none()) {
+                                Err("Prepared provider exited during start. Held for review".to_string())
+                            } else if let Some(index) = parked {
                                 w.resume(self.parked.remove(index), now)
                             } else { w.start(now) };
                             if let Err(reason) = result { w.fail(&reason); }
@@ -402,6 +412,12 @@ impl Engine {
                 }
                 let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
                     self.stopping, state.get("draining").flag());
+                if w.recovery.ready {
+                    if permitted && !w.interrupted {
+                        if let Err(reason) = w.resume_prompt(now) { w.fail(&reason); }
+                    } else { w.interrupt(now); }
+                }
+                w.drive_busy(now, permitted);
                 if !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     w.poll_material(&self.hub, now);
                 }
@@ -416,12 +432,16 @@ impl Engine {
                 let input_pending = w.settle_inputs(now, &self.hub, permitted);
                 if input_pending {
                     // Continue lease and upload work until control delivery settles.
-                } else if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
+                } else if w.fallback.is_some() && permitted && !w.interrupted {
                     if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
                 } else if w.completion.has("outcome") {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     let finished = w.finish(now, park)?;
+                    if w.completion.get("outcome").text() == "completed" &&
+                        !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
+                        self.services.completed(&self.config, &w.attempt);
+                    }
                     self.services.account_end(&w.aid, park, now);
                     self.lifecycle.apply(&finished);
                     if park {
@@ -433,9 +453,9 @@ impl Engine {
                         w.exited = true;
                     }
                     self.next_claim = now;
-                } else if !s.get("lost").flag() {
+                } else if permitted && !w.interrupted && !w.waiting_capacity() {
                     if wake { w.next_input = now; }
-                    drive(w, &self.hub, &mut self.requests, now, interval);
+                    drive(w, &self.hub, &mut self.requests, now, interval, s.get("prepared_handle").number());
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
@@ -488,7 +508,7 @@ impl Engine {
     }
 }
 
-fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64) {
+fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64, prepared: u64) {
     if !w.goal.ready() || !w.material.ready() { return; }
     let aid = w.aid.as_str();
     if !w.started && now >= w.next_start &&
@@ -498,6 +518,9 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
             let call = hub.send(&format!("attempts/{aid}/start-place"), "", "{}");
             schedule(queue, "place", aid, call, now);
         } else {
+            // A retry of an ambiguous /started request owns its initial choice.
+            // A child lost before this request may be resumed cold.
+            if prepared > 0 && w.prepared_handle.is_none() { w.prepared_handle = Some(prepared); }
             let mut body = Json::new();
             body.set("thread_id", w.attempt.get("thread_id").clone());
             let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
