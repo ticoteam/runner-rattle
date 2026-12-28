@@ -77,6 +77,7 @@ pub(super) fn accepts(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
         h.echo.waiting = false;
     }
     if h.turns > 1 && !sid.is_empty() && !h.session.is_empty() && sid != h.session.as_str() { return false; }
+    transcript::remember(h, frame);
     if replay {
         h.echo.matched |= own;
         h.echo.read = true;

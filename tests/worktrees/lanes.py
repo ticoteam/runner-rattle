@@ -28,7 +28,7 @@ for line in sys.stdin:
         session = sys.argv[sys.argv.index("--session-id") + 1]
         print(json.dumps(dict(type="session", id=session)), flush=True)
         (root / "received-rules").write_text(p["message"])
-    suffix = "-second" if pathlib.Path.cwd().name == "delayed" else ""
+    suffix = {"delayed": "-second", "switched": "-third", "locked": "-fourth"}.get(pathlib.Path.cwd().name, "")
     if not (root / ("active" + suffix)).exists():
         (root / ("active" + suffix)).touch()
         while not (root / ("release" + suffix)).exists():
@@ -81,6 +81,10 @@ def sequence():
         attempt("cold-resume", "cold", task=dict(id="retry")),
         attempt("second", "delay"),
         attempt("replaced", "waiting", **wait),
+        attempt("third", "switch"),
+        attempt("branch-swap", "reader-switch", **wait),
+        attempt("fourth", "lock"),
+        attempt("late-lock", "reader-lock", **wait),
     ]
 
 
@@ -94,8 +98,9 @@ class Lanes(Endpoint):
             n = hub.index
             if n >= len(hub.jobs):
                 return self.answer({})
-            if hub.jobs[n]["id"] == "replaced":
-                if not (hub.root / "active-second").exists():
+            late = {"replaced": "second", "branch-swap": "third", "late-lock": "fourth"}.get(hub.jobs[n]["id"])
+            if late:
+                if not (hub.root / f"active-{late}").exists():
                     return self.answer({})
             elif (n and not (hub.root / "active").exists()) or (n >= 4 and len(hub.done) < n):
                 return self.answer({})
@@ -112,6 +117,14 @@ class Lanes(Endpoint):
                     (live / "note").write_text("new checkout")
                     hub.replaced = True
                     (hub.root / "release-second").touch()
+                if aid == "branch-swap" and not (hub.root / "release-third").exists():
+                    old = (hub.root / "projects/switched").stat().st_ino
+                    git(hub.root, "switched", "switch", "-qc", "different")
+                    assert old == (hub.root / "projects/switched").stat().st_ino
+                    (hub.root / "release-third").touch()
+                if aid == "late-lock":
+                    (hub.root / "projects/locked/.git/index.lock").write_text("other writer")
+                    (hub.root / "release-fourth").touch()
                 hub.waits.append((aid, data["waiting"]))
                 if len(set(key for key, _ in hub.waits)) == 3:
                     hub.queued.set()
@@ -158,7 +171,7 @@ def exercise(binary, supervisor):
             ThreadingHTTPServer(("127.0.0.1", 0), Lanes)) as hub:
         root = hub.root = Path(tmp)
         projects = root / "projects"
-        for leaf in ["common", "bot-first", "delayed", "cold"]:
+        for leaf in ["common", "bot-first", "delayed", "cold", "switched", "locked"]:
             folder = projects / leaf
             folder.mkdir(parents=True)
             git(root, leaf, "init", "-q", "-b", "main")
@@ -187,6 +200,8 @@ def exercise(binary, supervisor):
         repos["guard"] = "projects/alias/subfolder"
         repos["cold"] = "projects/cold"
         repos["delay"] = repos["waiting"] = "projects/delayed"
+        repos["switch"] = repos["reader-switch"] = "projects/switched"
+        repos["lock"] = repos["reader-lock"] = "projects/locked"
         config = dict(projects_dir="projects", repos=repos, token="synthetic", runner_id="lanes",
                       synthetic_session_checkouts=True, capacity=6, url=f"http://127.0.0.1:{hub.server_port}")
         (root / "runner.json").write_text(json.dumps(config))
@@ -202,12 +217,15 @@ def exercise(binary, supervisor):
             (root / "release").touch()
             assert hub.finished.wait(30), (proc.poll(), hub.index, hub.starts, hub.done)
             assert hub.starts == ["holding", "person", "routine", "named", "shared", "child", "reuse",
-                                  "cold-resume", "second"]
+                                  "cold-resume", "second", "third", "fourth"]
             assert hub.replaced and (projects / "delayed/note").read_text() == "new checkout"
+            assert git(root, "switched", "branch", "--show-current").strip() == "different"
+            assert (projects / "locked/.git/index.lock").read_text() == "other writer"
             assert all((result == "completed") == (aid in hub.starts) for aid, result in hub.done.items())
             assert (root / "paths").read_text().splitlines() == (
                 ["projects/common"] * 3 + ["projects/bot-first"] * 2 +
-                ["projects/sessions/bot-owner/parent"] * 2 + ["projects/sessions/bot-cold/retry", "projects/delayed"])
+                ["projects/sessions/bot-owner/parent"] * 2 + ["projects/sessions/bot-cold/retry",
+                "projects/delayed", "projects/switched", "projects/locked"])
             assert (sessions / "parent/.git").is_file() and not (sessions / "child").exists()
             assert (protected / "note").read_text() == "preserve" and len(list(protected.iterdir())) == 1
             received = (root / "received-rules").read_text()
@@ -222,6 +240,8 @@ def exercise(binary, supervisor):
         finally:
             (root / "release").touch()
             (root / "release-second").touch()
+            (root / "release-third").touch()
+            (root / "release-fourth").touch()
             proc.terminate()
             assert proc.wait(timeout=10) == 0
             hub.shutdown()

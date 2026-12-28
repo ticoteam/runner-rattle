@@ -2,6 +2,15 @@
 use crate::json::Json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) fn words(kind: &str, payload: &Json) -> bool {
+    if payload.get("text").text().trim().is_empty() { return false; }
+    match kind {
+        "message" => true,
+        "delta" => payload.get("delta_kind").text() != "thought",
+        _ => false,
+    }
+}
+
 pub struct Timings {
     wall: Option<Json>,
     phases: Json,
@@ -54,4 +63,24 @@ impl Timings {
         }
         completion.set("timings", row);
     }
+}
+
+#[test]
+fn first_words_and_listed_calls() {
+    let mut row = Json::new();
+    row.set("text", Json::string(" \t"));
+    assert!(!words("message", &row) && !words("delta", &row));
+    row.set("text", Json::string("Ready"));
+    assert!(words("message", &row) && words("delta", &row) && !words("tool", &row));
+    row.set("delta_kind", Json::string("thought"));
+    assert!(!words("delta", &row));
+    let mut record = Timings::new();
+    row.set("input", Json::uint(18));
+    record.tokens(&row);
+    assert!(record.calls.is_none());
+    let mut usage = Json::new();
+    usage.set("requests", Json::List(vec![Json::new(), Json::new(), Json::new()]));
+    row.set("usage", usage);
+    record.tokens(&row);
+    assert_eq!(record.calls, Some(3));
 }

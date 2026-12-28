@@ -73,6 +73,20 @@ def run(root):
     call("add", "bot", ok=False)
     assert registry.is_fifo()
     registry.unlink()
+    # The offline .invalid helper has no dependence on repository-local
+    # settings. Reject an unsupported checkout configuration each time.
+    git_config = repo / ".git/config"
+    original = git_config.read_text()
+    unrelated = original + '\n[credential "https://different.invalid"]\n  helper = unused\n'
+    try:
+        git_config.write_text(unrelated)
+        for _ in range(2):
+            call("add", "bot", ok=False)
+            assert credential(query, "get") == "username=fixture\npassword=synthetic-only\n\n"
+            assert not credential(query.replace("git.runner.invalid", "different.invalid"), "get")
+            assert git_config.read_text() == unrelated
+    finally:
+        git_config.write_text(original)
 
     # Reject untrusted paths, branches and ambiguous ownership without changing
     # any existing checkout. The symlink target stays inside the synthetic root.

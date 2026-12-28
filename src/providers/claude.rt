@@ -35,6 +35,9 @@ fn args(h: &Host) -> Vec<Json> {
     }
     version::options(h, &mut args);
     if !h.session.is_empty() {
+        if let Some(at) = transcript::resume(h) {
+            args.push(s("--resume-session-at")); args.push(Json::Text(at));
+        }
         args.push(s("--resume")); args.push(s(&h.session));
     } else {
         let fork = h.config.get("fork_from").text();
@@ -49,9 +52,11 @@ fn args(h: &Host) -> Vec<Json> {
 pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     goal_log::begin(h);
     h.claude_held = None;
+    h.claude_limit_at = None;
     h.children = Json::new();
     let warm = h.running;
     if !warm {
+        h.emitted.clear();
         // A new process may have restored a different transcript balance.
         // An earlier process's last result is not a saved cost-state receipt.
         if h.turns > 1 { h.cost_state = Json::Null; }
@@ -116,7 +121,10 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
 }
 
 fn stream(h: &mut Host, out: &mut Vec<Json>, parent: &str, event: &Json) {
-    if parent.is_empty() { h.progress.stream(out, event, h.elapsed_ms); }
+    if parent.is_empty() {
+        working(h);
+        h.progress.stream(out, event, h.elapsed_ms);
+    }
     match event.get("type").text() {
         "message_start" => usage::record(h, parent, event.get("message")),
         "message_delta" => usage::record(h, parent, event),
@@ -233,7 +241,9 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     }
 }
 
-fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, frame: &Json) {
+    let msg = frame.get("message");
+    let error = frame.get("error").text();
     if parent.is_empty() { h.progress.assistant(out, msg); }
     if parent.is_empty() { h.accepted_turn = true; }
     if parent.is_empty() && error == "authentication_failed" { h.first("sign_in_failed".to_string()); }
@@ -243,23 +253,71 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error:
     usage::record(h, parent, msg);
     let id = msg.get("id").text();
     for block in msg.get("content").list() {
-        match block.get("type").text() {
-            "tool_use" => tool_started(h, out, parent, block, false),
-            "text" if parent.is_empty() => {
-                let text = block.get("text").text();
-                if text.is_empty() || !h.first(format!("message:{}:{}", id, text)) { continue; }
-                let mut event = message(text, false);
-                event.set("item_id", nullable(id));
-                emit(out, event);
-                if !error.is_empty() { h.error = text.to_string(); }
-            }
-            _ => {}
+        if block.get("type").text() == "tool_use" { tool_started(h, out, parent, block, false); }
+    }
+    if !parent.is_empty() { return; }
+    let blocks = msg.get("content").list();
+    let call = blocks.iter().rposition(|b| b.get("type").text() == "tool_use");
+    let trailing = &blocks[call.map(|i| i + 1).unwrap_or(0)..];
+    let progress = call.is_some() && !trailing.iter().any(|b| b.get("type").text() == "text");
+    let mut text = String::new();
+    for block in if progress { blocks } else { trailing } {
+        if block.get("type").text() == "text" { text.push_str(block.get("text").text()); }
+    }
+    if error == "rate_limit" || frame.get("api_error").text() == "usage_limit_reached" {
+        rate(h, out, frame.get("api_error_params").get("rate_limit_info"));
+    }
+    if matches!(error, "rate_limit" | "billing_error") ||
+        ((!error.is_empty() || msg.get("model").text() == "<synthetic>") && limit(&text)) {
+        block_turn(h, text.trim());
+    } else {
+        working(h);
+        if !error.is_empty() { h.error = text.clone(); }
+    }
+    if !text.is_empty() && h.first(format!("message:{}:{}", id, text)) {
+        let mut event = message(&text, false);
+        event.set("item_id", nullable(id));
+        if progress { event.set("progress", Json::Flag(true)); }
+        emit(out, event);
+    }
+}
+
+// A refusal may be followed by extra paid work or by the provider's own
+// error result. Give it the full settling interval before stopping stdin.
+fn block_turn(h: &mut Host, text: &str) {
+    h.first("quota_refused".to_string());
+    if h.claude_limit_at.is_none() || !text.is_empty() {
+        h.claude_limit_at = Some(h.elapsed_ms);
+    }
+    if !text.is_empty() { h.error = text.to_string(); }
+    else if h.error.is_empty() { h.error = "Claude usage limit reached".to_string(); }
+}
+
+fn working(h: &mut Host) {
+    if h.claude_limit_at.take().is_some() {
+        h.error.clear();
+        h.seen.retain(|v| v.as_str() != "quota_refused");
+    }
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    echo::tick(h, out);
+    if !h.active || h.interrupted || h.closing { return; }
+    if let Some(started) = h.claude_limit_at {
+        if started == 0 {
+            h.claude_limit_at = Some(h.elapsed_ms);
+        } else if h.elapsed_ms.saturating_sub(started) >= 20000 {
+            h.stop(out, true);
+            exited(h, out, false);
         }
     }
 }
 
 fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
-    if info.get("status").text() == "rejected" { h.first("quota_refused".to_string()); }
+    if !matches!(info, Json::Object(_)) { return; }
+    let overage = info.get("isUsingOverage").flag() || info.get("overageInUse").flag() ||
+        matches!(info.get("overageStatus").text(), "allowed" | "allowed_warning");
+    if info.get("status").text() == "rejected" && !overage { block_turn(h, ""); }
     for event in rate_windows(info) {
         if h.first(event.stringify()) { emit(out, event); }
     }
@@ -303,6 +361,8 @@ fn background_running(h: &Host) -> bool {
 }
 
 fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    if !f.get("is_error").flag() { working(h); }
+    h.claude_limit_at = None;
     if f.get("is_error").flag() {
         h.error = f.get("result").text().to_string();
         if h.error.trim().is_empty() {
@@ -358,7 +418,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     match f.get("type").text() {
         "system" => system(h, out, f),
         "stream_event" => stream(h, out, parent, f.get("event")),
-        "assistant" => assistant(h, out, parent, msg, f.get("error").text()),
+        "assistant" => assistant(h, out, parent, f),
         "user" => {
             let launched = f.get("tool_use_result").get("status").text() == "async_launched" &&
                 msg.get("content").list().iter().filter(|item| item.get("type").text() == "tool_result").count() == 1;
@@ -376,4 +436,22 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "result" => result(h, out, f),
         _ => {}
     }
+}
+
+#[test]
+fn quota_suspends_new_steers_until_work_resumes() {
+    let mut h = Host::new();
+    h.provider = "claude".to_string();
+    h.active = true;
+    h.running = true;
+    h.config = Json::new();
+    let mut out = Vec::new();
+    assert!(h.supports_steer());
+    rate(&mut h, &mut out, &tag("status", "rejected"));
+    assert!(!h.supports_steer());
+    stream(&mut h, &mut out, "agent", &tag("type", "message_start"));
+    assert!(!h.supports_steer());
+    stream(&mut h, &mut out, "", &tag("type", "message_start"));
+    assert!(h.supports_steer());
+    assert!(h.error.is_empty());
 }

@@ -183,6 +183,21 @@ def gates(root, work):
 
     protected = work / "protected"
     create(protected)
+    # Inert marker files only. These names never enter PATH.
+    for name in ["current", "different", "ordinary", "alias", "missing", "broken"]:
+        tools = work / "tools" / name
+        tools.mkdir(parents=True)
+        if name == "missing":
+            continue
+        leaf = "tico-runner" if name in ("different", "broken") else "runner-rattle"
+        if name == "ordinary":
+            (tools / "gh").touch(mode=0o600)
+        else:
+            if name != "broken":
+                (tools / leaf).touch(mode=0o600)
+            (tools / "gh").symlink_to(leaf)
+    assert fixture(root, op="shims") == dict(current=True, different=True, ordinary=False,
+                                           alias=False, missing=False, broken=False)
     other = work / "other"
     create(other)
     assert probe("other") == dict(safe=True)

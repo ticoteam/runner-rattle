@@ -1,0 +1,103 @@
+//! Login children describe their stage with fixed synthetic labels.
+//! Never forward a line, address, user input or diagnostic text.
+use super::Json;
+
+#[derive(Default)]
+pub(super) struct Progress {
+    phase: &'static str,
+    reason: &'static str,
+    steps: Vec<Json>,
+    changed: bool,
+    next: u64,
+    pub pending: bool,
+    pub omit: bool,
+}
+
+impl Progress {
+    pub fn observe(&mut self, frame: &Json, elapsed: u64) -> bool {
+        let phase = match frame.get("phase").text() {
+            "starting" => "starting",
+            "waiting" => "waiting",
+            "checking" => "checking",
+            "blocked" => "blocked",
+            _ => return false,
+        };
+        if !self.reason.is_empty() || self.phase == phase { return true; }
+        self.phase = phase;
+        if phase == "blocked" {
+            self.reason = match frame.get("category").text() {
+                "provider_refused" => "provider_refused",
+                "account_on_hold" => "account_on_hold",
+                "oauth_code_rejected" => "oauth_code_rejected",
+                "oauth_network_error" => "oauth_network_error",
+                "plan_selection" => "plan_selection",
+                "unified_active" => "unified_active",
+                "ineligible" => "ineligible",
+                _ => "cli_stopped",
+            };
+        }
+        if self.steps.len() < 60 {
+            let mut step = Json::new();
+            step.set("phase", Json::string(phase));
+            step.set("elapsed_ms", Json::uint(elapsed));
+            step.set("exit_code", Json::Null);
+            self.steps.push(step);
+        }
+        self.changed = true;
+        self.next = 0;
+        true
+    }
+
+    pub fn blocked(&self) -> bool { !self.reason.is_empty() }
+
+    pub fn message(&self) -> &'static str {
+        match self.reason {
+            "provider_refused" => "The provider declined this fixture sign-in",
+            "account_on_hold" => "The fixture account is on hold",
+            "oauth_code_rejected" => "The sign-in was not accepted. Start a new sign-in",
+            "oauth_network_error" => "The fixture provider could not be reached",
+            "plan_selection" => "Choose an eligible plan before connecting",
+            "unified_active" => "Another fixture login is active",
+            "ineligible" => "The fixture account is ineligible",
+            _ => "Fixture verification failed",
+        }
+    }
+
+    pub fn trace(&self) -> Option<Json> {
+        if self.omit || !self.blocked() { return None; }
+        let mut detail = Json::new();
+        detail.set("category", Json::string(self.reason));
+        detail.set("phases", Json::List(self.steps.clone()));
+        detail.set("screen", Json::string(""));
+        Some(detail)
+    }
+
+    pub fn answer(&mut self, event: &Json, now: u64) -> bool {
+        if !self.pending { return false; }
+        self.pending = false;
+        if !(200..300).contains(&event.get("status").number()) {
+            self.changed = true;
+            self.next = now.saturating_add(2000);
+            return false;
+        }
+        matches!(event.get("body").get("state").text(), "failed" | "cancelled" | "expired")
+    }
+
+    pub fn report(&mut self, id: &str, request: &str, now: u64) -> Option<Json> {
+        if self.pending || !self.changed || self.blocked() || now < self.next { return None; }
+        self.changed = false;
+        self.pending = true;
+        let (state, note) = match self.phase {
+            "waiting" => ("waiting", "Waiting for the fixture sign-in"),
+            "checking" => ("waiting", "Checking the fixture account"),
+            _ => ("starting", "Starting the fixture sign-in"),
+        };
+        let mut body = Json::new();
+        body.set("state", Json::string(state));
+        body.set("message", Json::string(note));
+        body.set("code", Json::string(""));
+        body.set("url", Json::string(""));
+        body.set("lines", Json::List(Vec::new()));
+        Some(super::http(id, "progress", &format!("runner-logins/{request}/report"), body))
+    }
+}

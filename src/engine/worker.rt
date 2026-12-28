@@ -4,6 +4,29 @@ use crate::hub::{Call, Hub};
 use crate::json::Json;
 use super::{event, id};
 
+fn starts_tool(event: &Json) -> bool {
+    if !event.get("parent_id").text().is_empty() { return false; }
+    if let Json::Text(phase) = event.get("phase") { return phase == "tool_execution_start"; }
+    if let Json::Text(status) = event.get("status") { return status == "started"; }
+    true
+}
+
+#[test]
+fn tool_start_belongs_to_this_turn() {
+    let mut event = Json::new();
+    assert!(starts_tool(&event));
+    event.set("status", Json::string("completed"));
+    assert!(!starts_tool(&event));
+    event.set("phase", Json::string("tool_execution_start"));
+    assert!(starts_tool(&event));
+    event.set("parent_id", Json::string("child"));
+    assert!(!starts_tool(&event));
+    event.remove("parent_id");
+    event.set("status", Json::string("started"));
+    event.set("phase", Json::string("tool_execution_end"));
+    assert!(!starts_tool(&event));
+}
+
 pub struct Parked {
     pub child: String,
     pub handle: u64,
@@ -216,6 +239,12 @@ impl Worker {
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
+        if !parked.host.transcript_current() {
+            parked.stop();
+            self.interrupted = true;
+            self.exited = true;
+            return Err("Saved transcript changed during start. Held for review".to_string());
+        }
         self.stream.attached(self.attempt.get("config").get("runtime").text());
         crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
@@ -335,7 +364,7 @@ impl Worker {
                     }
                     if matches!(kind.as_str(), "message" | "delta") {
                         self.mark("first_output", now);
-                        if kind == "message" && !payload.get("text").text().trim().is_empty() {
+                        if super::timings::words(&kind, &payload) {
                             self.mark("first_text", now);
                         }
                     }
@@ -345,8 +374,10 @@ impl Worker {
                                 self.windows.push(value);
                             }
                         }
-                        "tool" => self.tools_ran = true,
-                        "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
+                        "tool" => {
+                            self.tools_ran = true;
+                            if starts_tool(&payload) { self.completion.remove("text"); }
+                        }
                         "turn_completed" => {
                             let status = if self.interrupted || payload.get("status").text() == "interrupted" {
                                 "interrupted"

@@ -42,7 +42,7 @@ class Endpoint(BaseHTTPRequestHandler):
                       7: "body.compute_running" + extra}
             if i in errors:
                 return self.answer(422, dict(error=dict(code="validation", detail=errors[i])))
-            self.answer(200, {"turns_at_once": 1})
+            self.answer(200, {"turns_at_once": 1, "subscription_accounts": True})
             if i >= 9:
                 h.done.set()
         else:
@@ -77,10 +77,12 @@ def run(root, binary, hub):
         assert all(beat["capabilities"] == reduced for beat in rest)
         assert first["capacity"] == 64 and hub.beats[3]["capacity"] == 32
         accepted, next_page = hub.beats[7:9]
+        assert first["profiles"] == [dict(runtimes=dict(pi=dict(weekly=week)))]
+        assert accepted["profiles"] == [dict(runtimes=dict(pi={}))]
+        assert next_page["profiles"] == [dict(runtimes=dict(pi=dict(five_hour=short)))]
         for beat in (accepted, next_page):
             assert "compute_running" not in beat
             assert "isolated" not in beat["readiness"]
-            assert beat["profiles"] == [dict(runtimes=dict(pi=dict(five_hour=short)))]
             assert beat["worktrees"] == [dict(link_id="abc", state="present")]
         assert len(split["agent_instructions"]) == 2
         assert split["agent_instructions"] == accepted["agent_instructions"]

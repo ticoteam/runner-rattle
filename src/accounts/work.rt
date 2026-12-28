@@ -19,6 +19,7 @@ pub struct Work {
     committed: bool,
     confirmed: bool,
     unavailable: bool,
+    progress: super::progress::Progress,
     received: u64,
     models: bool,
     version: Option<String>,
@@ -32,12 +33,26 @@ impl Work {
     pub fn finished(&self) -> bool { self.stage == "done" }
 
     fn answer(&mut self, event: &Json, now: u64, epoch: u64) {
+        if event.get("op").text() == "answer" && event.get("tag").text() == "progress" {
+            if self.progress.answer(event, now) && !self.confirmed {
+                self.stage = if self.live() { "cancel" } else { "done" };
+            }
+            return;
+        }
         match event.get("op").text() {
             "in" if self.stage == "running" => {
                 let line = event.get("line").text();
                 if line.len() > 65_536 { return; }
                 let Some(frame) = Json::parse(line) else { return };
                 if !frame.get("synthetic").flag() { return; }
+                if self.login() && self.progress.observe(&frame, now.saturating_sub(self.received)) {
+                    if self.progress.blocked() {
+                        self.verified = false;
+                        self.until = now;
+                        return;
+                    }
+                    if !frame.has("verified") { return; }
+                }
                 self.verified = frame.get("verified").flag();
                 if self.kind == "recheck" {
                     self.verified &= frame.get("rotated").flag();
@@ -70,6 +85,11 @@ impl Work {
                 let status = event.get("status").number();
                 let verdict = event.get("body").get("state").text();
                 let confirm = self.stage == "confirming";
+                if status == 422 && self.kind == "connect" && !self.verified && self.progress.trace().is_some() {
+                    self.progress.omit = true;
+                    self.stage = "report";
+                    return;
+                }
                 let retry_refresh = self.kind == "refresh" &&
                     !(200..300).contains(&status) && !matches!(status, 404 | 409 | 422);
                 if status == 0 || status == 429 || status >= 500 || retry_refresh {
@@ -104,9 +124,18 @@ impl Work {
         let mut body = Json::new();
         let path;
         if self.login() {
-            let state = if confirmation { "finishing" } else if self.verified { "done" } else { "failed" };
+            let state = if confirmation { "finishing" } else if !self.verified { "failed" } else {
+                match self.kind.as_str() {
+                    "sign_in" | "switch" => "signed_in",
+                    "sign_out" => "signed_out",
+                    _ => "done",
+                }
+            };
             body.set("state", Json::string(state));
-            body.set("message", Json::string(if confirmation || self.verified { "" } else { "Fixture verification failed" }));
+            body.set("message", Json::string(if confirmation || self.verified { "" } else { self.progress.message() }));
+            if self.kind == "connect" && !self.verified {
+                if let Some(trace) = self.progress.trace() { body.set("trace", trace); }
+            }
             body.set("url", Json::string(""));
             body.set("code", Json::string(""));
             body.set("lines", Json::List(Vec::new()));
@@ -209,6 +238,7 @@ impl Accounts {
             stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
             until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
             verified: false, committed: false, confirmed: false, unavailable,
+            progress: super::progress::Progress::default(),
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
             version: None,
@@ -367,6 +397,10 @@ impl Accounts {
                 actions.push(kill(&job.id));
                 job.stage = if job.stage == "cancel" { "done" } else { "kill" };
             }
+            if job.stage == "running" {
+                if let Some(action) = job.progress.report(&job.id, &job.request, now) { actions.push(action); }
+            }
+            if job.progress.pending { continue; }
             if job.stage == "confirm" {
                 if now >= job.until { job.stage = "done"; continue; }
                 actions.push(job.message(true));

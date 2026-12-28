@@ -15,6 +15,7 @@ use crate::json::Json;
 use crate::process;
 use std::fs;
 pub use safety::{guard, Gate};
+pub(crate) use safety::turn_stamp;
 
 type R<T> = Result<T, String>;
 
@@ -64,6 +65,7 @@ fn run_fixture() -> R<Json> {
     }
     match input.get("op").text() {
         "files" => crate::bot_files::fixture(&input),
+        "shims" => safety::shims(),
         "sync" | "inspect" => sync::run(&input),
         "probe" | "release" => {
             let relative = input.get("candidate").text();

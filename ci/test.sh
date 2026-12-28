@@ -47,6 +47,7 @@ phase storage accounts bash tests/accounts/run.sh "$bin" || fail=1
 phase storage material python3 tests/material/check.py "$bin" || fail=1
 phase admission integration python3 tests/integration.py "$bin" || fail=1
 phase admission negotiation python3 tests/negotiation.py "$bin" || fail=1
+phase admission offers python3 tests/capabilities.py "$bin" "$ref" || fail=1
 phase storage services bash tests/services/run.sh "$bin" || fail=1
 phase storage flight python3 tests/flight/check.py "$bin" || fail=1
 phase storage diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1

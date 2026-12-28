@@ -74,6 +74,8 @@ The [configuration guard](../src/repositories/safety.rt) rejects ambiguous forma
 
 [Hosted storage job 161788565429](https://github.com/ticoteam/runner-rattle/actions/runs/52313159524/job/161788565429) passed the repository tests including these format checks on the shared-syntax path.
 
+The later safe Git fixtures classify inert same-directory tool links in a generated tools folder, and test two refusals of unsupported repository credential settings alongside the existing offline helper. No tool on PATH is inspected or invoked by the link probe. The helper is called directly with a fixed synthetic query and never accesses a real credential store. The tests do not exercise an installed shim, live account, or real inherited helper chain.
+
 ### Startup backlog
 
 The first successful assignment read also drives local catch-up for explicit synthetic_backlog entries. A disposable bare copy can fast-forward to a paired source's current main commit. Uncommitted files stay in the working tree. The [startup test](../tests/repositories/backlog.py) changes the source during a failed heartbeat and requires the next assignment read to leave the new commit alone. It also exercises divergence, denial, guest aliases and an unassigned source. Failure descriptions are inert strings. No command from the assignment or configuration is run. The fixture performs this pass synchronously before the first heartbeat, sharing the initial assignment retry schedule. The original's independent delayed read, real remote and login paths remain outside this test.

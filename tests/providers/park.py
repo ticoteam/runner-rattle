@@ -101,6 +101,57 @@ def release(binary, case):
         compare(len(host.args), 1, "kept process")
 
 
+def transcript(binary, case):
+    with fake(binary, "claude", home="state-sample", session_id="saved", supervised=True,
+              synthetic_claude_transcript=True) as host:
+        folder = host.folder / "state-sample"
+        folder.mkdir(mode=0o700)
+        log = folder / "fixture-claude-saved.ndjson"
+        stop = "[Request interrupted by user]"
+        content = [dict(type="text", text="fixture")]
+        if case == "tool":
+            content.append(dict(type="tool_use", name="Read", id="call"))
+        elif case == "thought":
+            content = [dict(type="thinking", thinking="")]
+        rows = [dict(type="assistant", uuid="answer", message=dict(content=content))]
+        if case == "request":
+            rows.append(dict(type="user", uuid="prompt", message=dict(content="fixture")))
+        if case in ("refused", "stray"):
+            refused = dict(type="tool_result", is_error=True,
+                           content="The user doesn't want to proceed with this tool use.")
+            rows.append(dict(type="user", uuid="shell", message=dict(content=[refused])))
+            if case == "refused":
+                stop = "[Request interrupted by user for tool use]"
+        if case == "ignored":
+            for field in ("isMeta", "isSidechain"):
+                rows.append(dict(type="user", uuid="note", message=dict(content="fixture"), **{field: True}))
+        if case != "normal":
+            rows.append(dict(type="user", uuid="stop", message=dict(content=stop)))
+        wire = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+        if case == "partial":
+            wire += b'{"type":"assistant"'
+        if case in ("aligned", "cut"):
+            wire = b"earlier\n" + wire + b"x" * ((2 << 20) - len(wire) + int(case == "cut"))
+        if case == "invalid":
+            wire += b"{broken}\n"
+        log.write_bytes(wire)
+        log.chmod(0o644 if case == "public" else 0o600)
+        if case in ("symlink", "hardlink"):
+            alias = folder / "alias"
+            log.rename(alias)
+            if case == "symlink":
+                log.symlink_to(alias)
+            else:
+                log.hardlink_to(alias)
+        host.send("turn", prompt="current")
+        args = host.args[0]
+        if case in ("answer", "partial", "aligned", "ignored", "refused"):
+            compare(args[-4:], ["--resume-session-at", "answer", "--resume", "saved"], "trim trailing stop")
+        else:
+            assert "--resume-session-at" not in args, case
+            compare(args[-2:], ["--resume", "saved"], "retain original session")
+
+
 def echo(binary, case):
     with fake(binary, "claude", keep=True, session_id="saved") as host:
         host.send("turn", uuid="first", prompt="main")
@@ -190,7 +241,8 @@ class ParkHub(Handler):
 
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
-         "claude7", "claude8", "claude9", "codex2", "codex3", "codex4", "codex5")
+         "claude7", "claude8", "claude9", "claude10", "claude11", "claude12", "codex2",
+         "codex3", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
 import json, sys
@@ -248,7 +300,12 @@ for line in sys.stdin:
         else:
             assert sys.argv[sys.argv.index("--session-id") + 1] == thread
         log(name)
-        emit(type="system", subtype="init", session_id="standalone" if name == "claude5" else thread)
+        sid = "standalone" if name == "claude5" else thread
+        transcript = folder.parent / "state-park" / ("fixture-claude-" + sid + ".ndjson")
+        with transcript.open("a") as stream:
+            transcript.chmod(0o600)
+            print(json.dumps(req), file=stream)
+        emit(type="system", subtype="init", session_id=sid)
         if name == "claude7":
             emit(type="user", isReplay=True, uuid="previous")
             emit(type="result", result="late")
@@ -268,8 +325,10 @@ class LifecycleHub(Handler):
         if op == "claim" and hub.count < len(ORDER) and hub.count == len(hub.done):
             case = ORDER[hub.count]
             hub.count += 1
-            provider = case[:-1]
+            provider = case.rstrip("0123456789")
             config = dict(runtime=provider, rotate_at=1, rotate_after_turns=1)
+            if provider == "claude":
+                config["synthetic_claude_transcript"] = True
             if case in ("codex4", "codex5"):
                 config["model"] = "new-model"
             claim = dict(id=case, bot=provider, lease_seconds=90, prompt=case,
@@ -286,6 +345,12 @@ class LifecycleHub(Handler):
         if op == "heartbeat":
             self.reply(dict(turns_at_once=1))
             return
+        transcript = hub.folder.parent / "state-park" / "fixture-claude-claude-kept.ndjson"
+        if (op, aid) in (("complete", "claude9"), ("started", "claude12")):
+            with transcript.open("a") as stream:
+                print(json.dumps(dict(type="user", uuid="other", message=dict(content="outside"))), file=stream)
+        if (op, aid) == ("complete", "claude10"):
+            transcript.unlink()
         if op == "started":
             hub.starts.append((aid, data))
         if op == "complete":
@@ -325,11 +390,14 @@ def run(root, binary, hub):
         assert [key for key, _ in hub.starts] == list(ORDER)
         for case, body in hub.starts:
             validate_start(body)
-            assert body["thread_id"] == case[:-1] + "-kept"
+            assert body["thread_id"] == case.rstrip("0123456789") + "-kept"
             row = hub.done[case]
             validate_completion(row)
+            if case == "claude12":
+                assert row["outcome"] == "interrupted" and not row.get("text")
+                continue
             assert row["outcome"] == ("failed" if case == "codex5" else "completed"), "outcome " + case
-            fresh = case.endswith("1") or case == "claude5"
+            fresh = case in ("codex1", "claude1", "claude5", "pi1")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
             warm = case in ("codex3", "codex5", "pi2", "pi3", "claude2", "claude7")
             assert row["timings"]["warm"] == warm, "warm " + case
@@ -339,7 +407,8 @@ def run(root, binary, hub):
         assert (hub.folder / "pi.log").read_text().splitlines() == ["launch", "pi1", "pi2", "pi3"]
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
-            "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9"]
+            "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9",
+            "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [
             "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
             "launch", "thread/resume", "codex4", "codex5"]
@@ -360,6 +429,10 @@ if __name__ == "__main__":
     for case in ("zero-error", "mute", "wrong-init", "wrong-echo", "stale", "compaction", "state"):
         echo(binary, case)
         print("PASS parked Claude", case)
+    for case in ("answer", "partial", "aligned", "cut", "ignored", "normal", "refused", "stray", "request",
+                 "tool", "thought", "invalid", "public", "symlink", "hardlink"):
+        transcript(binary, case)
+        print("PASS synthetic Claude transcript", case)
     for handler in (ParkHub, LifecycleHub):
         with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
             hub.done, hub.count, hub.end, hub.starts = {}, 0, Event(), []

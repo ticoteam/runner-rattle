@@ -72,6 +72,12 @@ The [delivery checks](../src/delivery/checks.rt) reopen mixed-kind batches, comp
 
 [Diagnostic 52307426896](https://github.com/ticoteam/runner-rattle/actions/runs/52307426896) passed the revised flood and SIGKILL restart cases on the shared-syntax path. Checked Rattle execution remains separate.
 
+## Reply selection, 2026-12-28
+
+The worker keeps the latest ordinary assistant message as a candidate reply. A top-level tool start clears that candidate. A nested tool call or a later completion of a previous tool leaves the current answer alone. Progress messages still reach the loopback hub. Blank deltas count as output while first_text requires nonblank message text or a nonblank delta other than a thought. Model calls are counted only when usage lists the requests.
+
+[The drive fixture](../tests/state/drive.py) exercises six provider streams through the supervisor, runner, outbox and hub. It checks reply content, blank timing, progress visibility on failure and success, an earlier candidate discarded at PI tool start, a Claude child call, and a late completion after a newer reply. [Timing unit cases](../src/engine/timings.rt) cover thought deltas and absent request counts. Interrupted progress and provider-specific variants remain separate cases.
+
 At approximately 11:46 UTC on 2026-12-28, review identified that new writes during an unanswered upload could widen the retry range, changing the idempotency key. The journal now records the selected end, snapshot boundary, split limit and negotiated wire variant before handing the request to transport. A definitive size or compatibility refusal permits a new selection. Ordinary failures and restarts reissue the recorded prefix. Terminal rows wait behind it. A crash after the hub accepts a prefix but before local acknowledgement can cause duplicate requests. The synthetic hub rejects changed content and gaps. Idempotent server storage remains a dependency.
 
 The journal_fault scenario injects a read-only descriptor after appending an event. A failed durable reservation suppresses the upload, exposes failed() and stops further writes. Reopening the original file recovers the committed event. The SIGKILL scenario also checks that sealing a later status and completion while the first request is outstanding cannot change the replayed key or payload.

@@ -24,23 +24,47 @@ const ORDER: &[&str] = &[
     "computer_logins_v1", "screen_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2",
 ];
 
+// This is the pin's offer order, including conditional suffixes. ORDER
+// above is only for an older hub which rejected the list without indices.
+// A recognized name alone never enables an implementation.
+const WIRE: &[&str] = &[
+    "task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1",
+    "source_continue_v1", "model_sign_out_v1", "model_remove_v1", "model_connect_v1",
+    "claude_login_v1", "turns_at_once_v1", "private_lanes_v1", "model_subscriptions_v1",
+    "inbox_rewrites_v1", "inbox_rewrites_v2", "attempt_credentials_v1",
+    "model_subscription_activation_v1", "browser_exit_v1", "threads_v1",
+    "harness_allocation_v1", "make_page", "fork_session_v1", "fresh_session_v1",
+    "plan_switch_resume_v1", "voice_sessions_v1", "push_hints_v1", "voice_session_resume_v1",
+    "voice_inputs_v1", "relay_hints_v1", "model_exit_v1", "antigravity_plan_v1",
+    "model_exit_claude_v1", "model_exit_codex_v1", "burst_preparation_v1",
+    "antigravity_acp_v1", "compute_jobs_v1", "screen_v1", "browser_v1", "plan_usage_v1",
+    "computer_logins_v1", "compute_jobs_v2", "burst_lease_v1",
+];
+
 pub fn capabilities(config: &Json) -> Json {
     let mut send = Vec::new();
-    for &name in ORDER.iter().rev() {
+    let accounts = config.get("synthetic_accounts").flag();
+    let stream = config.get("synthetic_events").flag();
+    for &name in WIRE {
         let advertised = match name {
             "task_lanes_v2" | "private_lanes_v1" | "turns_at_once_v1" | "threads_v1" |
             "session_roots_v1" | "fresh_session_v1" | "fork_session_v1" |
-            "antigravity_acp_v1" | "task_goals_v1" => true,
-            "compute_jobs_v1" => config.has("job_probe"),
-            "compute_jobs_v2" => config.get("compute").get("plain").flag(),
+            "antigravity_acp_v1" | "task_goals_v1" | "harness_allocation_v1" |
+            "capacity_continue_v1" | "source_continue_v1" | "voice_sessions_v1" => true,
+            "model_sign_out_v1" | "model_remove_v1" | "model_connect_v1" |
+            "claude_login_v1" | "plan_usage_v1" => accounts,
+            "computer_logins_v1" => accounts && config.get("features").get(name).flag(),
+            "compute_jobs_v1" => config.get("fake_docker").flag() &&
+                (!config.has("job_probe") || config.get("compute").get("docker").flag()),
+            "compute_jobs_v2" => config.has("job_probe") && config.get("compute").get("plain").flag(),
             "inbox_rewrites_v1" | "inbox_rewrites_v2" => config.get("synthetic_inbox").flag(),
             "screen_v1" => config.get("screen_report").get("available").flag(),
-            "browser_v1" => config.get("browser_report").get("chrome").flag() ||
-                config.get("fixture_capabilities").list().iter().any(|v| v.text() == name),
+            "browser_v1" => config.get("browser_report").get("chrome").flag(),
+            "burst_preparation_v1" => !config.get("synthetic_burst_checkouts").fields().is_empty(),
             "burst_lease_v1" => config.get("burst_managed").flag(),
-            "relay_hints_v1" | "voice_inputs_v1" => config.get("synthetic_events").flag(),
-            "push_hints_v1" => config.get("sync_bots").flag() && config.get("synthetic_events").flag(),
-            _ => config.get("fixture_capabilities").list().iter().any(|v| v.text() == name),
+            "relay_hints_v1" | "voice_inputs_v1" => stream,
+            "push_hints_v1" => config.get("sync_bots").flag() && stream,
+            _ => false,
         };
         if advertised { send.push(Json::string(name)); }
     }

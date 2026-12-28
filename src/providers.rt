@@ -18,6 +18,7 @@ mod park;
 mod pi;
 mod permissions;
 mod progress;
+mod transcript;
 mod usage;
 mod version;
 
@@ -55,8 +56,10 @@ pub struct Host {
     goal_check: Option<(u64, u64)>,
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
+    claude_limit_at: Option<u64>,
     progress: progress::Progress,
     echo: echo::Echo,
+    emitted: Vec<String>,
     parking: park::Parking,
     command: bool,
     task_declined: bool,
@@ -161,7 +164,8 @@ impl Host {
         match self.provider.as_str() {
             "codex" => self.accepted_turn,
             "antigravity" => acp::steerable(self),
-            "claude" => version::allows(&self.config, 296) && (!self.config.has("echo") || self.config.get("echo").flag()),
+            "claude" => self.claude_limit_at.is_none() && version::allows(&self.config, 296) &&
+                (!self.config.has("echo") || self.config.get("echo").flag()),
             "pi" => true,
             _ => false,
         }
@@ -194,8 +198,10 @@ impl Host {
             goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
             goal_log: goal_log::Reader::default(),
             claude_held: None,
+            claude_limit_at: None,
             progress: progress::Progress::default(),
             echo: echo::Echo::default(),
+            emitted: Vec::new(),
             parking: park::Parking::default(),
             codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
@@ -565,7 +571,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
             }
             if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
-            if h.active && h.provider == "claude" { echo::tick(h, &mut out); }
+            if h.active && h.provider == "claude" { claude::tick(h, &mut out); }
             if h.active && h.provider == "antigravity" { acp::tick(h, &mut out); }
             if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
         }
@@ -593,7 +599,8 @@ pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
-        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting())) { return Vec::new(); }
+        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
+            h.claude_limit_at.is_some())) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

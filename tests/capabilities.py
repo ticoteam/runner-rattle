@@ -1,0 +1,136 @@
+"""Observe real heartbeat order separately from the behavior behind each offer."""
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Event, Thread
+import json
+import re
+import subprocess
+import sys
+import tempfile
+
+from negotiation import Endpoint
+
+assert __debug__
+binary = Path(sys.argv[1]).resolve()
+pin = Path(sys.argv[2]) / "runner-rs/src"
+contracts = pin.parents[1] / "contracts/runner"
+source = (pin / "lanes.rs").read_text()
+
+
+def value(token):
+    if token.startswith('"'):
+        return json.loads(token)
+    file, key = source, token
+    if token.startswith("crate::"):
+        _, mod, key = token.split("::")
+        path = pin / (mod + ".rs")
+        file = (path if path.exists() else pin / mod / "mod.rs").read_text()
+    return re.search(r'const ' + key + r': &str = "([^"]+)"', file)[1]
+
+
+def names(key):
+    array = source.split("const " + key + ":", 1)[1].split("= &[", 1)[1].split("];", 1)[0]
+    return [value(v.strip()) for v in re.sub(r"//[^\n]*", "", array).split(",") if v.strip()]
+
+
+wire = names("CAPABILITIES") + [value(t) for t in (
+    "crate::screen::CAPABILITY", "crate::browser::CAPABILITY", "PLAN_USAGE",
+    "COMPUTER_LOGINS", "crate::job_probes::PLAIN", "BURST_LEASE")]
+newest = [value("BURST_LEASE")] + names("NEWEST_FIRST")
+assert len(wire) == len(set(wire)) == len(newest) == 41 and set(wire) == set(newest)
+our_source = (Path(__file__).resolve().parents[1] / "src/engine/negotiation.rt").read_text()
+for key, expected in [("WIRE", wire), ("ORDER", newest)]:
+    block = our_source.split("const " + key + ":", 1)[1].split("];", 1)[0]
+    assert re.findall(r'"([^"]+)"', block) == expected, key
+
+base = set("""task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
+turns_at_once_v1 private_lanes_v1 threads_v1 harness_allocation_v1 fork_session_v1 fresh_session_v1
+voice_sessions_v1 antigravity_acp_v1""".split())
+optional = set("""model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 inbox_rewrites_v1
+inbox_rewrites_v2 push_hints_v1 voice_inputs_v1 relay_hints_v1 burst_preparation_v1 compute_jobs_v1
+browser_v1 plan_usage_v1 computer_logins_v1 compute_jobs_v2 burst_lease_v1""".split())
+enabled = base | optional
+settings = dict(synthetic_accounts=True, features=dict(computer_logins_v1=True),
+                synthetic_events=True, sync_bots=True, synthetic_inbox=True, burst_managed=True,
+                synthetic_burst_checkouts=dict(demo=dict(source="demo", repository="demo/name")),
+                synthetic_browser=True, synthetic_integrations=dict(pages=[]), fake_docker=True,
+                job_probe=dict(objects=[], work_bytes=65536, docker_bytes=1048576, in_slice=True))
+forced = [*wire, "unknown_v1"]
+
+
+class Hub(Endpoint):
+    def do_GET(self):
+        self.answer(200, [] if self.path.endswith("/assignments") else {})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        h = self.server
+        if not self.path.endswith("/heartbeat"):
+            return self.answer(200, {})
+        caps = body["capabilities"]
+        if not h.finished.is_set():
+            h.beats.append(caps)
+            rejected = [i for i, name in enumerate(caps) if name not in h.allowed]
+            if len(caps) > h.limit or rejected:
+                detail = "body.capabilities: invalid list"
+                if h.indexed and len(caps) <= h.limit:
+                    detail = "; ".join(f"body.capabilities.{i}: unknown" for i in rejected)
+                return self.answer(422, dict(error=dict(detail=detail)))
+            h.finished.set()
+        self.answer(200, dict(features=dict(computer_logins_v1=True)))
+
+
+def observe(label, cfg, offered, allowed, limit=100, indexed=False):
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as h:
+            h.beats, h.finished = [], Event()
+            h.allowed, h.limit, h.indexed = allowed, limit, indexed
+            Thread(target=h.serve_forever, daemon=True).start()
+            config = dict(cfg, url=f"http://127.0.0.1:{h.server_port}", runner_id="offers",
+                          token="synthetic", projects_dir="projects")
+            (Path(tmp) / "runner.json").write_text(json.dumps(config))
+            proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
+                                     "--root", tmp, "--binary", binary, "run"], stdout=subprocess.DEVNULL)
+            try:
+                assert h.finished.wait(12), (label, h.beats[-1:], proc.poll())
+                expect = [name for name in wire if name in offered]
+                for i, row in enumerate(h.beats):
+                    assert row == expect, (label, i, row, expect)
+                    if i == len(h.beats) - 1:
+                        break
+                    if indexed and len(row) <= limit:
+                        expect = [name for name in row if name in allowed]
+                    else:
+                        expect.remove(next(name for name in newest if name in row))
+                assert len(h.beats) <= 20
+                # The pin tries the burst suffix before NEWEST_FIRST even
+                # against a server that accepts burst but rejects newer jobs.
+                lost = allowed.intersection(offered) - set(expect)
+                assert lost == ({"burst_lease_v1"} if label == "0.6.458-bare" else set()), (label, lost)
+                print("offers", label, "posts", len(h.beats), "accepted", " ".join(expect),
+                      "known dropped", sorted(lost), flush=True)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+                h.shutdown()
+            assert proc.returncode == 0
+
+
+observe("default", {}, base, set(wire))
+observe("override-denied", dict(fixture_capabilities=forced, job_probe=dict(work_bytes=0),
+                               synthetic_browser=True), base, set(wire))
+observe("list-only", settings, enabled, enabled - {"burst_lease_v1", "compute_jobs_v2"})
+retired = set(json.loads((contracts / "wire.json").read_text()).get("retired", {}).get(
+    "heartbeat.request.capabilities[]", {}).get("values", []))
+releases = sorted((contracts / "releases").glob("*/requests.json"))
+assert releases
+for path in [contracts / "requests.json", *releases]:
+    schema = json.loads(path.read_text())["$defs"]["Heartbeat"]["properties"]["capabilities"]
+    allowed = set(schema["items"]["enum"])
+    if path in releases:
+        allowed -= retired
+    else:
+        assert not set(wire) - allowed
+    for indexed in [False, True]:
+        observe(path.parent.name + ("-indexed" if indexed else "-bare"),
+                settings, enabled, allowed, schema["maxItems"], indexed)

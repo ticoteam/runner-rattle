@@ -56,7 +56,7 @@ def run(root, hub, initial, expected, kind="sign_out"):
             assert worker.poll() is None and time.monotonic() < until, "missing synthetic sign-out update"
             time.sleep(.03)
         assert hub.history[0] == initial
-        assert hub.results == {r["id"]: "done" for r in hub.jobs}
+        assert hub.results == {r["id"]: "signed_out" if kind == "sign_out" else "signed_in" for r in hub.jobs}
     finally:
         worker.terminate()
         worker.wait(timeout=10)

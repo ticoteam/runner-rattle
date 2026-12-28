@@ -11,6 +11,7 @@ pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
 mod work;
+mod progress;
 pub use plans::binding;
 use crate::{json::Json, process};
 use report::{label, runtime};

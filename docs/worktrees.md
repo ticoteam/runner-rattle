@@ -53,6 +53,8 @@ The 2026-12-28 pass around 13:53–13:58 UTC added Linux directory-only nonblock
 
 For registered checkouts the reuse identity includes the device and inode of both the directory and its Git entry. The runner checks this identity before provider preparation, spawn, start acknowledgement and prompt dispatch. A second fixture replaces a waiting checkout with a new directory at the same path and verifies that the queued turn never starts. Personal copies use their separate room ledger. The checks do not pin directories across system calls.
 
+The identity also includes the selected HEAD, linked worktree registration, common Git directory and configuration file identity and change time. After waiting, the runner reacquires the repository gate and repeats the safety checks. The fixture switches the selected branch without changing the checkout directory and introduces a Git index lock during a separate wait. Neither queued turn should start or alter the writer's work. New commits on an unchanged symbolic branch do not by themselves change the selection.
+
 [Repository rules](../src/worktrees/rules.rt) use up to 64 listed relative directories in the session fixture. The runner skips duplicate paths and the reserved repos directory, prefers AGENTS.md to CLAUDE.md, and spends a shared 16 KiB budget on file bytes before whitespace trimming. It does not follow links and will skip FIFOs or multiply linked files. The regular file reader takes one extra byte only for truncation detection. The PI fixture compares delivered headings, text and cut marker, then checks the SHA-256 digest in the session ledger. Personal copies and unconfigured runs do not use this fixture feature. This differs from the reference's support for certain links within a checkout.
 
 If Git fails during automatic task creation, the next turn can retry only an initializing registration whose task, owner, link, saved path, branch, device, inode and base commit still match. The destination must still be absent. A generated branch name conflict forces Git to refuse creation. The fixture then tests an occupied destination and a different base revision before allowing retry. This case covers recovery after a failed Git command. The reference's large cold checkout, elapsed timeout, asynchronous copy queue and removal of partially written files are still gaps.
@@ -60,6 +62,8 @@ If Git fails during automatic task creation, the next turn can retry only an ini
 [Hosted storage job 161788565429](https://github.com/ticoteam/runner-rattle/actions/runs/52313159524/job/161788565429) passed the first lanes fixture, including waiting priorities, cancellation, path selection and alias refusals. Directory replacement during a wait, rule digests and failed initialization retry were added later.
 
 The next diagnostic at `daf20b1` passed queued directory replacement and prompt content checks, then failed the saved digest assertion. The fake PI child had never confirmed the session. It now returns the session ID supplied by the runner, so accepted turns can save the digest. The assertion still compares the independently assembled block.
+
+[Hosted storage job 161793750732](https://github.com/ticoteam/runner-rattle/actions/runs/52314672317/job/161793750732) passed the confirmed PI digest case, queued directory replacement and failed initialization retry. Same-directory branch replacement and late-lock cases came later.
 
 ## Low-space session review
 

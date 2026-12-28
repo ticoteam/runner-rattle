@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 #[derive(Default)]
 pub(super) struct Checkout {
     stamp: String,
+    waited: bool,
 }
 
 const CHANGED: &str = "The selected checkout changed before startup";
@@ -17,7 +18,8 @@ fn observe(cwd: &str) -> Result<String, String> {
     if !folder.is_dir() || !(git.is_dir() || (git.is_file() && git.nlink() == 1)) {
         return Err(CHANGED.to_string());
     }
-    Ok(format!("{}:{}:{}:{}", folder.dev(), folder.ino(), git.dev(), git.ino()))
+    let stamp = crate::repositories::turn_stamp(cwd).map_err(|_| CHANGED.to_string())?;
+    Ok(format!("{}:{}:{}:{}:{stamp}", folder.dev(), folder.ino(), git.dev(), git.ino()))
 }
 
 impl Checkout {
@@ -27,7 +29,7 @@ impl Checkout {
         if cwd == projects || cwd.starts_with(".rattle-personal/") {
             return Ok(Checkout::default());
         }
-        Ok(Checkout { stamp: observe(cwd)? })
+        Ok(Checkout { stamp: observe(cwd)?, waited: false })
     }
 
     pub(super) fn key(&self, cwd: &str) -> Json {
@@ -35,8 +37,14 @@ impl Checkout {
         Json::List(vec![Json::string(cwd), Json::string(&self.stamp)])
     }
 
-    pub(super) fn verify(&self, cwd: &str) -> Result<(), String> {
-        if !self.stamp.is_empty() && self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+    pub(super) fn verify(&mut self, cwd: &str) -> Result<(), String> {
+        if self.stamp.is_empty() { return Ok(()); }
+        if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+        if self.waited {
+            let _gate = crate::repositories::guard(cwd)?;
+            if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+            self.waited = false;
+        }
         Ok(())
     }
 }
@@ -76,6 +84,7 @@ pub(super) fn blocked(workers: &[Worker], config: &Json) -> Vec<bool> {
 }
 
 pub(super) fn wait(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+    w.checkout.waited = true;
     if !w.attempt.has("start_reservation_seconds") || w.admission.grant.is_none() ||
         now.saturating_sub(w.claimed) < 1500 ||
         queue.iter().any(|r| r.aid == w.aid && matches!(r.purpose,

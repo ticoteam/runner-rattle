@@ -148,7 +148,7 @@ def session():
     assert rows[5]["actions"][0]["body"]["state"] == "finishing"
     assert not rows[5]["profiles"][0]["runtimes"]["codex"]["signed_in"]
     assert rows[7]["profiles"][0]["runtimes"]["codex"]["signed_in"]
-    assert rows[7]["actions"][0]["body"]["state"] == "done"
+    assert rows[7]["actions"][0]["body"]["state"] == "signed_in"
     assert rows[7]["probe"] and not rows[10]["probe"]
     assert not rows[9]["actions"] and rows[10]["actions"][-1] == rows[7]["actions"][0]
     denied = run(*ready, answer("result", dict(state="cancelled"), child=child), tick)
@@ -649,7 +649,7 @@ for line in sys.stdin:
                 if len(reports) >= 4:
                     break
                 time.sleep(0.05)
-            assert [r["state"] for r in reports if "lines" in r] == ["finishing", "done"]
+            assert [r["state"] for r in reports if "lines" in r] == ["finishing", "signed_in"]
             assert any(r.get("weekly", {}).get("used_percent") == 90.5 for r in reports)
             assert any(r.get("seven_day", {}).get("used_percent") == 90.5 for r in reports)
             assert "omit-this" not in json.dumps(frames)

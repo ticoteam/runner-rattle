@@ -293,6 +293,19 @@ impl Engine {
             attempt.get("bot_session_epoch").clone(),
             checkout.key(workspace.as_deref().unwrap_or(""))]);
         reg.set("inputs", Json::Text(identity.stringify()));
+        // The lease is registered before local reads. Retire a changed
+        // transcript before the lifecycle offers its handle for reuse.
+        if keep {
+            let mut index = 0;
+            while index < self.parked.len() {
+                if self.parked[index].host.transcript_current() { index += 1; }
+                else {
+                    let old = self.parked.remove(index);
+                    old.stop();
+                    self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                }
+            }
+        }
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         w.checkout = checkout;

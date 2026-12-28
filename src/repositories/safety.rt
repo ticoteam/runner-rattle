@@ -12,6 +12,36 @@ const NOFOLLOW_NONBLOCK: i32 = 0x20800;
 
 fn inaccessible(_: std::io::Error) -> String { INSPECT.to_string() }
 
+// This test-only probe never searches PATH, executes a tool, or resolves a
+// link outside the generated directory. A second runner can have a different
+// path to the one represented by the current supervisor.
+pub(super) fn shims() -> R<super::Json> {
+    let home = "repository-fixture/tools";
+    if !exists(home)? { return Err(INSPECT.to_string()); }
+    let mut answers = super::Json::new();
+    for (index, entry) in fs::read_dir(home).map_err(inaccessible)?.enumerate() {
+        if index >= 32 { return Err(INSPECT.to_string()); }
+        let entry = entry.map_err(inaccessible)?;
+        let raw = entry.file_name();
+        let kind = raw.to_str().ok_or(INSPECT.to_string())?;
+        if !super::names::component(kind) || !entry.file_type().map_err(inaccessible)?.is_dir() {
+            return Err(INSPECT.to_string());
+        }
+        let folder = format!("{home}/{kind}");
+        let mut linked = false;
+        if let Ok(target) = fs::read_link(format!("{folder}/gh")) {
+            let leaf = target.to_str().unwrap_or("");
+            if matches!(leaf, "runner-rattle" | "tico-runner") {
+                let file = format!("{folder}/{leaf}");
+                linked = exists(&file)? && fs::symlink_metadata(&file).is_ok_and(|info| info.is_file())
+                    && (leaf == "tico-runner" || file == "repository-fixture/tools/current/runner-rattle");
+            }
+        }
+        answers.set(kind, super::Json::Flag(linked));
+    }
+    Ok(answers)
+}
+
 pub(super) fn exists(relative: &str) -> R<bool> {
     let mut part = PathBuf::new();
     for name in relative.split('/') {
@@ -82,6 +112,31 @@ fn metadata(root: &str) -> R<String> {
     let common = worktrees.strip_suffix("/worktrees").ok_or(INSPECT.to_string())?;
     if !common.ends_with("/.git") { return Err(INSPECT.to_string()); }
     Ok(common.to_string())
+}
+
+// Re-resolve linked metadata each time. A checkout can keep its inode
+// while the selected branch, pointer or repository configuration changes.
+pub(crate) fn turn_stamp(root: &str) -> R<String> {
+    let common = metadata(root)?;
+    let dot = format!("{root}/.git");
+    let admin = if common == dot {
+        dot
+    } else {
+        let pointer = regular::text(&dot, regular::SMALL)?;
+        let path = pointer.trim().strip_prefix("gitdir: ").ok_or(INSPECT.to_string())?;
+        confine(Path::new(path))?
+    };
+    let registration = fs::symlink_metadata(&admin).map_err(inaccessible)?;
+    let base = fs::symlink_metadata(&common).map_err(inaccessible)?;
+    let config = fs::symlink_metadata(format!("{common}/config")).map_err(inaccessible)?;
+    if !registration.is_dir() || !base.is_dir() || !config.is_file() || config.nlink() != 1 ||
+        config.mode() & 0o002 != 0 || config.len() > 262144 {
+        return Err(INSPECT.to_string());
+    }
+    let head = regular::text(&format!("{admin}/HEAD"), regular::SMALL)?;
+    if head.trim().is_empty() { return Err(INSPECT.to_string()); }
+    Ok(format!("{}:{}:{}:{}:{}:{}:{}:{}:{}", registration.dev(), registration.ino(),
+        base.dev(), base.ino(), config.dev(), config.ino(), config.ctime(), config.ctime_nsec(), head))
 }
 
 // The generated checkouts need a small subset of git-config. Reject other

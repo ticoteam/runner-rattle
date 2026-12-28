@@ -97,7 +97,7 @@ def fake(program, provider, **kwargs):
         try:
             host = Fake(child, provider)
             host.folder = Path(work)
-            host.send("open", provider=provider, thread_id=kwargs.pop("thread_id", str(uuid4())), home=work,
+            host.send("open", provider=provider, thread_id=kwargs.pop("thread_id", str(uuid4())), home=kwargs.pop("home", work),
                       cwd=kwargs.pop("cwd", work), **kwargs)
             yield host
             child.stdin.close()
@@ -924,6 +924,65 @@ def pi_protocol(program, case):
         compare(event.get("limit"), category == "429", "gateway limit")
 
 
+def claude_quota(program, case):
+    with fake(program, "claude", keep=True) as host:
+        host.send("turn", prompt="main")
+        host.send("tick", elapsed_ms=50)
+        info = dict(status="rejected", rateLimitType="seven_day", resetsAt=4102444800)
+        paid = {"active": dict(isUsingOverage=True), "using": dict(overageInUse=True),
+                "allowed": dict(overageStatus="allowed"), "warning": dict(overageStatus="allowed_warning")}
+        notice = dict(type="text", text="You've hit your session limit")
+        msg = dict(id="notice", model="claude-fixture", content=[notice])
+        frame = dict(type="assistant", message=msg)
+        if case in paid:
+            host.incoming(dict(type="rate_limit_event", rate_limit_info=dict(info, **paid[case])))
+        elif case in ("rejected", "stream", "resume", "stop"):
+            host.incoming(dict(type="rate_limit_event", rate_limit_info=info))
+            if case == "stream":
+                host.incoming(dict(type="stream_event", event=dict(type="message_start", message=msg)))
+            if case == "resume":
+                host.incoming(frame)
+            if case == "stop":
+                host.send("interrupt")
+        elif case == "synthetic":
+            host.incoming(dict(frame, message=dict(msg, model="<synthetic>")))
+        elif case == "embedded":
+            host.incoming(dict(frame, error="rate_limit", api_error="usage_limit_reached",
+                               api_error_params=dict(rate_limit_info=info)))
+            window, = [e for e in host.events if e["kind"] == "rate_limits"]
+            compare((window["status"], window["window_minutes"], window["resets_at"]),
+                    ("rejected", 10080, "2100-01-01T00:00:00+00:00"), "embedded reset")
+        elif case == "nested":
+            host.incoming(dict(frame, error="rate_limit", parent_tool_use_id="agent",
+                               api_error_params=dict(rate_limit_info=info)))
+            check(not any(e["kind"] == "rate_limits" for e in host.events), "nested windows")
+        elif case == "preamble":
+            call = dict(type="tool_use", name="Read", id="t", input=dict(path="notes.md"))
+            host.incoming(dict(frame, message=dict(msg, content=[notice, call])))
+            check(host.events[-1].get("progress"), "preamble progress")
+            host.incoming(dict(frame, message=dict(msg, content=[notice, call, dict(type="text", text="one"),
+                                                                  dict(type="text", text="two")])))
+            compare(host.events[-1].get("text"), "onetwo", "trailing text")
+            check(not host.events[-1].get("progress"), "answer is not progress")
+        else:
+            host.incoming(frame)
+        compare(host.send("tick", elapsed_ms=20049), [], "no early termination")
+        host.send("tick", elapsed_ms=20050)
+        if case in ("synthetic", "embedded", "rejected"):
+            host.send("tick", elapsed_ms=40050)
+            host.send("exit", code=1)
+            failed, = [e for e in host.events if e["kind"] == "turn_failed"]
+            compare((failed["limit"], failed["code"]), (True, "api_error_429"), "pending quota failure")
+            compare(host.signals, ["TERM"], "one quota timeout")
+            return
+        compare(host.signals, [], "paid, cancelled or unrelated")
+        host.incoming(dict(type="result", result="answer"))
+        if case == "stop":
+            host.send("exit", code=0)
+        done, = [e for e in host.events if e["kind"] == "turn_completed"]
+        compare(done["status"], "interrupted" if case == "stop" else "completed", "completion")
+
+
 def claude_flags(program, case):
     patch = {"wrapper": -1, "older": 37, "effort": 38, "name": 76, "display": 94}.get(case, 354)
     version = "wrapper 2.1.999" if patch < 0 else f"wrapper 3.0.1\n2.1.{patch}-rc.1 (Claude Code)"
@@ -1418,6 +1477,9 @@ def main(program, fixtures=None):
               ("activity", "progress", "boundary", "early", "labels", "server")]
     cases += [("claude/flags/" + k, claude_flags, k) for k in
               ("wrapper", "older", "effort", "name", "display", "resume", "fork", "managed", "auto", "proxy")]
+    cases += [("claude/quota/" + k, claude_quota, k) for k in
+              ("active", "using", "allowed", "warning", "rejected", "stream", "resume", "stop",
+               "embedded", "synthetic", "nested", "preamble", "quoted")]
     cases += [("native_controls/" + k, native_controls, k) for k in
               ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
                "managed", "review", "missing", "other_refusal")]
