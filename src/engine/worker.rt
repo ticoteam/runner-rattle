@@ -422,6 +422,7 @@ impl Worker {
                                 continue;
                             }
                             if self.repair(&payload) { continue; }
+                            self.recovery.failed_ms = Some(now);
                             self.recovery.refused_login = payload.get("code").text() == "api_error_401";
                             // A structured failure alone cannot park a login.
                             // A fixture flag stands in for a verification step.

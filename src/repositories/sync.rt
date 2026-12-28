@@ -1,4 +1,5 @@
 use super::{Json, R, names, safety, git, fs};
+use std::os::unix::fs::MetadataExt;
 mod mirror;
 mod configure;
 mod partial;
@@ -59,13 +60,42 @@ fn clean(base: &str) -> R<()> {
     Ok(())
 }
 
-pub(super) fn marker(base: &str, key: &str) -> R<Json> {
+fn marker(base: &str, key: &str) -> R<Json> {
     let path = format!("{base}/.git/tico-managed");
     let row = Json::parse(&safety::read(&path)?).ok_or("invalid management marker".to_string())?;
     if row.get("name").text() != key || row.get("revision").text() != head(base)? {
         return Err("checkout identity or revision changed".to_string());
     }
     Ok(row)
+}
+
+fn identity(path: &str) -> R<String> {
+    let admin = format!("{path}/.git");
+    if !safety::exists(&admin)? { return Err("missing managed checkout".to_string()); }
+    let base = fs::symlink_metadata(path).map_err(|_| "unreadable managed checkout".to_string())?;
+    let dot = fs::symlink_metadata(&admin).map_err(|_| "unreadable management data".to_string())?;
+    if !base.is_dir() || !dot.is_dir() { return Err("displaced managed checkout".to_string()); }
+    Ok(format!("{}:{}:{}:{}", base.dev(), base.ino(), dot.dev(), dot.ino()))
+}
+
+pub(super) fn admission(path: &str, key: &str, source: &str) -> R<()> {
+    let index = saved()?;
+    let row = index.get(key);
+    let proof = marker(path, key)?;
+    if !row.get("managed").flag() || row.get("state").text() != "ready" || row.has("left_at") ||
+        row.get("base_id").text() != identity(path)? || row.get("source").text() != source ||
+        row.get("revision").text() != proof.get("revision").text() ||
+        row.get("adopted").flag() != proof.get("adopted").flag() ||
+        git(path, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
+        return Err("Managed checkout registration has changed".to_string());
+    }
+    let expected = if row.get("adopted").flag() {
+        format!("{ROOT}/sources/{source}")
+    } else {
+        format!("{ROOT}/mirrors/{}", folder(key))
+    };
+    if !safety::exists(&expected)? { return Err("Managed source unavailable".to_string()); }
+    origin(path, &expected)
 }
 
 fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
@@ -75,6 +105,9 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     let source = format!("{ROOT}/sources/{name}");
     let mirror = format!("{ROOT}/mirrors/{leaf}");
     let base = format!("{ROOT}/bases/{leaf}");
+    if row.get("managed").flag() && row.has("base_id") && row.get("base_id").text() != identity(&base)? {
+        return Err("Managed checkout replaced".to_string());
+    }
     safety::outside(&source, PROTECTED)?;
     let _source = safety::guard(&source)?;
     let expected = head(&source)?;
@@ -120,6 +153,10 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
         return Err("unmanaged checkout retained".to_string());
     }
     let _base = safety::guard(&base)?;
+    let original = identity(&base)?;
+    if row.get("managed").flag() && row.has("base_id") && row.get("base_id").text() != original {
+        return Err("Managed checkout changed during refresh".to_string());
+    }
     let adopted = if fresh {
         false
     } else if safety::exists(&path)? {
@@ -149,6 +186,7 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
         if adopted { return Err("adopted configuration retained".to_string()); }
         configure::apply(&base, &leaf, fresh, row)?;
     }
+    if identity(&base)? != original { return Err("Managed checkout changed before registration".to_string()); }
     let mut mark = Json::new();
     mark.set("name", Json::string(key));
     mark.set("revision", Json::Text(expected));
@@ -157,6 +195,9 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     if let Some(start) = receipt { start.complete(&base)?; }
     row.set("size_mb", size_mb(&base)?);
     row.set("adopted", Json::Flag(adopted));
+    row.set("base_id", Json::Text(original));
+    row.set("source", Json::string(name));
+    row.set("revision", mark.get("revision").clone());
     row.set("managed", Json::Flag(true));
     Ok(())
 }
@@ -167,6 +208,9 @@ fn retire(key: &str, row: &Json) -> R<()> {
     if !row.get("managed").flag() || !safety::exists(&base)? { return Ok(()); }
     safety::outside(&base, PROTECTED)?;
     let _held = safety::guard(&base)?;
+    if row.get("base_id").text() != identity(&base)? {
+        return Err("Unconfirmed managed checkout retained".to_string());
+    }
     let mark = marker(&base, key)?;
     if mark.get("adopted").flag() != row.get("adopted").flag() {
         return Err("mismatched adoption marker".to_string());
@@ -267,6 +311,9 @@ pub(super) fn run(input: &Json) -> R<Json> {
                             row.set("size_mb", Json::uint(0));
                             row.remove("error");
                             row.remove("managed");
+                            row.remove("base_id");
+                            row.remove("source");
+                            row.remove("revision");
                         }
                         Err(message) => row.set("error", Json::Text(message)),
                     }

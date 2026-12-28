@@ -9,6 +9,7 @@ pub struct Recovery {
     pub cache: crate::turn::cache::Cache,
     pub prior_report: Option<Json>,
     pub refused_login: bool,
+    pub failed_ms: Option<u64>,
     pub before_fallback: Option<Json>,
     pub mirror_failed: bool,
     pub compacting: bool,

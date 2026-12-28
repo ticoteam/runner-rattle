@@ -9,6 +9,7 @@ mod gzip;
 pub(crate) mod files;
 mod inbox;
 mod jobs;
+pub(crate) mod model_exits;
 mod optional;
 mod probes;
 mod reach;

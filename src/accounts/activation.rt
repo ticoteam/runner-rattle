@@ -94,7 +94,8 @@ impl Gate {
         let expected = a.get("_managed_plans").flag();
         let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
         let direct = a.get("_paid_labels").list().to_vec();
-        let paid_claude = direct.first().is_some_and(|row| row.get("runtime").text() == "claude");
+        let paid_claude = direct.first().is_some_and(|row| row.get("runtime").text() == "claude" &&
+            row.get("source").text() == "attempt");
         Self { waiting: None, expected, loaded: !upfront || !direct.is_empty(), direct,
             active: String::new(), claude: None, paid_claude,
             attempts: a.get("_attempt_plans").flag(), scoped: false, home: None }
@@ -181,9 +182,10 @@ impl Gate {
             let selected = hits.next().ok_or(failure)?.clone();
             if hits.next().is_some() { return Err(failure); }
             let one_turn = selected.get("source").text() == "attempt";
+            let routed = selected.get("source").text() == "model_exit";
             self.scoped |= one_turn && runtime == "codex";
             a.set("synthetic_subscription", selected);
-            if !one_turn && !services.account_start(a) { return Err(failure); }
+            if !one_turn && !routed && !services.account_start(a) { return Err(failure); }
         }
         self.active = runtime;
         Ok(true)

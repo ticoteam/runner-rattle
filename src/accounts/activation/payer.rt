@@ -51,10 +51,32 @@ fn select(config: &Json, a: &Json, bundle: &Json) -> Option<Vec<Json>> {
 pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
     a.remove("_paid_labels");
     a.remove("_payer_unavailable");
+    a.remove("_model_route");
     let required = a.get("attempt_credential_required").flag();
     let supplied = a.get("attempt_credential").clone();
     let had = !matches!(a.get("attempt_credential"), Json::Null);
     a.remove("attempt_credential");
+    let declarations = a.get("subscriptions").list();
+    if let Some(exit) = declarations.iter().find(|r| r.get("delivery").text() == "model_exit") {
+        let runtime = a.get("config").get("runtime").text();
+        let route = crate::services::model_exits::route(config, exit, runtime);
+        let valid = !required && !had && declarations.len() == 1 && plans::valid(exit) &&
+            matches!(a.get("synthetic_subscription"), Json::Null);
+        let mut label = exit.clone();
+        a.set("paid_by", Json::Flag(true));
+        if let Some(requests) = route.filter(|_| valid) {
+            label.remove("delivery");
+            label.remove("exit_generation");
+            label.set("source", Json::string("model_exit"));
+            a.set("_paid_labels", Json::List(vec![label]));
+            a.set("_managed_plans", Json::Flag(true));
+            a.set("_model_route", requests);
+            return Some(true);
+        }
+        a.remove("subscriptions");
+        a.set("_payer_unavailable", Json::Flag(true));
+        return Some(false);
+    }
     if !required {
         if had && config.get("synthetic_plans").flag() &&
             !a.get("subscriptions").list().is_empty() { return Some(false); }

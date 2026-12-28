@@ -25,9 +25,20 @@ for line in sys.stdin:
     print(json.dumps(dict(type="agent_settled")), flush=True)
 """
 
+UNSUPPORTED = {
+    "dotted": '[branch.main]\n remote = .\n merge = refs/heads/fixture-upstream\n',
+    "tabbed": '[branch\t"main"]\n remote = .\n merge = refs/heads/fixture-upstream\n',
+    "remote": '[remote\t"origin"]\n url = ../other\n',
+    "include": '[include]\n path = ignored-config\n',
+    "partial": '[branch "main"]\n remote = .\n',
+    "unknown": '[other]\n option = 1\n',
+    "duplicate": '[core]\n bare = false\n',
+}
 JOBS = [("memory", "plain", True), ("ordinary", "plain", False), ("unmarked", "other", False),
         ("local", "local", False), ("local-memory", "local", True), ("broken", "broken", False),
-        ("reserved", "occupied", False), ("separate", "session", True)]
+        ("reserved", "occupied", False), ("separate", "session", True),
+        ("unresolved", "unresolved", False), ("upstream", "tracked", False)]
+JOBS.extend((bot, bot, False) for bot in UNSUPPORTED)
 
 
 class Tasks(Endpoint):
@@ -72,6 +83,13 @@ def exercise(binary, supervisor):
                 git(root, folder.name, "commit", "--allow-empty", "-qm", "seed")
         git(root, "bot-broken", "config", "branch.main.remote", "missing")
         git(root, "bot-broken", "config", "branch.main.merge", "refs/heads/main")
+        git(root, "bot-tracked", "branch", "fixture-upstream")
+        for bot in ("unresolved", "tracked"):
+            git(root, f"bot-{bot}", "config", "branch.main.remote", ".")
+            git(root, f"bot-{bot}", "config", "branch.main.merge", "refs/heads/fixture-upstream")
+        for bot, fragment in UNSUPPORTED.items():
+            with (root / repos[bot] / ".git/config").open("a") as stream:
+                stream.write(fragment)
         reserved = root / "projects/sessions/bot-occupied/job"
         reserved.mkdir(parents=True)
         (reserved / "other").write_text("preserve")
@@ -87,13 +105,16 @@ def exercise(binary, supervisor):
         runner = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                                   stdout=subprocess.DEVNULL)
         try:
-            assert hub.finished.wait(25), (runner.poll(), hub.index, hub.started, hub.done)
-            assert hub.started == ["ordinary", "local", "separate"], hub.started
+            assert hub.finished.wait(35), (runner.poll(), hub.index, hub.started, hub.done)
+            assert hub.started == ["ordinary", "local", "separate", "upstream"], hub.started
             assert all((outcome == "completed") == (aid in hub.started) for aid, outcome in hub.done.items())
             assert (root / "placements").read_text().splitlines() == [
-                "projects/bot-plain", "projects/bot-local", "projects/sessions/bot-session/job"]
-            for bot in ("plain", "other", "local", "broken"):
+                "projects/bot-plain", "projects/bot-local", "projects/sessions/bot-session/job",
+                "projects/sessions/bot-tracked/job"]
+            for bot in ("plain", "other", "local", "broken", "unresolved", *UNSUPPORTED):
                 assert not (root / f"projects/sessions/bot-{bot}/job").exists()
+            for bot, fragment in UNSUPPORTED.items():
+                assert (root / repos[bot] / ".git/config").read_text().endswith(fragment)
             assert (root / "projects/bot-other/.rattle-unversioned").is_fifo()
             assert (reserved / "other").read_text() == "preserve"
             assert not git(root, "bot-broken", "remote")

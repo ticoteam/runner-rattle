@@ -833,6 +833,7 @@ impl Engine {
                         }
                     }
                 } else if w.completion.has("outcome") {
+                    if permitted { w.settle_model_exit(now)?; }
                     if w.auth_refused && permitted && !w.interrupted &&
                         w.completion.get("outcome").text() == "failed" {
                         if let Some(summary) = self.services.refused(&w.attempt, now) {
@@ -847,6 +848,8 @@ impl Engine {
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
                     self.services.limits(&w.attempt, &mut w.completion, now);
+                    crate::providers::codex_reset::apply(&self.config, &w.attempt, &mut w.completion,
+                        w.recovery.failed_ms, now);
                     if park && self.config.get("synthetic_afterwatch").flag() && !w.completion.has("fallback") &&
                         !w.attempt.get("fallback_side").flag() && !crate::turn::sessions::side(&w.attempt) {
                         w.host.allow_late(self.config.get("synthetic_watch_grants"));

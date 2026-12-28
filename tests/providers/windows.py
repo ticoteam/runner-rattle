@@ -156,6 +156,13 @@ if case == "changed":
     reason["message"] = "You have since logged out or signed in to another account."
 if case == "plain":
     reason = dict(message="unexpected status 401 Unauthorized")
+if case in ("today", "dated", "past", "disabled", "reading"):
+    when = {"dated": "Oct 11th, 2025 12:05 AM", "past": "8:45 AM"}.get(case, "3:37 PM")
+    reason = dict(message="You've hit your usage limit. Try again at " + when + ".",
+                  codexErrorInfo="usageLimitExceeded")
+    if case == "reading":
+        emit(method="account/rateLimits/updated", params=dict(rateLimits=dict(limitId="codex",
+             planType="plus", primary=dict(usedPercent=100, resetsAt=1760010000, windowDurationMins=300))))
 if case == "retry":
     emit(method="error", params=dict(threadId="sample", turnId="one", error=reason, willRetry=True))
     turn = dict(id="one", status="completed")
@@ -179,6 +186,7 @@ class Labels(Handler):
             plan = dict(synthetic=True, runtime="codex", kind="codex_login", id="fixture", revision=1)
             return self.reply(dict(attempt=dict(id=case, bot=case, prompt=case, lease_seconds=60,
                 config=dict(runtime="codex"), synthetic_subscription=plan, run_failure=True,
+                limit_resets_at=case != "disabled",
                 synthetic_verification=case != "ordinary")))
         if action == "events":
             return self.reply(dict(ack_seq=row["events"][-1]["seq"]))
@@ -193,8 +201,12 @@ class Labels(Handler):
 
 def labels(binary, root, hub):
     hub.ends, hub.index, hub.done = {}, 0, Event()
-    hub.cases = ("ordinary", "changed", "plain", "retry", "verified")
+    resets = {"today": "2025-10-09T13:38:00+00:00", "dated": "2025-10-10T22:06:00+00:00",
+              "past": None, "disabled": None,
+              "reading": datetime.fromtimestamp(1760010000, timezone.utc).isoformat()}
+    hub.cases = ("ordinary", "changed", "plain", "retry", *resets, "verified")
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="labels", synthetic_accounts=True,
+                  synthetic_codex_zone=[dict(at=0, minutes=120)],
                   fixture_epoch_s=1760000000, runtimes=dict(codex=dict(installed=True, authenticated="ready")))
     (root / "runner.json").write_text(json.dumps(config))
     (root / "fake").mkdir()
@@ -202,13 +214,17 @@ def labels(binary, root, hub):
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        assert hub.done.wait(20), f"missing label result at case {hub.index}"
+        assert hub.done.wait(30), f"missing label result at case {hub.index}"
         for case in hub.cases:
             row = hub.ends[case]
             validate_completion(row)
             assert row["outcome"] == ("completed" if case == "retry" else "failed"), "outcome " + case
-            assert not row.get("limited")
             assert ("auth_rejected" in row) == (case == "verified"), "verification " + case
+            if case in resets:
+                assert row["limited"] and row["failure"]["kind"] == "usage_limit", "limit " + case
+                assert row.get("limit_resets_at") == resets[case], "reset " + case
+                continue
+            assert not row.get("limited")
             if case in ("verified", "ordinary"):
                 assert row["failure"]["code"] == "api_error_401"
                 assert row["failure"]["kind"] == "permission_error"
@@ -218,6 +234,7 @@ def labels(binary, root, hub):
         child.terminate()
         assert child.wait(timeout=10) == 0
     print("PASS synthetic Codex labels, active retry and changed sign-in")
+    print("PASS Codex text reset dates, feature gate and account precedence")
 
 
 if __name__ == "__main__":

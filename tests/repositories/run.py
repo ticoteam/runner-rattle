@@ -30,7 +30,7 @@ import edits
 
 
 def managed_assignments(root, work):
-    assignment.exercise(root, work, create, BINARY)
+    assignment.exercise(root, work, create, git, BINARY)
 
 
 def local_changes(root, work):

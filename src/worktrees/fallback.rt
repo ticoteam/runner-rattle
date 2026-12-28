@@ -44,6 +44,51 @@ pub(crate) fn plain_stamp(path: &str) -> Answer<String> {
     Ok(format!("{runner}:{}:{}:{}:{}", directory.dev(), directory.ino(), marker.dev(), marker.ino()))
 }
 
+// This fixture recognizes a tiny complete config, not arbitrary Git syntax.
+// Missing evidence, duplicate entries and every unrecognized header fail.
+fn tracking(contents: &str) -> Answer<bool> {
+    let mut group = "";
+    let mut known = Vec::new();
+    let mut version = false;
+    let mut ordinary = false;
+    let mut branch = false;
+    let mut source = false;
+    let mut merge = false;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() { continue; }
+        if line.starts_with('[') {
+            group = match line {
+                "[core]" => "core",
+                "[user]" => "user",
+                "[branch \"main\"]" => { branch = true; "branch" }
+                _ => return Err(REFUSE.to_string()),
+            };
+            let heading = group.to_string();
+            if known.contains(&heading) { return Err(REFUSE.to_string()); }
+            known.push(heading);
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or_else(|| REFUSE.to_string())?;
+        let key = format!("{group}.{}", name.trim().to_ascii_lowercase());
+        if known.contains(&key) { return Err(REFUSE.to_string()); }
+        match (key.as_str(), value.trim()) {
+            ("core.repositoryformatversion", "0") => version = true,
+            ("core.bare", "false") => ordinary = true,
+            ("core.logallrefupdates", "true") => (),
+            ("core.filemode" | "core.ignorecase" | "core.precomposeunicode" | "core.symlinks", "true" | "false") => (),
+            ("user.name", "Fixture" | "Synthetic") => (),
+            ("user.email", "local@example.invalid" | "synthetic@example.invalid" | "fixture@example.invalid") => (),
+            ("branch.remote", ".") => source = true,
+            ("branch.merge", "refs/heads/fixture-upstream") => merge = true,
+            _ => return Err(REFUSE.to_string()),
+        }
+        known.push(key);
+    }
+    if !version || !ordinary || branch != source || branch != merge { return Err(REFUSE.to_string()); }
+    Ok(branch)
+}
+
 pub(super) fn ordinary(config: &Json, bot: &str, task: &str, base: &str) -> Answer<bool> {
     if !config.get("synthetic_task_fallbacks").has(bot) { return Ok(false); }
     if !approved(config, bot, base) || local(base)? != config.get("runner_id").text() {
@@ -62,16 +107,18 @@ pub(super) fn ordinary(config: &Json, bot: &str, task: &str, base: &str) -> Answ
     }
     storage::identity(base)?;
     let _gate = crate::repositories::guard(base)?;
+    let config_file = format!("{base}/.git/config");
+    let contents = regular::text(&config_file, 262144)?;
+    let configured = tracking(&contents)?;
     if git::named(base)? != "main" { return Err(REFUSE.to_string()); }
     git::head(base, "HEAD")?;
-    let contents = regular::text(&format!("{base}/.git/config"), 262144)?;
-    // Only a simple generated local main with no tracking or remote
-    // sections is positive evidence for fallback. Never fetch to decide.
-    let upstream = contents.lines().any(|line| {
-        let section = line.trim().to_ascii_lowercase();
-        section.starts_with("[branch ") || section.starts_with("[remote ")
-    });
-    if !upstream { return Ok(true); }
-    git::head(base, "@{upstream}").map_err(|_| "Cannot read the configured task upstream".to_string())?;
-    Ok(false)
+    if configured {
+        let upstream = git::head(base, "@{upstream}")
+            .map_err(|_| "Cannot read the configured task upstream".to_string())?;
+        if upstream != git::head(base, "refs/heads/fixture-upstream")? {
+            return Err(REFUSE.to_string());
+        }
+    }
+    if regular::text(&config_file, 262144)? != contents { return Err(REFUSE.to_string()); }
+    Ok(!configured)
 }

@@ -47,8 +47,7 @@ impl Manager {
             return Err("Managed checkout is not ready".to_string());
         }
         let _gate = safety::guard(&path)?;
-        sync::marker(&path, &key)?;
-        Ok(())
+        sync::admission(&path, &key, config.get("synthetic_repository_sources").get(&key).text())
     }
 
     pub fn report(&self, body: &mut Json) {

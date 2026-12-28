@@ -6,6 +6,7 @@ mod gateway;
 pub struct Material {
     gateway: gateway::Gate,
     exit: crate::services::exits::Probe,
+    model: crate::services::model_exits::Probe,
     pub plans: crate::accounts::activation::Gate,
     done: bool,
     deadline: u64,
@@ -24,6 +25,7 @@ impl Material {
         Material {
             gateway: gateway::Gate::default(),
             exit: crate::services::exits::Probe::new(a),
+            model: crate::services::model_exits::Probe::new(a),
             plans: crate::accounts::activation::Gate::new(a),
             done: !a.get("company_skills").flag(), deadline: 0, pending: None,
             listed: false, receipt: false, wanted: Vec::new(), index: 0,
@@ -31,7 +33,9 @@ impl Material {
         }
     }
 
-    pub fn ready(&self) -> bool { self.done && self.plans.ready() && self.exit.ready() }
+    pub fn ready(&self) -> bool {
+        self.done && self.plans.ready() && self.exit.ready() && self.model.ready()
+    }
 
     fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
         if self.done { return; }
@@ -95,12 +99,32 @@ impl Worker {
     pub fn poll_material(&mut self, hub: &Hub, now: u64, exits: &crate::services::exits::Book) {
         if let Err(reason) = self.check_gateway(now) { self.fail(&reason); return; }
         if let Err(reason) = self.material.exit.poll(exits, hub, now) { self.fail(reason); return; }
+        self.material.model.poll(hub, now);
         self.material.advance(hub, now, &self.directory, &self.bot, &self.aid);
+    }
+
+    pub fn settle_model_exit(&mut self, now: u64) -> Result<(), String> {
+        if !self.material.model.interrupted() || self.interrupted ||
+            self.completion.get("outcome").text() != "failed" { return Ok(()); }
+        let mut note = Json::new();
+        note.set("yielded", Json::string("The plan exit connection was interrupted"));
+        if !self.outbox.append("status", &note, now.saturating_mul(1000)) {
+            return Err("cannot record model exit interruption".to_string());
+        }
+        self.auth_refused = false;
+        self.admission.yielding = true;
+        self.completion.set("outcome", Json::string("interrupted"));
+        self.completion.set("limited", Json::Flag(false));
+        for field in ["error", "capacity", "retryable", "failure", "auth_rejected", "limit_resets_at"] {
+            self.completion.remove(field);
+        }
+        Ok(())
     }
 
     pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
         let mut env = environment::projected(&self.attempt);
         self.material.exit.project(&mut env);
+        self.material.model.project(&mut env);
         self.material.plans.process(&self.directory, &mut env)?;
         let page = matches!(self.attempt.get("make_page").get("task"), Json::Object(_));
         if !page && self.lane.starts_with("entity:") {

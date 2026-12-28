@@ -9,6 +9,37 @@ import threading
 
 from restart import Endpoint, PI
 
+JOBS = [("blocked", "held"), ("private", "absent"), ("ready", "pi"),
+        ("branch", "pi"), ("origin", "pi"), ("replaced", "pi"), ("stale", "pi")]
+
+
+def before_claim(hub, aid):
+    base, work, git = hub.base, hub.work, hub.git
+    if aid == "branch":
+        git(base, "checkout", "-qb", "different")
+    if aid == "origin":
+        git(base, "remote", "set-url", "origin", str(work / "mirrors/demo__other"))
+    if aid == "replaced":
+        moved = work / "original"
+        base.rename(moved)
+        git(work, "clone", "--no-local", "-q", "--", str(work / "mirrors/demo__available"), str(base))
+        (base / ".git/tico-managed").write_bytes((moved / ".git/tico-managed").read_bytes())
+        assert base.stat().st_ino != moved.stat().st_ino
+        assert git(base, "rev-parse", "HEAD") == git(moved, "rev-parse", "HEAD")
+
+
+def after_claim(hub, aid):
+    base, work, git = hub.base, hub.work, hub.git
+    if aid == "branch":
+        assert git(base, "branch", "--show-current") == "different"
+        git(base, "checkout", "-q", "main")
+    if aid == "origin":
+        assert git(base, "remote", "get-url", "origin") == str(work / "mirrors/demo__other")
+        git(base, "remote", "set-url", "origin", str(work / "mirrors/demo__available"))
+    if aid == "replaced":
+        base.rename(work / "substitute")
+        (work / "original").rename(base)
+
 
 class Assignments(Endpoint):
     def do_GET(self):
@@ -17,7 +48,7 @@ class Assignments(Endpoint):
         hub = self.server
         hub.lists += 1
         rows = [dict(full_name=f"demo/{key}") for key in ("held", "other", "available")]
-        if len(hub.outcomes) >= 3:
+        if len(hub.outcomes) >= len(JOBS) - 1:
             hub.invalid = True
             rows.append(dict(full_name="DEMO/available"))
         self.answer(dict(repositories=rows))
@@ -37,11 +68,11 @@ class Assignments(Endpoint):
         if self.path.endswith("/jobs/claim"):
             if not hub.first or hub.claimed != len(hub.outcomes):
                 return self.answer({})
-            jobs = [("blocked", "held"), ("private", "absent"), ("ready", "pi"), ("stale", "pi")]
-            if hub.claimed >= len(jobs) or (hub.claimed == 3 and not hub.withdrawn):
+            if hub.claimed >= len(JOBS) or (hub.claimed == len(JOBS)-1 and not hub.withdrawn):
                 return self.answer({})
-            aid, bot = jobs[hub.claimed]
+            aid, bot = JOBS[hub.claimed]
             hub.claimed += 1
+            before_claim(hub, aid)
             return self.answer(dict(attempt=dict(id=aid, bot=bot, prompt="synthetic", personal=aid == "private",
                                                  config=dict(runtime="pi"), lease_seconds=90)))
         aid = self.path.split("/")[-2]
@@ -50,13 +81,15 @@ class Assignments(Endpoint):
         if self.path.endswith("/started"):
             hub.starts.append(aid)
         if self.path.endswith("/complete"):
+            if aid not in hub.outcomes:
+                after_claim(hub, aid)
             hub.outcomes[aid] = data["outcome"]
-            if len(hub.outcomes) == 4:
+            if len(hub.outcomes) == len(JOBS):
                 hub.done.set()
         self.answer({})
 
 
-def exercise(root, work, create, binary):
+def exercise(root, work, create, git, binary):
     for key in ("held", "other", "available"):
         create(work / "sources" / key)
     (root / "fake").mkdir()
@@ -66,6 +99,7 @@ def exercise(root, work, create, binary):
     with (work / "demo__held.sync").open("x") as lock, ThreadingHTTPServer(("127.0.0.1", 0), Assignments) as hub:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         hub.claimed, hub.first, hub.lists = 0, 0, 0
+        hub.base, hub.work, hub.git = work / "bases/demo__available", work, git
         hub.states, hub.outcomes, hub.starts = {}, {}, []
         hub.invalid, hub.withdrawn, hub.done = False, False, threading.Event()
         cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="managed", token="synthetic",
@@ -83,6 +117,7 @@ def exercise(root, work, create, binary):
             assert hub.starts == ["ready"], hub.starts
             assert all((outcome == "completed") == (aid == "ready") for aid, outcome in hub.outcomes.items())
             assert (root / "observed").read_text() == "repository-fixture/bases/demo__available"
+            assert (work / "substitute/data.txt").read_text() == "first"
             assert not (work / "bases/demo__held").exists() and not (root / ".rattle-personal").exists()
             index = json.loads((work / "index.json").read_text())
             for name in ("other", "available"):

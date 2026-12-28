@@ -11,6 +11,9 @@ phase() {
         python3 ci/resources.py "$@"
     fi
 }
+# Compile fixtures without importing or executing their top-level code.
+# A broken late import must not hide syntax errors in another test module.
+phase core fixture-syntax python3 -m compileall -q -j 1 -f ci tests sqlite_bridge.py supervisor.py || fail=1
 phase core pipes python3 tests/pipes.py "$bin" || fail=1
 phase core reap python3 tests/reap/run.py "$bin" || fail=1
 if [[ ${DIALECT_LANE:-all} == all ]]; then
@@ -41,6 +44,7 @@ phase admission reserved python3 tests/reserved.py "$bin" || fail=1
 phase admission cutoff python3 tests/cutoff.py "$bin" || fail=1
 phase admission harness-pair python3 tests/harness_pair.py "$bin" || fail=1
 phase admission lazy python3 tests/lazy.py "$bin" || fail=1
+phase admission grants python3 tests/grants.py "$bin" || fail=1
 phase admission cold python3 tests/cold.py "$bin" || fail=1
 phase admission catalog python3 tests/catalog.py "$bin" || fail=1
 phase admission page python3 tests/page.py "$bin" || fail=1
