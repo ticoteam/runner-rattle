@@ -1,6 +1,6 @@
 # Checked build and proof boundary
 
-**Compiler bootstrap completed on 2026-12-28. The first checked test build failed.** No proved property is claimed here. The graph job runs a source spelling audit and resolves rules. The diagnostic job erases clauses and compiles a temporary projection with rustc. Neither executes a proof. A missed cache, missing verdict or interrupted proof is an unknown result.
+**Compiler bootstrap completed on 2026-12-28. The checked test-crate build passed on 997fb80 after the first attempts failed.** This step completed at 17:46:12 UTC. It does not establish a checked result for the application or a passing test suite. The graph job runs a source spelling audit and resolves rules. The diagnostic job erases clauses and compiles a temporary projection with rustc. Neither executes a proof. A missed cache, missing verdict or interrupted proof is an unknown result.
 
 [D72](https://github.com/ticoteam/runner-rattle/actions/runs/52344315495) and [D74](https://github.com/ticoteam/runner-rattle/actions/runs/52345441288) both rejected two thread-local destructor obligations for the flight recorder. [D76](https://github.com/ticoteam/runner-rattle/actions/runs/52348209480) replaces the thread-local values with explicit scheduler ownership. The shutdown guard removes the sender before joining the reader. No runner obligations were waived.
 

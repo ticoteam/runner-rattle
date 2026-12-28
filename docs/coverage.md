@@ -57,3 +57,7 @@ On 2026-12-28 at approximately 11:31 UTC, the delivery and worktree contributor 
 ### Parked-child cases with multiple fixtures
 
 Use one ledger row for each [pinned execution test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs#L4801-L4861). The indexed scenario for lines 4801, 4837 and 4847 is in [park.py](../tests/providers/park.py). Additional evidence in [capacity.py](../tests/providers/capacity.py) covers idle death followed by cold session resume, a completed turn immediately followed by EOF and a selected child exiting during start acknowledgment, respectively. Never add those observations to the count a second time.
+
+## D82 inventory checkpoint
+
+[8304079](https://github.com/ticoteam/runner-rattle/actions/runs/52350682410) counted 1,561 reference tests. There are 1,296 partial fixture links, 256 individual gaps within mapped areas, six gaps without a module mapping and three fresh-install exclusions. No checked pass count is inferred. The six unmapped cases cover pending-bot credential migration, reference resolution, TLS fallback, a Docker cleanup path, a repeated-checkout benchmark and panic propagation. These remain open. The detailed per-test reasons, pinned links and candidate modules are in the reference-inventory artifact.
