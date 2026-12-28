@@ -27,6 +27,7 @@ phase core delivery bash tests/delivery/test.sh "$bin" || fail=1
 phase core models bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
 phase core providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 phase core retry python3 tests/providers/retry.py "$bin" || fail=1
+phase core objectives python3 tests/providers/objectives.py "$bin" || fail=1
 phase core acp python3 tests/providers/acp.py "$bin" || fail=1
 phase core expiry python3 tests/providers/expiry.py "$bin" || fail=1
 phase core interrupted python3 tests/providers/interrupted.py "$bin" || fail=1

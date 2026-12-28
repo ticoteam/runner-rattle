@@ -66,3 +66,16 @@ At 15:56 UTC I added five pairs of synthetic Claude fallback claims. They cover 
 At 16:02 UTC I added a single replacement notice for missing, rejected, interrupted and unsuccessfully compacted sessions. It names the task checkpoint when present. A stateless bot receives task-chat guidance and no instruction to consult memory. Three supervised claims cover a first stateless task turn, a missing transcript and another resume of that task. A regular Claude fixture checks that an ordinary session can also consult memory. The unit tests bound normalized runner labels by Unicode character count and distinguish a missing thread from a transient fault.
 
 D80 connects prompt context to a generated linked Git checkout and a protected cloud fixture marker. Incoming claims cannot supply the machine, checkout or synchronization result. A marker and local systemd setting control the two machine notices. The managed session uses its local branch and explicitly describes the absence of a remote. It offers note commits only under the local note policy. The direct renderer exercises remote wording and a sync error. Shared branch guidance is still the pinned general text. Managed remote synchronization is open. On resume, identity remains visible, checkpoint text stays outside the task fingerprint and changes to the four task clock fields alone do not resend the task.
+
+### Goal explanations and Claude command discovery
+
+The last assistant answer precedes the goal judge's explanation when a
+waiting line pauses a goal. Clear requests skip that inference. The
+comparison strips the same standing suffix from both objectives.
+
+Claude readiness merges builtin commands, repository skills and commands,
+then the most recently staged company skills. The combined menu is bounded
+at 30 entries. Descriptions come from the first 8 KiB of regular files.
+Linked files are skipped. This pass reads frontmatter again at readiness
+time and has no hot cache. The generated fixture exercises discovery and
+staging, without executing any of the menu entries.

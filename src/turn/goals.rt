@@ -18,16 +18,33 @@ pub fn human(value: &Json) -> Json {
     } else { value.clone() }
 }
 
-pub fn waiting(raw: &str) -> String {
-    for line in raw.lines() {
-        let Some(i) = line.to_ascii_lowercase().find("waiting on:") else { continue };
-        let unescaped = line[i + 11..].replace("\\\"", "\"");
-        let phrase = if line[..i].ends_with('"') {
-            if let Some((left, _)) = unescaped.rsplit_once('"') { left } else { &unescaped }
-        } else { unescaped.as_str() };
-        let what = phrase.trim().trim_end_matches('\\').trim_matches(|c| matches!(c, '*' | '_' | '\'' | ' '));
-        if !what.is_empty() && !what.starts_with('<') {
-            return format!("Waiting on: {}", what.chars().take(300).collect::<String>());
+pub fn waiting(raw: &str) -> String { waiting_on(&[raw]) }
+
+// The bot's own answer comes before the goal judge's reason. A placeholder
+// quoted from the instruction does not hide a real line after it.
+pub fn waiting_on(texts: &[&str]) -> String {
+    const LABEL: &str = "waiting on:";
+    for raw in texts {
+        let lower = raw.to_ascii_lowercase();
+        let mut at = 0;
+        while let Some(found) = lower[at..].find(LABEL) {
+            let start = at + found;
+            let quoted = lower[..start].ends_with('"');
+            // Emphasis or a line break may separate the label and subject.
+            let tail = raw[start + LABEL.len()..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_'));
+            let line = tail.split('\n').next().unwrap_or("");
+            at = raw.len() - tail.len() + line.len();
+            let unescaped = line.replace("\\\"", "\"");
+            let phrase = match unescaped.rsplit_once('"') {
+                Some((left, _)) if quoted => left,
+                _ => unescaped.as_str(),
+            };
+            let what = phrase.trim().trim_end_matches('\\')
+                .trim_matches(|c: char| matches!(c, '*' | '_' | '\'' | ' '));
+            if !what.is_empty() && !what.starts_with('<') {
+                return format!("Waiting on: {}", what.chars().take(300).collect::<String>());
+            }
         }
     }
     String::new()
@@ -50,7 +67,8 @@ pub fn request(a: &Json, prior: &Json) -> Json {
     if text(goal, "status") != "active" || gid.is_empty() || yes(refs.get("command")) { return req; }
     req.set("goal_id", Json::string(gid));
     req.set("revision", goal.get("updated_at").clone());
-    req.set("expected", goal.get("objective").clone());
+    // The provider's report is compared after the same clause is removed.
+    req.set("expected", human(goal.get("objective")));
     let stamp = format!("{}@{}", gid, text(goal, "updated_at"));
     if gid == task && stamp.as_str() != prior.text() {
         req.set("action", Json::string("task"));
@@ -69,6 +87,30 @@ fn waiting_lines() {
     assert_eq!(human(&Json::Text(objective("ship"))).text(), "ship");
     let long = "x".repeat(3990);
     assert_eq!(objective(&long), long);
+}
+
+#[test]
+fn waiting_prefers_the_answer_and_skips_placeholders() {
+    assert_eq!(waiting_on(&["Waiting on: Ana", "Waiting on: CI"]), "Waiting on: Ana");
+    assert_eq!(waiting_on(&["", "\"Waiting on: CI\" holds"]), "Waiting on: CI");
+    assert_eq!(waiting_on(&["Waiting on: <what>", "nothing"]), "");
+    assert_eq!(waiting("Say \"Waiting on: <what>\".\nWaiting on: the deploy"), "Waiting on: the deploy");
+    assert_eq!(waiting("**Waiting on:**\n\n_a merge_\nlater"), "Waiting on: a merge");
+    assert_eq!(waiting("Waiting on: **"), "");
+    assert_eq!(waiting(&format!("Waiting on: {}", "é".repeat(400))).chars().count(), 312);
+}
+
+#[test]
+fn expected_objective_omits_the_clause() {
+    let mut goal = Json::new();
+    goal.set("id", Json::string("g"));
+    goal.set("status", Json::string("active"));
+    goal.set("objective", Json::Text(objective("Ship it")));
+    let mut a = Json::new();
+    a.set("chat_goal", goal);
+    let row = request(&a, &Json::Null);
+    assert_eq!(text(&row, "action"), "continue");
+    assert_eq!(text(&row, "expected"), "Ship it");
 }
 
 pub fn claude(f: &Json) -> Option<Json> {

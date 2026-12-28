@@ -1,5 +1,7 @@
 //! Validate synthetic skill bundles as UTF-8 data only. Nothing is run.
+//! Repository and staged command menus are read as descriptions only.
 use super::*;
+use crate::bot_files::regular;
 use crate::process::exchange;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -111,7 +113,15 @@ pub struct Bundle {
     pub files: Json,
 }
 
+// The menu follows the last staging result. An uninstalled or refused
+// bundle must not leave its earlier commands on offer.
 pub fn stage(dir: &str, bot: &str, bundles: &[Bundle]) -> Option<String> {
+    let staged = place(dir, bot, bundles);
+    remember_menu(dir, bot, staged.as_deref());
+    staged
+}
+
+fn place(dir: &str, bot: &str, bundles: &[Bundle]) -> Option<String> {
     if bundles.is_empty() || !crate::engine::safe(bot) || bot.starts_with('.') { return None; }
     let mut keys = Vec::new();
     for bundle in bundles {
@@ -158,4 +168,176 @@ pub fn stage(dir: &str, bot: &str, bundles: &[Bundle]) -> Option<String> {
         }
     }
     if found == plan.len() { Some(staged) } else { None }
+}
+
+const MENU: usize = 30;
+const HEAD: usize = 8192;
+
+// Plain fields of a leading frontmatter block. Indented lines continue the
+// field above, so folded and literal values become one line.
+fn frontmatter(body: &str) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut lines = body.lines();
+    if lines.next().map(|line| line.trim()) != Some("---") { return fields; }
+    for line in lines {
+        if line.trim() == "---" { break; }
+        let pair = line.split_once(':').filter(|(name, _)|
+            name.starts_with(|c: char| c.is_ascii_alphabetic()) &&
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')));
+        if let Some((name, value)) = pair {
+            let name = name.to_ascii_lowercase();
+            let value = match value.trim() {
+                ">" | "|" | ">-" | "|-" => "",
+                plain => plain.trim_matches(|c: char| matches!(c, '\'' | '"')),
+            };
+            fields.retain(|(prior, _)| *prior != name);
+            fields.push((name, value.to_string()));
+        } else if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = fields.last_mut() {
+                *value = format!("{value} {}", line.trim()).trim().to_string();
+            }
+        }
+    }
+    fields
+}
+
+fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
+    fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str()).unwrap_or("")
+}
+
+fn callable(name: &str) -> bool {
+    name.len() <= 64 && name.bytes().enumerate().all(|(i, b)|
+        b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'_' | b'-' | b':'))) &&
+        !name.is_empty()
+}
+
+fn entry(name: &str, fields: &[(String, String)]) -> Option<Json> {
+    let name = name.trim().to_lowercase();
+    if !callable(&name) { return None; }
+    let mut help = field(fields, "description").split_whitespace().collect::<Vec<_>>().join(" ");
+    if help.chars().count() > 80 {
+        let short: String = help.chars().take(79).collect();
+        help = format!("{}…", short.trim_end());
+    }
+    let mut row = Json::new();
+    row.set("name", Json::Text(name));
+    row.set("args", Json::Text(field(fields, "argument-hint").chars().take(100).collect()));
+    row.set("help", Json::Text(help));
+    row.set("kind", Json::string("harness"));
+    Some(row)
+}
+
+// Linked and special files are refused by the shared bounded reader. Only the head of a regular file is needed for its description.
+fn head(path: &str) -> Option<Vec<(String, String)>> {
+    let mut data = regular::prefix(path, HEAD as u64).ok()?;
+    data.truncate(HEAD);
+    Some(frontmatter(&String::from_utf8_lossy(&data)))
+}
+
+// Sorted names of the real folders, or of the Markdown files, in a folder.
+fn names(path: &str, folders: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) { return found; }
+    let Ok(entries) = fs::read_dir(path) else { return found };
+    for item in entries {
+        let Ok(item) = item else { continue };
+        let Ok(kind) = item.file_type() else { continue };
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let markdown = name.strip_suffix(".md").is_some_and(|stem| !stem.is_empty());
+        if (folders && kind.is_dir()) || (!folders && kind.is_file() && markdown) {
+            found.push(name.to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Skills, then commands, declared under a checkout's `.claude` folder.
+pub fn commands(root: &str) -> Vec<Json> {
+    let mut rows = Vec::new();
+    if !fs::symlink_metadata(format!("{root}/.claude")).is_ok_and(|m| m.is_dir()) { return rows; }
+    let skills = format!("{root}/.claude/skills");
+    for folder in names(&skills, true).iter().take(MENU * 2) {
+        let Some(fields) = head(&format!("{skills}/{folder}/SKILL.md")) else { continue };
+        if fields.is_empty() || field(&fields, "user-invocable").eq_ignore_ascii_case("false") { continue; }
+        let name = present(field(&fields, "name"), folder);
+        if let Some(row) = entry(name, &fields) { rows.push(row); }
+    }
+    let base = format!("{root}/.claude/commands");
+    let mut files: Vec<String> = names(&base, false).iter().map(|name| format!("{base}/{name}")).collect();
+    for folder in names(&base, true) {
+        let folder = format!("{base}/{folder}");
+        files.extend(names(&folder, false).iter().map(|name| format!("{folder}/{name}")));
+    }
+    for path in files.iter().take(MENU * 2) {
+        let Some(fields) = head(path) else { continue };
+        let leaf = path.rsplit('/').next().unwrap_or("");
+        if let Some(row) = entry(leaf.strip_suffix(".md").unwrap_or(leaf), &fields) { rows.push(row); }
+    }
+    rows
+}
+
+fn merge(rows: &mut Vec<Json>, more: Vec<Json>) {
+    for item in more {
+        if rows.len() >= MENU { break; }
+        if !rows.iter().any(|row| text(row, "name") == text(&item, "name")) { rows.push(item); }
+    }
+}
+
+fn menu_path(dir: &str, bot: &str) -> Option<String> {
+    if !crate::engine::safe(bot) || bot.starts_with('.') { return None; }
+    Some(format!("{dir}/skill-menus/{bot}.json"))
+}
+
+fn remember_menu(dir: &str, bot: &str, staged: Option<&str>) {
+    let Some(path) = menu_path(dir, bot) else { return };
+    let rows = staged.map(commands).unwrap_or_default();
+    let root = format!("{dir}/skill-menus");
+    if rows.is_empty() {
+        if fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) { let _ = fs::remove_file(&path); }
+    } else if folder(&root) {
+        let _ = regular::write(&path, Json::List(rows).stringify().as_bytes(), regular::CONTENT, false);
+    }
+}
+
+fn menu(dir: &str, bot: &str) -> Vec<Json> {
+    let saved = menu_path(dir, bot).and_then(|path| regular::text(&path, regular::CONTENT).ok());
+    saved.and_then(|body| Json::parse(&body)).map(|rows| rows.list().to_vec()).unwrap_or_default()
+}
+
+/// Harness commands first, then the checkout's, then company skills from
+/// the last staged turn. Pass an empty `repo` when no checkout is present.
+/// A harness that reports no commands is too old to run any of them.
+pub fn offered(builtins: &Json, repo: &str, dir: &str, bot: &str) -> Json {
+    let mut rows = builtins.list().to_vec();
+    if !rows.is_empty() {
+        if !repo.is_empty() { merge(&mut rows, commands(repo)); }
+        merge(&mut rows, menu(dir, bot));
+    }
+    Json::List(rows)
+}
+
+#[test]
+fn command_descriptions() {
+    let fields = frontmatter("---\nname: Deploy\ndescription: >\n  Ship the\n  site\nargument-hint: [env]\n---\nname: body");
+    let row = entry(field(&fields, "name"), &fields).unwrap();
+    assert_eq!(text(&row, "name"), "deploy");
+    assert_eq!(text(&row, "help"), "Ship the site");
+    assert_eq!(text(&row, "args"), "[env]");
+    assert!(frontmatter("name: no block").is_empty());
+    let long = vec![("description".to_string(), "é".repeat(81))];
+    assert_eq!(text(&entry("ops:run", &long).unwrap(), "help").chars().count(), 80);
+    for name in ["", "-x", "has space", "dot.name", "../up"] { assert!(entry(name, &[]).is_none()); }
+}
+
+#[test]
+fn merged_commands_keep_the_first_name_and_the_cap() {
+    let mut rows = vec![entry("compact", &[]).unwrap()];
+    let more = (0..40).map(|i| entry(&format!("c{}", i / 2), &[]).unwrap()).collect();
+    merge(&mut rows, more);
+    assert_eq!(rows.len(), 21);
+    merge(&mut rows, (0..40).map(|i| entry(&format!("d{i}"), &[]).unwrap()).collect());
+    assert_eq!(rows.len(), MENU);
+    assert_eq!(text(&rows[0], "name"), "compact");
 }

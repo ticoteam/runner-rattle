@@ -508,7 +508,7 @@ impl Worker {
                         }
                         _ => {}
                     }
-                    if kind == "goal" { self.goal.event(&mut payload); }
+                    if kind == "goal" { self.goal.event(&mut payload, self.completion.get("text").text()); }
                     rows.push((kind, payload));
                 }
                 "error" => return Err(action.get("error").text().to_string()),

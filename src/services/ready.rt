@@ -338,6 +338,12 @@ fn report(config: &Json, assignment: &Json) -> Json {
         row.set("repository_revision", Json::string(""));
     }
     controls(installed, &mut row);
+    if runtime == "claude" && row.has("commands") {
+        let state = format!("state-{}", config.get("runner_id").text());
+        let root = if present { repo.as_str() } else { "" };
+        let rows = crate::turn::skills::offered(row.get("commands"), root, &state, bot);
+        row.set("commands", rows);
+    }
     warnings.retain(|v| matches!(v, Json::Text(_)));
     problems.retain(|v| matches!(v, Json::Text(_)));
     warnings.truncate(20);

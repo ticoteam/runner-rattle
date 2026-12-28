@@ -93,7 +93,7 @@ impl Goal {
         self.between = false;
     }
 
-    pub fn event(&mut self, event: &mut Json) {
+    pub fn event(&mut self, event: &mut Json, reply: &str) {
         let record = event.get("record").text().to_string();
         if event.get("tried").flag() && (record.is_empty() || !self.tried.contains(&record)) {
             self.tried.push(record);
@@ -105,8 +105,8 @@ impl Goal {
             event.set("goal_id", self.row.get("goal_id").clone());
             event.set("revision", self.row.get("revision").clone());
         }
-        if matches!(event.get("status").text(), "met" | "paused") {
-            let waiting = goals::waiting(event.get("note").text());
+        if self.row.get("action").text() != "clear" && matches!(event.get("status").text(), "met" | "paused") {
+            let waiting = goals::waiting_on(&[reply, event.get("note").text()]);
             if !waiting.is_empty() {
                 event.set("status", Json::string("paused"));
                 event.set("note", Json::Text(waiting));
@@ -145,7 +145,7 @@ fn inferred_pause_requires_control() {
             let mut row = Json::new();
             row.set("tried", Json::Flag(true));
             row.set("status", Json::string("active"));
-            goal.event(&mut row);
+            goal.event(&mut row, "");
             assert_eq!(row.get("status").text() == "paused", controls && i == 30);
         }
         let mut native = Goal::new(&Json::Null);
