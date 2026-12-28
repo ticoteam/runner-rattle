@@ -1,0 +1,241 @@
+//! Exact search for many byte patterns. A small filter over four-byte heads
+//! picks the places worth comparing. Text that would make those comparisons
+//! expensive is searched again, one pattern at a time, in linear time. Both
+//! ways cover the same bytes, so the choice never affects what is masked.
+
+const HEAD: usize = 4;
+const SLOTS: usize = 4096;
+// Comparisons allowed for each byte of text, and for any text however short.
+const EFFORT: usize = 8;
+const ALLOWANCE: usize = 4096;
+
+pub(super) struct Matcher {
+    // Sorted and distinct.
+    forms: Vec<Vec<u8>>,
+    // One more than the index of the longest other form that begins this one,
+    // or zero.
+    within: Vec<usize>,
+    // Which heads occur, by hash. Empty when a form is shorter than a head.
+    heads: Vec<u64>,
+}
+
+fn slot(head: u32) -> usize { (head.wrapping_mul(0x9e37_79b1) >> 20) as usize }
+
+// Starts only increase, so overlap can only involve the latest span.
+// Touching spans stay separate, as they do when masked.
+fn note(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if let Some(last) = spans.last_mut() {
+        if start < last.1 { last.1 = last.1.max(end); return; }
+    }
+    spans.push((start, end));
+}
+
+// For each prefix, the length of its longest proper prefix that also ends it.
+fn borders(form: &[u8]) -> Vec<usize> {
+    let mut back = vec![0; form.len()];
+    let mut size = 0;
+    for at in 1..form.len() {
+        while size > 0 && form[size] != form[at] { size = back[size - 1]; }
+        if form[size] == form[at] { size += 1; }
+        back[at] = size;
+    }
+    back
+}
+
+impl Matcher {
+    pub(super) fn new(mut forms: Vec<Vec<u8>>) -> Matcher {
+        forms.retain(|form| !form.is_empty());
+        forms.sort_unstable();
+        forms.dedup();
+        let mut within: Vec<usize> = Vec::new();
+        for (at, form) in forms.iter().enumerate() {
+            // Any form that begins this one also begins its predecessor, or is it.
+            let mut prior = at;
+            while prior > 0 && !form.starts_with(&forms[prior - 1]) { prior = within[prior - 1]; }
+            within.push(prior);
+        }
+        let mut heads = Vec::new();
+        if forms.iter().all(|form| form.len() >= HEAD) {
+            heads = vec![0u64; SLOTS / 64];
+            for form in &forms {
+                let mut head = 0u32;
+                for byte in &form[..HEAD] { head = (head << 8) | *byte as u32; }
+                let bit = slot(head);
+                heads[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        Matcher { forms, within, heads }
+    }
+
+    /// Every byte covered by any occurrence, including occurrences that start
+    /// inside another. Overlapping spans may still be listed separately and
+    /// out of order.
+    pub(super) fn spans(&self, data: &[u8]) -> Vec<(usize, usize)> {
+        if self.forms.is_empty() { return Vec::new(); }
+        let limit = data.len().saturating_mul(EFFORT).saturating_add(ALLOWANCE);
+        match self.quick(data, limit) {
+            Some(spans) => spans,
+            None => self.linear(data),
+        }
+    }
+
+    // None when there is no filter or the comparisons exceed the limit. A
+    // partial answer is never returned.
+    fn quick(&self, data: &[u8], limit: usize) -> Option<Vec<(usize, usize)>> {
+        if self.heads.is_empty() { return None; }
+        let mut spans = Vec::new();
+        let mut effort = 0;
+        let mut head = 0u32;
+        for (at, byte) in data.iter().enumerate() {
+            head = (head << 8) | *byte as u32;
+            if at + 1 < HEAD { continue; }
+            let bit = slot(head);
+            if (self.heads[bit / 64] >> (bit % 64)) & 1 == 0 { continue; }
+            let start = at + 1 - HEAD;
+            // The longest form at one place covers all shorter ones there.
+            let size = self.longest(&data[start..], &mut effort);
+            if size > 0 { note(&mut spans, start, start + size); }
+            if effort > limit { return None; }
+        }
+        Some(spans)
+    }
+
+    // The length of the longest form that begins the text, or zero. Any such
+    // form also begins the last form sorting at or before the text, so one
+    // binary search and the chain of forms within that one are enough.
+    fn longest(&self, text: &[u8], effort: &mut usize) -> usize {
+        let mut low = 0;
+        let mut high = self.forms.len();
+        // Bytes the text shares with the forms on either side of the search.
+        // Everything between them shares at least the smaller count.
+        let mut left = 0;
+        let mut right = 0;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let form = &self.forms[mid];
+            let known = left.min(right);
+            let mut same = known;
+            while same < form.len() && same < text.len() && form[same] == text[same] { same += 1; }
+            *effort = effort.saturating_add(same - known + 1);
+            if same == form.len() || (same < text.len() && form[same] < text[same]) {
+                low = mid + 1;
+                left = same;
+            } else {
+                high = mid;
+                right = same;
+            }
+        }
+        while low > 0 {
+            *effort = effort.saturating_add(1);
+            let size = self.forms[low - 1].len();
+            if size <= left { return size; }
+            low = self.within[low - 1];
+        }
+        0
+    }
+
+    // Knuth, Morris and Pratt's search for each form in turn. The time does
+    // not depend on how repetitive the text or the form is.
+    fn linear(&self, data: &[u8]) -> Vec<(usize, usize)> {
+        let mut all = Vec::new();
+        for form in &self.forms {
+            if form.len() > data.len() { continue; }
+            let back = borders(form);
+            let mut spans = Vec::new();
+            let mut size = 0;
+            for (at, byte) in data.iter().enumerate() {
+                while size > 0 && form[size] != *byte { size = back[size - 1]; }
+                if form[size] == *byte { size += 1; }
+                if size == form.len() {
+                    note(&mut spans, at + 1 - size, at + 1);
+                    size = back[size - 1];
+                }
+            }
+            all.append(&mut spans);
+        }
+        all
+    }
+
+    // Bytes held besides the forms themselves.
+    #[cfg(test)]
+    pub(super) fn overhead(&self) -> usize { (self.within.capacity() + self.heads.capacity()) * 8 }
+}
+
+// Compare every form at every position, with no index.
+#[cfg(test)]
+fn plain(forms: &[Vec<u8>], data: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for start in 0..data.len() {
+        for form in forms {
+            if !form.is_empty() && data[start..].starts_with(form) { spans.push((start, start + form.len())); }
+        }
+    }
+    super::merge(spans)
+}
+
+#[cfg(test)]
+fn roll(seed: &mut u64, n: usize) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed % n as u64) as usize
+}
+
+#[test]
+fn both_searches_cover_what_a_plain_comparison_covers() {
+    // Two letters and a common stem make forms begin, contain and overlap
+    // each other. Every other round allows forms shorter than a head.
+    let mut seed = 0x51f1_5e2d_90ab_cdefu64;
+    for round in 0..400 {
+        let least = if round % 2 == 0 { HEAD } else { 1 };
+        let stem: Vec<u8> = (0..48).map(|_| b"ab"[roll(&mut seed, 2)]).collect();
+        let mut forms = Vec::new();
+        for _ in 0..1 + roll(&mut seed, 8) {
+            let from = roll(&mut seed, 4);
+            let size = least + roll(&mut seed, 36);
+            let mut form = stem[from..from + size].to_vec();
+            for _ in 0..roll(&mut seed, 4) { form.push(b"abc"[roll(&mut seed, 3)]); }
+            forms.push(form);
+        }
+        let mut text = Vec::new();
+        for _ in 0..12 {
+            let form = &forms[roll(&mut seed, forms.len())];
+            let cut = roll(&mut seed, 3).min(form.len());
+            text.extend_from_slice(&form[..form.len() - cut]);
+            for _ in 0..roll(&mut seed, 3) { text.push(b"abc"[roll(&mut seed, 3)]); }
+        }
+        let wanted = plain(&forms, &text);
+        let short = forms.iter().any(|form| form.len() < HEAD);
+        let matcher = Matcher::new(forms);
+        assert_eq!(super::merge(matcher.linear(&text)), wanted);
+        assert_eq!(super::merge(matcher.spans(&text)), wanted);
+        match matcher.quick(&text, usize::MAX) {
+            Some(spans) => { assert!(!short); assert_eq!(super::merge(spans), wanted); }
+            None => assert!(short),
+        }
+    }
+}
+
+#[test]
+fn costly_text_falls_back_without_losing_a_match() {
+    let mut form = b"ab".repeat(500);
+    form.push(b'c');
+    let forms = vec![form.clone(), b"abca".to_vec()];
+    let mut text = b"ab".repeat(4000);
+    text.extend_from_slice(b"ca-");
+    text.extend_from_slice(&form[2..]);
+    let matcher = Matcher::new(forms);
+    let limit = text.len() * EFFORT + ALLOWANCE;
+    assert!(matcher.quick(&text, limit).is_none());
+    // The long form ends one byte before the short one does.
+    assert_eq!(super::merge(matcher.spans(&text)), vec![(7000, 8002)]);
+}
+
+#[test]
+fn short_forms_and_no_forms_are_handled() {
+    let matcher = Matcher::new(vec![b"xy".to_vec(), Vec::new(), b"xyzzy".to_vec(), b"xy".to_vec()]);
+    assert!(matcher.quick(b"xyzzy", usize::MAX).is_none());
+    assert_eq!(super::merge(matcher.spans(b"xyxy-xyzzy")), vec![(0, 2), (2, 4), (5, 10)]);
+    assert!(matcher.spans(b"").is_empty());
+    assert!(Matcher::new(Vec::new()).spans(b"anything").is_empty());
+}

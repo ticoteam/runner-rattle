@@ -1,6 +1,11 @@
 //! Exact text scrubbing for synthetic grants. Match before clipping so
 //! truncation cannot leave an otherwise recognizable fragment in a report.
+mod matcher;
+
 use crate::json::Json;
+use matcher::Matcher;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 const MASK: &str = "••••";
 
@@ -277,13 +282,27 @@ fn merge(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     joined
 }
 
-// Build escaped spellings once for a host, including when it is reused.
+type Prepared = RefCell<Option<Arc<Matcher>>>;
+
+// Use the prepared matcher, or build it now from every spelling.
+fn prepared(slot: &Prepared, spell: impl FnOnce() -> Vec<Vec<u8>>) -> Arc<Matcher> {
+    let ready = slot.borrow().clone();
+    if let Some(matcher) = ready { return matcher; }
+    let matcher = Arc::new(Matcher::new(spell()));
+    *slot.borrow_mut() = Some(matcher.clone());
+    matcher
+}
+
+// Values are only noted when they arrive. The first text after a change
+// builds their spellings. Later text and clones made afterward reuse them.
 // Numeric codes are a separate class and never become substring patterns.
 #[derive(Default, Clone)]
 pub struct Masks {
-    forms: Vec<String>,
-    wide: Vec<Vec<u8>>,
+    values: Vec<String>,
     codes: Vec<String>,
+    text: Prepared,
+    // UTF-16 as raw bytes, needed only before decoding.
+    wide: Prepared,
 }
 
 impl Masks {
@@ -294,11 +313,22 @@ impl Masks {
     }
 
     fn learn(&mut self, value: &str) {
-        variants(&mut self.forms, value);
-        for little in [true, false] {
-            let bytes = utf16(value, little);
-            if !self.wide.contains(&bytes) { self.wide.push(bytes); }
-        }
+        if value.is_empty() || self.values.iter().any(|prior| prior == value) { return; }
+        self.values.push(value.to_string());
+        self.text = RefCell::new(None);
+        self.wide = RefCell::new(None);
+    }
+
+    fn matcher(&self) -> Arc<Matcher> {
+        prepared(&self.text, || {
+            let mut all = Vec::new();
+            for value in &self.values {
+                let mut forms = Vec::new();
+                variants(&mut forms, value);
+                for form in forms { all.push(form.into_bytes()); }
+            }
+            all
+        })
     }
 
     pub fn add(&mut self, value: &str) {
@@ -330,7 +360,15 @@ impl Masks {
         }
     }
 
-    pub fn empty(&self) -> bool { self.forms.is_empty() && self.codes.is_empty() }
+    pub fn empty(&self) -> bool { self.values.is_empty() && self.codes.is_empty() }
+
+    /// Known values, then codes, for finding browser fields to cover before a
+    /// picture is taken. Text still matches a code only as a whole number.
+    pub fn browser_values(&self) -> Vec<String> {
+        let mut found = self.values.clone();
+        for code in &self.codes { add(&mut found, code.clone()); }
+        found
+    }
 
     // Mark digit runs within one stretch that are exactly a known code.
     fn runs(&self, data: &[u8], from: usize, to: usize, spans: &mut Vec<(usize, usize)>) {
@@ -365,17 +403,8 @@ impl Masks {
 
     pub fn apply(&self, text: &str) -> String {
         if self.empty() { return text.to_string(); }
-        let mut spans = Vec::new();
-        for pattern in &self.forms {
-            // A repeated prefix can start a second occurrence inside the
-            // first one. Advance a single character to retain that overlap.
-            let mut offset = 0;
-            while let Some(at) = text[offset..].find(pattern.as_str()) {
-                let start = offset + at;
-                spans.push((start, start + pattern.len()));
-                offset = start + pattern.chars().next().unwrap().len_utf8();
-            }
-        }
+        // Every spelling is valid UTF-8, so matches fall on character boundaries.
+        let spans = self.matcher().spans(text.as_bytes());
         let mut output = String::new();
         let mut cursor = 0;
         for (start, end) in self.cover(text.as_bytes(), spans) {
@@ -390,12 +419,11 @@ impl Masks {
     // Raw output before any decoding. Unknown bytes stay as they are, and a
     // non-ASCII value in UTF-16 is still recognizable here.
     pub fn bytes(&self, data: &[u8]) -> Vec<u8> {
-        let mut spans = Vec::new();
-        for pattern in self.forms.iter().map(|v| v.as_bytes()).chain(self.wide.iter().map(|v| v.as_slice())) {
-            for (start, part) in data.windows(pattern.len()).enumerate() {
-                if part == pattern { spans.push((start, start + pattern.len())); }
-            }
-        }
+        let mut spans = self.matcher().spans(data);
+        let wide = prepared(&self.wide, || {
+            self.values.iter().flat_map(|v| [utf16(v, true), utf16(v, false)]).collect()
+        });
+        spans.append(&mut wide.spans(data));
         let mut output = Vec::new();
         let mut cursor = 0;
         for (start, end) in self.cover(data, spans) {
@@ -524,6 +552,66 @@ fn a_code_beside_a_masked_value_is_masked() {
     assert_eq!(masks.apply("demo-grant-x9287082"), "••••••••");
     assert_eq!(masks.apply("demo-grant-x92870821 1287082"), "••••2870821 1287082");
     assert_eq!(masks.bytes(b"\xff287082 2870820"), [b"\xff".as_slice(), MASK.as_bytes(), b" 2870820"].concat());
+}
+
+// Synthetic labels of about 2,000 characters that all begin alike.
+#[cfg(test)]
+fn alike(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("synthetic-label-with-a-long-common-beginning.{i:04}{}", "aB3_xY9-".repeat(244))).collect()
+}
+
+#[test]
+fn listing_and_noting_values_builds_nothing() {
+    let labels = alike(3);
+    let mut env = Json::new();
+    for (i, label) in labels.iter().enumerate() { env.set(&format!("DEMO_{i}_TOKEN"), Json::string(label)); }
+    let listed = environment(&env);
+    assert_eq!(listed.len(), 3);
+    let mut masks = Masks::new(&listed);
+    masks.add("demo-late-label");
+    assert!(!masks.empty());
+    assert!(masks.text.borrow().is_none() && masks.wide.borrow().is_none());
+    for label in &labels { assert_eq!(masks.apply(&format!("x {label} y")), "x •••• y"); }
+    assert_eq!(masks.apply("demo-late-label"), MASK);
+    // Text never needs the raw UTF-16 patterns.
+    assert!(masks.text.borrow().is_some() && masks.wide.borrow().is_none());
+}
+
+#[test]
+fn one_build_serves_until_a_new_value_arrives() {
+    let mut masks = Masks::new(&["demo-first-label".to_string()]);
+    let first = masks.matcher();
+    masks.add("demo-first-label");
+    let copy = masks.clone();
+    assert!(Arc::ptr_eq(&first, &masks.matcher()) && Arc::ptr_eq(&first, &copy.matcher()));
+    let mut config = Json::new();
+    config.set("synthetic_login_masks", Json::List(vec![Json::string("pw12")]));
+    masks.include(&config);
+    assert_eq!(masks.apply("demo-first-label pw12"), "•••• ••••");
+    assert!(!Arc::ptr_eq(&first, &masks.matcher()));
+    // The copy was taken before the login and keeps its own list.
+    assert_eq!(copy.apply("demo-first-label pw12"), "•••• pw12");
+}
+
+#[test]
+fn index_stays_small_for_long_values_that_begin_alike() {
+    let labels = alike(20);
+    let masks = Masks::new(&labels[..19]);
+    assert!(masks.matcher().overhead() < 16384);
+    let near = &labels[1][..labels[1].len() - 1];
+    assert_eq!(masks.apply(&format!("{}{} {} {near}", labels[1], labels[0], labels[19])),
+        format!("•••••••• {} {near}", labels[19]));
+}
+
+#[test]
+fn browser_values_include_codes_that_text_matches_only_whole() {
+    let mut config = Json::new();
+    config.set("synthetic_login_masks", Json::List(vec![Json::string("pw12")]));
+    config.set("synthetic_code_masks", Json::List(vec![Json::string("056088")]));
+    let mut masks = Masks::default();
+    masks.include(&config);
+    assert_eq!(masks.browser_values(), vec!["pw12".to_string(), "056088".to_string()]);
+    assert_eq!(masks.apply("056088 10560881"), "•••• 10560881");
 }
 
 #[test]

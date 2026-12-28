@@ -1,4 +1,11 @@
 {
+  "src/redact.rs:1325": ["src/flight/redaction.rt","listing_and_noting_values_builds_nothing"],
+  "src/redact.rs:1346": ["src/flight/redaction/matcher.rt","costly_text_falls_back_without_losing_a_match, cost threshold only"],
+  "src/redact.rs:1377": ["src/flight/redaction.rt","index_stays_small_for_long_values_that_begin_alike, index arrays only"],
+  "src/redact.rs:1400": ["src/flight/redaction.rt","one_build_serves_until_a_new_value_arrives, per copy"],
+  "src/redact.rs:1433": ["src/flight/redaction.rt","index_stays_small_for_long_values_that_begin_alike, 19 labels"],
+  "src/redact.rs:1458": ["tests/flight/matcher.py","test_mixtures, union of overlapping occurrences"],
+  "src/redact.rs:1526": ["src/flight/redaction.rt","browser_values_include_codes_that_text_matches_only_whole, unit only"],
   "src/hosts/pi.rs:3740": ["tests/providers/pi_lifetime.py","managed refusal, warm home and reaping after exit and stop"],
   "src/hosts/codex_models.rs:167": ["src/services/runtime/stamps.rt","unit only, timestamp and post-spawn page selection"],
   "src/browser/outline.rs:165": ["tests/integrations/page_files.py","byte bound and supplied document outline"],

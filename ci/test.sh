@@ -87,6 +87,7 @@ phase admission offers python3 tests/capabilities.py "$bin" "$ref" || fail=1
 phase admission lane-matrix python3 tests/lane_matrix.py "$bin" "$ref" || fail=1
 phase services services bash tests/services/run.sh "$bin" "$ref" || fail=1
 phase services flight python3 tests/flight/check.py "$bin" || fail=1
+phase services matcher python3 tests/flight/matcher.py "$bin" || fail=1
 phase services diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1
 phase services capture python3 tests/flight/stream.py "$bin" || fail=1
 phase services integrations python3 tests/integrations/check.py "$bin" || fail=1
