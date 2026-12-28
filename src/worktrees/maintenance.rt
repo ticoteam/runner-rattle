@@ -48,6 +48,12 @@ impl Maintenance {
         self.departures.assigned(config, rows, now);
     }
 
+    pub fn guard_assignments(&mut self, config: &Json, blocked: bool) {
+        if blocked && super::departures::local(config) {
+            self.departures.invalidate();
+        }
+    }
+
     // A full batch consumes the current assignment snapshot. A heartbeat
     // composed from cached rows must never authorize another removal.
     pub fn needs_assignments(&mut self) -> bool {
@@ -197,6 +203,10 @@ impl Maintenance {
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
         if active.is_empty() && self.departures.ready(now) && !self.pending() {
+            if super::departures::local(config) {
+                self.departures.step(config, now);
+                return false;
+            }
             self.refresh_assignments = self.departures.batch(config, now);
             return self.refresh_assignments;
         }

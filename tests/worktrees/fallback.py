@@ -13,8 +13,17 @@ from restart import Endpoint
 
 
 PI = """
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys
 home = pathlib.Path(os.environ["HOME"])
+lease = os.environ.get("TICO_LEASE_FILE")
+if lease:
+    label = pathlib.Path(lease)
+    assert label.read_text() == "fixture-separate"
+    def stopping(*_):
+        if label.read_text() == "":
+            (home / "pi-revoked").touch()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stopping)
 for line in sys.stdin:
     row = json.loads(line)
     if row.get("type") != "prompt":
@@ -23,6 +32,9 @@ for line in sys.stdin:
         f.write(str(pathlib.Path.cwd().relative_to(home)) + "\\n")
     print(json.dumps(dict(type="message_end", message=dict(role="assistant", content="ok"))), flush=True)
     print(json.dumps(dict(type="agent_settled")), flush=True)
+    if lease:
+        while True:
+            signal.pause()
 """
 
 UNSUPPORTED = {
@@ -53,6 +65,7 @@ class Tasks(Endpoint):
             aid, bot, memory = JOBS[hub.index]
             hub.index += 1
             return self.answer(dict(attempt=dict(id=aid, bot=bot, task=dict(id="job"), lane="task:job",
+                synthetic_lease=aid == "separate",
                 config=dict(runtime="pi", memory_pass=memory), prompt="fixture", lease_seconds=90)))
         aid = self.path.split("/")[-2]
         if self.path.endswith("/started"):
@@ -113,6 +126,7 @@ def exercise(binary, supervisor):
                 "projects/sessions/bot-tracked/job"]
             assert (root / "projects/sessions/bot-session/job/.git").is_file()
             assert not (root / ".rattle-personal/bases/session/memory-separate").exists()
+            assert (root / "pi-revoked").is_file(), "Pi must lose the fixture label before TERM"
             for bot in ("plain", "other", "local", "broken", "unresolved", *UNSUPPORTED):
                 assert not (root / f"projects/sessions/bot-{bot}/job").exists()
             for bot, fragment in UNSUPPORTED.items():

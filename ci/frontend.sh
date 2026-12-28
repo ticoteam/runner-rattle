@@ -27,14 +27,21 @@ case "$CACHE_STATE" in
     *) echo "unexpected stage cache" >&2; exit 1 ;;
 esac
 sha256sum "$tool"
-args=(--crate-name runner --env "runner/TICO_BUILD_ID=$(python3 ci/stamp.py)" --tests --threads 1)
+args=(--crate-name runner --env "runner/TICO_BUILD_ID=$(python3 ci/stamp.py)" --threads 1)
 for crate in core std; do
     args+=(--interface "$interfaces/$crate.interface" --codegen-interface "$interfaces/$crate.codegen-interface")
 done
-python3 ci/resources.py runner-interface "$tool" interface "${args[@]}" --output runner.rti src/main.rt
+python3 ci/resources.py runner-interface "$tool" interface "${args[@]}" --tests --output runner.rti src/main.rt
+test -s runner.rti
 if [[ $CACHE_STATE == *-reference ]]; then
     # Stage 1 has neither the optimizer's bodies step nor a prover.
-    python3 ci/resources.py runner-object "$tool" object --baseline "${args[@]}" --output runner.rto src/main.rt
+    python3 ci/resources.py runner-object "$tool" object --baseline "${args[@]}" --tests --output runner-tests.rto src/main.rt
+    python3 ci/resources.py runner-application "$tool" object --baseline "${args[@]}" --output runner.rto src/main.rt
+    test -s runner-tests.rto && test -s runner.rto || exit 1
+    wc -c runner.rti runner-tests.rto runner.rto
+    sha256sum runner.rti runner-tests.rto runner.rto
 else
-    python3 ci/resources.py runner-bodies "$tool" bodies "${args[@]}" --output runner.rtb src/main.rt
+    python3 ci/resources.py runner-bodies "$tool" bodies "${args[@]}" --tests --output runner.rtb src/main.rt
+    test -s runner.rtb
+    wc -c runner.rti runner.rtb
 fi

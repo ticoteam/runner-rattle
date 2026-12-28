@@ -129,13 +129,14 @@ pub(super) fn blocked(workers: &[Worker], config: &Json) -> Vec<bool> {
     let scoped = |w: &Worker| !w.cwd.is_empty() && w.cwd != projects && !(w.sealed && w.exited);
     let mut held = Vec::new();
     for (index, w) in workers.iter().enumerate() {
-        if !scoped(w) || already_holds(w) { held.push(false); continue; }
+        if (!scoped(w) && w.keeper_thread.is_empty()) || already_holds(w) { held.push(false); continue; }
         let person = admission::person(w.attempt.get("message"));
         let waiting = workers.iter().enumerate().any(|(position, other)| {
-            if position == index || !scoped(other) ||
-                !((w.bot == other.bot && w.lane == other.lane) || overlaps(&w.cwd, &other.cwd)) {
-                return false;
-            }
+            if position == index || (other.sealed && other.exited) { return false; }
+            let same_session = !w.keeper_thread.is_empty() && w.keeper_thread == other.keeper_thread;
+            let common_root = scoped(w) && scoped(other) &&
+                ((w.bot == other.bot && w.lane == other.lane) || overlaps(&w.cwd, &other.cwd));
+            if !same_session && !common_root { return false; }
             if already_holds(other) { return true; }
             if other.interrupted || other.completion.has("outcome") { return false; }
             let their_priority = admission::person(other.attempt.get("message"));

@@ -1,6 +1,7 @@
 //! One scheduler owns the admission, lease and upload state. HTTP requests
 //! progress independently of the child stream and of other attempts.
 mod worker;
+mod retiring;
 mod admission;
 mod users;
 mod checkouts;
@@ -64,7 +65,13 @@ fn schedule(queue: &mut Vec<Pending>, purpose: &'static str, aid: &str, call: Ca
     queue.push(Pending { purpose, aid: aid.to_string(), call, sent });
 }
 
-struct Claim { key: String, body: String, since: u64, lanes: bool }
+struct Claim {
+    key: String,
+    body: String,
+    since: u64,
+    lanes: bool,
+    freed: bool,
+}
 
 struct Engine {
     config_path: String,
@@ -91,6 +98,7 @@ struct Engine {
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
     parked: Vec<Parked>,
+    retiring: retiring::Retiring,
     users: users::Pool,
     requests: Vec<Pending>,
     load: delivery::Load,
@@ -202,7 +210,7 @@ impl Engine {
             let maintaining = self.repositories.loading() || self.worktree_maintenance.loading();
             if !crate::lifecycle::new_claim(blocked, self.stopping, maintaining) { return Ok(()); }
             let lanes = now >= self.lanes_after && !self.legacy_once;
-            self.claim = Some(Claim { key: id()?, body: self.claim_body(lanes), since: now, lanes });
+            self.claim = Some(Claim { key: id()?, body: self.claim_body(lanes), since: now, lanes, freed: false });
             self.legacy_once = false;
         }
         if let Some(c) = &self.claim {
@@ -377,6 +385,8 @@ impl Engine {
             && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
             && !crate::turn::sessions::stateless_chat(&attempt);
         if keep { reg.set("thread", Json::string(thread)); }
+        let keeper_thread = if self.config.get("keep_warm").flag() { thread.to_string() }
+            else { String::new() };
         // Pi changes effort over stdin. Other launch inputs still select
         // a fresh process, including model and synthetic grant changes.
         let mut launch = attempt.get("config").clone();
@@ -401,8 +411,8 @@ impl Engine {
                     self.parked[index].host.quiet_child(&self.parked[index].child) { index += 1; }
                 else {
                     let old = self.parked.remove(index);
-                    old.stop();
                     self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                    self.retiring.retire(old);
                 }
             }
         }
@@ -412,6 +422,7 @@ impl Engine {
         if plans_ok && w.material.plans.ready() { self.services.account_start(&w.attempt); }
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
+        w.keeper_thread = keeper_thread;
         w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
             && !w.attempt.get("config").get("memory_pass").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
@@ -547,6 +558,7 @@ impl Engine {
                 if reply.retry() { return Ok(()); }
                 let original = self.claim.take();
                 let replay = original.as_ref().is_some_and(|c| c.since != r.sent);
+                let freed = original.as_ref().is_some_and(|c| c.freed);
                 if reply.status == 422 && original.is_some_and(|c| c.lanes) {
                     if body.get("error").get("detail").text().contains("start_places") {
                         self.places = false;
@@ -562,6 +574,10 @@ impl Engine {
                     if matches!(body.get("attempt"), Json::Object(_)) {
                         self.admit(body.get("attempt").clone(), now, replay, r.sent)?;
                         self.wait = crate::lifecycle::claim_wait(self.wait, true);
+                        self.next_claim = now;
+                    } else if freed {
+                        // The empty answer only covers lanes in the original
+                        // request. Rebuild it once without entering idle backoff.
                         self.next_claim = now;
                     } else {
                         self.empty_claim = true;
@@ -649,7 +665,7 @@ impl Engine {
                             let result = if w.prepared_handle.is_some_and(|picked| picked != handle || parked.is_none()) {
                                 Err("Prepared provider exited during start. Held for review".to_string())
                             } else if let Some(index) = parked {
-                                w.resume(self.parked.remove(index), now)
+                                w.resume(self.parked.remove(index), &mut self.retiring, now)
                             } else { w.start(now) };
                             if let Err(reason) = result { w.fail(&reason); }
                         }
@@ -682,6 +698,12 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
+            // Invalidate the local sweep before it can act, even when an
+            // assignment wake is queued behind another maintenance request.
+            let uncertain = self.sync_due || self.has("assignments", "") ||
+                self.events.assignment_pending() ||
+                (self.config.get("synthetic_events").flag() && !self.events.live());
+            self.worktree_maintenance.guard_assignments(&self.config, uncertain);
             self.services.harness_hint(self.events.live(), self.events.wants("config", None));
             if self.config.has("harness_versions") {
                 let mut active = Vec::new();
@@ -778,11 +800,15 @@ impl Engine {
             self.beat = now;
         }
         self.services.account_keepers(state.get("parked"));
-        self.parked.retain(|p| {
-            let live = state.get("parked").list().iter().any(|s| s.get("handle").number() == p.handle);
-            if !live { p.stop(); }
-            live
-        });
+        let mut index = 0;
+        while index < self.parked.len() {
+            let handle = self.parked[index].handle;
+            if state.get("parked").list().iter().any(|s| s.get("handle").number() == handle) {
+                index += 1;
+            } else {
+                self.retiring.retire(self.parked.remove(index));
+            }
+        }
         let holds = self.services.close(self.stopping || state.get("draining").flag() ||
             !self.restart_since.text().is_empty());
         if state.get("restart_ready").flag() && !self.stopping && !holds {
@@ -801,7 +827,7 @@ impl Engine {
             self.stopping = true;
             self.lifecycle.apply(&event("shutdown", "", now));
             self.services.shutdown();
-            for p in self.parked.drain(..) { p.stop(); }
+            for p in self.parked.drain(..) { self.retiring.retire(p); }
         }
         for a in state.get("renew_due").list() {
             let aid = a.text();
@@ -907,6 +933,18 @@ impl Engine {
                 }
                 w.drive_busy(now, permitted);
                 let prepared = s.get("prepared_handle").number();
+                // A cold launch can allocate its child before start ACK.
+                // Retire an incompatible keeper first, then recheck every
+                // poll so stops added while waiting also hold the launch.
+                if permitted && !w.started && !w.interrupted && !w.completion.has("outcome") &&
+                    !blocked.get(slot).copied().unwrap_or(false) && !w.keeper_thread.is_empty() {
+                    if let Some(i) = self.parked.iter().position(|p|
+                        p.thread == w.keeper_thread && p.handle != prepared) {
+                        let old = self.parked.remove(i);
+                        self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                        self.retiring.retire(old);
+                    }
+                }
                 let allocated = self.parked.iter().find(|p| p.handle == prepared);
                 let held = self.health.held.filter(|_| admission::fresh_allocation(
                     w.started, w.host.allocated(), allocated.is_some(), w.admission.unconfirmed()));
@@ -963,7 +1001,7 @@ impl Engine {
                     w.completion.has("outcome") && !w.exited {
                     // Keep renewing while the provider releases its private checkout.
                     if w.stopping == 0 {
-                        w.close();
+                        w.close()?;
                         w.stopping = now.saturating_add(2000);
                     } else if now >= w.stopping {
                         w.kill();
@@ -1026,6 +1064,7 @@ impl Engine {
                     self.lifecycle.apply(&finished);
                     if park {
                         self.parked.push(Parked {
+                            thread: w.keeper_thread.clone(),
                             scope: std::mem::take(&mut w.scope),
                             handle: s.get("handle").number(), owner: w.aid.clone(), busy,
                             child: std::mem::take(&mut w.child),
@@ -1034,7 +1073,8 @@ impl Engine {
                         w.exited = true;
                     }
                     self.next_claim = now;
-                } else if permitted && !w.interrupted && blocked.get(slot).copied().unwrap_or(false) {
+                } else if permitted && !w.interrupted && (blocked.get(slot).copied().unwrap_or(false) ||
+                    (!w.started && self.retiring.waiting(&w.keeper_thread))) {
                     checkouts::wait(w, &self.hub, &mut self.requests, now);
                 } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
                     if !w.started && !w.recovery.probed {
@@ -1054,7 +1094,7 @@ impl Engine {
                         if let Some(i) = self.parked.iter().position(|p| self.users.retiring(&p.child)) {
                             let old = self.parked.remove(i);
                             self.lifecycle.apply(&event("end_ran", &old.owner, now));
-                            old.stop();
+                            self.retiring.retire(old);
                         }
                         if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
                             self.lifecycle.apply(&event("start_sent", &w.aid, now));
@@ -1094,6 +1134,10 @@ impl Engine {
             }
         }
         self.workers.retain(|w| !w.exited || !w.outbox.closed());
+        if self.workers.len() < before {
+            if let Some(claim) = &mut self.claim { claim.freed = true; }
+            else { self.next_claim = now; }
+        }
         self.finished += (before - self.workers.len()) as u64;
         self.claim(now, state.get("blocked").flag())?;
         Ok(())
@@ -1115,6 +1159,7 @@ impl Engine {
         for row in poll.get("events").list() {
             let key = row.get("id").text();
             if key.starts_with("svc-") { self.services.event(row); continue; }
+            if row.get("op").text() == "exit" { self.retiring.exited(key); }
             if row.get("op").text() == "exit" && !self.workers.iter().any(|w| w.child == key) {
                 self.users.release(key);
             }
@@ -1127,8 +1172,8 @@ impl Engine {
                 }
                 if matches!(row.get("op").text(), "exit" | "eof") {
                     let old = self.parked.remove(i);
-                    if row.get("op").text() == "eof" { old.stop(); }
                     self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                    if row.get("op").text() == "eof" { self.retiring.retire(old); }
                 }
                 continue;
             }
@@ -1271,6 +1316,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         diagnostics: diagnostics::Queue::new(),
         faults,
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
+        retiring: retiring::Retiring::default(),
         load: delivery::Load::new(), claim: None, lanes_after: 0, legacy_once: false, places: false,
         ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };

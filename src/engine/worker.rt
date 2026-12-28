@@ -28,6 +28,7 @@ fn tool_start_belongs_to_this_turn() {
 }
 
 pub struct Parked {
+    pub thread: String,
     pub scope: crate::isolation::scope::Scope,
     pub child: String,
     pub handle: u64,
@@ -100,6 +101,7 @@ pub struct Worker {
     pub windows: Vec<crate::accounts::Window>,
     pub tools_ran: bool,
     pub keep: bool,
+    pub keeper_thread: String,
     pub watch: bool,
     pub watch_note: String,
 }
@@ -135,6 +137,7 @@ impl Worker {
             recovery: super::resume::Recovery::default(),
             capacity: super::capacity::Capacity::default(),
             windows: Vec::new(),
+            keeper_thread: String::new(),
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -258,15 +261,18 @@ impl Worker {
         Ok(())
     }
 
-    pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
+    pub(super) fn resume(&mut self, parked: Parked, retiring: &mut super::retiring::Retiring, now: u64) -> Result<(), String> {
         if !parked.host.transcript_current() {
-            parked.stop();
+            retiring.retire(parked);
             self.interrupted = true;
             self.exited = true;
             return Err("Saved transcript changed during start. Held for review".to_string());
         }
         self.stream.attached(self.attempt.get("config").get("runtime").text());
-        crate::state::running(&self.directory, &self.aid)?;
+        if let Err(reason) = crate::state::running(&self.directory, &self.aid) {
+            retiring.retire(parked);
+            return Err(reason);
+        }
         self.mark("started", now);
         self.timings.harness(true);
         self.host = parked.host;
@@ -663,7 +669,7 @@ impl Worker {
         self.revoke_material()?;
         if !self.exited {
             if self.stopping == 0 {
-                self.close();
+                self.close()?;
                 self.stopping = now + 2000;
             } else if now >= self.stopping { self.kill(); }
             return Ok(());
@@ -734,7 +740,7 @@ impl Worker {
             if self.started || !self.outbox.returned() { return Err("cannot seal returned attempt".to_string()); }
             self.sealed = true;
             self.stopping = now + 2000;
-            self.close();
+            self.close()?;
             return Ok(event("exit", &self.aid, now));
         }
         if self.admission.held_for_review {
@@ -759,15 +765,19 @@ impl Worker {
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;
-        if !park && !(self.watch && self.exited) { self.close(); }
+        if !park && !(self.watch && self.exited) { self.close()?; }
         Ok(event(if park { "finish" } else { "exit" }, &self.aid, now))
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<(), String> {
+        // Checkout and voice cleanup can precede finish. A child receiving
+        // EOF or TERM must already have lost the disposable label.
+        self.revoke_material()?;
         for mut action in providers::dispatch(&mut self.host, &Json::op("close")) {
             action.set("id", Json::string(&self.child));
             let _ = process::exchange(&action);
         }
+        Ok(())
     }
 
     pub fn kill(&self) {

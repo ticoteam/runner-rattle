@@ -263,7 +263,7 @@ impl Worker {
         if let Some(since) = self.voice.cancel_at {
             if now.saturating_sub(since) >= 2000 {
                 if self.voice.closing { self.completion.set("outcome", s("completed")); }
-                else { self.voice.restart = true; self.kill(); }
+                else { self.voice.restart = true; self.revoke_material()?; self.kill(); }
                 self.voice.cancel_at = None;
             }
             return Ok(());
@@ -275,7 +275,7 @@ impl Worker {
         }
         if self.voice.restart && !self.exited {
             self.voice.pending = None;
-            self.close();
+            self.close()?;
             if self.stopping == 0 { self.stopping = now + 2000; }
             else if now >= self.stopping { self.kill(); }
             return Ok(());

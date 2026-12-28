@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread, Event
 
 ROOT = Path(__file__).resolve().parents[2]
-LABELS = ("bare", "lend", "relend", "unlabeled", "denied", "reserved", "single")
+LABELS = ("bare", "lend", "relend", "unlabeled", "denied", "reserved", "stopacp", "single")
 CASES = ("warm", "again", "skills", "cached", "link", "none", *LABELS)
 FILES = [dict(path="docs/guide.txt", content="fixture guide"), dict(path="SKILL.md", content="# Héllo")]
 CANONICAL = json.dumps(sorted(FILES, key=lambda f: f["path"]), sort_keys=True,
@@ -54,6 +54,44 @@ for line in sys.stdin:
             record("released")
         break
 '''
+ACP = r'''
+import json, os, signal, sys
+from pathlib import Path
+
+folder = Path(__file__).parent
+if os.environ.get("TICO_FIXTURE_CASE") != "stopacp":
+    (folder / "unexpected").touch()
+    sys.exit(1)
+
+label = Path(os.environ["TICO_LEASE_FILE"])
+assert label.read_text() == "fixture-stopacp"
+
+def stopping(*_):
+    if label.read_text() == "":
+        (folder / "acp-revoked").touch()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, stopping)
+def read(method):
+    req = json.loads(sys.stdin.readline())
+    assert req["method"] == method
+    return req["id"]
+
+def send(**row):
+    print(json.dumps(row), flush=True)
+
+send(id=read("initialize"), result={})
+send(id=read("authenticate"), result={})
+send(id=read("session/new"), result=dict(sessionId="fixture-acp"))
+prompt = read("session/prompt")
+send(method="session/update", params=dict(sessionId="fixture-acp", update=dict(
+     sessionUpdate="agent_message_chunk", content=dict(type="text", text="stopacp"))))
+send(id=prompt, result=dict(stopReason="end_turn"))
+while True:
+    signal.pause()
+'''
+
+
 FAKE = r'''
 import os, sys, json
 from pathlib import Path
@@ -141,6 +179,10 @@ class Handler(BaseHTTPRequestHandler):
                 if case == "single":
                     attempt["bot"] = "one"
                     del attempt["thread_id"]
+                if case == "stopacp":
+                    attempt.update(bot="stopacp", config=dict(runtime="antigravity"),
+                                   fixture_environment=dict(TICO_FIXTURE_CASE=case))
+                    del attempt["thread_id"]
                 if case in ("denied", "reserved"):
                     attempt.update(bot="other", config=dict(runtime="antigravity"))
                     occupied = hub.root / "state-material/warm" / ("turn-" + case)
@@ -201,8 +243,7 @@ def run(root, binary, server):
     (root / "fake").mkdir()
     (root / "fake/pi.py").write_text(FAKE)
     (root / "fake/claude.py").write_text(CLAUDE)
-    (root / "fake/antigravity.py").write_text(
-        'from pathlib import Path\nPath(__file__).with_name("unexpected").touch()\n')
+    (root / "fake/antigravity.py").write_text(ACP)
     (root / "untouched").write_text("control")
     cfg = dict(url=f"http://127.0.0.1:{server.server_port}", runner_id="material",
                token="synthetic", projects_dir="projects", keep_warm=True, capacity=1)
@@ -243,6 +284,7 @@ def run(root, binary, server):
           "launch", "bare", "launch", "lend", "relend", "launch", "unlabeled", "launch", "single", "released"],
           "one process per lease mode, blank on close")
     check(server.fetches == 1, "skill cache missed")
+    check((root / "fake/acp-revoked").is_file(), "ACP must lose its fixture label before TERM")
     check(server.receipts == ["skills", "cached"] and not server.errors, "skill receipt or lease")
     check(server.linked and (root / "untouched").read_text() == "control", "link isolation")
 

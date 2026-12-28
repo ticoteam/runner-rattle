@@ -133,3 +133,15 @@ The drain phase includes preparing the saved session and waiting for two input p
 | 18,227.29 | 42,604.32 | 5,838.76 | 2.658 | 7,650,432 | 0 |
 
 The first job predates the extended resource recorder. Its GNU time output omits I/O and context switches. Peak RSS is the largest process observation across the command tree. The compiler uses the pinned bootstrap's own trust assumptions. It provides no checked result for the runner.
+
+## First stage 1 runner object
+
+[1c03193 on GitHub-hosted Ubuntu x64](https://github.com/ticoteam/runner-rattle/actions/runs/52338287171/job/161874676969) restored the reference compiler, generated the standard library interfaces and compiled the runner sources with tests enabled on 2026-12-28. The [raw phase records](results/d62-bootstrap-object.jsonl) include user and system CPU, page faults, block I/O and context switches.
+
+| Bootstrap source diagnostic | Wall s | CPU s | Peak process RSS KiB | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| Library interfaces | 213.733 | 213.712 | 263148 | 0 |
+| Runner interface | 5.734 | 5.733 | 164148 | 0 |
+| Runner object with tests | 50.857 | 50.849 | 249396 | 0 |
+
+This uses the baseline code generator with one compiler thread. Stage 1 lacks a prover. These phases exclude linking, execution, proof checking and optimized builds. They are outside the comparison rounds.

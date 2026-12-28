@@ -84,6 +84,12 @@ From 15:16 to 15:42 UTC this worker added per-attempt billing markers, a supervi
 
 From 15:42 to 16:10 UTC the same worker added interactive inbox rewrite fixtures, additional payer cases, browser scheduling, linked-worktree publication, restart cleanup of known markers, synthetic Antigravity connection verification and named profile checks. D52 exercised cleanup after abrupt termination with both intact and replaced files. The service and account notes distinguish the hosted diagnostic results from pending checks.
 
+From 16:10 to 16:41 UTC the same worker added profile-specific launch and read checks, synthetic probe serialization, health reports, reserved publication keys and same-thread exit coordination. All timings are approximate UTC implementation times. Per-worker costs and token counts are unavailable.
+
+### Waiting for a parked child to exit
+
+The [retirement tracker](../src/engine/retiring.rt) removes a handle from consideration on a stop request and holds new launches on that thread until the supervisor confirms every outstanding exit. This includes replacement on a change of launch inputs. Each poll checks the current set so a later stop can extend the wait. EOF alone does not release the thread. Lease, upload, interruption and unrelated thread work still progress. The [fixture](../tests/lifecycle/retiring.py) delays delivery of one real exit receipt and requires another bot to finish before releasing it. It also exercises a stop during the wait. A separate unit case covers out-of-order exits. Hosted results are pending. The delay is at the supervisor boundary. The tests do not simulate a kernel that cannot terminate the process.
+
 ### Pending completion lease regression
 
 At [the reference renewal incident](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lease.rs#L1-L6) the last model output preceded acceptance. [Settlement](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/turn.rs#L2297-L2382) waits for the completion operation before retiring renewal. The rewrite dropped a registration at host release. A distinct uploading phase now preserves it, including fallback to the ordinary scheduler if the renewal thread disconnects. A terminal outbox transition retires it. An attempt restored for upload alone does not acquire a new lease.

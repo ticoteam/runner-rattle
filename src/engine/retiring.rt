@@ -1,0 +1,48 @@
+//! A stop request removes a parked handle immediately. The supervisor's
+//! exit receipt, independently of EOF, allows the next launch on its thread.
+use super::Parked;
+
+#[derive(Default)]
+pub(super) struct Retiring {
+    children: Vec<(String, String)>,
+}
+
+impl Retiring {
+    pub fn retire(&mut self, old: Parked) {
+        old.stop();
+        self.track(old.thread, old.child);
+    }
+
+    fn track(&mut self, thread: String, child: String) {
+        self.children.push((thread, child));
+    }
+
+    pub fn exited(&mut self, child: &str) {
+        self.children.retain(|(_, id)| id != child);
+    }
+
+    pub fn waiting(&self, thread: &str) -> bool {
+        !thread.is_empty() && self.children.iter().any(|(owner, _)| owner == thread)
+    }
+}
+
+#[test]
+fn matching_thread_waits_for_every_exit_including_late_replacements() {
+    let mut stops = Retiring::default();
+    stops.track("one".to_string(), "slow".to_string());
+    stops.track("two".to_string(), "other".to_string());
+    assert!(stops.waiting("one"));
+    assert!(!stops.waiting("three"));
+    stops.track("one".to_string(), "fast".to_string());
+    stops.exited("fast");
+    assert!(stops.waiting("one"));
+    stops.track("one".to_string(), "late".to_string());
+    stops.exited("slow");
+    stops.exited("fast");
+    assert!(stops.waiting("one"));
+    stops.exited("late");
+    assert!(!stops.waiting("one"));
+    assert!(stops.waiting("two"));
+    stops.exited("other");
+    assert!(!stops.waiting("two"));
+}

@@ -314,6 +314,8 @@ import review
 review.exercise(BINARY, HOST)
 import departures
 departures.exercise(BINARY, HOST)
+import local_departures
+local_departures.exercise(BINARY, HOST)
 import release
 release.exercise(BINARY, HOST)
 import rebased

@@ -100,6 +100,18 @@ impl Events {
     }
 
     pub fn live(&self) -> bool { self.live }
+
+    // Check before local housekeeping, without consuming a scheduler wake.
+    pub(crate) fn assignment_pending(&self) -> bool {
+        if self.port.is_some() && (!self.live || !self.stream.as_ref().is_some_and(|s| s.answered())) {
+            return true;
+        }
+        if self.pending.iter().chain(self.scheduled.iter()).any(|(key, _)| *key == "sync") {
+            return true;
+        }
+        let interval = if self.live { 300_000 } else { 15_000 };
+        !self.polled.iter().any(|(key, at)| *key == "sync" && self.now.saturating_sub(*at) < interval)
+    }
     pub fn empty_claim(&mut self, now: u64, fallback_ms: u64) -> u64 {
         if !self.live && now >= self.grace_until { return fallback_ms; }
         if now >= self.hint_until { return 300_000; }

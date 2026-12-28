@@ -1,6 +1,6 @@
 //! Small idle batches of closed, locally registered synthetic sessions.
-//! Each batch consumes a fresh assignment answer. Unknown held paths, stale
-//! answers and shared base repositories always exclude removal.
+//! Pending assignment updates, unknown held paths, stale answers and shared
+//! base repositories exclude removal.
 use super::{Json, review, storage};
 use crate::bot_files::regular;
 use std::fs;
@@ -10,12 +10,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const POLICY: &str = "synthetic_session_departures";
 const BATCH: usize = 10;
 
+pub(super) fn local(config: &Json) -> bool {
+    config.get(POLICY).get("local_batches").flag()
+}
+
+struct Batch {
+    candidates: Vec<(u64, String, String)>,
+    removed: Vec<Json>,
+}
+
 #[derive(Default)]
 pub(super) struct Departures {
     until: u64,
     due: u64,
     protected: Vec<String>,
     assigned: Vec<String>,
+    batch: Option<Batch>,
 }
 
 fn changed(config: &Json, bot: &str, task: &str, now: u64, used: &[String]) -> Option<u64> {
@@ -59,10 +69,15 @@ fn changed(config: &Json, bot: &str, task: &str, now: u64, used: &[String]) -> O
 }
 
 impl Departures {
-    pub(super) fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
+    pub(super) fn invalidate(&mut self) {
+        self.batch = None;
         self.until = 0;
         self.protected.clear();
         self.assigned.clear();
+    }
+
+    pub(super) fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
+        self.invalidate();
         let policy = config.get(POLICY);
         if !config.get("synthetic_session_checkouts").flag() || !policy.get("apply").flag() ||
             now < self.due || !matches!(rows, Json::List(_)) || rows.list().len() > 256 ||
@@ -83,21 +98,24 @@ impl Departures {
             self.protected.push(id);
             self.assigned.push(bot.to_string());
         }
-        self.until = now.saturating_add(2000);
+        self.until = now.saturating_add(if local(config) { 60_000 } else { 2000 });
     }
 
     pub(super) fn ready(&self, now: u64) -> bool { now < self.until }
 
-    pub(super) fn batch(&mut self, config: &Json, now: u64) -> bool {
-        self.until = 0;
+    fn current(&self, config: &Json) -> bool {
         for (bot, old) in self.assigned.iter().zip(&self.protected) {
             let base = config.get("repos").get(bot).text();
             if storage::relative(base).is_err() || storage::identity(base).ok().as_ref() != Some(old) {
                 return false;
             }
         }
-        let Some(folders) = review::discover() else { return false };
-        let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
+        true
+    }
+
+    fn discover(&self, config: &Json) -> Option<Vec<(u64, String, String)>> {
+        let folders = review::discover()?;
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let mut candidates = Vec::new();
         for (bot, task) in folders {
             if self.assigned.contains(&bot) { continue; }
@@ -106,19 +124,60 @@ impl Departures {
             }
         }
         candidates.sort();
+        candidates.truncate(20);
+        Some(candidates)
+    }
+
+    fn report(&mut self, config: &Json, now: u64, removed: Vec<Json>) -> bool {
+        let more = removed.len() == BATCH;
+        if !more {
+            self.until = 0;
+            self.due = now.saturating_add(3_600_000);
+        }
+        let report = format!("state-{}/departures.json", config.get("runner_id").text());
+        let data = Json::List(removed).stringify();
+        let _ = regular::write(&report, data.as_bytes(), 8192, false);
+        more
+    }
+
+    // Yield to the event and lease scheduler after discovery and between
+    // candidates. An invalidation or newer answer discards the entire plan.
+    pub(super) fn step(&mut self, config: &Json, now: u64) {
+        if !self.ready(now) || !self.current(config) { self.invalidate(); return; }
+        let Some(mut pending) = self.batch.take() else {
+            let Some(candidates) = self.discover(config) else { self.invalidate(); return };
+            self.batch = Some(Batch { candidates, removed: Vec::new() });
+            return;
+        };
+        if !pending.candidates.is_empty() {
+            let (age, bot, task) = pending.candidates.remove(0);
+            let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { self.invalidate(); return };
+            if !self.assigned.contains(&bot) &&
+                changed(config, &bot, &task, clock.as_secs(), &self.protected) == Some(age) &&
+                review::remove(config, &bot, &task, POLICY) {
+                pending.removed.push(Json::Text(format!("{bot}/{task}")));
+            }
+        }
+        if pending.candidates.is_empty() || pending.removed.len() == BATCH {
+            self.report(config, now, pending.removed);
+        } else {
+            self.batch = Some(pending);
+        }
+    }
+
+    pub(super) fn batch(&mut self, config: &Json, now: u64) -> bool {
+        self.until = 0;
+        if !self.current(config) { return false; }
+        let Some(candidates) = self.discover(config) else { return false };
+        let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
         let mut removed = Vec::new();
-        for (age, bot, task) in candidates.into_iter().take(20) {
+        for (age, bot, task) in candidates {
             if changed(config, &bot, &task, clock.as_secs(), &self.protected) != Some(age) { continue; }
             if review::remove(config, &bot, &task, POLICY) {
                 removed.push(Json::Text(format!("{bot}/{task}")));
                 if removed.len() == BATCH { break; }
             }
         }
-        let more = removed.len() == BATCH;
-        if !more { self.due = now.saturating_add(3_600_000); }
-        let report = format!("state-{}/departures.json", config.get("runner_id").text());
-        let data = Json::List(removed).stringify();
-        let _ = regular::write(&report, data.as_bytes(), 8192, false);
-        more
+        self.report(config, now, removed)
     }
 }
