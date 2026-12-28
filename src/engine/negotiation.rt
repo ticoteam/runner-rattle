@@ -155,7 +155,6 @@ impl Negotiation {
         self.posts += 1;
         if status == 413 { return split(&mut self.body, page); }
         if status != 422 { return false; }
-        if detail.contains("model_weekly") && self.hold("usage.model_weekly", now) { return true; }
         let extra = detail.to_lowercase().contains("extra");
         let mut refused = Vec::new();
         let mut any_cap = false;
@@ -180,9 +179,40 @@ impl Negotiation {
             for name in refused { changed |= self.hold(&name, now); }
             return changed;
         }
+        // Match the pinned server compatibility order independently of
+        // which validation error happened to be printed first.
+        if extra {
+            for path in &paths {
+                let leaf = path.rsplit('.').next().unwrap_or("");
+                if path.starts_with("profiles.") && path.contains(".runtimes.") &&
+                    matches!(leaf, "account" | "five_hour") &&
+                    self.hold(&format!("profiles.{leaf}"), now) { return true; }
+            }
+            if detail.contains("weekly") && self.hold("profiles.weekly", now) { return true; }
+            for field in ["record_updated", "backed_up", "backup_error"] {
+                if detail.contains(field) && self.hold(&format!("worktrees.{field}"), now) {
+                    return true;
+                }
+            }
+        }
         if any_cap {
             for &name in ORDER { if self.hold(name, now) { return true; } }
         }
+        for &field in OPTIONAL {
+            if paths.iter().any(|path| *path == field ||
+                path.strip_prefix(field).is_some_and(|tail| tail.starts_with('.'))) &&
+                self.hold(field, now) { return true; }
+        }
+        if extra && !detail.contains("body.") && !detail.contains("readiness.") {
+            for &field in OPTIONAL { if self.hold(field, now) { return true; } }
+        }
+        if paths.contains(&"capacity") && self.body.get("capacity").number() > 32 {
+            // This limit applies to this retry only. The next heartbeat
+            // starts with the machine capacity again.
+            self.body.set("capacity", Json::uint(32));
+            return true;
+        }
+        if detail.contains("model_weekly") && self.hold("usage.model_weekly", now) { return true; }
         for path in paths {
             if extra {
                 if let Some(rest) = path.strip_prefix("readiness.") {
@@ -197,20 +227,7 @@ impl Negotiation {
                     };
                     if self.hold(&format!("readiness.{key}"), now) { return true; }
                 }
-                let leaf = path.rsplit('.').next().unwrap_or("");
-                if path.starts_with("profiles.") && matches!(leaf, "account" | "weekly" | "five_hour" | "model_weekly") &&
-                    self.hold(&format!("profiles.{leaf}"), now) { return true; }
-                if path.starts_with("worktrees.") && matches!(leaf, "record_updated" | "backup_error" | "backed_up") &&
-                    self.hold(&format!("worktrees.{leaf}"), now) { return true; }
             }
-            if OPTIONAL.contains(&path) && self.hold(path, now) { return true; }
-            if path == "capacity" && self.body.get("capacity").number() > 32 {
-                self.body.set("capacity", Json::uint(32));
-                return true;
-            }
-        }
-        if extra && !detail.contains("body.") && !detail.contains("readiness.") {
-            for &field in OPTIONAL { if self.hold(field, now) { return true; } }
         }
         false
     }

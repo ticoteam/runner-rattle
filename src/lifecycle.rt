@@ -132,7 +132,7 @@ impl Lifecycle {
             "observe" | "tick" | "recover" => return true,
             "heartbeat" => {
                 self.capacity = number_or(event, "capacity", self.capacity);
-                self.start_places |= event.get("start_places").flag();
+                if event.has("start_places") { self.start_places = event.get("start_places").flag(); }
                 self.drain.confirm(event, self.now);
                 for field in ["end_kept", "end_ran"] {
                     for id in event.get(field).list() {
@@ -141,6 +141,7 @@ impl Lifecycle {
                 }
                 return self.follower.event(op, event, self.now);
             }
+            "rollback_places" => self.start_places = false,
             "burst" => self.drain.confirm(event, self.now),
             "shutdown" => self.drain.stop(self.now),
             "claim" => {

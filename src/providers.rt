@@ -16,7 +16,12 @@ pub mod meter;
 mod park;
 mod pi;
 mod permissions;
+mod progress;
 mod usage;
+
+pub(crate) fn claude_windows(info: &Json) -> Vec<Json> {
+    claude::rate_windows(info)
+}
 
 pub struct Host {
     provider: String,
@@ -44,6 +49,7 @@ pub struct Host {
     goal_check: Option<(u64, u64)>,
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
+    progress: progress::Progress,
     parking: park::Parking,
     command: bool,
     task_declined: bool,
@@ -181,6 +187,7 @@ impl Host {
             goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
             goal_log: goal_log::Reader::default(),
             claude_held: None,
+            progress: progress::Progress::default(),
             parking: park::Parking::default(),
             codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
@@ -243,6 +250,7 @@ impl Host {
         self.error.clear();
         self.seen.clear();
         self.tools = Json::new();
+        self.progress = progress::Progress::default();
         self.streams = Json::new();
         self.requests.clear();
         self.pending.clear();

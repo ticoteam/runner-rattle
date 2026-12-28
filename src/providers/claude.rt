@@ -117,51 +117,49 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
 }
 
 fn stream(h: &mut Host, out: &mut Vec<Json>, parent: &str, event: &Json) {
+    if parent.is_empty() { h.progress.stream(out, event, h.elapsed_ms); }
     match event.get("type").text() {
         "message_start" => usage::record(h, parent, event.get("message")),
         "message_delta" => usage::record(h, parent, event),
+        "content_block_start" if progress::early(event.get("content_block")) =>
+            tool_started(h, out, parent, event.get("content_block"), true),
         "content_block_stop" if parent.is_empty() && h.config.get("voice").flag() => emit(out, item("voice_boundary")),
         "content_block_delta" if parent.is_empty() => {
             let change = event.get("delta");
-            match change.get("type").text() {
-                "text_delta" => delta(out, "text", change.get("text").text()),
-                "thinking_delta" => delta(out, "thought", change.get("thinking").text()),
-                _ => {}
-            }
+            if change.get("type").text() == "text_delta" { delta(out, "text", change.get("text").text()); }
         }
         _ => {}
     }
 }
 
-fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json) {
+fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json, early: bool) {
     let id = block.get("id").text();
     let name = block.get("name").text();
-    if id.is_empty() || h.tools.has(id) { return; }
+    let prior = h.tools.get(id);
+    if id.is_empty() || (h.tools.has(id) && (early || !prior.get("_partial").flag())) { return; }
     let input = block.get("input");
     let mut event = obj(vec![("kind", s("tool")), ("status", s("started")), ("tool", s(name)),
         ("item_id", s(id)), ("parent_id", nullable(parent))]);
-    if input.get("run_in_background").flag() || name == "Monitor" {
+    if input.get("run_in_background").flag() || name == "Monitor" || prior.get("background").flag() {
         event.set("background", Json::Flag(true));
     }
-    let mut summary = String::new();
+    let summary = if early { String::new() } else { progress::summary(name, input) };
     if name == "Bash" {
         let command = input.get("command").text();
-        summary = program(command);
         shell_labels(&mut event, command);
     } else if name == "Agent" || name == "Task" {
         event.set("subagent", obj(vec![("id", s(id)), ("parent_id", nullable(parent)),
             ("type", input.get("subagent_type").clone()), ("model", input.get("model").clone()), ("status", s("started"))]));
-    } else if !name.starts_with("mcp__") {
-        for key in ["file_path", "path", "pattern"] {
-            if !input.get(key).text().is_empty() {
-                summary = input.get(key).text().to_string();
-                break;
-            }
-        }
+    } else if name == "Skill" && crate::turn::skills::name_ok(input.get("skill").text()) {
+        event.set("skill", input.get("skill").clone());
     }
     event.set("summary", s(&summary));
-    emit(out, event.clone());
+    if !prior.get("_partial").flag() || !summary.is_empty() || input.get("run_in_background").flag() {
+        emit(out, event.clone());
+    }
+    if early { event.set("_partial", Json::Flag(true)); }
     event.remove("summary");
+    event.remove("skill");
     event.remove("outside_actions");
     event.remove("reads_only");
     h.tools.set(id, event);
@@ -170,6 +168,7 @@ fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json) {
 fn tool_finished(h: &mut Host, out: &mut Vec<Json>, id: &str, state: &str, counts: &Json) {
     let mut event = h.tools.get(id).clone();
     if null(&event) || !h.first(format!("finished:{}", id)) { return; }
+    event.remove("_partial");
     event.set("status", s(state));
     if !null(event.get("subagent")) {
         let mut agent = event.get("subagent").clone();
@@ -188,6 +187,7 @@ fn moved(h: &mut Host, out: &mut Vec<Json>, id: &str) {
     if null(&event) || event.get("background").flag() { return; }
     event.set("background", Json::Flag(true));
     h.tools.set(id, event.clone());
+    event.remove("_partial");
     event.remove("subagent");
     event.set("status", s("backgrounded"));
     emit(out, event);
@@ -235,6 +235,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+    if parent.is_empty() { h.progress.assistant(out, msg); }
     if parent.is_empty() { h.accepted_turn = true; }
     if parent.is_empty() && error == "authentication_failed" { h.first("sign_in_failed".to_string()); }
     if parent.is_empty() && h.config.get("voice").flag() && !msg.get("model").text().is_empty() {
@@ -244,7 +245,7 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error:
     let id = msg.get("id").text();
     for block in msg.get("content").list() {
         match block.get("type").text() {
-            "tool_use" => tool_started(h, out, parent, block),
+            "tool_use" => tool_started(h, out, parent, block, false),
             "text" if parent.is_empty() => {
                 let text = block.get("text").text();
                 if text.is_empty() || !h.first(format!("message:{}:{}", id, text)) { continue; }
@@ -260,6 +261,13 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error:
 
 fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
     if info.get("status").text() == "rejected" { h.first("quota_refused".to_string()); }
+    for event in rate_windows(info) {
+        if h.first(event.stringify()) { emit(out, event); }
+    }
+}
+
+pub(super) fn rate_windows(info: &Json) -> Vec<Json> {
+    let mut events = Vec::new();
     let main = info.get("rateLimitType").text();
     let windows = info.get("unifiedWindows");
     let mut covered = false;
@@ -275,7 +283,7 @@ fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
             else if own { info.get("status").clone() } else { Json::Null };
         let event = obj(vec![("kind", s("rate_limits")), ("window_minutes", n(minutes)),
             ("used_percent", percent), ("resets_at", usage::date(reset.get("resetsAt"))), ("status", state)]);
-        if h.first(event.stringify()) { emit(out, event); }
+        events.push(event);
     }
     if !covered {
         let minutes = match main { "five_hour" => n(300), "seven_day" => n(10080), _ => Json::Null };
@@ -285,8 +293,9 @@ fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
             ("used_percent", percent), ("resets_at", usage::date(info.get("resetsAt"))),
             ("status", info.get("status").clone())]);
         if model { event.set("scope", s("model")); }
-        if h.first(event.stringify()) { emit(out, event); }
+        events.push(event);
     }
+    events
 }
 
 fn background_running(h: &Host) -> bool {

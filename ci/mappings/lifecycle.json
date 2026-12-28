@@ -214,6 +214,7 @@
   "src/signin.rs:950": ["tests/accounts/cases.py","refusals"],
   "src/signin.rs:966": ["tests/accounts/cases.py","refusals"],
   "src/subscription_refresh.rs:432": ["tests/accounts/cases.py","identity"],
+  "src/subscription_refresh.rs:450": ["tests/accounts/cases.py","plan_week"],
   "src/watchers.rs:790": ["tests/services/cases.py","watchers"],
   "src/watchers.rs:861": ["tests/services/cases.py","watchers"],
   "src/watchers.rs:881": ["tests/services/cases.py","watchers"],

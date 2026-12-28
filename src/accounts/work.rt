@@ -18,6 +18,7 @@ pub struct Work {
     verified: bool,
     committed: bool,
     confirmed: bool,
+    unavailable: bool,
     received: u64,
     models: bool,
     version: Option<String>,
@@ -42,8 +43,16 @@ impl Work {
                     self.verified &= frame.get("rotated").flag();
                     return;
                 }
+                if self.kind == "refresh" && !self.subscription.is_empty() {
+                    self.result = report::plan_week(&frame);
+                    return;
+                }
                 self.account = report::account(&self.runtime, &frame);
-                self.result = report::windows(&frame, epoch.saturating_add(now / 1000));
+                let clock = epoch.saturating_add(now / 1000);
+                self.result = report::windows(&frame, clock);
+                if self.kind == "refresh" && !matches!(self.account, Json::Null) {
+                    if let Some(time) = report::stamp(clock) { self.account.set("checked_at", Json::Text(time)); }
+                }
                 self.version = None;
                 if self.kind == "usage" && self.verified && self.models {
                     self.version = super::catalog::Catalog::prepare(&mut self.result, &frame, &self.runtime, self.names);
@@ -61,7 +70,9 @@ impl Work {
                 let status = event.get("status").number();
                 let verdict = event.get("body").get("state").text();
                 let confirm = self.stage == "confirming";
-                if status == 0 || status == 429 || status >= 500 {
+                let retry_refresh = self.kind == "refresh" &&
+                    !(200..300).contains(&status) && !matches!(status, 404 | 409 | 422);
+                if status == 0 || status == 429 || status >= 500 || retry_refresh {
                     self.stage = if confirm { "confirm" } else { "report" };
                     self.retry = now.saturating_add(2000);
                 } else if confirm {
@@ -107,10 +118,13 @@ impl Work {
             body.remove("synthetic");
             path = format!("runner-claude-logins/{}/refreshed", self.subscription);
         } else {
-            if self.verified && self.result.has("state") {
+            if self.unavailable {
+                body.set("state", Json::string("unavailable"));
+            } else if self.verified && self.result.has("state") {
                 body = self.result.clone();
             } else { body.set("state", Json::string("failed")); }
             if self.kind == "refresh" {
+                body.remove("five_hour");
                 body.set("runtime", Json::string(&self.runtime));
                 body.set("profile", Json::string(&self.profile));
                 if !self.subscription.is_empty() { body.set("subscription", Json::string(&self.subscription)); }
@@ -154,6 +168,7 @@ impl Accounts {
     }
 
     fn offer(&mut self, row: &Json, kind: &str) {
+        if kind == "refresh" && self.jobs.iter().any(|j| j.kind == "refresh" && !j.finished()) { return; }
         let request = row.get(if kind == "recheck" { "lease" } else { "id" }).text();
         let name = row.get("profile").text();
         let sub = row.get("subscription").text();
@@ -176,7 +191,10 @@ impl Accounts {
         if conflict && !login { return; }
         self.serial += 1;
         let generation = self.rows[owner].generation;
-        let denied = conflict || (kind == "refresh" && sub.is_empty() && (name.is_empty() || !present)) ||
+        let unavailable = kind == "refresh" && if sub.is_empty() {
+            name.is_empty() || !present || rt != "codex"
+        } else { rt != "claude" };
+        let denied = conflict || unavailable ||
             (login && self.shared.iter().any(|item| item == name)) ||
             (self.computer_login && !name.is_empty() && matches!(kind, "sign_in" | "switch" | "connect")) ||
             (kind == "sign_out" && !name.is_empty() && !present) ||
@@ -190,7 +208,7 @@ impl Accounts {
             owner, generation,
             stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
             until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
-            verified: false, committed: false, confirmed: false,
+            verified: false, committed: false, confirmed: false, unavailable,
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
             version: None,
@@ -282,6 +300,7 @@ impl Accounts {
         ] {
             let continued = i == 2 && !self.more_live.is_empty();
             if closed || self.pending[i] || (!continued && now < self.due[i]) ||
+                (i == 1 && self.jobs.iter().any(|j| j.kind == "refresh" && !j.finished())) ||
                 (i == 2 && (now < self.missing_live_until || (!continued &&
                     self.jobs.iter().any(|j| j.kind == "recheck" && !j.finished())))) { continue; }
             let mut body = Json::Null;
@@ -335,6 +354,7 @@ impl Accounts {
                 available -= 1;
                 let limit = match job.kind.as_str() {
                     "sign_out" | "remove" | "recheck" => 60_000,
+                    "refresh" if !job.subscription.is_empty() => 90_000,
                     "usage" => 20_000,
                     _ if job.login() => 900_000,
                     _ => 15_000,
@@ -400,7 +420,21 @@ impl Accounts {
                         self.changed = true;
                     } else if job.kind == "refresh" && job.subscription.is_empty() &&
                         job.result.get("state").text() == "succeeded" {
-                        self.rows[job.owner].usage = job.result.clone();
+                        let owner = &mut self.rows[job.owner];
+                        if !matches!(job.account, Json::Null) {
+                            if owner.account.has("email") && job.account.has("email") &&
+                                owner.account.get("email").text() != job.account.get("email").text() {
+                                owner.generation += 1;
+                            }
+                            owner.account = job.account.clone();
+                        }
+                        owner.usage = Json::new();
+                        for key in ["weekly", "five_hour"] {
+                            if !job.result.has(key) { continue; }
+                            let mut value = job.result.get(key).clone();
+                            value.set("origin", Json::string("login"));
+                            owner.usage.set(key, value);
+                        }
                         self.changed = true;
                     }
                 }

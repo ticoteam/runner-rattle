@@ -40,16 +40,27 @@ fn same(first: &Metadata, other: &Metadata) -> bool {
 }
 
 pub fn read(name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    bytes(name, limit, false)
+}
+
+// Return at most limit bytes and one sentinel byte when a file continues.
+// A prefix is appropriate for prompt excerpts, never for parsing metadata.
+pub fn prefix(name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    bytes(name, limit, true)
+}
+
+fn bytes(name: &str, limit: u64, excerpt: bool) -> Result<Vec<u8>, String> {
     parents(name, false)?;
     let before = fs::symlink_metadata(name).map_err(io_error)?;
-    if !bounded(&before, limit) { return Err(BAD.to_string()); }
+    let size = if excerpt { u64::MAX } else { limit };
+    if !bounded(&before, size) { return Err(BAD.to_string()); }
     let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW_NONBLOCK)
         .open(name).map_err(io_error)?;
     let info = file.metadata().map_err(io_error)?;
-    if !same(&before, &info) || !bounded(&info, limit) { return Err(BAD.to_string()); }
+    if !same(&before, &info) || !bounded(&info, size) { return Err(BAD.to_string()); }
     let mut data = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(io_error)?;
-    if data.len() as u64 != info.len() { return Err(BAD.to_string()); }
+    if data.len() as u64 != info.len().min(limit.saturating_add(1)) { return Err(BAD.to_string()); }
     Ok(data)
 }
 

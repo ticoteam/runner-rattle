@@ -1,0 +1,103 @@
+//! Claude activity, progress lines and public tool labels. Streamed thinking
+//! never contributes text. The activity clock is independent of each message.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Progress {
+    thought_ms: Option<u64>,
+    preceding: Option<String>,
+    line: String,
+}
+
+fn has_progress(model: &str) -> bool {
+    let Some((_, versioned)) = model.split_once("claude-") else { return false };
+    let Some((family, rest)) = versioned.split_once('-') else { return false };
+    if family.is_empty() || !family.bytes().all(|b| b.is_ascii_lowercase()) { return false; }
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let major = rest[..end].parse::<u64>().unwrap_or(0);
+    if major != 5 { return major > 5; }
+    let Some(minor) = rest[end..].strip_prefix('-') else { return false };
+    let digits = minor.bytes().take_while(|b| b.is_ascii_digit()).count();
+    // A date suffixed to a major-only version does not specify a minor.
+    matches!(digits, 1 | 2) && minor[..digits].parse::<u64>().unwrap_or(0) > 0
+}
+
+impl Progress {
+    fn clear(&mut self) {
+        self.preceding = None;
+        self.line.clear();
+    }
+
+    fn before_tool(&mut self, out: &mut Vec<Json>) {
+        if let Some(id) = &self.preceding {
+            if !self.line.trim().is_empty() {
+                let mut event = message(&self.line, false);
+                event.set("item_id", s(&format!("{}:thinking", id)));
+                event.set("progress", Json::Flag(true));
+                emit(out, event);
+            }
+        }
+        self.clear();
+    }
+
+    pub(super) fn assistant(&mut self, out: &mut Vec<Json>, msg: &Json) {
+        let id = msg.get("id").text();
+        for block in msg.get("content").list() {
+            let adjacent = !id.is_empty() && self.preceding.as_deref() == Some(id);
+            match block.get("type").text() {
+                "thinking" => {
+                    self.line.clear();
+                    if adjacent && has_progress(msg.get("model").text()) {
+                        self.line = block.get("thinking").text().to_string();
+                    }
+                    self.preceding = Some(id.to_string());
+                }
+                "tool_use" if adjacent => self.before_tool(out),
+                _ => self.clear(),
+            }
+        }
+    }
+
+    pub(super) fn stream(&mut self, out: &mut Vec<Json>, event: &Json, now: u64) {
+        let block = event.get("content_block");
+        match event.get("type").text() {
+            "message_start" => {
+                if self.preceding.as_deref() != Some(event.get("message").get("id").text()) {
+                    self.clear();
+                }
+                return;
+            }
+            "content_block_start" if early(block) => {
+                self.before_tool(out);
+                return;
+            }
+            "content_block_start" if block.get("type").text() == "thinking" => {}
+            "content_block_delta" if event.get("delta").get("type").text() == "thinking_delta" => {
+                if let Some(at) = self.thought_ms {
+                    if now.saturating_sub(at) < 10000 { return; }
+                }
+            }
+            _ => return,
+        }
+        self.thought_ms = Some(now);
+        delta(out, "thought", "");
+    }
+}
+
+pub(super) fn early(block: &Json) -> bool {
+    block.get("type").text() == "tool_use" &&
+        !matches!(block.get("name").text(), "" | "Bash" | "Agent" | "Task" | "Skill" | "Monitor")
+}
+
+pub(super) fn summary(name: &str, input: &Json) -> String {
+    if name.starts_with("mcp__") || name == "Skill" { return String::new(); }
+    for key in ["file_path", "notebook_path", "path"] {
+        let path = input.get(key).text();
+        if !path.trim().is_empty() {
+            let one = path.split_whitespace().collect::<Vec<_>>().join(" ");
+            if one.chars().count() <= 120 { return one; }
+            return format!("{}…", one.chars().take(119).collect::<String>());
+        }
+    }
+    program(input.get("command").text())
+}

@@ -135,3 +135,26 @@ pub fn windows(reply: &Json, now: u64) -> Json {
     }
     result
 }
+
+// The plan relay uses only the last complete seven-day measurement.
+// Multi-line provider output is represented by a bounded synthetic list.
+pub fn plan_week(frame: &Json) -> Json {
+    let mut out = Json::new();
+    out.set("state", Json::string("failed"));
+    if !frame.get("synthetic").flag() || frame.get("events").list().len() > 512 { return out; }
+    for row in frame.get("events").list().iter().rev() {
+        if row.get("type").text() != "rate_limit_event" { continue; }
+        for event in crate::providers::claude_windows(row.get("rate_limit_info")).iter().rev() {
+            if event.get("window_minutes").number() != 10080 ||
+                !matches!(event.get("used_percent"), Json::Num(_)) ||
+                event.get("resets_at").text().is_empty() { continue; }
+            let mut plan = Json::new();
+            plan.set("used_percent", event.get("used_percent").clone());
+            plan.set("resets_at", event.get("resets_at").clone());
+            out.set("plan", plan);
+            out.set("state", Json::string("succeeded"));
+            return out;
+        }
+    }
+    out
+}

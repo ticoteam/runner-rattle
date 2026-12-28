@@ -6,6 +6,8 @@ mod git;
 mod rooms;
 mod maintenance;
 mod turns;
+mod rules;
+pub use rules::attach_rules;
 pub use turns::{for_turn, lane};
 pub use maintenance::Maintenance;
 pub use rooms::{personal, clear_personal, sweep_personal};

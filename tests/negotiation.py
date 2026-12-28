@@ -94,7 +94,75 @@ def run(root, binary, hub):
         hub.shutdown()
 
 
+class Mixed(Endpoint):
+    def do_GET(self):
+        if self.path.endswith("/assignments"):
+            self.server.reads += 1
+        self.answer(200, [])
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        h = self.server
+        if self.path.endswith("/heartbeat"):
+            h.beats.append((body, h.reads))
+            i = len(h.beats)
+            capacity = "body.capacity: too high"
+            stamp = capacity + "; body.worktrees.0.backed_up: extra"
+            errors = [stamp + "; body.capabilities.0: unknown; body.capabilities[2]: unknown", stamp, capacity]
+            if i <= 3:
+                return self.answer(422, dict(error=dict(code="validation", detail=errors[i-1])))
+            self.answer(200, dict(start_places=True))
+            if i >= 5:
+                h.done.set()
+            return
+        if self.path.endswith("/jobs/claim"):
+            h.claims.append((body, self.headers.get("Idempotency-Key"), len(h.beats)))
+            if len(h.claims) == 1:
+                return self.answer(422, dict(error=dict(code="validation",
+                    detail="body.start_places: Extra inputs are not permitted")))
+        self.answer(200, {})
+
+
+def mixed(root, binary, hub):
+    hub.beats, hub.claims, hub.reads, hub.done = [], [], 0, Event()
+    Thread(target=hub.serve_forever, daemon=True).start()
+    stamp = dict(link_id="abc", state="present", backed_up="a"*40)
+    cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="mixed", token="synthetic",
+               projects_dir="projects", capacity=64, fixture_reports=dict(worktrees=[stamp]))
+    (root / "runner.json").write_text(json.dumps(cfg))
+    proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
+                             "--root", root, "--binary", binary, "run"], stdout=subprocess.DEVNULL)
+    try:
+        assert hub.done.wait(20), (len(hub.beats), proc.poll())
+        first, caps_only, unstamped, capped, fresh = [body for body, _ in hub.beats[:5]]
+        assert [n for _, n in hub.beats[:5]] == [1,1,1,1,2]
+        caps = first["capabilities"]
+        assert len(caps) >= 4 and first["worktrees"] == [stamp] and first["capacity"] == 64
+        held = [cap for i, cap in enumerate(caps) if i not in (0, 2)]
+        assert caps_only == dict(first, capabilities=held)
+        bare = [dict(link_id="abc", state="present")]
+        assert unstamped == dict(caps_only, worktrees=bare)
+        assert capped == dict(unstamped, capacity=32)
+        assert fresh["capacity"] == 64 and fresh["capabilities"] == held and fresh["worktrees"] == bare
+        print("Heartbeat 422 order", [(row["capacity"], len(row["capabilities"]),
+            "backed_up" in row["worktrees"][0], n) for row,n in hub.beats[:5]], flush=True)
+        claims = hub.claims[:3]
+        assert len(claims) == 3 and all(key and n == 4 for _,key,n in claims)
+        assert len({key for _,key,_ in claims}) == 3
+        plain = dict(next_run=True, busy_bots=[])
+        assert [row for row,_,_ in claims] == [dict(plain, busy_lanes=[], start_places=True),
+                                                plain, dict(plain, busy_lanes=[])]
+        print("Claim rollback retried without lanes once and retained lanes for the next claim")
+    finally:
+        proc.terminate()
+        assert proc.wait(timeout=10) == 0
+        hub.shutdown()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
             run(Path(tmp), Path(sys.argv[1]).resolve(), server)
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Mixed) as server:
+            mixed(Path(tmp), Path(sys.argv[1]).resolve(), server)

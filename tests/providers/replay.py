@@ -924,6 +924,96 @@ def pi_protocol(program, case):
         compare(event.get("limit"), category == "429", "gateway limit")
 
 
+def claude_stream(program, case):
+    with fake(program, "claude", keep=True) as host:
+        host.send("turn", prompt="main")
+        host.events.clear()
+        marker = "fixture-withheld"
+        model = "claude-opus-5-5"
+
+        def stream(kind, ms=0, parent=None, **fields):
+            msg = dict(type="stream_event", parent_tool_use_id=parent, event=dict(type=kind, **fields))
+            host.send("in", elapsed_ms=ms, frame=msg)
+
+        def answer(key, *blocks, version=model, parent=None):
+            msg = dict(id=key, model=version, content=blocks)
+            host.incoming(dict(type="assistant", message=msg, parent_tool_use_id=parent))
+
+        def tool(key, name, **inputs):
+            return dict(type="tool_use", id=key, name=name, input=inputs)
+
+        if case == "activity":
+            start = dict(content_block=dict(type="thinking", thinking=marker))
+            step = dict(delta=dict(type="thinking_delta", thinking=marker))
+            stream("content_block_start", 15, **start)
+            for ms in (15, 20, 200, 10014, 10015, 10016):
+                stream("content_block_delta", ms, **step)
+            stream("content_block_start", 10017, **start)
+            stream("content_block_start", 10018, parent="child", **start)
+            stream("content_block_delta", 30000, parent="child", **step)
+            compare(host.events, [dict(kind="delta", delta_kind="thought", text="")] * 3, "activity")
+        elif case in ("progress", "boundary", "early"):
+            first = dict(type="thinking", thinking=marker)
+            line = dict(type="thinking", thinking="Preparing the report")
+            if case == "progress":
+                for i, version in enumerate(("claude-opus-5-5", "claude-fable-5-1", "claude-haiku-6")):
+                    key = "update" + str(i)
+                    answer(key, first, line, tool(key, "Bash", command="ls"), version=version)
+                    progress, call = host.events[-2:]
+                    compare(progress, {"kind": "message", "item_id": key + ":thinking",
+                                       "text": line["thinking"], "progress": True, "final": False}, "progress")
+                    compare(call["kind"], "tool", "progress before call")
+                host.incoming(dict(type="result", result=""))
+                check(all(not e.get("final") for e in host.events), "progress became final")
+            elif case == "boundary":
+                for i, version in enumerate(("claude-opus-5-20251101", "claude-opus-5", "claude-sonnet-4-5")):
+                    answer("old", first, line, tool("old" + str(i), "Bash"), version=version)
+                answer("a", line, tool("one", "Bash"))
+                answer("b", first, dict(type="thinking", thinking=" "), tool("blank", "Bash"))
+                answer("c", first, line, tool("child", "Bash"), parent="subagent")
+                answer("d", first, line)
+                answer("e", tool("other", "Bash"))
+                answer("f", first, line)
+                stream("message_start", message=dict(id="g", model=model))
+                stream("content_block_start", content_block=tool("other-early", "Write"))
+                check(all(e["kind"] != "message" for e in host.events), "private or stale progress")
+            else:
+                stream("message_start", message=dict(id="update", model=model))
+                answer("update", first)
+                answer("update", line)
+                stream("content_block_start", content_block=tool("file", "Write"))
+                compare([e["kind"] for e in host.events], ["message", "tool"], "early progress order")
+                compare(host.events[1]["summary"], "", "early summary")
+                for _ in range(2):
+                    answer("update", tool("file", "Write", file_path="notes.md", content=marker))
+                compare([e.get("summary") for e in host.events], [None, "", "notes.md"], "extended once")
+        else:
+            for key in ("Bash", "Agent", "Task", "Monitor", "Skill"):
+                stream("content_block_start", content_block=tool(key, key))
+            check(not host.events, "input required first")
+            if case == "labels":
+                answer("a", tool("shell", "Bash", command="gh pr merge 4", path="report"))
+                compare(host.events[-1]["summary"], "report", "path preferred")
+                compare(host.events[-1]["outside_actions"], ["merge pull request"], "structured operation")
+                answer("b", tool("skill", "Skill", skill="weekly", args=marker))
+                compare(host.events[-1]["skill"], "weekly", "skill label")
+                answer("c", tool("other", "Skill", skill="plugin:Other Name"))
+                answer("d", tool("search", "Grep", skill="weekly", pattern=marker))
+                answer("e", tool("book", "Write", notebook_path="   α  " + "β" * 119))
+                compare(host.events[-1]["summary"], "α " + "β" * 117 + "…", "clip by characters")
+                check(all("skill" not in e for e in host.events[2:]), "skill label scope")
+            else:
+                name = "mcp__sample__list"
+                stream("content_block_start", content_block=tool("call", name))
+                answer("update", tool("call", name, path=marker, command=marker))
+                host.incoming(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="call")])))
+                answer("late", tool("call", name, path=marker))
+                compare([e["status"] for e in host.events], ["started", "completed"], "server call once")
+                compare(host.events[0]["summary"], "", "server label")
+        check(marker not in json.dumps(host.events), "withheld text")
+        check(all("_partial" not in event for event in host.events), "private field")
+
+
 def claude_failure(program, case):
     with fake(program, "claude", now=1798761600) as host:
         host.send("turn", prompt="synthetic")
@@ -1271,6 +1361,8 @@ def main(program, fixtures=None):
     cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]
     cases += [("claude/steer/" + k, claude_steer, k) for k in ("launch_first", "update_first", "plain", "task_id")]
     cases += [("claude/held/" + k, claude_held, k) for k in ("ambient", "awaited", "follow", "ordinary")]
+    cases += [("claude/stream/" + k, claude_stream, k) for k in
+              ("activity", "progress", "boundary", "early", "labels", "server")]
     cases += [("native_controls/" + k, native_controls, k) for k in
               ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
                "managed", "review", "missing", "other_refusal")]

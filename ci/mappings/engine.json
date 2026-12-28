@@ -1,4 +1,13 @@
 {
+  "src/runner.rs:2093": ["tests/negotiation.py", "real 413 halves instruction page, next heartbeat sends the other half once"],
+  "src/runner.rs:2145": ["tests/negotiation.py", "remove refused readiness.isolated on the next POST and do not claim until acceptance"],
+  "src/runner.rs:2322": ["tests/negotiation.py", "capacity rejection recognized separately from nested readiness names, including a mixed refusal"],
+  "src/runner.rs:2333": ["src/engine/negotiation.rt", "older_hub_rejects_only_model_week checks readiness and profile usage after a scoped rollback"],
+  "src/runner.rs:2529": ["tests/negotiation.py", "mixed checks start_places rejection, retry on the legacy protocol then a lane-aware claim without the flag"],
+  "src/runner.rs:2563": ["src/cli/sizing.rt", "owner limit, absent or null limit and machine capacity. Mixed loopback checks the fresh capacity offer"],
+  "src/runner.rs:2605": ["tests/integration.py", "same key and body after lost claim response, subsequent concurrent turns"],
+  "src/lanes.rs:559": ["src/engine/negotiation.rt", "expires_without_losing_other_fields distinguishes nested names and checks ten-minute hold expiry"],
+  "src/lanes.rs:929": ["tests/negotiation.py", "mixed capability indices, backup stamp and capacity ordered by field priority. New heartbeat retains only negotiated holds"],
   "src/util.rs:340": ["tests/pipes.py", "real EPIPE and ENOSPC on diagnostic and line output, exit status and successful newline. CLI diagnostics omit the wall clock prefix"],
   "src/product_files.rs:216": ["tests/catalog.py", "named template and botops bootstrap, skip unknown non-template, refresh once per start. Unit built_in_or_template_only"],
   "src/backlog.rs:91": ["tests/repositories/backlog.py", "fixture rejection and alias isolation, one local fast-forward per startup. Unit synthetic_denial_with_and_without_detail covers shape"],

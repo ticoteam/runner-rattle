@@ -334,6 +334,48 @@ def warm_identity():
     assert [s["handle"] for s in states[1::3]] == [1, 1, 2, 3, 4, 5]
 
 
+def plan_week():
+    child = "svc-auth-1"
+    job = dict(id="check", runtime="claude", synthetic=True, subscription="plan")
+    opening = [tick, answer("refresh", dict(refreshes=[job])), tick]
+
+    def report(*events):
+        data = dict(synthetic=True, verified=True, events=list(events))
+        return [dict(op="in", id=child, line=json.dumps(data)), dict(op="exit", id=child, code=0), tick]
+
+    short = dict(type="rate_limit_event", rate_limit_info=dict(rateLimitType="five_hour", resetsAt=epoch))
+    earlier = dict(type="rate_limit_event", rate_limit_info=dict(
+        rateLimitType="seven_day", resetsAt=epoch, utilization=.01))
+    later = dict(type="rate_limit_event", rate_limit_info=dict(rateLimitType="five_hour",
+        unifiedWindows=dict(five_hour=dict(utilization=.10, resetsAt=epoch + 3600),
+                            seven_day=dict(utilization=.42, resetsAt=epoch + 86400))))
+    missing = dict(type="rate_limit_event", rate_limit_info=dict(rateLimitType="seven_day", utilization=.7))
+    for invalid in [[short], [missing], ["invalid"]]:
+        assert run(*opening, *report(*invalid))[-1]["actions"][0]["body"]["state"] == "failed"
+    full = [*opening, *report(earlier, later, missing, dict(type="result", result="ignored"))]
+    rows = run(*full, answer("result", {}, 503, child), dict(op="hint", channel="refresh"), tick,
+               dict(tick, at_ms=2000), answer("result", {}, 409, child), tick)
+    reply = rows[5]["actions"][0]
+    assert reply["path"] == "runner-subscription-refreshes/check/report"
+    assert reply["body"] == dict(state="succeeded", runtime="claude", profile="", subscription="plan",
+                                  plan=dict(used_percent=42, resets_at="2024-01-02T00:00:00+00:00"))
+    assert not rows[8]["actions"] and rows[9]["actions"] == [reply]
+    assert rows[-1]["actions"][0]["tag"] == "refresh"
+    timed = run(*opening, dict(tick, at_ms=89999), dict(tick, at_ms=90000))
+    assert not timed[-2]["actions"] and timed[-1]["actions"][0]["signal"] == "KILL"
+    # Retain the short window and verified account for the profile report.
+    data = dict(usage, account=account["account"])
+    rows = run(tick, dict(op="beat", subscription_usage_sources=True),
+               answer("refresh", dict(refreshes=[dict(login, profile="other")])), tick,
+               dict(op="in", id=child, line=json.dumps(data)), dict(op="exit", id=child, code=0), tick)
+    summary = rows[-1]["profiles"][1]["runtimes"]["codex"]
+    assert summary["weekly"]["origin"] == summary["five_hour"]["origin"] == "login"
+    assert summary["account"]["email"] == "fixture@example.test"
+    assert summary["account"]["checked_at"] == "2024-01-01T00:00:00+00:00"
+    body = rows[-1]["actions"][0]["body"]
+    assert set(body) == {"weekly", "state", "profile", "runtime"} and "origin" not in body["weekly"]
+
+
 def stale_reads():
     # A usage read sees the old account. The new sign-in must invalidate it.
     start = [tick, answer("refresh", dict(refreshes=[login])), tick,
@@ -623,6 +665,7 @@ removal()
 plan_pages()
 acknowledgments()
 warm_identity()
+plan_week()
 plans()
 selections()
 stale_reads()

@@ -61,7 +61,7 @@ fn schedule(queue: &mut Vec<Pending>, purpose: &'static str, aid: &str, call: Ca
     queue.push(Pending { purpose, aid: aid.to_string(), call, sent });
 }
 
-struct Claim { key: String, body: String, since: u64 }
+struct Claim { key: String, body: String, since: u64, lanes: bool }
 
 struct Engine {
     config_path: String,
@@ -88,7 +88,8 @@ struct Engine {
     requests: Vec<Pending>,
     load: delivery::Load,
     claim: Option<Claim>,
-    lanes: bool,
+    lanes_after: u64,
+    legacy_once: bool,
     places: bool,
     ready: bool,
     beat: u64,
@@ -162,18 +163,18 @@ impl Engine {
         schedule(&mut self.requests, "heartbeat", "", call, now);
     }
 
-    fn claim_body(&self) -> String {
+    fn claim_body(&self, lanes: bool) -> String {
         let mut body = Json::new();
         body.set("next_run", Json::Flag(true));
         let mut busy = Vec::new();
         for w in &self.workers {
             if w.exited && w.sealed { continue; }
-            busy.push(if self.lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
+            busy.push(if lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
         }
         busy.sort();
         busy.dedup();
         let list = Json::List(busy.into_iter().map(Json::Text).collect());
-        if self.lanes {
+        if lanes {
             body.set("busy_lanes", list);
             body.set("busy_bots", Json::List(Vec::new()));
             if self.places { body.set("start_places", Json::Flag(true)); }
@@ -187,7 +188,9 @@ impl Engine {
         if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
         if self.claim.is_none() {
             if blocked || self.stopping { return Ok(()); }
-            self.claim = Some(Claim { key: id()?, body: self.claim_body(), since: now });
+            let lanes = now >= self.lanes_after && !self.legacy_once;
+            self.claim = Some(Claim { key: id()?, body: self.claim_body(lanes), since: now, lanes });
+            self.legacy_once = false;
         }
         if let Some(c) = &self.claim {
             let call = self.hub.send("jobs/claim", &c.key, &c.body);
@@ -259,6 +262,7 @@ impl Engine {
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
+        if workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
@@ -355,9 +359,14 @@ impl Engine {
                 tick.set("sent_ms", Json::uint(r.sent));
                 tick.set("job_hold", Json::Flag(self.services.holds_restart()));
                 tick.set("at_ms", Json::uint(now));
-                let offered = self.negotiation.body.get("capacity").number();
-                tick.set("capacity", Json::uint(crate::cli::sizing::limit(body, offered)));
+                let machine = self.config.get("capacity").number();
+                tick.set("capacity", Json::uint(crate::cli::sizing::limit(body, machine)));
                 self.places = body.get("start_places").flag();
+                tick.set("start_places", Json::Flag(self.places));
+                if self.negotiation.body.get("readiness").get("bots").fields().iter()
+                    .any(|(_, bot)| !bot.get("burst_preparation").text().is_empty()) {
+                    self.next_claim = now;
+                }
                 self.health.enabled = body.get("performance").flag();
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
@@ -388,10 +397,14 @@ impl Engine {
                 self.empty_claim = false;
                 self.next_claim = now + self.wait;
                 if reply.retry() { return Ok(()); }
-                let replay = self.claim.take().is_some_and(|c| c.since != r.sent);
-                if reply.status == 422 {
-                    if self.places && body.stringify().contains("start_places") { self.places = false; }
-                    else { self.lanes = false; }
+                let original = self.claim.take();
+                let replay = original.as_ref().is_some_and(|c| c.since != r.sent);
+                if reply.status == 422 && original.is_some_and(|c| c.lanes) {
+                    if body.get("error").get("detail").text().contains("start_places") {
+                        self.places = false;
+                        self.lifecycle.apply(&event("rollback_places", "", now));
+                        self.legacy_once = true;
+                    } else { self.lanes_after = now.saturating_add(600_000); }
                     self.next_claim = now;
                 } else if reply.ok() {
                     let mut burst = event("burst", "", now);
@@ -879,7 +892,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         diagnostics: diagnostics::Queue::new(),
         faults,
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
-        load: delivery::Load::new(), claim: None, lanes: true, places: false,
+        load: delivery::Load::new(), claim: None, lanes_after: 0, legacy_once: false, places: false,
         ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };
     let origin = Instant::now();
