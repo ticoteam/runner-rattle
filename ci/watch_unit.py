@@ -8,8 +8,14 @@ import time
 
 assert __debug__ and os.getenv("GITHUB_ACTIONS") == "true"
 stage = sys.argv[1] if len(sys.argv) > 1 else "unit"
-assert stage in {"unit", "debug", "tests", "edit", "proof", "optimized", "validation"}
+assert stage in {"unit", "debug", "tests", "edit", "proof", "optimized", "validation", "combined"}
 command = [sys.executable, "ci/study.py", stage] if len(sys.argv) > 1 else ["bash", "ci/checked.sh", "unit"]
+if stage == "combined":
+    command = [sys.executable, "ci/resources.py", "combined", "bazel", "--batch", "test",
+               "--jobs=1", "--sandbox_default_allow_network=false",
+               "--disk_cache=" + os.environ["RUNNER_TEMP"] + "/stdlib-actions",
+               "--nobuild_tests_only", "--nocache_test_results", "--test_output=errors",
+               "//:runner.tests", "//:runner_test"]
 dest = Path(f"measurements/{stage}-pressure.jsonl")
 dest.parent.mkdir(exist_ok=True)
 start = time.monotonic()

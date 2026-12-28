@@ -212,6 +212,14 @@ def settle(hub, runner):
         assert runner.poll() is None and time.monotonic() < until, (
             f"Antigravity lifetime stalled at claim {hub.index}, done {len(hub.done)}")
         watch(hub.root)
+    # Do not race supervisor shutdown against the normal TERM being tested.
+    # Parked children still exercise shutdown with no extra grace.
+    last = hub.cases[-1]
+    if last in ("plan-two", "room-two"):
+        while not (hub.root / ("term-" + last)).exists():
+            assert runner.poll() is None and time.monotonic() < until, ("missing cleanup TERM", last)
+            watch(hub.root)
+            time.sleep(.01)
     runner.terminate()
     until = time.monotonic() + 12
     while runner.poll() is None:
