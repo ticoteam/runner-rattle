@@ -1,6 +1,7 @@
 //! The synthetic Claude control frame transfers a live fixture subtree.
 //! A persisted pid is only a status lookup key, never a signal target.
 mod store;
+pub(crate) use store::sweep_report;
 use crate::hub::{Call, Hub};
 use crate::json::Json;
 use crate::process;
@@ -68,10 +69,11 @@ pub struct Watches {
     limit: u64,
 }
 
-fn signal(aid: &str, action: &str) -> Result<(), String> {
+fn signal(aid: &str, action: &str, selection: Vec<Json>) -> Result<(), String> {
     let mut request = Json::op("signal");
     request.set("id", Json::Text(format!("turn-{aid}")));
     request.set("signal", Json::string(action));
+    if !selection.is_empty() { request.set("pids", Json::List(selection)); }
     process::exchange(&request)?;
     Ok(())
 }
@@ -138,9 +140,13 @@ impl Watches {
             return Err("unexpected background transfer".to_string());
         }
         let mut commands = Vec::new();
+        let mut pids = Vec::new();
         for cmd in frame.get("kept").list() {
-            if !store::valid(cmd.get("task_id").text()) || cmd.get("pid").number() == 0
+            let pid = cmd.get("pid").number();
+            if !store::valid(cmd.get("task_id").text()) || !(2..=2147483647).contains(&pid)
+                || pids.iter().any(|v: &Json| v.number() == pid)
                 || commands.len() >= 32 { return Err("invalid background task".to_string()); }
+            pids.push(Json::uint(pid));
             let mut item = Json::new();
             let description = crate::flight::redact(cmd.get("description").text(), &self.values);
             item.set("description", Json::Text(description.chars().take(300).collect()));
@@ -158,7 +164,7 @@ impl Watches {
         row.set("commands", Json::List(commands));
         self.items.push(Watch::new(row, true, now.saturating_add(self.limit)));
         self.save()?;
-        signal(aid, "KEEP")
+        signal(aid, "KEEP", pids)
     }
 
     pub fn event(&mut self, event: &Json) -> bool {
@@ -192,7 +198,7 @@ impl Watches {
             let aid = item.row.get("aid").text();
             if item.active {
                 if !item.killed && now >= item.until {
-                    signal(aid, "KILL")?;
+                    signal(aid, "KILL", Vec::new())?;
                     item.killed = true;
                     item.row.set("killed", Json::Flag(true));
                     changed = true;

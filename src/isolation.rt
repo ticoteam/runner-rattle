@@ -6,7 +6,7 @@ pub(crate) use limits::pool as valid_pool;
 mod adoption;
 mod leases;
 mod workspace;
-mod sweep;
+pub(crate) mod sweep;
 use crate::json::Json;
 
 fn number(value: &Json) -> Option<u64> {

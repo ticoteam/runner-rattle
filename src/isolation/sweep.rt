@@ -73,7 +73,7 @@ fn redact(raw: &str, grants: &[String]) -> String {
     clipped
 }
 
-fn diagnostic(commands: &[String], failed: bool) -> Json {
+pub(crate) fn diagnostic(commands: &[String], failed: bool) -> Json {
     let mut counts: Vec<(String, u64)> = Vec::new();
     let mut names = Vec::new();
     for command in commands {

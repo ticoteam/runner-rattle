@@ -1,4 +1,8 @@
 {
+  "src/hosts/claude.rs:6651": ["tests/afterwatch/claude_stop.py","selected shell and unlisted stray"],
+  "src/hosts/claude.rs:6695": ["tests/afterwatch/claude_stop.py","interrupt and stubborn"],
+  "src/hosts/claude.rs:6768": ["tests/afterwatch/claude_stop.py","ended with unrelated bystander"],
+  "src/hosts/claude.rs:6907": ["tests/afterwatch/claude_stop.py","cut without pid receipt, no discovery hook"],
   "src/flight.rs:795": ["tests/flight/check.py","test_rotation_failure drops record and resumes"],
   "src/flight.rs:926": ["tests/flight/check.py","test_git_verb omits path. Managed timeout also in checkout_locks.py"],
   "src/browser/cdp.rs:248": ["tests/integrations/cdp.py","synthetic waiter matching"],

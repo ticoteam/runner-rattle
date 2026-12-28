@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import struct
 import selectors
 import signal
 import subprocess
@@ -486,12 +487,14 @@ def launch(root, cwd, script, args, env, record, scope_pid=False):
         except OSError as exc:
             raise StatusOpenFailed() from exc
     read, notify = os.pipe() if script.name == "job.py" or scope_pid else (-1, -1)
+    managed = record and record != root / "fixture-reap.status"
+    control, offer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC) if managed else (-1, -1)
     old = signal.pthread_sigmask(signal.SIG_BLOCK, REAPER_SIGNALS)
     try:
         proc = subprocess.Popen(
-            [REAPER, str(os.getpid()), str(status), str(notify), sys.executable, "-I",
+            [REAPER, str(os.getpid()), str(status), str(notify), str(control), sys.executable, "-I",
              str(script), *args], cwd=cwd,
-            pass_fds=tuple(fd for fd in (status, notify) if fd >= 0), env=env, stdin=subprocess.PIPE,
+            pass_fds=tuple(fd for fd in (status, notify, control) if fd >= 0), env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             text=True, encoding="utf8", errors="replace")
         proc.subreaper = True
@@ -505,9 +508,11 @@ def launch(root, cwd, script, args, env, record, scope_pid=False):
                 stop(proc)
                 raise ValueError("child failed to start")
             proc.worker_pid = int(pid)
+        proc.selection = os.fdopen(offer, "wb", buffering=0) if managed else None
+        offer = -1
         return proc
     finally:
-        for fd in (status, notify, read):
+        for fd in (status, notify, read, control, offer):
             if fd >= 0:
                 os.close(fd)
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
@@ -683,7 +688,9 @@ class Processes:
                 except queue.Empty:
                     break
                 if item["op"] == "exit":
-                    self.live.pop(item["id"], None)
+                    ended = self.live.pop(item["id"], None)
+                    if ended and ended.selection is not None:
+                        ended.selection.close()
                     self.pipes.pop(item["id"], None)
                 batch.append(item)
             response = dict(events=batch, stopping=self.stopping, repeated_stop=self.repeated_stop,
@@ -901,6 +908,19 @@ class Processes:
                 signals = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGUSR2}
                 if self.live[key].can_keep:
                     signals["KEEP"] = signal.SIGUSR1
+                    selection = self.live[key].selection
+                    if req["signal"] == "KEEP" and selection is not None:
+                        pids = req.get("pids")
+                        if (not isinstance(pids, list) or not 1 <= len(pids) <= 32 or
+                                any(type(pid) is not int or not 1 < pid < 2**31 for pid in pids) or
+                                len(set(pids)) != len(pids) or selection.closed):
+                            raise ValueError("invalid fixture watch selection")
+                        # One atomic write before the wake-up. A receipt can
+                        # only exclude one of this reaper's own children.
+                        packet = struct.pack(f"={len(pids)}i", *pids)
+                        with selection:
+                            if selection.write(packet) != len(packet):
+                                raise ValueError("incomplete fixture watch selection")
                 self.live[key].send_signal(signals[req["signal"]])
         else:
             raise ValueError("unknown operation")

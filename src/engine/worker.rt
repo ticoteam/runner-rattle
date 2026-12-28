@@ -105,6 +105,7 @@ pub struct Worker {
     pub keeper_thread: String,
     pub tool: bool,
     pub watch: bool,
+    pub sweep_deadline: u64,
     pub watch_note: String,
 }
 
@@ -141,7 +142,7 @@ impl Worker {
             capacity: super::capacity::Capacity::default(),
             windows: Vec::new(),
             keeper_thread: String::new(),
-            tool: false,
+            tool: false, sweep_deadline: 0,
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -349,6 +350,7 @@ impl Worker {
     }
 
     pub fn transferred(&mut self, now: u64) -> Result<(), String> {
+        self.sweep_deadline = now.saturating_add(2000);
         self.child.clear();
         self.keep = false;
         self.exited = true;

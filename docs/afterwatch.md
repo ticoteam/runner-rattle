@@ -15,3 +15,22 @@ The [loopback fixtures](../tests/afterwatch/run.py) cover two synthetic descenda
 The work began around 12:30 UTC on 2026-12-28. The first design reused a single child handle per attempt because the synthetic helper owns the entire subtree. This also avoids trusting an old pid after restart. The SIGKILL scenario was added around 12:41 UTC. No additional agents or local execution were used.
 
 [Diagnostic 52296820869](https://github.com/ticoteam/runner-rattle/actions/runs/52296820869) passed the initial watcher cases. [Diagnostic 52297611277](https://github.com/ticoteam/runner-rattle/actions/runs/52297611277) also passed the watcher crash scenario. An unrelated updater-reader assertion failed during that diagnostic. These results concern only the syntax-subset diagnostic.
+
+## Selective managed handoff
+
+D106 addresses a handoff that previously stopped sweeping every adopted
+child. The runner sends a list of up to 32 distinct task PIDs over a private
+one-shot pipe to that attempt's helper. These numbers can exempt a waitable
+child from cleanup. They cannot select a signal target. The helper enumerates
+only its own children and forgets an exemption on reap. A later stop cancels
+the exemptions. The separate standalone reaper fixture keeps its historical
+whole-family mode. Neither the pipe nor the C helper is covered by Rattle proofs.
+
+A cleanup receipt precedes completion on handoff, with a two-second bound.
+It counts SIGKILL exits after leader exit and uses only coarse program classes.
+This cannot attribute an independent simultaneous kill, distinguish a mixed
+set precisely or certify which task created a given process. The afterwatch
+fixture uses generated PIDs, a synthetic Claude answer, recorded shell exits,
+a double fork, session separation and a bystander outside the owned tree.
+The cutoff without a PID receipt differs from pausing discovery itself. These
+scenarios still require hosted execution.

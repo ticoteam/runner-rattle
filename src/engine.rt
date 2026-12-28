@@ -1033,7 +1033,7 @@ impl Engine {
                             }
                         }
                     }
-                } else if (memory || worktrees::notes::selected(&self.config, &w.attempt)) &&
+                } else if (memory || (w.watch && !w.keep) || worktrees::notes::selected(&self.config, &w.attempt)) &&
                     w.completion.has("outcome") && !w.exited {
                     // Keep renewing while the provider releases its private checkout.
                     if w.stopping == 0 {
@@ -1044,6 +1044,16 @@ impl Engine {
                         w.stopping = now.saturating_add(2000);
                     }
                 } else if w.completion.has("outcome") {
+                    if w.watch && w.exited && w.started && !w.admission.returned {
+                        let receipt = crate::afterwatch::sweep_report(&w.directory, &w.aid);
+                        if receipt.is_none() && now < w.sweep_deadline { continue; }
+                        let note = receipt.unwrap_or_else(||
+                            crate::isolation::sweep::diagnostic(&[], w.sweep_deadline != 0));
+                        if note.has("text") && !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                            return Err("cannot journal process cleanup".to_string());
+                        }
+                        w.sweep_deadline = 0;
+                    }
                     if permitted { w.settle_model_exit(now)?; }
                     if w.auth_refused && permitted && !w.interrupted &&
                         w.completion.get("outcome").text() == "failed" {
@@ -1239,6 +1249,7 @@ impl Engine {
                     req.get("frame").get("type").text() == "fixture_background_kept" {
                     self.watches.keep(&w.aid, &w.bot, w.host.session_id(), req.get("frame"), now)?;
                     // The detached child still owns its label until its exit event.
+                    w.sweep_deadline = now.saturating_add(2000);
                     w.child.clear();
                     w.keep = false;
                     w.exited = true;

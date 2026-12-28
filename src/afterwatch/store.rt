@@ -51,6 +51,24 @@ pub(super) fn save(dir: &str, rows: Vec<Json>) -> Result<(), String> {
     File::open(dir).and_then(|f| f.sync_all()).map_err(|_| error.to_string())
 }
 
+pub(crate) fn sweep_report(dir: &str, aid: &str) -> Option<Json> {
+    if !valid(aid) { return None; }
+    let data = read(&format!("{dir}/watch-{aid}.status")).ok()??;
+    // A partially written last line is not a receipt.
+    for line in data.split_inclusive('\n') {
+        let Some(row) = line.strip_suffix('\n').and_then(|s| s.strip_prefix("swept ")) else { continue };
+        let (count, labels) = row.split_once(' ')?;
+        let count = count.parse::<usize>().ok()?;
+        if count > 4096 { return None; }
+        let program = match labels {
+            "1" => "python", "3" => "python and other fixture processes",
+            "0" | "2" => "fixture process", _ => return None,
+        };
+        return Some(crate::isolation::sweep::diagnostic(&vec![program.to_string(); count], false));
+    }
+    None
+}
+
 pub(super) fn statuses(dir: &str, aid: &str) -> Json {
     let mut codes = Json::new();
     if let Ok(Some(data)) = read(&format!("{dir}/watch-{aid}.status")) {

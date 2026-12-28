@@ -12,6 +12,7 @@ assert __debug__
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
 from restart import PI, Endpoint, crash
+import claude_stop
 
 BINARY = Path(sys.argv[1]).resolve()
 MASK = "synthetic-fixture-4462"
@@ -177,3 +178,5 @@ for case in ("normal", "timed", "limit", "legacy", "restored", "late", "crash"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(directory), server, case)
+
+sys.exit(claude_stop.main(BINARY))

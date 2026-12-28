@@ -32,19 +32,65 @@ static int fixture(const char *script) {
     return !stat(root, &info) && S_ISDIR(info.st_mode) && info.st_uid == getuid() && !(info.st_mode & 077);
 }
 
-/* A PID read here is still our waitable child until the next waitpid.
- * Children orphaned later will become visible on the next pass. */
-static void sweep(void) {
-    FILE *list = fopen("/proc/thread-self/children", "r");
-    if (!list) _exit(125);
-    int pid;
-    while (fscanf(list, "%d", &pid) == 1)
-        if (pid > 0) kill(pid, SIGKILL);
-    fclose(list);
+#define MAX_KEEP 32
+struct selection {
+    int pids[MAX_KEEP];
+    int size, all, cancelled;
+};
+
+/* The list can exempt children, never nominate a signal target. An exit
+ * consumes its exemption so a recycled number cannot inherit it. */
+static int selected(struct selection *keep, int pid, int retire) {
+    for (int i = 0; i < keep->size; i++) {
+        if (keep->pids[i] == pid) {
+            if (retire) keep->pids[i] = 0;
+            return 1;
+        }
+    }
+    return 0;
 }
 
-static int collect(pid_t leader, int logfd, const sigset_t *signals) {
-    int result = 125, done = 0, keep = 0;
+static void transfer(struct selection *keep, int control) {
+    if (keep->cancelled) return;
+    if (control < 0) {
+        keep->all = 1; /* standalone --reap fixture only */
+        return;
+    }
+    ssize_t n = read(control, keep->pids, sizeof keep->pids);
+    keep->size = n > 0 && n % sizeof(int) == 0 ? (int)(n / sizeof(int)) : 0;
+}
+
+/* Never copy arguments or arbitrary process names into a status record. */
+static int python_child(int pid) {
+    char path[64], name[32];
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    FILE *file = fopen(path, "r");
+    if (!file) return 0;
+    int python = fgets(name, sizeof name, file) && !strncmp(name, "python", 6);
+    fclose(file);
+    return python;
+}
+
+/* A PID read here is still our waitable child until the next waitpid.
+ * Children orphaned later will become visible on the next pass. */
+static int sweep(struct selection *keep, int *python) {
+    FILE *list = fopen("/proc/thread-self/children", "r");
+    if (!list) _exit(125);
+    int pid, pending = 0;
+    while (fscanf(list, "%d", &pid) == 1) {
+        if (pid <= 0 || selected(keep, pid, 0)) continue;
+        pending = 1;
+        *python |= python_child(pid) ? 1 : 2;
+        kill(pid, SIGKILL);
+    }
+    if (ferror(list)) _exit(125);
+    fclose(list);
+    return pending;
+}
+
+static int collect(pid_t leader, int logfd, int control, const sigset_t *signals) {
+    int result = 125, done = 0, reported = 0, python = 0, stopped = 0;
+    struct selection keep = {0};
     const struct timespec retry = {0, 100000000};
     for (;;) {
         int status;
@@ -60,15 +106,23 @@ static int collect(pid_t leader, int logfd, const sigset_t *signals) {
             if (pid == leader) {
                 done = 1;
                 result = code;
+            } else if (!selected(&keep, pid, 1) && done && code == -SIGKILL) {
+                if (stopped < INT_MAX) stopped++;
             }
             continue;
         }
-        if (done && !keep) sweep();
-        int sig = sigtimedwait(signals, NULL, done && !keep ? &retry : NULL);
+        int pending = done && !keep.all && sweep(&keep, &python);
+        if (done && !pending && control >= 0 && !reported) {
+            dprintf(logfd, "swept %d %d\n", stopped, python);
+            reported = 1;
+        }
+        int sig = sigtimedwait(signals, NULL, pending ? &retry : NULL);
         if (sig < 0 || sig == SIGCHLD) continue;
-        keep = sig == SIGUSR1 && logfd >= 0;
+        if (sig == SIGUSR1 && logfd >= 0) transfer(&keep, control);
+        else keep = (struct selection){.cancelled = 1};
         if (!done) kill(leader, sig == SIGINT || sig == SIGTERM ? sig : SIGKILL);
     }
+    if (control >= 0 && !reported) dprintf(logfd, "swept %d %d\n", stopped, python);
     if (result < 0) {
         int sig = -result;
         if (sig != SIGKILL) {
@@ -85,10 +139,12 @@ static int collect(pid_t leader, int logfd, const sigset_t *signals) {
 }
 
 int main(int argc, char **argv) {
-    /* Parent, record fd, job pid fd, interpreter, isolated mode, approved script, arguments. */
-    if (argc < 7 || (strcmp(argv[4], FIXTURE_PYTHON) && strcmp(argv[4], "/usr/bin/python3")) ||
-        strcmp(argv[5], "-I") || !fixture(argv[6])) return 125;
+    /* Parent, record, pid notification, selection, interpreter, isolated mode, script. */
+    if (argc < 8 || (strcmp(argv[5], FIXTURE_PYTHON) && strcmp(argv[5], "/usr/bin/python3")) ||
+        strcmp(argv[6], "-I") || !fixture(argv[7])) return 125;
     int parent = number(argv[1]), logfd = number(argv[2]), notify = number(argv[3]);
+    int control = number(argv[4]);
+    if (control >= 0 && logfd < 0) return 125;
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGCHLD);
@@ -108,8 +164,9 @@ int main(int argc, char **argv) {
             close(logfd);
         }
         if (notify >= 0) close(notify);
+        if (control >= 0) close(control);
         sigprocmask(SIG_UNBLOCK, &signals, NULL);
-        execv(argv[4], argv + 4);
+        execv(argv[5], argv + 5);
         _exit(125);
     }
     if (notify >= 0) {
@@ -118,5 +175,5 @@ int main(int argc, char **argv) {
         close(notify);
     }
     for (int fd = 0; fd < 3; fd++) close(fd);
-    return collect(leader, logfd, &signals);
+    return collect(leader, logfd, control, &signals);
 }
