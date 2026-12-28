@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:6659": ["tests/worktrees/run.py","call_memory.exercise publishes one main-lane notes commit to a sealed local receiver"],
   "src/lanes.rs:574": ["tests/lane_matrix.py","Current and kept request enums with public gates and one rejection per synthetic offer"],
   "src/lanes.rs:596": ["tests/lane_matrix.py","Five managed task and parent lanes with legacy busy bot fallback"],
   "src/device_id.rs:78": ["tests/accounts/device.py","Salted fixture UUID and re-registration"],

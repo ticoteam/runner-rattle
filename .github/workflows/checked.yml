@@ -116,8 +116,21 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash ci/checked.sh debug
       - name: Exercise the checked application
+        id: checked_suite
         if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
         run: bash ci/checked.sh suite
+      - name: Summarize checked phases before unit and optimized work
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        run: python3 ci/suite_summary.py checked
+      - name: Publish the checked application checkpoint
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-checkpoint-${{ github.run_attempt }}
+          path: |
+            measurements/checked-checkpoint.md
+            measurements/phases.jsonl
+          if-no-files-found: error
       - name: Run checked Rattle units
         if: ${{ !cancelled() && steps.proofs.outcome == 'success' }}
         run: bash ci/checked.sh unit
@@ -128,6 +141,9 @@ jobs:
       - name: Exercise the optimized application
         if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
         run: bash ci/checked.sh optimized-suite
+      - name: Summarize optimized phases
+        if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
+        run: python3 ci/suite_summary.py optimized
       - name: Link the pinned inventory to observed fixture outcomes
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |

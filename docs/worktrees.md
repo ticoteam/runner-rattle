@@ -262,3 +262,16 @@ the migration. Preparation failures attempt to restore removed aliases.
 An interruption after writing the destination can still require manual
 reconciliation. The regression checks a single local commit and repeat
 runs, without publishing anything.
+
+### Main lane notes
+
+The call at execute/tests.rs line 6659 is an ordinary turn on main. With
+synthetic note commits, session checkouts, session waits and initial publication
+enabled, one clean unpublished note revision can fast-forward a sealed local
+bare receiver. The transfer happens before completion. Task edits stay local.
+The fixture checks main calls and ordinary turns, a task, failure, a masked
+note, unrelated commits, divergence, a held permit and subsequent retry.
+Two or more unpublished commits, non-text content or a conflicting receiver
+require review. This does not exercise a live voice session, rebase, external
+push or remote authentication. The file checks assume a cooperating fixture
+writer and cannot prove safety against concurrent changes.

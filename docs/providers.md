@@ -316,3 +316,12 @@ so the first suffix already had twelve digits. Restarting two hosts repeated
 the same sequence. Unspecified IDs now use the engine's UUID generator, retaining
 a fixed-width per-host counter if the OS random source is unavailable. That
 fallback alone cannot ensure uniqueness across restarts.
+
+### Codex handoff
+
+The managed Linux test in `tests/lifecycle/handoff.py` holds back the exit
+receipt and checks that an unrelated bot can still finish. A second scenario
+loses the old lease after a later attempt has used the same process. Reuse
+requires confirmed cleanup following a kill. A closed stdout alone does not
+end a Codex turn. The pinned incomplete-cleanup report and six-second bound
+remain gaps when the exit receipt never arrives.

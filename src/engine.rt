@@ -1085,10 +1085,15 @@ impl Engine {
                     }
                     if permitted && w.started && !w.interrupted && w.completion.get("outcome").text() == "completed" &&
                         !w.completion.has("fallback") && worktrees::notes::selected(&self.config, &w.attempt) {
-                        if w.checkout.verify(&w.cwd).is_err() ||
+                        let warning = if w.checkout.verify(&w.cwd).is_err() ||
                             worktrees::notes::save(&self.config, &w.attempt, &w.cwd).is_err() {
+                            "Local notes could not be committed. Review the generated checkout."
+                        } else if worktrees::notes::publish(&self.config, &w.attempt, &w.cwd).is_err() {
+                            "Local notes were committed but not published. Review the generated checkout."
+                        } else { "" };
+                        if !warning.is_empty() {
                             let mut note = Json::new();
-                            note.set("text", Json::string("Local notes could not be committed. Review the generated checkout."));
+                            note.set("text", Json::string(warning));
                             if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
                                 return Err("cannot journal the local notes warning".to_string());
                             }

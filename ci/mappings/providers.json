@@ -1,4 +1,6 @@
 {
+  "src/hosts/codex.rs:6107": ["tests/lifecycle/handoff.py","handoff loses the old lease after reuse"],
+  "src/hosts/codex.rs:5821": ["tests/lifecycle/handoff.py","held exit receipt gates the successor, EOF alone is insufficient"],
   "src/hosts/replay.rs:570": ["tests/providers/replay.py","replay_rules, replay_frames and replay_altered check wildcard positions and refusal controls"],
   "src/hosts/replay.rs:821": ["tests/providers/replay.py","replay_fixture reads existing recordings only, no live capture"],
   "src/hosts/claude.rs:6598": ["tests/afterwatch/run.py","Timed transfer with explicit child receipts and two successful reaps"],
