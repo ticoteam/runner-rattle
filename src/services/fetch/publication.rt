@@ -1,0 +1,95 @@
+//! A completed local publication leaves the paired receiver at this
+//! checkout's HEAD, so it can stand for a fetch. Never contacts a remote.
+use super::{Fetches, descends, files, git, marked, path_ok, stamp};
+use crate::json::Json;
+
+/// The only bare source is the sealed receiver paired with this checkout.
+pub(super) fn receiver(source: &str, folder: &str) -> bool {
+    folder.strip_prefix("projects/").is_some_and(|leaf| leaf.starts_with("bot-") &&
+        !leaf.contains('/') && path_ok(leaf) && source == format!("projects/.rattle-published/{leaf}"))
+}
+
+pub(super) fn available(source: &str, folder: &str) -> bool {
+    if receiver(source, folder) { return files::safe(&format!("{source}/objects"), false); }
+    path_ok(source) && files::safe(&format!("{source}/.git"), false)
+}
+
+// Read both sides again under the same lock order as the publisher. Its
+// success alone also covers turns that had nothing to publish.
+fn confirm(source: &str, folder: &str) -> Option<String> {
+    if !available(source, folder) { return None; }
+    let _checkout = crate::repositories::guard(folder).ok()?;
+    let _receiver = crate::repositories::guard(source).ok()?;
+    if git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" { return None; }
+    let local = git(folder, &["rev-parse", "--verify", "HEAD"])?;
+    let head = local.trim();
+    if git(source, &["rev-parse", "--verify", "refs/heads/main"])?.trim() != head { return None; }
+    let prior = marked(source, folder)?;
+    if prior != head && (!descends(folder, &prior) || !stamp(folder, source, head)) { return None; }
+    Some(head.to_string())
+}
+
+impl Fetches {
+    /// Call after a successful notes publication, with the time it began.
+    /// Anything unconfirmed leaves the earlier fetch times as they were.
+    pub fn published(&mut self, config: &mut Json, attempt: &Json, cwd: &str, began: u64) -> bool {
+        if ["sync_bots", "synthetic_turn_fetch", "synthetic_initial_publication", "synthetic_session_waits"]
+            .iter().any(|name| !config.get(name).flag()) ||
+            !crate::worktrees::notes::selected(config, attempt) ||
+            crate::worktrees::lane(attempt) != "main" { return false; }
+        let bot = attempt.get("bot").text();
+        let source = config.get("bot_sources").get(bot).text().to_string();
+        let root = files::repo(config, bot);
+        let folder = root.strip_prefix("./").unwrap_or(&root);
+        if cwd != folder || !receiver(&source, folder) { return false; }
+        let Some(head) = confirm(&source, folder) else { return false; };
+        let generation = attempt.get("generation").stringify();
+        let place = self.placement(bot, folder, &source, &generation);
+        // A revision staged earlier is already an ancestor of this one.
+        place.staged.clear();
+        place.note(attempt.get("id").text(), began);
+        let mut revisions = config.get("revisions").clone();
+        if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+        revisions.set(bot, Json::Text(head));
+        config.set("revisions", revisions);
+        let mut warnings = config.get("sync_problems").clone();
+        if matches!(warnings, Json::Object(_)) {
+            warnings.remove(bot);
+            config.set("sync_problems", warnings);
+        }
+        true
+    }
+}
+
+#[test]
+fn only_the_paired_receiver_is_a_bare_source() {
+    assert!(receiver("projects/.rattle-published/bot-ops", "projects/bot-ops"));
+    for (source, folder) in [
+        ("projects/.rattle-published/bot-other", "projects/bot-ops"),
+        ("projects/.rattle-published/bot-ops/", "projects/bot-ops"),
+        ("projects/.rattle-published/../bot-ops", "projects/bot-ops"),
+        (".rattle-published/bot-ops", "bot-ops"),
+        ("projects/.rattle-published/ops", "projects/ops"),
+        ("projects/.rattle-published/bot-ops/x", "projects/bot-ops/x"),
+        ("projects/source", "projects/bot-ops"),
+    ] {
+        assert!(!receiver(source, folder), "{source} for {folder}");
+    }
+}
+
+#[test]
+fn publication_time_serves_its_turn_and_the_next_chat() {
+    let mut fetches = Fetches::default();
+    let place = fetches.placement("ops", "projects/bot-ops", "source", "1");
+    place.note("p1", 1_000);
+    assert!(place.reuse("p1", 15_999) && !place.reuse("p1", 16_000));
+    place.note("p1", 20_000);
+    assert!(place.reuse("p1", 34_999) && !place.reuse("p2", 34_999));
+    assert!(place.fresh(319_999, true) && !place.fresh(319_999, false) && !place.fresh(320_000, true));
+    fetches.pushed(vec!["ops".to_string()]);
+    assert!(!fetches.placement("ops", "projects/bot-ops", "source", "1").fresh(20_001, true));
+    fetches.placement("ops", "projects/bot-ops", "source", "1").note("", 21_000);
+    // A new placement generation forgets the publication with the rest.
+    assert!(!fetches.placement("ops", "projects/bot-ops", "source", "2").fresh(21_001, true));
+    assert_eq!(fetches.placements.len(), 1);
+}

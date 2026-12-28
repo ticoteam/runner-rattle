@@ -669,6 +669,19 @@ class Processes:
             tail = tail.partition(b"\n")[2]
         self.events.put(dict(op="exit", id=key, code=code, stderr=tail.decode("utf8", "replace")))
 
+    def clone(self, key, cwd, args):
+        code = 1
+        try:
+            proc = subprocess.Popen(["/usr/bin/git", *args], cwd=cwd, env=self.env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True)
+            code = git_capture(proc, lambda: self.stopping or
+                               (self.caller is not None and self.caller.poll() is not None),
+                               cap=4096, err_cap=4096)[0]
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+        self.events.put(dict(op="exit", id=key, code=0 if code == 0 else 1))
+
     def action(self, req):
         op, key = req["op"], req.get("id", "")
         if op == "fixture_claude_quiet":
@@ -701,6 +714,19 @@ class Processes:
                 response["reap_signal"] = self.reap_signal
                 self.reap_signal = ""
             return response
+        if op == "clone":
+            args, cwd = req["args"], below(self.root, req["cwd"])
+            if (self.stopping or self.reaping or not re.fullmatch(r"svc-fetch-[0-9]+", key)
+                    or cwd != self.root / req["cwd"] or not (cwd / ".git").is_dir()
+                    or len(args) != 6 or args[:5] != ["clone", "-q", "--no-local", "--", "."]):
+                raise ValueError("invalid background clone")
+            dest = below(self.root, cwd / args[5])
+            if (not re.fullmatch(r"\.rattle-fetch/stage-[0-9]+/repo", dest.relative_to(self.root).as_posix())
+                    or dest.exists() or Path(os.path.abspath(cwd / args[5])) != dest):
+                raise ValueError("invalid temporary checkout")
+            # A pending git_capture must finish reaping even during shutdown.
+            threading.Thread(target=self.clone, args=(key, cwd, args), daemon=False).start()
+            return {}
         if op == "git":
             def cancelled():
                 return self.stopping or (self.caller is not None and self.caller.poll() is not None)

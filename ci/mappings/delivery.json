@@ -1,4 +1,7 @@
 {
+  "src/fetch_fresh.rs:766": ["tests/worktrees/freshness.py","confirmed local publication, missed fetch and invalidation"],
+  "src/gittests.rs:1804": ["tests/worktrees/freshness.py","busy gate blocks refresh, no instruction healing"],
+  "src/gittests.rs:2697": ["tests/worktrees/freshness.py","held local clones across heartbeat requests"],
   "src/gittests.rs:4960": ["tests/worktrees/run.py","recovery.rebuilt checks saved ref after removal"],
   "src/gittests.rs:4989": ["tests/worktrees/run.py","recovery.rebuilt checks carried tip on fresh disk"],
   "src/gittests.rs:5685": ["tests/worktrees/run.py","recovery.rebuilt checks loose edit retained until manual fixture commit"],

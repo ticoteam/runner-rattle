@@ -284,3 +284,17 @@ The fixture clones and fetches locally to represent separate generated disks.
 It checks a later backup, removal after landing, restore, and an unrelated
 snapshot. A loose edit blocks removal until explicitly committed in this test.
 Saving it automatically and moving a task branch remain gaps.
+
+### Local publication and background downloads
+
+[Freshness fixtures](../tests/worktrees/freshness.py) hold a repository gate,
+observe publication and hold two local clone commands across heartbeats.
+A successful main lane publication counts toward chat reuse only when the
+paired local receiver holds that checkout's HEAD. A failed refresh
+invalidates earlier freshness. The supervisor permits a background clone
+only to an unoccupied generated staging directory. It drains bounded output
+and reaps its own Git process group. The runner checks the latest assignment
+and destination before placement. An exit or a stop can leave the staging
+folder behind. The optional `synthetic_background_fetch` flag applies to
+missing checkouts only. Existing checkouts still refresh synchronously.
+No external repository or network transport participates.

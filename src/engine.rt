@@ -1100,7 +1100,10 @@ impl Engine {
                             "Local notes could not be committed. Review the generated checkout."
                         } else if worktrees::notes::publish(&self.config, &w.attempt, &w.cwd).is_err() {
                             "Local notes were committed but not published. Review the generated checkout."
-                        } else { "" };
+                        } else {
+                            self.services.published(&mut self.config, &w.attempt, &w.cwd, now);
+                            ""
+                        };
                         if !warning.is_empty() {
                             let mut note = Json::new();
                             note.set("text", Json::string(warning));

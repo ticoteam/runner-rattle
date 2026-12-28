@@ -119,7 +119,7 @@ impl Services {
         self.artifacts.defer(root, bot, room, aid);
     }
     pub fn readiness_changed(&mut self) -> bool {
-        self.accounts.changed() | self.optional.changed() | self.sizes.collect() |
+        self.accounts.changed() | self.optional.changed() | self.sizes.collect() | self.fetches.changed() |
             std::mem::take(&mut self.harness.owner.changed) |
             std::mem::take(&mut self.harness.changed) | std::mem::take(&mut self.reach.changed) |
             std::mem::take(&mut self.runtime.changed) | std::mem::take(&mut self.health.changed)
@@ -135,6 +135,9 @@ impl Services {
         self.accounts.hint(key);
     }
     pub fn account_start(&mut self, attempt: &Json) -> bool { self.accounts.start(attempt) }
+    pub fn published(&mut self, config: &mut Json, attempt: &Json, cwd: &str, began: u64) {
+        self.fetches.published(config, attempt, cwd, began);
+    }
     pub fn after_usage(&mut self, config: &Json, attempt: &Json, now: u64) {
         self.accounts.after_usage(config, attempt, now);
     }
@@ -204,6 +207,8 @@ impl Services {
         let id = e.get("id").text();
         if id.starts_with("svc-health-") {
             self.health.event(e, self.now);
+        } else if id.starts_with("svc-fetch-") {
+            self.fetches.event(e);
         } else if id.starts_with("svc-runtime-") {
             if let Some((kind, generation, read, notify)) = self.runtime.event(e, self.now) {
                 self.accounts.read(&kind, generation, &read, self.now, notify);

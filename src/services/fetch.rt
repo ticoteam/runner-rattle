@@ -6,6 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
+mod download;
+mod publication;
+
 struct Failure {
     bot: String,
     source: String,
@@ -53,6 +56,8 @@ pub struct Fetches {
     serial: u64,
     pending: Vec<(String, u64)>,
     placements: Vec<Placement>,
+    downloads: Vec<download::Download>,
+    changed: bool,
 }
 
 fn path_ok(path: &str) -> bool {
@@ -114,16 +119,30 @@ fn clean(folder: &str) -> bool {
         .is_some_and(|output| output.is_empty())
 }
 
-fn update(source: &str, folder: &str, stage: bool, expected: &str) -> Option<String> {
+// The revision this runner last knew to be in both source and checkout.
+fn marked(source: &str, folder: &str) -> Option<String> {
     let marker = format!("{}/.git/rattle-managed", folder);
-    if !path_ok(folder) || !path_ok(source) || !files::file(&marker) ||
-        !files::safe(&format!("{}/.git", source), false) ||
-        fs::symlink_metadata(marker.as_str()).ok()?.len() > 1200 { return None; }
+    if !files::file(&marker) { return None; }
+    let text = crate::bot_files::regular::text(&marker, 1200).ok()?;
+    let revision = text.strip_prefix(source)?.strip_prefix('\n')?.strip_suffix('\n')?;
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    Some(revision.to_string())
+}
+
+fn descends(folder: &str, prior: &str) -> bool {
+    git(folder, &["rev-list", "--count", &format!("HEAD..{prior}")]).is_some_and(|count| count.trim() == "0")
+}
+
+fn update(source: &str, folder: &str, stage: bool, expected: &str) -> Option<String> {
+    if !path_ok(folder) || !publication::available(source, folder) { return None; }
     let _base_gate = crate::repositories::guard(folder).ok()?;
     let _source_gate = crate::repositories::guard(source).ok()?;
     let old = git(folder, &["rev-parse", "--verify", "HEAD"])?;
     let base = old.trim();
-    if crate::bot_files::regular::text(&marker, 1200).ok()? != format!("{}\n{}\n", source, base) ||
+    let prior = marked(source, folder)?;
+    // An exit after publishing can leave an older mark. Accept it only if
+    // the receiver turns out to hold this checkout's HEAD, checked below.
+    if (prior != base && !(publication::receiver(source, folder) && descends(folder, &prior))) ||
         !matches!(git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim(), "main" | "master") ||
         !clean(folder) { return None; }
     if expected.is_empty() {
@@ -134,7 +153,10 @@ fn update(source: &str, folder: &str, stage: bool, expected: &str) -> Option<Str
     let fetched = git(folder, &["rev-parse", "--verify", "refs/rattle/fetched"])?;
     let head = fetched.trim();
     if !expected.is_empty() && head != expected { return None; }
-    if head == base { return Some(head.to_string()); }
+    if head == base {
+        if prior != base && !stamp(folder, source, base) { return None; }
+        return Some(head.to_string());
+    }
     if git(folder, &["rev-list", "--count", "refs/rattle/fetched..HEAD"])?.trim() != "0" ||
         git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != base || !clean(folder) {
         return None;
@@ -158,6 +180,10 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
 fn copy(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
     let relative = format!("{}{}", "../".repeat(source.split('/').count()), stage);
     git(source, &["clone", "-q", "--no-local", "--", ".", &relative])?;
+    place(source, stage, dest, sync)
+}
+
+fn place(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
     git(stage, &["remote", "remove", "origin"])?;
     let head = git(stage, &["rev-parse", "--verify", "HEAD"])?;
     let revision = head.trim();
@@ -172,7 +198,30 @@ fn copy(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
 }
 
 impl Fetches {
+    fn placement(&mut self, bot: &str, folder: &str, source: &str, generation: &str) -> &mut Placement {
+        let index = match self.placements.iter().position(|p| p.bot == bot) {
+            Some(i) => i,
+            None => {
+                self.placements.push(Placement::default());
+                self.placements.len() - 1
+            }
+        };
+        let place = &mut self.placements[index];
+        if place.generation != generation || place.folder != folder || place.source != source {
+            *place = Placement { bot: bot.to_string(), folder: folder.to_string(), source: source.to_string(),
+                generation: generation.to_string(), ..Placement::default() };
+        }
+        place
+    }
+
     fn acquire(&mut self, source: &str, dest: &str, sync: bool) -> Option<String> {
+        let dir = self.reserve(source, dest)?;
+        let revision = copy(source, &format!("{}/repo", dir), dest, sync);
+        let _ = fs::remove_dir_all(dir.as_str());
+        revision
+    }
+
+    fn reserve(&mut self, source: &str, dest: &str) -> Option<String> {
         if !files::relative(source) || source.split('/').any(|part| part == ".")
             || !files::safe(&format!("{}/.git", source), false) || !files::relative(dest)
             || dest.starts_with(".rattle-") || dest.split('/').any(|p| p == ".git")
@@ -185,10 +234,7 @@ impl Fetches {
         for _ in 0..64 {
             self.serial += 1;
             let dir = format!(".rattle-fetch/stage-{}", self.serial);
-            if fs::create_dir(dir.as_str()).is_err() { continue; }
-            let revision = copy(source, &format!("{}/repo", dir), dest, sync);
-            let _ = fs::remove_dir_all(dir.as_str());
-            return revision;
+            if fs::create_dir(dir.as_str()).is_ok() { return Some(dir); }
         }
         None
     }
@@ -217,7 +263,7 @@ impl Fetches {
         let source = config.get("bot_sources").get(bot).text().to_string();
         let root = files::repo(config, bot);
         let folder = root.strip_prefix("./").unwrap_or(&root);
-        if !path_ok(&source) || !path_ok(folder) ||
+        if !(path_ok(&source) || publication::receiver(&source, folder)) || !path_ok(folder) ||
             !files::file(&format!("{folder}/.git/rattle-managed")) || super::pending_under(config, folder) {
             return None;
         }
@@ -226,18 +272,7 @@ impl Fetches {
         let chat = attempt.get("task").get("id").text().is_empty() &&
             attempt.get("message").get("from_actor").text().starts_with("human:") &&
             !attempt.get("disposable").flag() && !attempt.get("config").get("memory_pass").flag();
-        let index = match self.placements.iter().position(|p| p.bot == bot) {
-            Some(i) => i,
-            None => {
-                self.placements.push(Placement::default());
-                self.placements.len() - 1
-            }
-        };
-        let place = &mut self.placements[index];
-        if place.generation != generation || place.folder != folder || place.source != source {
-            *place = Placement { bot: bot.to_string(), folder: folder.to_string(), source: source.clone(),
-                generation, ..Placement::default() };
-        }
+        let place = self.placement(bot, folder, &source, &generation);
         if place.reuse(aid, now) { return Some((false, "fetch_skipped")); }
         let recent = place.fresh(now, chat);
         if recent && place.staged.is_empty() {
@@ -325,6 +360,10 @@ impl Fetches {
             }
             errors.remove(&bot);
         } else if !source.is_empty() {
+            // A failed or skipped refresh never stands for a later chat.
+            for p in &mut self.placements {
+                if p.bot == bot { p.invalidate(); }
+            }
             errors.set(&bot, Json::string("Local checkout could not fast-forward safely"));
             self.pending.push((bot, now.saturating_add(120_000)));
         } else { return false; }
@@ -343,7 +382,9 @@ impl Fetches {
         };
         // Do bounded local work on a heartbeat. Previously existing paths,
         // including empty directories, remain owned by the fixture.
-        let mut budget = 3;
+        let background = config.get("synthetic_background_fetch").flag();
+        let mut done = self.ended();
+        let mut budget = 3usize.saturating_sub(self.downloads.len());
         for row in assignments.list() {
             let bot = row.get("bot").text();
             if bot.is_empty() || bot == "relationship-worker" || row.get("state").text() == "archived" ||
@@ -354,13 +395,30 @@ impl Fetches {
             let source = sources.get(bot).text();
             let dest = files::repo(config, bot);
             if fs::symlink_metadata(dest.as_str()).is_ok() { continue; }
+            if let Some(index) = done.iter().position(|d| d.serves(bot, source, &dest)) {
+                if let Some(head) = done.remove(index).finish() {
+                    revisions.set(bot, Json::Text(head));
+                    continue;
+                }
+                self.failed.push(Failure { bot: bot.to_string(), source: source.to_string(),
+                    dest: dest.clone(), until: now.saturating_add(120_000) });
+            }
+            if self.downloads.iter().any(|d| d.serves(bot, source, &dest)) {
+                notes.set(bot, Json::string("Repository is being downloaded to this computer"));
+                continue;
+            }
             if !self.failed.iter().any(|f| f.bot == bot && f.source == source && f.dest == dest) {
                 if budget == 0 {
                     notes.set(bot, Json::string("Repository is waiting to be downloaded"));
                     continue;
                 }
                 budget -= 1;
-                if let Some(head) = self.acquire(source, &dest, config.get("sync_bots").flag()) {
+                if background {
+                    if self.begin(bot, source, &dest, config.get("sync_bots").flag()) {
+                        notes.set(bot, Json::string("Repository is being downloaded to this computer"));
+                        continue;
+                    }
+                } else if let Some(head) = self.acquire(source, &dest, config.get("sync_bots").flag()) {
                     revisions.set(bot, Json::Text(head));
                     continue;
                 }
@@ -369,6 +427,8 @@ impl Fetches {
             }
             notes.set(bot, Json::string("Could not fetch a complete local bot checkout"));
         }
+        // The assignment or its folder changed while these were running.
+        for stale in done { stale.discard(); }
         config.set("fetch_problems", notes);
         config.set("revisions", revisions);
     }
