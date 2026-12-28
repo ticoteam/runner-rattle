@@ -1,4 +1,7 @@
 {
+  "src/execute/tests.rs:6082": ["tests/worktrees/chat.py","Per-room Pi sessions inside private copy, lane retained through receipt"],
+  "src/execute/tests.rs:6154": ["tests/worktrees/chat.py","Detached head and unreachable object isolation via full clone without a mirror"],
+  "src/execute/tests.rs:6318": ["tests/worktrees/chat.py","First fetch, recent reuse, background staging and generation invalidation"],
   "src/main.rs:770": ["tests/cutoff.py","First INT or ordinary TERM and both second signals after a draining TERM"],
   "src/lock.rs:104": ["src/engine.rt","Explicit unlock with retained open file, no actual fork"],
   "src/lock.rs:121": ["tests/accounts/size.py","Python and managed runner flock exclusion in both directions"],

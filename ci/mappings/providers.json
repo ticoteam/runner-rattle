@@ -1,4 +1,8 @@
 {
+  "src/hosts/claude.rs:9200": ["tests/lifecycle/replaced.py","Effort replacement with lifetime flock and exit barrier"],
+  "src/hosts/claude.rs:9286": ["tests/lifecycle/replaced.py","Result races interrupt after stop reaches child"],
+  "src/hosts/claude.rs:9402": ["tests/lifecycle/replaced.py","Same commit and path with new checkout inode"],
+  "src/hosts/claude.rs:9425": ["tests/lifecycle/replaced.py","Inert plan revision change, no in-place login edits"],
   "src/hosts/codex.rs:5959": ["tests/providers/retry.py","Supervised logical retry deadline and late endings, managed early recovery only"],
   "src/hosts/antigravity.rs:5191": ["tests/providers/acp.py","browser sign-in prompts under synthetic plan, OAuth, key and cloud method choices"],
   "src/hosts/antigravity.rs:5321": ["src/providers/acp_steps.rt","verification_requires_the_structured_refusal with reserved domains"],

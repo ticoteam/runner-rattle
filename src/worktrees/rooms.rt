@@ -165,6 +165,17 @@ fn create(config: &Json, bot: &str, room: &str, attempt: &str, page: bool) -> An
     Ok(path)
 }
 
+pub(crate) fn pi_sessions(cwd: &str, bot: &str) -> Answer<String> {
+    let rel = format!("runtime/pi-sessions/{bot}");
+    storage::relative(&rel)?;
+    let folder = format!("{cwd}/{rel}");
+    if !storage::component(bot) || !cwd.starts_with(".rattle-personal/") || storage::exists(&folder)? {
+        return Err("Private session directory unavailable".to_string());
+    }
+    fs::create_dir_all(folder.as_str()).map_err(|_| "Cannot prepare private sessions".to_string())?;
+    Ok(rel)
+}
+
 pub fn clear_personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<()> {
     let root = storage::workspace(config)?;
     let _held = storage::lock(&root)?;

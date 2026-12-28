@@ -237,7 +237,8 @@ def exercise(root, hub, legacy, drain=""):
                synthetic_attempt_plans=True, synthetic_inbox=True,
                harness_versions={k: dict(broken=["1.2.3"]) for k in ("codex", "antigravity")})
     if drain:
-        cfg.update(synthetic_idle_exit_secs=1, synthetic_restart=True, synthetic_events=drain == "restart")
+        cfg.update(stop_drain=drain == "stop", synthetic_idle_exit_secs=1,
+                   synthetic_restart=True, synthetic_events=drain == "restart")
     (root / "runner.json").write_text(json.dumps(cfg))
     (root / "fake").mkdir()
     (root / "fake/rewrite.py").write_text(f"cases = {cases!r}\ndraining = {bool(drain)!r}\n" + child)

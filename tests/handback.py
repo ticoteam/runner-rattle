@@ -92,7 +92,8 @@ for line in sys.stdin:
             f.write("acted\n")
         print(json.dumps(dict(type="result",result="once",is_error=False)),flush=True)
 """)
-    (root / "runner.json").write_text(json.dumps(dict(runner_id="demo", capacity=1,
+    # These cases settle an in-flight start during a graceful TERM drain.
+    (root / "runner.json").write_text(json.dumps(dict(runner_id="demo", capacity=1, stop_drain=True,
         projects_dir="projects", url=f"http://127.0.0.1:{server.server_port}", token="synthetic")))
     cmd = [sys.executable, adapter, "--root", root, "--binary", binary, "run"]
     server.mode, server.claimed = mode, False

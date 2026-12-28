@@ -249,6 +249,10 @@ impl Worker {
         else { id()? };
         open.set("thread_id", Json::Text(thread));
         open.set("home", Json::string(&self.directory));
+        open.remove("_pi_sessions");
+        if provider == "pi" && self.checkout.has_copy() {
+            open.set("_pi_sessions", Json::Text(crate::worktrees::pi_sessions(&self.cwd, &self.bot)?));
+        }
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
         for key in ["redact_values", "synthetic_login_masks", "synthetic_code_masks"] {

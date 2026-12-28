@@ -238,3 +238,18 @@ D29 assigns each entity lane a state-local `tmp/relationship-runs/<attempt>` dir
 ### Waiting for the initial publication
 
 With synthetic session waits and `synthetic_initial_publication`, a cold task can wait on a separate publication permit. The fixture holds that permit past simulated server second 180 and requires renewal while both the copy and repository gates remain available. Once released, a generated bare repository receives the exact main commit by local Git fetch before task checkout. Both repositories require matching registration and filesystem identities. The receiver permits fast forwards only. This tests local transfer and waiting, leaving remote authentication, remote failure recovery and asynchronous renewal during a slow transfer open.
+
+### Personal chats
+
+A synthetic Pi turn with a private checkout gets a fresh session directory
+inside its copy. The runner keeps its private plan state separate, holds the
+lane through delivery and attempts removal before forgetting the owner.
+Pending auxiliary readers may defer removal beyond the lane. The managed
+fixture checks consecutive and concurrent rooms, detached HEAD, unreachable
+objects, private session storage and a second runner. It uses a fresh
+no-local clone without an intermediate chat mirror. Mirror reuse, its
+interrupted refresh and large-repository performance remain open.
+
+Synthetic turn fetches now include personal chats. Flight records distinguish
+an initial fetch from reuse with background staging. The fixture ends the
+freshness window by changing generation. Five-minute expiry is a unit case.

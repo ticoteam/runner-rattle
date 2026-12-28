@@ -107,6 +107,8 @@ impl Checkout {
         Ok(())
     }
 
+    pub(super) fn has_copy(&self) -> bool { self.private.is_some() }
+
     pub(super) fn owns_copy(&self, cwd: &str) -> bool {
         self.private.as_ref().is_some_and(|receipt| receipt.verify(cwd).is_ok())
     }

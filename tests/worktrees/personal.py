@@ -145,3 +145,7 @@ def exercise(binary, supervisor):
             assert runner.wait(timeout=10) == 0
             hub.shutdown()
     print("managed personal commits, revert, private page, environment filtering and cleanup passed")
+    # Imported late so the shared worktree suite needs no extra entry.
+    import chat
+    chat.exercise(binary, supervisor)
+    chat.refresh(binary, supervisor)

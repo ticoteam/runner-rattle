@@ -190,7 +190,7 @@ impl Engine {
         body.set("next_run", Json::Flag(true));
         let mut busy = Vec::new();
         for w in &self.workers {
-            if w.exited && w.sealed { continue; }
+            if w.exited && w.sealed && !w.checkout.has_copy() { continue; }
             busy.push(if lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
         }
         busy.sort();
@@ -306,10 +306,10 @@ impl Engine {
                 self.services.pushed(self.events.pushed());
             }
         }
-        if !disposable && self.workers.is_empty() && self.parked.is_empty() &&
-            self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
-            self.beat = now;
-        }
+        let fetch = if !disposable && self.workers.is_empty() && self.parked.is_empty() {
+            self.services.before_turn(&mut self.config, &self.assignments, &attempt, now)
+        } else { None };
+        if matches!(fetch, Some((true, _))) { self.beat = now; }
         self.services.display(&self.config, &mut attempt);
         let browser_exit = self.services.exits.prepare(&self.config, &mut attempt, now);
         let login = self.services.host_identity(&self.config, &mut attempt);
@@ -454,6 +454,7 @@ impl Engine {
             }
         }
         w.mark("claimed", now);
+        if let Some((_, phase)) = fetch { w.mark(phase, now); }
         if w.attempt.get("_payer_unavailable").flag() {
             w.admission.yielding = true;
             w.completion.set("outcome", Json::string("interrupted"));

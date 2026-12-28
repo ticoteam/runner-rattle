@@ -204,21 +204,22 @@ impl Fetches {
         }
     }
 
-    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64) -> bool {
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64)
+        -> Option<(bool, &'static str)> {
         if !config.get("sync_bots").flag() || !config.get("synthetic_turn_fetch").flag() ||
-            attempt.get("personal").flag() || attempt.get("make_page").has("task") ||
-            !attempt.get("config").get("shared_from").text().is_empty() { return false; }
+            attempt.get("make_page").has("task") ||
+            !attempt.get("config").get("shared_from").text().is_empty() { return None; }
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
             row.get("state").text() != "archived" &&
             row.get("runner_id").text() == config.get("runner_id").text() &&
-            row.get("config").get("shared_from").text().is_empty()) { return false; }
+            row.get("config").get("shared_from").text().is_empty()) { return None; }
         let source = config.get("bot_sources").get(bot).text().to_string();
         let root = files::repo(config, bot);
         let folder = root.strip_prefix("./").unwrap_or(&root);
         if !path_ok(&source) || !path_ok(folder) ||
             !files::file(&format!("{folder}/.git/rattle-managed")) || super::pending_under(config, folder) {
-            return false;
+            return None;
         }
         let aid = attempt.get("id").text();
         let generation = attempt.get("generation").stringify();
@@ -237,14 +238,15 @@ impl Fetches {
             *place = Placement { bot: bot.to_string(), folder: folder.to_string(), source: source.clone(),
                 generation, ..Placement::default() };
         }
-        if place.reuse(aid, now) { return false; }
+        if place.reuse(aid, now) { return Some((false, "fetch_skipped")); }
         let recent = place.fresh(now, chat);
         if recent && place.staged.is_empty() {
             place.requested = true;
-            return false;
+            return Some((false, "fetch_skipped"));
         }
         let mut result = None;
         if recent { result = update(&source, folder, false, &place.staged); }
+        let fetched = result.is_none();
         if result.is_none() {
             place.invalidate();
             result = update(&source, folder, false, "");
@@ -266,7 +268,7 @@ impl Fetches {
             warnings.set(bot, Json::string("Local checkout kept. Could not safely fast-forward to its source."));
         }
         config.set("sync_problems", warnings);
-        true
+        Some((true, if fetched { "fetched_first" } else { "fetch_skipped" }))
     }
 
     pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
