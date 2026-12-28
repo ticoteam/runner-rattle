@@ -244,7 +244,14 @@ impl Accounts {
         row.signed_out = !row.signed && (fixture.get("authenticated").text() == "missing" ||
             matches!(fixture.get("signed_in"), Json::Flag(false)));
         row.account = report::account(kind, fixture);
-        row.usage = report::windows(fixture, self.epoch.saturating_add(self.now / 1000));
+        let now = self.epoch.saturating_add(self.now / 1000);
+        if fixture.has("agy_usage") {
+            let mut tagged = fixture.clone();
+            tagged.set("runtime", Json::string(kind));
+            row.usage = report::windows(&tagged, now);
+        } else {
+            row.usage = report::windows(fixture, now);
+        }
         self.changed = true;
     }
 

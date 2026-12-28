@@ -1,4 +1,7 @@
 {
+  "src/agy_usage.rs:266": ["tests/accounts/agy.py", "weekly and five-hour synthetic usage reaches readiness and a loopback heartbeat"],
+  "src/agy_usage.rs:276": ["tests/accounts/agy.py", "unstarted windows, rounded greatest usage and stable ties"],
+  "src/agy_usage.rs:298": ["tests/accounts/agy.py", "malformed, failed, unrelated and non-synthetic observations"],
   "src/browser/host.rs:790": ["tests/integrations/check.py","browser"],
   "src/browser/mod.rs:65": ["tests/integrations/check.py","browser"],
   "src/browser/outline.rs:143": ["tests/integrations/check.py","browser"],

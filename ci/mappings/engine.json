@@ -1,4 +1,7 @@
 {
+  "src/turn_limits.rs:897": ["tests/turn_limits.py", "generated manager requests bind limits to the runner unit, no systemd"],
+  "src/turn_limits.rs:945": ["src/isolation/scope.rt", "wrapper_arguments_precede_the_harness checks projection, no OS scope wrapper"],
+  "src/turn_limits.rs:986": ["src/isolation/scope.rt", "parent_slice_needs_every_limit checks containment, job launch enforcement pending"],
   "src/execute/tests.rs:7299": ["tests/worktrees/checkout_locks.py", "initial publication permit held past a simulated reservation, local sealed bare receiver only"],
   "src/execute/tests.rs:7309": ["tests/worktrees/checkout_locks.py", "real main Git gate blocks standing refresh, start reservation returned, renewal at synthetic server second 181 and verified instruction commit before launch"],
   "src/execute/tests.rs:7877": ["tests/services/exit_turn.py", "offline in-turn synthetic Claude messages request after tool, successful auxiliary call and durable yield without stopping the goal. No external tunnel"],

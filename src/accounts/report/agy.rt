@@ -1,0 +1,77 @@
+//! Antigravity quota windows in the text its usage command would print. The
+//! text comes from a synthetic fixture. Nothing here starts a command, and
+//! only percentages and times leave this module.
+use super::{Json, stamp};
+use crate::accounts::timestamp;
+
+const LIMIT: usize = 1 << 20;
+
+struct Quota {
+    section: &'static str,
+    used: i64,
+    reset: Json,
+}
+
+// Log lines can surround the reply. The first complete successful usage
+// object is the answer, even if it holds no quota for the Gemini models.
+fn envelope(output: &str) -> Option<Json> {
+    if output.len() > LIMIT { return None; }
+    for line in output.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') { continue; }
+        let Some(frame) = Json::parse(line) else { continue };
+        if frame.get("status").text() == "SUCCESS" && frame.get("command").get("name").text() == "usage" {
+            return Some(frame.get("command").get("data").clone());
+        }
+    }
+    None
+}
+
+fn quota(bucket: &Json) -> Option<Quota> {
+    if bucket.get("disabled").flag() { return None; }
+    let section = match bucket.get("window").text() {
+        "weekly" => "weekly",
+        "5h" => "five_hour",
+        _ => return None,
+    };
+    let Json::Num(raw) = bucket.get("remaining_fraction") else { return None };
+    let left = raw.parse::<f64>().ok()?;
+    if !(left >= 0.0 && left <= 1.0) { return None; }
+    // A window that has not started carries the epoch as its reset.
+    let reset = timestamp(bucket.get("reset_time").text()).filter(|at| *at > 0).and_then(stamp);
+    Some(Quota {
+        section,
+        used: ((1.0 - left) * 100.0 + 0.5) as i64,
+        reset: reset.map(Json::Text).unwrap_or(Json::Null),
+    })
+}
+
+pub(super) fn usage(output: &str, now: u64) -> Json {
+    let mut result = Json::new();
+    result.set("state", Json::string("unavailable"));
+    let Some(reported) = stamp(now) else { return result };
+    let Some(data) = envelope(output) else { return result };
+    // Several models can share a window. Report the most used one, together
+    // with its own reset time.
+    let mut windows: Vec<Quota> = Vec::new();
+    for group in data.get("groups").list() {
+        let gemini = group.get("name").text().trim().to_ascii_lowercase().starts_with("gemini");
+        for bucket in group.get("buckets").list() {
+            if !gemini && !bucket.get("id").text().starts_with("gemini-") { continue; }
+            let Some(next) = quota(bucket) else { continue };
+            if let Some(row) = windows.iter_mut().find(|w| w.section == next.section) {
+                if next.used > row.used { *row = next; }
+            } else { windows.push(next); }
+        }
+    }
+    for window in windows {
+        let mut row = Json::new();
+        row.set("used_percent", Json::Num(window.used.to_string()));
+        row.set("resets_at", window.reset);
+        row.set("reported_at", Json::string(&reported));
+        row.set("status", Json::Null);
+        result.set(window.section, row);
+        result.set("state", Json::string("succeeded"));
+    }
+    result
+}

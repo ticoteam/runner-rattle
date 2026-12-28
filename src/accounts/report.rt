@@ -1,6 +1,7 @@
 // These projections accept synthetic fixture labels only. Never store the
 // incoming document, CLI diagnostics, or fields outside this allowlist.
 use crate::json::Json;
+mod agy;
 
 pub fn label(text: &str) -> bool {
     !text.is_empty() && text.len() <= 80 &&
@@ -107,6 +108,10 @@ pub fn windows(reply: &Json, now: u64) -> Json {
     let mut result = Json::new();
     result.set("state", Json::string("unavailable"));
     if !reply.get("synthetic").flag() { return result; }
+    if reply.has("agy_usage") {
+        if reply.get("runtime").text() != "antigravity" { return result; }
+        return agy::usage(reply.get("agy_usage").text(), now);
+    }
     if reply.has("seven_day") || reply.has("five_hour") || reply.has("limits") {
         return super::credits::usage(reply, now);
     }
