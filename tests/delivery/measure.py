@@ -35,6 +35,11 @@ else:
     assert row["turns"] == size and row["mode"] == mode and row["policy"] == policy
     assert row["rows"] == size * 2012 and row["deltas"] == size * 2000
     assert row["clock_us"] >= 20_090_000 + 7000 * (size - 1)
+    if mode == "sim" and size == 1 and policy == "adaptive":
+        # The lone first delta reaches ingress at emission. Writer service
+        # still contributes to the request time until the acknowledgement.
+        assert row["first_p95_us"] == row["first_commit_p95_us"] == 0
+        assert row["upload_p95_us"] >= 3015
     row["uploads_per_turn"] = row["uploads"] / size
     row["elapsed_rows_per_second"] = row["rows"] * 1e6 / elapsed_us
     row["clock_rows_per_second"] = row["rows"] * 1e6 / row["clock_us"]

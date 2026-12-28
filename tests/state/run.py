@@ -264,6 +264,19 @@ def storage_guards(root):
     event = ["append", ["attempt", 1, "delta", "{}"]]
     assert "error" in run([event, event])
     assert select(state, "SELECT count(*) FROM events") == [(0,)]
+    with contextlib.closing(sqlite_bridge.Writer()) as connection:
+        def write(ops, directory="state-test"):
+            return sqlite_bridge.action(root, dict(directory=directory, statements=ops), connection)
+        assert write(schema) == {"rows": []}
+        assert "error" in write([event, event])
+        assert select(state, "SELECT count(*) FROM events") == [(0,)]
+        assert write([event]) == {"rows": []}
+        assert select(state, "SELECT count(*) FROM events") == [(1,)]
+        other = root / "state-new"
+        other.mkdir()
+        assert run(schema, "state-new") == {"rows": []}
+        assert "error" in write([event], "state-new")
+        assert select(other, "SELECT count(*) FROM events") == [(0,)]
     print("SQLite storage scope and transactional rollback passed", flush=True)
 
 

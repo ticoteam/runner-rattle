@@ -47,6 +47,7 @@ def stop(proc):
 class Processes:
     def __init__(self, root):
         self.root = root
+        self.writer = sqlite_bridge.Writer()
         self.live = {}
         self.events = queue.Queue(maxsize=512)
         self.stopping = False
@@ -63,7 +64,7 @@ class Processes:
     def action(self, req):
         op, key = req["op"], req.get("id", "")
         if op == "sqlite":
-            return sqlite_bridge.action(self.root, req)
+            return sqlite_bridge.action(self.root, req, self.writer)
         if op == "sha256":
             return dict(hex=hashlib.sha256(req["text"].encode("utf-8")).hexdigest())
         if op == "poll":
@@ -215,6 +216,7 @@ def main():
             stop(proc)
         for child in children.live.values():
             stop(child)
+        children.writer.close()
 
 
 if __name__ == "__main__":

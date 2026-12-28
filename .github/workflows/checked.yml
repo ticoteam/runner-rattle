@@ -1,4 +1,5 @@
 name: Rattle graph (proofs require compiler cache)
+run-name: Rattle graph • see checked job for compilation, proof and test status
 on:
   push:
     branches: [mchusma/runner-rattle]

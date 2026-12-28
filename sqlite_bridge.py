@@ -1,5 +1,5 @@
 """Bound SQLite statements for the disposable Linux harness. No arbitrary SQL."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import os
 from pathlib import Path
 import re
@@ -68,7 +68,8 @@ def database(root, directory):
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError
-    folder.chmod(0o700)
+    if info.st_mode & 0o777 != 0o700:
+        folder.chmod(0o700)
     for suffix in ("", "-shm", "-wal", "-journal"):
         path = folder / ("runner.sqlite" + suffix)
         try:
@@ -77,18 +78,48 @@ def database(root, directory):
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise ValueError
-        path.chmod(0o600)
+        if info.st_mode & 0o777 != 0o600:
+            path.chmod(0o600)
     return folder / "runner.sqlite"
 
 
-def action(root, req):
+def connect(path):
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        path.chmod(0o600)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+class Writer:
+    """One registration, one connection. Each request still commits separately."""
+    def __init__(self):
+        self.db = None
+        self.identity = None
+
+    def use(self, path):
+        if self.db is None:
+            self.db = connect(path)
+            self.identity = path.stat()
+        elif not os.path.samestat(path.lstat(), self.identity):
+            raise ValueError("registration changed")
+        return nullcontext(self.db)
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+
+def action(root, req, writer=None):
     try:
         path = database(root, req["directory"])
-        with closing(sqlite3.connect(path, timeout=10)) as db:
-            path.chmod(0o600)
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("PRAGMA synchronous=FULL")
+        with (writer.use(path) if writer else closing(connect(path))) as db:
             statements = req["statements"]
             if not statements:
                 raise ValueError
