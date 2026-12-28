@@ -52,7 +52,7 @@ pub fn refusal(error: &str) -> &str {
         return "resume_failed";
     }
     for marker in ["no rollout found", "no conversation found", "thread not found", "session not found",
-        "no such session", "no such thread", "unknown thread", "invalid session identifier", "does not exist"] {
+        "no such session", "no such thread", "unknown thread", "invalid session identifier"] {
         if lower.contains(marker) { return "not_found"; }
     }
     ""
@@ -66,7 +66,7 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     if outcome == "interrupted" { changes.set("interrupted", Json::Flag(true)); }
     if outcome == "failed" && yes(a.get("resumed")) && !yes(a.get("_acted")) && text(a, "continue_thread").is_empty() {
         let reason = refusal(text(result, "error"));
-        if !reason.is_empty() { changes.set("refused", Json::string(reason)); }
+        if reason == "resume_failed" { changes.set("refused", Json::string(reason)); }
     }
     if outcome == "completed" && !revision.text().is_empty() {
         changes.set("revision", revision.clone());

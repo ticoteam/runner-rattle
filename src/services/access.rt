@@ -18,7 +18,7 @@ fn list_or_text(value: &Json) -> Vec<String> {
     value.list().iter().map(manifest::py_str).collect()
 }
 
-fn env_name(entry: &Json) -> String {
+pub(super) fn env_name(entry: &Json) -> String {
     let env = entry.get("env").text().trim();
     let db = entry.get("database").text().trim();
     if env.is_empty() && !db.is_empty() && matches!(entry.get("service").text(),
@@ -58,7 +58,7 @@ fn scope(entry: &Json) -> Json {
 }
 
 // Validate placeholders without resolving them. No variable value is read.
-fn mcp(block: &Json, env: &str) -> Option<Json> {
+pub(super) fn mcp(block: &Json, env: &str) -> Option<Json> {
     for (field, _) in block.fields() {
         if !matches!(field.as_str(), "url" | "transport" | "headers") { return None; }
     }
@@ -100,7 +100,8 @@ fn supported(runtime: &str, mode: &str) -> bool {
     runtime == "claude" || (mode == "http" && (runtime == "codex" || runtime == "pi"))
 }
 
-pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Json>) {
+pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Json>,
+    config: &Json, bot: &str) {
     let mut targets = Vec::new();
     for raw in list_or_text(doc.get("forward_to")) {
         for addr in raw.replace(";", ",").split(',') {
@@ -150,7 +151,8 @@ pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Js
                 if !supported(row.get("runtime").text(), spec.get("transport").text()) {
                     warnings.push(Json::Text(format!("{}: unsupported MCP transport", service)));
                 }
-                spec.set("status", Json::string("unchecked"));
+                let state = super::reach::status(config, bot, service, &spec, status == "hub-vault");
+                spec.set("status", Json::string(state));
                 item.set("mcp", spec);
             } else {
                 item.set("problem", Json::string("The MCP block is not valid"));

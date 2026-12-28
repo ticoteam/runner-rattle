@@ -51,6 +51,7 @@ pub struct Worker {
     pub recovery: super::resume::Recovery,
     pub capacity: super::capacity::Capacity,
     pub fallback: Option<Json>,
+    pub auth_refused: bool,
     pub tools_ran: bool,
     pub keep: bool,
     pub watch: bool,
@@ -87,7 +88,7 @@ impl Worker {
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
             recovery: super::resume::Recovery::default(),
             capacity: super::capacity::Capacity::default(),
-            fallback: None, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
+            fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
 
@@ -302,6 +303,11 @@ impl Worker {
                                 continue;
                             }
                             if self.repair(&payload) { continue; }
+                            // A structured failure alone cannot park a login.
+                            // A fixture flag stands in for a verification step.
+                            self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
+                                (self.attempt.get("synthetic_verification").flag() &&
+                                    payload.get("auth_rejected").flag());
                             if !self.interrupted && !self.tools_ran && !self.capacity.message {
                                 self.fallback = turn::fallback(&self.attempt, &payload);
                             }
@@ -460,6 +466,7 @@ impl Worker {
         if primary_limited && completion.has("fallback") {
             completion.set("primary_limited", Json::Flag(true));
         }
+        self.auth_refused = false;
         self.completion = completion;
         if !self.started {
             self.admission.restart();

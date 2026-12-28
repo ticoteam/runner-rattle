@@ -226,6 +226,39 @@ impl Accounts {
         }
         response
     }
+    pub fn refused(&mut self, attempt: &Json, now: u64) -> Option<Json> {
+        let kind = attempt.get("config").get("runtime").text();
+        if !self.enabled || !runtime(kind) { return None; }
+        let mut report = Json::new();
+        report.set("runtime", Json::string(kind));
+        report.set("reason", Json::string("Account verification required"));
+        if attempt.get("synthetic_subscription").get("runtime").text() == kind ||
+            !attempt.get("subscriptions").get(kind).text().is_empty() { return Some(report); }
+        let profile = attempt.get("profile").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if kind == "pi" && profile.is_empty() && !label(bot) { return Some(report); }
+        self.now = now;
+        let mut event = Json::op("reject");
+        event.set("bot", Json::string(bot));
+        event.set("profile", Json::string(profile));
+        event.set("runtime", Json::string(kind));
+        event.set("grant_revision", attempt.get("grant_revision").clone());
+        self.refusal(&event);
+        self.changed = true;
+        Some(report)
+    }
+
+    fn expire(&mut self, now: u64) {
+        for row in &mut self.rows {
+            if row.rejected_until != 0 && row.rejected_until <= now {
+                row.rejected_until = 0;
+                self.changed = true;
+            }
+        }
+        let old = self.rejected.len();
+        self.rejected.retain(|(_, _, until)| now < *until);
+        self.changed |= old != self.rejected.len();
+    }
     pub fn start(&mut self, attempt: &Json) {
         if self.enabled && self.plans.acquire(attempt) { self.due[2] = 0; }
     }
@@ -243,7 +276,10 @@ impl Accounts {
             "logins" => self.due[0] = 0,
             "refresh" => self.due[1] = 0,
             "claude_logins" => self.due[2] = 0,
-            "keys" => self.changed |= self.enabled,
+            "keys" => {
+                self.rejected.clear();
+                self.changed |= self.enabled;
+            }
             _ => {}
         }
     }
@@ -251,6 +287,10 @@ impl Accounts {
     pub fn project(&mut self, config: &mut Json, now: u64) {
         self.initialize(config);
         if !self.enabled { return; }
+        self.expire(now);
+        let mut rejected = Json::new();
+        for (bot, _, _) in &self.rejected { rejected.set(bot, Json::Flag(true)); }
+        config.set("account_rejections", rejected);
         self.primary = config.get("default_profile").text().to_string();
         let names: Vec<String> = config.get("profiles").fields().iter()
             .filter(|(name, spec)| label(name) && spec.get("dir").text() == format!("profiles/{name}"))

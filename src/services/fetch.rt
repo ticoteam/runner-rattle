@@ -80,6 +80,26 @@ fn turn_and_chat_fetch_windows() {
     assert!(place.fresh(320_001, true));
 }
 
+#[test]
+fn repeated_push_invalidates_each_fetch() {
+    let mut fetches = Fetches::default();
+    let mut place = Placement { bot: "demo".to_string(), ..Placement::default() };
+    place.note("turn", 30);
+    place.staged = "pending".to_string();
+    fetches.placements.push(place);
+    fetches.pushed(vec!["demo".to_string(), "demo".to_string()]);
+    assert_eq!(fetches.pending.len(), 1);
+    assert!(!fetches.placements[0].fresh(40, true));
+    assert!(fetches.placements[0].staged.is_empty());
+    // A notice buffered during a synchronous local fetch is consumed
+    // after the fetch. One further refresh is then mandatory.
+    fetches.pending.remove(0);
+    fetches.placements[0].note("", 41);
+    fetches.pushed(vec!["demo".to_string()]);
+    assert!(!fetches.placements[0].fresh(42, true));
+    assert_eq!(fetches.pending.len(), 1);
+}
+
 fn stamp(folder: &str, source: &str, revision: &str) -> bool {
     let marker = format!("{}/.git/rattle-managed", folder);
     let tmp = format!("{}.tmp", marker);
@@ -287,14 +307,20 @@ impl Fetches {
             Json::Object(_) => config.get("sync_problems").clone(),
             _ => Json::new(),
         };
-        if let Some(head) = update(source, folder, false, "") {
+        let stage = config.get("synthetic_turn_fetch").flag();
+        if let Some(head) = update(source, folder, stage, "") {
             for p in &mut self.placements {
-                if p.bot == bot && p.source == source && p.folder == folder { p.note("", now); }
+                if p.bot == bot && p.source == source && p.folder == folder {
+                    if stage { p.staged = head.clone(); }
+                    p.note("", now);
+                }
             }
-            let mut revisions = config.get("revisions").clone();
-            if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
-            revisions.set(&bot, Json::Text(head));
-            config.set("revisions", revisions);
+            if !stage {
+                let mut revisions = config.get("revisions").clone();
+                if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+                revisions.set(&bot, Json::Text(head));
+                config.set("revisions", revisions);
+            }
             errors.remove(&bot);
         } else if !source.is_empty() {
             errors.set(&bot, Json::string("Local checkout could not fast-forward safely"));

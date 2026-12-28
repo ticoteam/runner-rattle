@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
 from restart import Endpoint, PI
+import gitrun
 
 
 def policy(**row):
@@ -25,6 +26,8 @@ def policy(**row):
 
 
 def names():
+    marker = dict(schema=1, z="café", a=None, nested=[{"β": True, "c": "\x7f\b\f\n😃"}])
+    assert policy(op="marker", value=marker)["text"] == json.dumps(marker, sort_keys=True, separators=(",", ":"))
     case = policy(op="name", value="Demo/Runner", origin="git@github.com:demo/runner.git")
     assert case == dict(folder="Demo__Runner", base="demo__runner",
                         address="https://github.com/Demo/Runner.git", github_origin=True, matches=False)
@@ -66,13 +69,15 @@ def groups():
     assert "error" in policy(op="groups", roots=[checkout("link", symlink=True)])
 
 
-def git(cwd, *args):
+def git(cwd, *args, identity=None):
+    author = identity or dict(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="author@example.invalid",
+                              GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+    assert set(author) == {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"}
     return subprocess.check_output(["/usr/bin/git", *args], cwd=cwd, text=True, timeout=15,
         env=dict(HOME=str(cwd), PATH="/usr/bin:/bin", LANG="C.UTF-8",
                  GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
                  GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
-                 GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="author@example.invalid",
-                 GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")).strip()
+                 **author)).strip()
 
 
 def commit(path, value):
@@ -86,6 +91,27 @@ def create(path):
     path.mkdir(parents=True)
     git(path, "init", "-q", "-b", "main")
     commit(path, "first")
+
+
+def identities(root, work):
+    local = work / "identity"
+    create(local)
+    default = ("Tico", "runner@bots.tico.invalid")
+    bot = ("Fixture Writer", "writer@bots.tico.invalid")
+    recorder = ("Fixture Recorder", "recorder@bots.tico.invalid")
+    for author, committer, expected in ((None, None, default + default),
+                                        (bot, None, bot + bot),
+                                        (None, recorder, recorder + recorder),
+                                        (bot, recorder, bot + recorder)):
+        fields = dict(IGNORED="fixture", GIT_AUTHOR_NAME="")
+        if author:
+            fields.update(GIT_AUTHOR_NAME=author[0], GIT_AUTHOR_EMAIL=author[1])
+        if committer:
+            fields.update(GIT_COMMITTER_NAME=committer[0], GIT_COMMITTER_EMAIL=committer[1])
+        identity = policy(op="identity", fields=fields)
+        git(local, "commit", "--allow-empty", "-qm", "generated", identity=identity)
+        assert git(local, "log", "-1", "--format=%an|%ae|%cn|%ce") == "|".join(expected)
+    assert "error" in policy(op="identity", fields={"GIT_AUTHOR_EMAIL": "outside@example.invalid"})
 
 
 def fixture(root, **request):
@@ -113,6 +139,7 @@ def gates(root, work):
     assert probe("own-link") == dict(safe=True)
     admin = other / ".git"
     gate = admin / "tico-lock-recovery"
+    assert fixture(root, op="release", candidate="own-link") == dict(safe=True)
     with gate.open("r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert "busy" in probe("other")["error"] and "busy" in probe("own-link")["error"]
@@ -124,6 +151,10 @@ def gates(root, work):
         then = time.time() - 2040
         os.utime(path, (then, then))
         assert "minutes old" in probe("other")["error"] and path.read_text() == "held"
+        replacement = path.with_name("new-lock")
+        replacement.write_text("new")
+        replacement.replace(path)
+        assert probe("other")["error"] == "Git lock present" and path.read_text() == "new"
         path.unlink()
     hook = admin / "hooks/pre-commit"
     hook.write_text("#!/bin/sh\nexit 1\n")
@@ -137,12 +168,37 @@ def gates(root, work):
     os.link(admin/"HEAD", gate)
     assert "error" in probe("other")
     gate.unlink()
+    local_config = admin / "config"
+    saved = local_config.read_text()
+    original_mode = local_config.stat().st_mode & 0o777
+    try:
+        for section, key in (("http", "proxy"), ("http", "sslCAInfo"), ("credential", "helper"),
+                             ("core", "hooksPath"), ("core", "fsmonitor"), ("include", "path"),
+                             ('remote "origin"', "uploadpack"), ('filter "fixture"', "clean"),
+                             ('url "file:///fixture"', "insteadOf"), ("alias", "fixture")):
+            local_config.write_text(saved + f'\n[{section}]\n  {key} = unused\n')
+            assert "configuration" in probe("other")["error"]
+            assert "configuration" in probe("own-link")["error"]
+        local_config.write_text(saved)
+        local_config.chmod(0o666)
+        assert "configuration" in probe("other")["error"]
+    finally:
+        local_config.chmod(original_mode)
+        local_config.write_text(saved)
+    if os.geteuid() != 0:
+        original_mode = other.stat().st_mode & 0o777
+        try:
+            other.chmod(0)
+            assert "error" in probe("other")
+        finally:
+            other.chmod(original_mode)
     config = protected / ".git/config"
     saved = config.read_bytes()
     config.write_bytes(b"[bad")
     assert "error" in probe("other")
     config.write_bytes(saved)
     assert probe("other")["safe"]
+    gitrun.probes(root, BINARY)
 
 
 def synchronize(root, work):
@@ -205,7 +261,9 @@ def adopt(root, work):
     ready = fixture(root, op="sync", now=2, repositories=[repo], force=True)
     assert ready["rows"][0]["state"] == "ready", ready
     marker = base / ".git/tico-managed"
-    assert json.loads(marker.read_text())["adopted"]
+    recorded = json.loads(marker.read_text())
+    assert recorded["adopted"]
+    assert marker.read_text() == json.dumps(recorded, sort_keys=True, separators=(",", ":"))
     fixture(root, op="sync", now=3, repositories=[])
     fixture(root, op="sync", now=3+30*86400, repositories=[])
     assert not marker.exists() and (base / "data.txt").read_text() == "first"
@@ -293,7 +351,7 @@ def managed_runner(root, work):
 
 names()
 groups()
-for test in (gates, synchronize, adopt, independent, managed_runner):
+for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

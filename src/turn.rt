@@ -2,6 +2,7 @@
 use crate::json::Json;
 
 mod context;
+pub mod playbook;
 pub mod cache;
 pub mod continuity;
 pub mod goals;
@@ -207,6 +208,15 @@ pub fn request(req: &Json) -> Json {
             None => Json::Null,
         },
         "prompt" => Json::string(&prompt(a)),
+        "routine_prompt" => {
+            let mut attempt = a.clone();
+            playbook::annotate(&mut attempt, ".");
+            Json::Text(prompt(&attempt))
+        }
+        "similarity" => {
+            let (n, d) = playbook::score(text(a, "old"), text(a, "current"));
+            Json::List(vec![Json::uint(n as u64), Json::uint(d as u64)])
+        }
         "scrub_reply" => Json::Text(scrub_reply(text(a, "reply"))),
         "fallback" => fallback(a, req.get("failure")).unwrap_or(Json::Null),
         "input" => Json::string(&input(a.get("message"), req.get("late").flag())),

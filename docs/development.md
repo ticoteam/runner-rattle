@@ -100,4 +100,8 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D7 13:17–13:19 | [43c8758](https://github.com/ticoteam/runner-rattle/actions/runs/52303162760/job/161754803428) | Wire and process samples passed. 30 Python reapers used 126,514 KiB PSS. |
 | D8 13:19 | Native helper experiment | Same application sources as D7. Replace the per-child Python helper with a narrowly scoped Linux C subreaper. Preserve independent child trees, signals and status receipts. Account for compilation as its own phase. Awaiting hosted comparison. |
 
+| D7 13:23 | [Core job](https://github.com/ticoteam/runner-rattle/actions/runs/52303162760/job/161754802954) | Passed. Includes ACP receipts, refused transcripts, session worktree accounting and placement checks. |
+| D8 13:20–13:21 | [5ff6103](https://github.com/ticoteam/runner-rattle/actions/runs/52303532959/job/161756066751) | Barrier and contract checks passed. The C helper reduced combined runner and adapter PSS by 83.6% at 30 providers in one diagnostic observation. Wall time rose by 0.086 seconds. See [performance](performance.md). Full core outcome still pending. |
+| D9 13:23 | Integration | Compare routine instructions against playbook copies using Unicode matches with popular-character suppression. Add subprocess Git drain and cancellation cases, managed repository settings, assignment-driven harness checks, simulated MCP availability and rejection feedback. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.

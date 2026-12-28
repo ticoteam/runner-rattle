@@ -1,0 +1,50 @@
+//! File markers have a stable compact ASCII representation. The line
+//! protocol keeps its own escaping and preserves field order.
+use super::Json;
+
+fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let n = c as u32;
+                if n <= 0xffff {
+                    out.push_str(&format!("\\u{n:04x}"));
+                } else {
+                    let offset = n - 0x10000;
+                    let high = 0xd800 + (offset >> 10);
+                    let low = 0xdc00 + (offset & 1023);
+                    out.push_str(&format!("\\u{high:04x}\\u{low:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(super) fn compact(value: &Json) -> String {
+    match value {
+        Json::Text(text) => quote(text),
+        Json::Object(fields) => {
+            let mut sorted: Vec<_> = fields.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut parts = Vec::new();
+            for (k, v) in sorted { parts.push(format!("{}:{}", quote(k), compact(v))); }
+            format!("{{{}}}", parts.join(","))
+        }
+        Json::List(values) => {
+            let parts: Vec<_> = values.iter().map(compact).collect();
+            format!("[{}]", parts.join(","))
+        }
+        _ => value.stringify(),
+    }
+}

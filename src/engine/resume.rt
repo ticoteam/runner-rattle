@@ -126,9 +126,10 @@ impl Worker {
         if self.interrupted || self.tools_ran || self.recovery.progressed ||
             self.recovery.restarting || !self.attempt.get("resumed").flag() { return false; }
         let msg = failure.get("error").text();
-        let reason = continuity::refusal(msg);
         let resume = self.host.resume_rpc() && !failure.get("process_exit").flag();
         let lower = msg.to_lowercase();
+        let reason = if resume && lower.contains("does not exist") { "not_found" }
+            else { continuity::refusal(msg) };
         if !reason.is_empty() || resume {
             if self.attempt.get("continuing").flag() || !self.attempt.get("continue_thread").text().is_empty() {
                 self.completion.set("outcome", Json::string("interrupted"));

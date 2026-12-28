@@ -8,10 +8,12 @@ from pathlib import Path
 import queue
 import re
 import select
+import selectors
 import signal
 import subprocess
 import sys
 import threading
+import time
 import sqlite_bridge
 
 REAPER = Path(__file__).resolve().with_name(".fixture-reaper")
@@ -29,6 +31,53 @@ def below(root, name):
     if not path.is_relative_to(root):
         raise ValueError("outside temporary root")
     return path
+
+
+def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
+    """Drain both pipes of an owned session leader. Never return partial stdout."""
+    out, err = bytearray(), bytearray()
+    deadline = time.monotonic() + timeout
+    excess = False
+    try:
+        with proc.stdout, proc.stderr, selectors.DefaultSelector() as pipes:
+            pipes.register(proc.stdout, selectors.EVENT_READ, (out, cap))
+            pipes.register(proc.stderr, selectors.EVENT_READ, (err, err_cap))
+            while True:
+                if cancelled():
+                    raise InterruptedError("fixture stopped")
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired("git", timeout)
+                # Do not reap the leader until every pipe closes. Its pid
+                # remains reserved if a helper keeps the session open.
+                if not pipes.get_map():
+                    try:
+                        proc.wait(timeout=.01)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                for key, _ in pipes.select(.05):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        pipes.unregister(key.fd)
+                        continue
+                    target, limit = key.data
+                    room = limit - len(target)
+                    excess |= target is out and len(chunk) > room
+                    target.extend(chunk[:room])
+        if excess:
+            raise ValueError("git output too large")
+        return proc.returncode, bytes(out), bytes(err)
+    finally:
+        # Only Popen handles launched as our own session leaders reach here.
+        # Keep the unreaped pid reserved throughout escalation.
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                time.sleep(.3 if cancelled() else 2)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
 
 
 def fixture_git(root, cwd, args):
@@ -192,6 +241,7 @@ class Processes:
         self.pipes = {}
         self.events = queue.Queue(maxsize=512)
         self.stopping = False
+        self.caller = None
         self.env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8",
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                         GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
@@ -250,6 +300,10 @@ class Processes:
                 self.reap_signal = ""
             return response
         if op == "git":
+            def cancelled():
+                return self.stopping or (self.caller is not None and self.caller.poll() is not None)
+            if cancelled():
+                return dict(error="fixture stopped")
             args = req["args"]
             cwd = below(self.root, req["cwd"])
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
@@ -300,14 +354,15 @@ class Processes:
                 raise ValueError("unknown git operation")
             if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
                 below(self.root, cwd / args[args.index("--") + 1])
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 ["/usr/bin/git", *args],
                 cwd=cwd, env=self.env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=30)
-            if result.returncode:
-                return dict(error=f"git {args[0]} failed ({result.returncode})")
-            return dict(text=result.stdout)
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True)
+            code, data, _ = git_capture(proc, cancelled)
+            if code:
+                return dict(error=f"git {args[0]} failed ({code})")
+            return dict(text=data.decode("utf-8"))
         if op == "spawn":
             if key in self.live or req["provider"] not in PROVIDERS:
                 raise ValueError("invalid child")
@@ -400,6 +455,7 @@ def main():
     proc = subprocess.Popen([str(args.binary.resolve(strict=True)), *command],
                             cwd=root, env=children.env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, start_new_session=True)
+    children.caller = proc
     try:
         if "git-credential" in command:
             for line in sys.stdin:

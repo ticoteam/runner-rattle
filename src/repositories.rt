@@ -1,6 +1,7 @@
 // Local repository fixtures. A repository address is display data only.
 // The only Git inputs for mutation are owned relative fixture paths.
 mod names;
+mod markers;
 mod groups;
 mod safety;
 mod sync;
@@ -31,6 +32,12 @@ fn result(value: R<Json>) -> Json {
 pub fn request(req: &Json) -> Json {
     result(match req.get("op").text() {
         "name" => names::describe(req),
+        "identity" => names::identity(req.get("fields")),
+        "marker" => {
+            let mut row = Json::new();
+            row.set("text", Json::Text(markers::compact(req.get("value"))));
+            Ok(row)
+        }
         "groups" => groups::scan(req),
         _ => Err("unknown repository policy".to_string()),
     })
@@ -53,13 +60,14 @@ fn run_fixture() -> R<Json> {
     }
     match input.get("op").text() {
         "sync" | "inspect" => sync::run(&input),
-        "probe" => {
+        "probe" | "release" => {
             let relative = input.get("candidate").text();
             if !relative.split('/').all(names::component) {
                 return Err("invalid candidate path".to_string());
             }
             let root = format!("repository-fixture/{relative}");
             safety::outside(&root, "repository-fixture/protected")?;
+            if input.get("op").text() == "release" { safety::release_fixture(&root)?; }
             let _held = guard(&root)?;
             let mut row = Json::new();
             row.set("safe", Json::Flag(true));

@@ -5,11 +5,12 @@ mod archive;
 mod artifacts;
 mod fetch;
 mod gzip;
-mod files;
+pub(crate) mod files;
 mod inbox;
 mod jobs;
 mod optional;
 mod probes;
+mod reach;
 mod ready;
 mod releases;
 mod side;
@@ -62,6 +63,8 @@ pub struct Services {
     sizes: ready::Sizes,
     artifacts: artifacts::Outbox,
     optional: optional::Optional,
+    harness: releases::Harness,
+    reach: reach::Reach,
     accounts: crate::accounts::Accounts,
     now: u64,
     jobs: jobs::Jobs,
@@ -78,6 +81,8 @@ impl Services {
             sizes: ready::Sizes::default(),
             artifacts: artifacts::Outbox::default(),
             optional: optional::Optional::default(),
+            harness: releases::Harness::default(),
+            reach: reach::Reach::default(),
             accounts: crate::accounts::Accounts::default(),
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
             inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
@@ -96,12 +101,17 @@ impl Services {
         self.artifacts.completed(config, attempt);
     }
     pub fn readiness_changed(&mut self) -> bool {
-        self.accounts.changed() | self.optional.changed() | self.sizes.collect()
+        self.accounts.changed() | self.optional.changed() | self.sizes.collect() |
+            std::mem::take(&mut self.harness.changed) | std::mem::take(&mut self.reach.changed)
     }
     pub fn screen_wake(&mut self, hint: bool, pushed: bool) { self.optional.wake(hint, pushed); }
+    pub fn harness_hint(&mut self, live: bool, config: bool) { self.harness.hint(live, config); }
     pub fn display(&mut self, config: &Json, attempt: &mut Json) { self.optional.display(config, attempt); }
     pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
+    pub fn refused(&mut self, attempt: &Json, now: u64) -> Option<Json> {
+        self.accounts.refused(attempt, now)
+    }
     pub fn account_end(&mut self, aid: &str, park: bool, now: u64) {
         self.optional.release(aid);
         self.accounts.end(aid, park, now);
@@ -118,6 +128,7 @@ impl Services {
         self.fetches.refresh(config, assignments, now)
     }
     pub fn relays(&mut self, active: bool) {
+        self.harness.pushed = active;
         if self.side.pushed && !active { self.side.hinted = true; }
         self.side.pushed = active;
     }
@@ -126,7 +137,12 @@ impl Services {
         self.sizes.project(config);
         self.accounts.project(config, now);
         self.optional.project(config);
+        if config.get("synthetic_harness").flag() {
+            self.harness.observe(assignments);
+            self.harness.project(config);
+        }
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
+        self.reach.prepare(config, assignments);
         if config.has("job_probe") {
             let report = self.jobs.compute(config);
             config.set("compute", report);
@@ -146,7 +162,11 @@ impl Services {
 
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
-        if id.starts_with("svc-optional") {
+        if id.starts_with("svc-mcp-") {
+            self.reach.event(e, self.now);
+        } else if id == "svc-harness" {
+            self.harness.event(e);
+        } else if id.starts_with("svc-optional") {
             self.optional.event(e, self.now);
         } else if id.starts_with("svc-auth-") {
             self.accounts.event(e, self.now);
@@ -166,6 +186,10 @@ impl Services {
         let mut actions = Vec::new();
         self.jobs.tick(config, self.now, &mut actions);
         self.optional.tick(config, self.now, self.jobs.closing, &mut actions);
+        self.reach.tick(self.jobs.closing, self.now, &mut actions);
+        if !self.jobs.closing && config.get("synthetic_harness").flag() {
+            self.harness.tick(self.now, &mut actions);
+        }
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
         if config.get("synthetic_inbox").flag() && self.accounts.shared_due(self.now) { self.inbox.hint(); }
         self.inbox.tick(config, self.now, self.jobs.closing, &self.accounts.plans.report(), &mut actions);
@@ -231,6 +255,7 @@ impl Services {
         let mut actions = Vec::new();
         self.jobs.shutdown(&mut actions);
         self.optional.shutdown(&mut actions);
+        self.reach.shutdown(&mut actions);
         self.accounts.shutdown(&mut actions);
         self.inbox.shutdown(&mut actions);
         self.watchers.shutdown(&mut actions);
@@ -264,6 +289,11 @@ pub fn request(input: &Json) -> Json {
     }
     state.accounts.project(&mut settings, 0);
     state.optional.project(&mut settings);
+    state.reach.prepare(&mut settings, assignments);
+    if settings.get("synthetic_harness").flag() {
+        state.harness.observe(assignments);
+        state.harness.project(&mut settings);
+    }
     out.set("readiness", readiness(&settings, assignments));
     let mut published = Json::new();
     let mut page = Json::new();
@@ -281,6 +311,10 @@ pub fn request(input: &Json) -> Json {
             "mcp" => actions.push(mcp_for_run(&settings, e.get("assignment"))),
             "release" => actions.push(releases::inspect(e)),
             "screen_wake" => state.screen_wake(e.get("hint").flag(), e.get("pushed").flag()),
+            "harness_hint" => {
+                state.harness_hint(e.get("live").flag(), e.get("config").flag());
+                state.relays(e.get("pushed").flag());
+            }
             "display" => {
                 let mut attempt = e.get("attempt").clone();
                 state.display(&settings, &mut attempt);
@@ -289,6 +323,8 @@ pub fn request(input: &Json) -> Json {
             "display_end" => state.optional.release(e.get("id").text()),
             "readiness" => {
                 state.optional.project(&mut settings);
+                state.reach.prepare(&mut settings, assignments);
+                state.harness.project(&mut settings);
                 actions.push(readiness(&settings, assignments));
             }
             "probe" => {

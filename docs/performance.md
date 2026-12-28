@@ -55,3 +55,15 @@ The 30 reapers used 126,515 of 147,536 KiB of runner plus adapter PSS (85.8%). T
 | 30 | 1.061 | 1.680 | 2.220 | 1.312 + 0.532 | 0.830 | 26,972 | 0 / 17,728 | 8,398 / 1,144 |
 
 Capacity and turns_at_once equal the requested load. Distinct human-origin turns used normal admission and a reserved claim. Each received two explicit place checks, one unique start and one completed reply. Each fake CLI acknowledged its assigned session and waited for a shared release file. The process tree was checked before and after the smaps_rollup scan. Reads are sequential while all children are held. No child is counted by merely observing an HTTP request. Each turn sent one text delta. All five events per turn arrived in order and matched SQLite with final phase synced. Outer wall and process counters include startup, validation and teardown. This experiment is separate from the 2,000-delta workload and checked measurements.
+
+## D7 and D8 Linux helper comparison
+
+[Python control 43c8758](https://github.com/ticoteam/runner-rattle/actions/runs/52303162760/job/161754803428) and [native helper 5ff6103](https://github.com/ticoteam/runner-rattle/actions/runs/52303532959/job/161756066751) use the same runner sources and fixture workload. The external process helper changed. Both repeated the full eight-path wire check and the independent 1, 10 and 30 child barriers. [D7 counters](results/d7-overlap.jsonl) and [D8 counters](results/d8-overlap.jsonl) include per-role memory and outer process costs. The native helper was 17,272 bytes. Its separate compilation took 0.227 s wall, 0.098 s CPU and 28,708 KiB peak single-process RSS.
+
+| Live CLIs | Python reapers RSS / PSS KiB | Native reapers RSS / PSS KiB | D8 runner RSS / PSS KiB | D8 supervisor RSS / PSS KiB | D8 CLI RSS KiB | D8 hub RSS KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 11,044 / 4,830 | 1,664 / 141 | 5,756 / 3,968 | 20,996 / 11,136 | 11,936 | 22,172 |
+| 10 | 110,824 / 43,553 | 16,672 / 1,206 | 6,028 / 4,226 | 22,968 / 12,723 | 119,476 | 22,252 |
+| 30 | 331,916 / 126,514 | 50,004 / 3,238 | 6,340 / 4,525 | 26,884 / 16,477 | 358,356 | 22,388 |
+
+At 30 simultaneous providers, runner plus supervisor and reapers fell from 147,677 to 24,240 KiB PSS (83.6% lower). CPU time in the outer process tree fell from 1.578 to 1.349 seconds. Outer wall time rose from 1.347 to 1.433 seconds. These are single observations on separate workers. Timing variation between D6 and D7 alone exceeds that wall difference. This comparison provides preliminary memory evidence only. Both helpers and the synthetic CLIs are outside the Rattle proof boundary.

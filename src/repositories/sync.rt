@@ -123,7 +123,7 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     mark.set("name", Json::string(key));
     mark.set("revision", Json::Text(expected));
     mark.set("adopted", Json::Flag(adopted));
-    safety::write(&path, &mark.stringify())?;
+    safety::write(&path, &super::markers::compact(&mark))?;
     row.set("size_mb", size_mb(&base)?);
     row.set("adopted", Json::Flag(adopted));
     row.set("managed", Json::Flag(true));

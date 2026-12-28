@@ -125,6 +125,11 @@ def continuity(call):
     check(not call("session", dict(task, config=dict(task["config"], model="second"))), "model isolation")
     check(call("session_status", cleared) == dict(kind="resumed", why=None, detail=None), "resume report")
     failed = dict(outcome="failed", thread_id="s1", error="invalid_encrypted_content")
+    ordinary = dict(failed, error="attachment does not exist")
+    check(call("session_finish", dict(cleared, resumed=True), completion=ordinary), "ordinary failure")
+    check(call("session", cleared) == "s1", "ordinary missing data discarded the transcript")
+    check(call("session_finish", dict(cleared, resumed=True, _acted=True), completion=failed), "post-action failure")
+    check(call("session", cleared) == "s1", "post-action failure discarded the transcript")
     check(call("session_finish", dict(cleared, resumed=True), completion=failed), "mark rejected")
     check(not call("session", cleared), "rejected transcript reused")
     check(call("session_status", cleared)["why"] == "resume_failed", "refusal report")
@@ -261,6 +266,42 @@ def material(call):
     print("PASS fixture projection, canonical text and bundle limits")
 
 
+def playbooks(call, home):
+    from difflib import SequenceMatcher
+    from random import Random
+    pairs = [("abcd", "bcde"), ("", ""), ("private Thread currentThread;",
+             "private volatile Thread currentThread;"), ("xyz", "a"*298+"xy"),
+             ("xyZ"*50, "Zyx"*50), ("z"*4000+"!", "z"*4000+"?")]
+    rng = Random(73)
+    for n in (1, 12, 29, 70, 199, 200, 201, 340):
+        right = "".join(rng.choices("aΑβcd 你世界¿?🚲", k=n))
+        pairs.extend([(right[::-1], right), ("x"+right[3:]+right[:5], right)])
+    for left, right in pairs:
+        n, d = call("similarity", dict(old=left, current=right))
+        check(n/d == SequenceMatcher(None, left[:4000], right[:4000]).ratio(), "similarity")
+    folder = home / "playbooks"
+    folder.mkdir()
+    current = "# Launch checks\n\nRead the queue, then check the handoff log and report.\n"
+    older = "# Launch checks\nRead the queue then report.\n"
+    (folder / "queue.md").write_text(current)
+    (folder / "other.md").write_text("# Launch checks\nXYZ")
+    (folder / "a.md").symlink_to(folder / "queue.md")
+    def render(instructions="", body="", routine=None, wake="go"):
+        return call("routine_prompt", dict(bot="ops", conversation=dict(kind="task"),
+                    task=dict(id="task", instructions=instructions, body=body),
+                    message=dict(id="m", body=wake), routine=routine or dict(id="job")))
+    result = render(older)
+    check("tico automation show job" in result and "prompt to `Run playbooks/queue.md`" in result,
+          "closest matching playbook")
+    wake = "Wake.\nYour instructions for this task (from its routine or setup, not from a person):\n" + older
+    check("tico automation update moved --file" in render(routine=dict(id="job", automation="moved"),
+          wake=wake), "moved automation")
+    check("tico automation update job --file" in render(body=older), "legacy routine")
+    for value in ["Run playbooks/queue.md", current, " ".join(current.split()), "Very different"]:
+        check("tico automation show job" not in render(value), "no stale warning")
+    print("PASS playbook copy detection, automation wake and SequenceMatcher controls")
+
+
 def main(binary, testdata):
     exe = str(Path(binary).resolve())
     with tempfile.TemporaryDirectory() as root:
@@ -271,6 +312,7 @@ def main(binary, testdata):
             check(proc.returncode == 0, "turn process")
             return json.loads(proc.stdout)
         snapshots(call, Path(testdata))
+        playbooks(call, Path(root))
         sections(call)
         continuity(call)
         goals(call)

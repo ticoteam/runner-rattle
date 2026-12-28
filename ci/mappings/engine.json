@@ -1,4 +1,6 @@
 {
+  "src/playbook.rs:177": ["tests/turn/check.py", "Unicode ratios, ties and autojunk boundaries against Python SequenceMatcher"],
+  "src/playbook.rs:195": ["tests/turn/check.py", "routine copies, automation migration, pointers and updated files"],
   "src/drive.rs:1413": ["tests/providers/capacity.py", "busy after tool use"],
   "src/execute/tests.rs:4801": ["tests/providers/capacity.py", "idle death followed by cold session resume"],
   "src/execute/tests.rs:4837": ["tests/providers/capacity.py", "completed turn immediately followed by EOF"],

@@ -217,6 +217,11 @@ impl Engine {
             self.beat = now;
         }
         self.services.display(&self.config, &mut attempt);
+        if !matches!(attempt.get("routine"), Json::Null) {
+            let bot = attempt.get("bot").text().trim_start_matches("bot:");
+            let repo = services::files::repo(&self.config, bot);
+            crate::turn::playbook::annotate(&mut attempt, &repo);
+        }
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let task = attempt.get("task").get("id").text();
@@ -440,6 +445,7 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
+            self.services.harness_hint(self.events.live(), self.events.take("config"));
             self.services.screen_wake(self.events.take("screen"), self.events.screen_pushed());
             if self.services.readiness_changed() { self.beat = now; }
             for key in ["logins", "refresh", "claude_logins", "keys"] {
@@ -556,6 +562,12 @@ impl Engine {
                         if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
                     }
                 } else if w.completion.has("outcome") {
+                    if w.auth_refused && permitted && !w.interrupted &&
+                        w.completion.get("outcome").text() == "failed" {
+                        if let Some(summary) = self.services.refused(&w.attempt, now) {
+                            w.completion.set("auth_rejected", summary);
+                        }
+                    }
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }

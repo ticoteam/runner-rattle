@@ -13,6 +13,31 @@ pub(super) fn valid(value: &str) -> bool {
     simple(owner, "-") && simple(repo, "_.-") && !matches!(repo, "." | "..")
 }
 
+// This policy fixture can only project four identity fields. It has no
+// command-launching capability and accepts reserved synthetic mailboxes.
+pub(super) fn identity(input: &Json) -> R<Json> {
+    let mut out = Json::new();
+    for (field, fallback) in [("NAME", "Tico"), ("EMAIL", "runner@bots.tico.invalid")] {
+        let author = format!("GIT_AUTHOR_{field}");
+        let committer = format!("GIT_COMMITTER_{field}");
+        let a = input.get(&author).text();
+        let c = input.get(&committer).text();
+        for text in [a, c] {
+            if text.is_empty() { continue; }
+            let valid = if field == "EMAIL" {
+                text.strip_suffix("@bots.tico.invalid").is_some_and(|name| simple(name, "._-"))
+            } else {
+                simple(text, " ._-") && !text.trim().is_empty()
+            };
+            if !valid || text.len() > 120 { return Err("expected synthetic identity".to_string()); }
+        }
+        let resolved = if !c.is_empty() { c } else if !a.is_empty() { a } else { fallback };
+        out.set(&author, Json::string(if a.is_empty() { resolved } else { a }));
+        out.set(&committer, Json::string(resolved));
+    }
+    Ok(out)
+}
+
 fn address(value: &str) -> Option<String> {
     if value.is_empty() || value.len() > 200 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;

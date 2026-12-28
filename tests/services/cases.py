@@ -136,6 +136,61 @@ def versions(root):
     assert len(projected["version"]) == 100 and len(projected["detail"]) == 500
 
 
+def harness_schedule(root):
+    settings = dict(config, synthetic_harness=True, synthetic_gateway=True,
+                    harness_versions=dict(claude=dict(policy="off")))
+    notify = event("harness_hint", live=True, pushed=True)
+    defaults = answer("config", dict(default_runtime="pi", gateway_runtime="claude"), child="svc-harness")
+    rows = run(root, [notify, tick(), defaults, tick(60_000), event("readiness"),
+                      tick(300_000), defaults, dict(notify, config=True), tick(300_001)], settings)["states"]
+    assert rows[1]["actions"][0]["path"] == "config" and not rows[3]["actions"]
+    policy = rows[4]["actions"][0]["harnesses"]
+    assert policy["pi"]["wanted"] and not policy["claude-code"]["wanted"]
+    assert rows[5]["actions"] == rows[8]["actions"] == rows[1]["actions"]
+    spec = dict(runtime="codex", task_model=dict(runtime="antigravity", model="synthetic"),
+                fallback=dict(harness="claude", model="synthetic"), shared_from="base")
+    bot = dict(assignment, config=spec)
+    view = run(root, [notify, tick(), defaults, tick(1),
+                      answer("assignments", [assignment], child="svc-harness"), event("readiness")],
+               settings, [bot])
+    required = view["readiness"]["harnesses"]
+    assert all(required[key]["wanted"] for key in ("codex", "antigravity", "claude-code"))
+    assert not required["pi"]["wanted"]
+    assert view["states"][3]["actions"][0]["path"] == "runners/assignments"
+    assert not view["states"][5]["actions"][0]["harnesses"]["claude-code"]["wanted"]
+    print("Services harness default, assignment sharing and branch reread passed")
+
+
+def mcp_probes(root):
+    folder = root / "bots" / "bot-checks"
+    folder.mkdir()
+    (folder / "AGENTS.md").write_text("test")
+    tools = []
+    labels = ["login", "redirect", "failed", "vault", "manual"]
+    for label in labels:
+        block = dict(url=f"https://example.test/{label}", transport="http")
+        if label in ("vault", "manual"):
+            block["headers"] = {"X-Key": "$" + "{EXAMPLE}"}
+        tools.append(dict(service=label, env="EXAMPLE", mcp=block, vault="hub" if label == "vault" else ""))
+    (folder / "bot.yaml").write_text("tools: " + json.dumps(tools))
+    settings = dict(config, synthetic_integrations=dict(mcp_probes={name: name for name in labels}))
+    fixture = dict(assignment, bot="checks")
+    events = [tick()]
+    for index, status in enumerate((401, 302, 503, 403), 1):
+        child = f"svc-mcp-{index}"
+        events.extend([event("in", child, line=json.dumps(dict(synthetic=True, status=status))),
+                       event("exit", child, code=0)])
+    events.extend([event("readiness"), tick(299999), tick(300000), tick(304000)])
+    rows = run(root, events, settings, [fixture])["states"]
+    assert [a["args"] for a in rows[0]["actions"]] == [[name, "http"] for name in labels[:4]]
+    checked = rows[-4]["actions"][0]["bots"]["checks"]["tools"]
+    assert [item["mcp"]["status"] for item in checked] == [
+        "auth_failed", "reachable", "unreachable", "reachable", "unchecked"]
+    assert not rows[-3]["actions"] and len(rows[-2]["actions"]) == 4
+    assert [a["signal"] for a in rows[-1]["actions"]] == ["KILL"] * 4
+    print("Services synthetic MCP statuses, placeholder isolation, expiry and deadlines passed")
+
+
 def summary(root):
     machine = dict(installed=True, authenticated="ready", synthetic=True,
                    account=dict(type="chatgpt", email="own@example.test"),
@@ -658,6 +713,8 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     repository = fixture(root)
     readiness(root)
     versions(root)
+    harness_schedule(root)
+    mcp_probes(root)
     summary(root)
     extra_checks(root)
     declarations(root, repository)

@@ -115,7 +115,9 @@ class Hub(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        if self.path.endswith("/runners/desired"):
+        if self.path.endswith("/runners/assignments"):
+            self.reply([dict(bot="demo", runner_id="sim", state="active", config=dict(runtime="pi"))])
+        elif self.path.endswith("/runners/desired"):
             self.reply(features)
         elif self.path.endswith("/runners/me/screen/sessions"):
             self.reply(sessions)
@@ -156,6 +158,16 @@ class Hub(BaseHTTPRequestHandler):
 
 def exercise(root, server):
     (root / "fake").mkdir()
+    repo = root / "bots" / "bot-demo"
+    repo.mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("fixture")
+    (repo / "bot.yaml").write_text(
+        "tools:\n  - service: board\n    mcp: {url: https://example.test/board, transport: http}\n")
+    (root / "fake/mcp.py").write_text("""
+import sys, json
+assert sys.argv[1:] == ["sample", "http"]
+print(json.dumps(dict(synthetic=True, status=200)))
+""")
     (root / "fake/screen.py").write_text("""
 import pathlib, sys
 session, mode, display = sys.argv[1:]
@@ -173,6 +185,7 @@ for line in sys.stdin:
     server.result, server.claimed = {}, False
     server.reports, server.reads, server.beats = {}, 0, []
     settings = dict(config, synthetic_browser=True, url=f"http://127.0.0.1:{server.server_port}")
+    settings["synthetic_integrations"] = dict(config["synthetic_integrations"], mcp_probes=dict(board="sample"))
     (root / "runner.json").write_text(json.dumps(settings))
     child = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL)
@@ -181,7 +194,8 @@ for line in sys.stdin:
         reports = server.reports
         while not (server.result and len(reports.get("read", [])) == 2 and server.reads >= 2 and
                    (root / "demo").is_file() and (root / "view").is_file() and any(
-                       b["readiness"]["browser"]["open"] == 1 and "screen_v1" in b["capabilities"]
+                       b["readiness"]["browser"]["open"] == 1 and "screen_v1" in b["capabilities"] and
+                       b["readiness"]["bots"]["demo"]["tools"][0]["mcp"]["status"] == "reachable"
                        for b in server.beats)):
             assert time.monotonic() < end, "optional fixtures did not settle"
             time.sleep(.02)

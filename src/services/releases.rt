@@ -2,6 +2,138 @@
 //! The service never retrieves, installs or updates a program.
 use crate::json::Json;
 
+#[derive(Default)]
+pub struct Harness {
+    live: bool,
+    pub pushed: bool,
+    branch: bool,
+    loaded: bool,
+    force: bool,
+    accepted: bool,
+    asking: bool,
+    rereading: bool,
+    stamp: Option<u64>,
+    pub changed: bool,
+    required: Vec<String>,
+    primary: String,
+    gateway: String,
+    reads: u64,
+}
+
+impl Harness {
+    pub fn hint(&mut self, live: bool, config: bool) {
+        self.live = live;
+        self.force |= config;
+    }
+
+    fn shared(&self) -> bool { self.live && self.loaded && !self.branch }
+
+    pub fn observe(&mut self, rows: &Json) {
+        let Json::List(items) = rows else { return };
+        self.loaded = true;
+        self.reads += 1;
+        self.branch = items.iter().any(|r| !r.get("config").get("shared_from").text().is_empty());
+        let mut wanted = Vec::new();
+        for item in items {
+            let spec = item.get("config");
+            let task = spec.get("task_model");
+            let fallback = spec.get("fallback");
+            let mut add = |value: &Json| {
+                let name = value.text().trim();
+                if !defaults(name).0.is_empty() { wanted.push(name.to_string()); }
+            };
+            add(spec.get("runtime"));
+            if !task.get("model").text().trim().is_empty() { add(task.get("runtime")); }
+            if !fallback.get("model").text().trim().is_empty() { add(fallback.get("harness")); }
+        }
+        wanted.sort();
+        wanted.dedup();
+        self.required = wanted;
+    }
+
+    pub fn project(&self, config: &mut Json) {
+        if !config.get("synthetic_harness").flag() { return; }
+        let mut policies = config.get("harness_versions").clone();
+        if !matches!(policies, Json::Object(_)) { policies = Json::new(); }
+        for name in ["codex", "claude", "pi", "antigravity"] {
+            let mut policy = policies.get(name).clone();
+            if !matches!(policy, Json::Object(_)) { policy = Json::new(); }
+            let optional = (self.required.is_empty() && self.primary == name) ||
+                (config.get("synthetic_gateway").flag() && self.gateway == name);
+            let wanted = self.required.iter().any(|s| s == name) ||
+                (optional && policy.get("policy").text() != "off");
+            policy.set("wanted", Json::Flag(wanted));
+            policies.set(name, policy);
+        }
+        config.set("harness_versions", policies);
+    }
+
+    pub fn tick(&mut self, now: u64, actions: &mut Vec<Json>) {
+        if self.asking { return; }
+        if self.rereading {
+            self.rereading = false;
+            if !self.shared() {
+                self.asking = true;
+                actions.push(super::http("svc-harness", "assignments", "runners/assignments", "", Json::Null));
+                return;
+            }
+        }
+        let interval = if self.pushed && self.shared() && self.accepted { 300_000 } else { 60_000 };
+        if !self.force && self.stamp.is_some_and(|at| now.saturating_sub(at) < interval) { return; }
+        self.stamp = Some(now);
+        self.force = false;
+        self.asking = true;
+        actions.push(super::http("svc-harness", "config", "config", "", Json::Null));
+    }
+
+    pub fn event(&mut self, answer: &Json) {
+        if !self.asking || answer.get("op").text() != "answer" { return; }
+        let ok = (200..300).contains(&answer.get("status").number());
+        let body = answer.get("body");
+        self.asking = false;
+        if answer.get("tag").text() == "config" {
+            self.accepted = ok && matches!(body, Json::Object(_));
+            if self.accepted {
+                let primary = body.get("default_runtime").text();
+                let gateway = body.get("gateway_runtime").text();
+                self.changed |= self.primary != primary || self.gateway != gateway;
+                self.primary = primary.to_string();
+                self.gateway = gateway.to_string();
+            }
+            self.rereading = !self.shared();
+        } else if ok && answer.get("tag").text() == "assignments" {
+            let previous = self.required.clone();
+            self.observe(body);
+            self.changed |= self.required != previous;
+        }
+    }
+}
+
+#[test]
+fn assignment_refresh_without_poll_recomputation() {
+    let rows = Json::parse(r#"[{"config":{"runtime":"pi","task_model":{"model":"a","runtime":"codex"},"fallback":{"harness":"claude","model":"b"}}}]"#).unwrap();
+    let mut relay = Harness::default();
+    relay.hint(true, false);
+    relay.observe(&rows);
+    let mut requests = Vec::new();
+    for now in [1, 2, 3] { relay.tick(now, &mut requests); }
+    assert_eq!(relay.reads, 1);
+    assert!(relay.shared());
+    assert_eq!(relay.required.len(), 3);
+    relay.observe(&rows);
+    assert_eq!(relay.reads, 2);
+    let branch = Json::parse(r#"[{"config":{"runtime":"pi","shared_from":"demo"}}]"#).unwrap();
+    relay.observe(&branch);
+    assert!(!relay.shared());
+    let mut answer = Json::op("answer");
+    answer.set("tag", Json::string("config"));
+    answer.set("status", Json::uint(200));
+    answer.set("body", Json::new());
+    relay.event(&answer);
+    relay.tick(4, &mut requests);
+    assert_eq!(requests[1].get("path").text(), "runners/assignments");
+}
+
 fn release(value: &str) -> Option<Vec<u64>> {
     let mut parts = Vec::new();
     for component in value.split('.') {

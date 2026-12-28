@@ -3,6 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const INSPECT: &str = "cannot verify repository metadata";
 const GATE: &str = "repository gate busy or unavailable";
@@ -97,15 +98,39 @@ fn metadata(root: &str) -> R<String> {
     Ok(common.to_string())
 }
 
-fn inspect(common: &str) -> R<()> {
-    let config = read(&format!("{common}/config"))?;
+// The generated checkouts need a small subset of git-config. Reject other
+// syntax before invoking Git, including includes and local execution settings.
+fn fixture_config(config: &str) -> bool {
+    let mut allowed: &[&str] = &[];
     for line in config.lines() {
         let item = line.trim().to_ascii_lowercase();
-        if item.starts_with("[include") || item.starts_with("hookspath") ||
-            item.starts_with("fsmonitor") || item.starts_with("worktree =") ||
-            item.starts_with("worktree=") || item.starts_with("[filter ") {
-            return Err("custom Git execution or worktree configuration".to_string());
+        if item.is_empty() || item.starts_with('#') || item.starts_with(';') { continue; }
+        if item.ends_with('\\') { return false; }
+        if item.starts_with('[') {
+            if !item.ends_with(']') || item.matches(']').count() != 1 { return false; }
+            allowed = match item.as_str() {
+                "[core]" => &["repositoryformatversion", "filemode", "bare", "logallrefupdates",
+                              "ignorecase", "precomposeunicode", "symlinks"],
+                "[extensions]" => &["objectformat", "refstorage"],
+                "[user]" => &["name", "email"],
+                _ if item.starts_with("[remote \"") => &["url", "fetch", "mirror"],
+                _ if item.starts_with("[branch \"") => &["remote", "merge"],
+                _ => return false,
+            };
+        } else {
+            let Some((key, _)) = item.split_once('=') else { return false };
+            if !allowed.contains(&key.trim()) { return false; }
         }
+    }
+    true
+}
+
+fn inspect(common: &str) -> R<()> {
+    let name = format!("{common}/config");
+    let config = read(&name)?;
+    if fs::symlink_metadata(&name).map_err(inaccessible)?.mode() & 0o002 != 0 ||
+        !fixture_config(&config) {
+        return Err("unsupported synthetic Git configuration".to_string());
     }
     let mut pending = vec![PathBuf::from(common)];
     while let Some(path) = pending.pop() {
@@ -134,11 +159,30 @@ fn inspect(common: &str) -> R<()> {
 }
 
 // The file is retained across runs. A stale Git lock is never removed.
-pub fn guard(root: &str) -> R<File> {
+pub struct Gate(Arc<File>);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // A retained open file description must not extend this lease.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn guard(root: &str) -> R<Gate> {
     let common = metadata(root)?;
-    let held = lock(&format!("{common}/tico-lock-recovery"))?;
+    let held = Gate(Arc::new(lock(&format!("{common}/tico-lock-recovery"))?));
     inspect(&common)?;
     Ok(held)
+}
+
+pub(super) fn release_fixture(root: &str) -> R<()> {
+    let held = guard(root)?;
+    let retained = held.0.clone();
+    if guard(root).is_ok() { return Err("repository gate not exclusive".to_string()); }
+    drop(held);
+    let _second = guard(root)?;
+    drop(retained);
+    Ok(())
 }
 
 fn identity(repo: &str) -> R<String> {
