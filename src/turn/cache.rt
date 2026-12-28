@@ -32,7 +32,8 @@ pub struct Cache {
     pub restored: bool,
     pub compacted: bool,
     pub tokens: u64,
-    pub report: Option<Json>,
+    pub delivered: bool,
+    report: Option<Json>,
     pub metadata: Option<Json>,
 }
 
@@ -61,25 +62,20 @@ impl Cache {
         }
         let mut held = Vec::new();
         let mut seen = Json::new();
-        let mut notes = Json::new();
         let mut meta = Json::new();
         for key in ["pipeline", "stage"] {
             let body = text(a.get("pipeline_notes"), key);
             let hash = if remember { digest(body) } else { String::new() };
             let last = text(&old, key);
-            let disposition = if body.trim().is_empty() {
+            if body.trim().is_empty() {
                 if last.is_empty() { continue; }
                 seen.set(key, Json::string("retired"));
-                "retracted"
             } else if !hash.is_empty() && hash == last {
                 held.push(body.to_string());
                 seen.set(key, Json::string(body));
-                "held"
-            } else { "given" };
-            notes.set(key, Json::string(disposition));
+            }
             meta.set(key, Json::Text(hash));
         }
-        if !notes.fields().is_empty() { self.report = Some(notes); }
         if !remember {
             if matches!(text(cfg, "runtime"), "" | "codex") {
                 let plan = context::sections(&a);
@@ -139,7 +135,26 @@ impl Cache {
         parts.join("\n\n")
     }
 
+    // The report reflects the final text. Fingerprints above decide what
+    // to omit but the same list can occur elsewhere in the current message.
+    pub fn sending(&mut self, attempt: &Json, prompt: &str) {
+        let refs = attempt.get("message").get("refs");
+        if yes(refs.get("command")) || yes(refs.get("goal_action")) { return; }
+        let mut notes = Json::new();
+        for (key, retired) in [("pipeline", super::labels::NOTES_RETIRED_PIPELINE),
+                               ("stage", super::labels::NOTES_RETIRED_STAGE)] {
+            let body = text(attempt.get("pipeline_notes"), key);
+            let label = if body.trim().is_empty() {
+                if !prompt.contains(retired) { continue; }
+                "retracted"
+            } else if prompt.contains(body) { "given" } else { "held" };
+            notes.set(key, Json::string(label));
+        }
+        if !notes.fields().is_empty() { self.report = Some(notes); }
+    }
+
     pub fn reported(&self) -> Option<Json> {
+        if !self.delivered { return None; }
         let mut notes = self.report.clone()?;
         if self.restored {
             for key in ["pipeline", "stage"] {

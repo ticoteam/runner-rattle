@@ -52,22 +52,30 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn attach(&mut self, result: &mut Json, frame: &Json, kind: &str, id: &str, names: bool, now: u64) {
-        if result.get("state").text() != "succeeded" { return; }
+    pub fn prepare(result: &mut Json, frame: &Json, kind: &str, names: bool) -> Option<String> {
+        if result.get("state").text() != "succeeded" { return None; }
         if kind == "codex" {
             if let Some(rows) = codex(frame, names) { result.set("codex_models", rows); }
-            return;
+            return None;
         }
-        if kind != "claude" { return; }
-        self.cache.retain(|(_, _, until, _)| *until > now);
+        if kind != "claude" { return None; }
         let version = frame.get("version").text();
-        if version.len() > 100 || !ordinary(version) { return; }
+        if version.len() > 100 || !ordinary(version) { return None; }
+        let models = crate::services::claude_models(frame.get("initialize"));
+        if !models.is_empty() { result.set("claude_models", Json::List(models)); }
+        Some(version.to_string())
+    }
+
+    // A child may emit a frame before ending unsuccessfully. Publish
+    // nothing to the shared cache until its owner accepts the result.
+    pub fn commit(&mut self, result: &mut Json, id: &str, version: &str, now: u64) {
+        self.cache.retain(|(_, _, until, _)| *until > now);
         if let Some((_, _, _, rows)) = self.cache.iter().find(|(plan, ver, _, _)| plan == id && ver == version) {
+            result.remove("claude_models");
             if !rows.is_empty() { result.set("claude_models", Json::List(rows.clone())); }
             return;
         }
-        let models = crate::services::claude_models(frame.get("initialize"));
-        if !models.is_empty() { result.set("claude_models", Json::List(models.clone())); }
+        let models = result.get("claude_models").list().to_vec();
         if self.cache.len() >= 128 { self.cache.remove(0); }
         self.cache.push((id.to_string(), version.to_string(), now.saturating_add(3_600_000), models));
     }

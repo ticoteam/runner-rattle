@@ -155,6 +155,7 @@ impl Worker {
     }
 
     pub(super) fn open_host(&mut self, now: u64) -> Result<(), String> {
+        self.check_gateway(now)?;
         self.timings.harness(false);
         let mut open = self.attempt.get("config").clone();
         if !matches!(open, Json::Object(_)) { open = Json::new(); }
@@ -173,7 +174,7 @@ impl Worker {
         self.prepare_thread(provider, &mut open)?;
         let session = if self.recovery.replacement.is_empty() { turn::session(&self.attempt, &self.directory) }
             else {
-                self.attempt.remove("after");
+                self.attempt.remove("_side_ran");
                 self.attempt.remove("resumed");
                 self.attempt.remove("compact_first");
                 self.attempt.set("_replaced", Json::Flag(true));
@@ -232,6 +233,7 @@ impl Worker {
     }
 
     pub(super) fn begin(&mut self, now: u64) -> Result<(), String> {
+        self.check_gateway(now)?;
         let mut begin = Json::op("turn");
         begin.set("goal", self.goal.request());
         let command = turn::command(&self.attempt);
@@ -258,11 +260,13 @@ impl Worker {
             let prompt = format!("{}\n\n{}", self.watch_note, begin.get("prompt").text());
             begin.set("prompt", Json::Text(prompt));
         }
+        self.recovery.cache.sending(&self.attempt, begin.get("prompt").text());
         begin.set("uuid", Json::string(&id()?));
         self.handle(&begin, now)
     }
 
     pub fn tick(&mut self, now: u64) -> Result<(), String> {
+        if !self.interrupted { self.check_gateway(now)?; }
         self.compact_timeout(now);
         if self.recovery.restarting { return Ok(()); }
         let actions = providers::tick(&mut self.host, now);
@@ -281,6 +285,9 @@ impl Worker {
     }
 
     fn actions(&mut self, actions: Vec<Json>, exit: bool, now: u64) -> Result<(), String> {
+        if self.started && !self.recovery.compacting && !self.recovery.ready && self.host.took_prompt() {
+            self.recovery.cache.delivered = true;
+        }
         if self.host.task_declined() { self.goal.declined(); }
         let mut rows = Vec::new();
         for mut action in actions {
@@ -532,7 +539,9 @@ impl Worker {
                 completion.set("fallback", self.completion.get("fallback").clone());
             }
         } else {
+            let prior = self.recovery.cache.reported();
             self.recovery = super::resume::Recovery::default();
+            self.recovery.prior_report = prior;
             self.recovery.meter.carry(usage);
             completion.set("fallback", self.attempt.get("config").get("runtime").clone());
         }

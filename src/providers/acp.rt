@@ -182,6 +182,7 @@ fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 fn confirm(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    h.accepted_turn = true;
     if !acp_store::save(h) {
         failed(h, out, "ACP conversation receipt unavailable");
         return false;

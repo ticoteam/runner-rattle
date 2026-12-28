@@ -108,6 +108,7 @@ fn meter(out: &mut Vec<Json>, u: &Json, settled: bool) {
 
 fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
     if msg.get("role").text() != "assistant" { return; }
+    h.accepted_turn = true;
     let content = msg.get("content");
     let mut text = content.text().to_string();
     for block in content.list() {
@@ -186,6 +187,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "session" if !f.get("id").text().is_empty() && !h.confirmed => {
             h.session = f.get("id").text().to_string();
             h.confirmed = true;
+            h.accepted_turn = true;
             emit(out, item("thread_confirmed"));
         }
         "message_update" => {
@@ -228,6 +230,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         }
         "agent_settled" => {
             if h.prompt == "/compact" { return; }
+            h.accepted_turn = true;
             if f.get("aborted").flag() { h.interrupted = true; }
             if !h.interrupted && !h.pi_queue.is_empty() {
                 h.next_control += 1;
@@ -254,6 +257,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
                 if h.error.is_empty() { h.error = "pi refused the request".to_string(); }
                 end(h, out);
             } else if h.prompt != "/compact" {
+                h.accepted_turn = true;
                 if f.get("data").get("disposition").text() == "handled" {
                     end(h, out);
                 } else if !h.confirmed && !h.thread.is_empty() {

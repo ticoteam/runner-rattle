@@ -10,12 +10,28 @@ pub struct Maintenance {
     report: Json,
     attempts: Json,
     backups: Json,
+    deferred: bool,
+}
+
+// A worker may be using a task's checkout through its session root, its
+// lane, or a nested working directory even when its own task is different.
+fn protects(active: &[(&Json, &str)], task: &str, path: &str) -> bool {
+    let lane = format!("task:{task}");
+    for (attempt, cwd) in active {
+        let live = attempt.get("task");
+        if live.get("id").text() == task || live.get("session_task_id").text() == task ||
+            attempt.get("lane").text() == lane || storage::relative(cwd).is_err() ||
+            *cwd == path || path.starts_with(&format!("{cwd}/")) || cwd.starts_with(&format!("{path}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Maintenance {
     pub fn new() -> Maintenance {
         Maintenance { listing: None, next: 0, actions: Vec::new(), report: Json::Null,
-            attempts: Json::new(), backups: Json::new() }
+            attempts: Json::new(), backups: Json::new(), deferred: false }
     }
 
     pub fn loading(&self) -> bool {
@@ -41,7 +57,7 @@ impl Maintenance {
         }
     }
 
-    fn one(&mut self, config: &Json, listed: &Json, now: u64) -> Option<Json> {
+    fn one(&mut self, config: &Json, listed: &Json, now: u64, idle: bool) -> Option<Json> {
         let id = listed.get("id").text();
         let spec = config.get("synthetic_worktree_links").get(id);
         let task = listed.get("task_id").text();
@@ -67,8 +83,8 @@ impl Maintenance {
             || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag();
         if let Some(action) = self.actions.iter().find(|a| a.get("link_id").text() == id) {
             let op = match action.get("action").text() {
-                "prepare" if !closed => "add",
-                "restore" if !closed => "restore",
+                "prepare" if idle && !closed => "add",
+                "restore" if idle && !closed => "restore",
                 "remove" if closed => "remove",
                 _ => "",
             };
@@ -115,7 +131,7 @@ impl Maintenance {
                 copy.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
                 result.set("backed_up", Json::string(copy));
             }
-            if config.get("synthetic_backup").flag() && !closed && row.get("state").text() == "present"
+            if idle && config.get("synthetic_backup").flag() && !closed && row.get("state").text() == "present"
                 && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
                 && now >= self.backups.get(id).number() {
                 let delay = if let Ok(backup) = invoke("backup") {
@@ -134,19 +150,43 @@ impl Maintenance {
         Some(result)
     }
 
-    pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64) -> bool {
-        if config.get("synthetic_worktree_links").fields().is_empty() || now < self.next { return false; }
+    pub fn due(&self, config: &Json, now: u64, idle: bool) -> bool {
+        (now >= self.next || (idle && self.deferred)) &&
+            !config.get("synthetic_worktree_links").fields().is_empty() &&
+            (idle || self.actions.iter().any(|a| a.get("action").text() == "remove"))
+    }
+
+    pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
         if self.listing.is_none() { self.listing = Some(hub.send("runners/me/worktrees", "", "")); }
         let Some(call) = &mut self.listing else { return false };
         let Some(reply) = call.poll() else { return false };
         self.listing = None;
+        self.deferred = false;
         self.next = now.saturating_add(10_000);
         if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
         let mut reports = Vec::new();
+        let mut held = Vec::new();
         for link in reply.body.get("worktrees").list() {
-            if let Some(row) = self.one(config, link, now) { reports.push(row); }
+            if !active.is_empty() {
+                let id = link.get("id").text();
+                let action = self.actions.iter().find(|a| a.get("link_id").text() == id);
+                let spec = config.get("synthetic_worktree_links").get(id);
+                let root = config.get("projects_dir").text();
+                let root = if root.is_empty() { "projects" } else { root };
+                let path = format!("{root}/{}", spec.get("path").text());
+                if !action.is_some_and(|a| a.get("action").text() == "remove") ||
+                    protects(active, spec.get("task_id").text(), &path) {
+                    if let Some(action) = action { held.push(action.clone()); }
+                    if let Some(previous) = self.report.list().iter().find(|row| row.get("link_id").text() == id) {
+                        reports.push(previous.clone());
+                    }
+                    continue;
+                }
+            }
+            if let Some(row) = self.one(config, link, now, active.is_empty()) { reports.push(row); }
         }
-        self.actions.clear();
+        self.deferred = !held.is_empty();
+        self.actions = held;
         let rows = Json::List(reports);
         let changed = rows.stringify() != self.report.stringify();
         self.report = rows;

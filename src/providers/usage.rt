@@ -37,6 +37,7 @@ pub fn percent(v: &Json) -> Json {
     if fraction == 1.0 { return n(100); }
     let scaled = ((fraction * 10_000.0 + 0.5) as u64).min(9999);
     if scaled % 100 == 0 { return n(scaled / 100); }
+    if scaled % 10 == 0 { return Json::Num(format!("{}.{}", scaled / 100, scaled % 100 / 10)); }
     Json::Num(format!("{}.{:02}", scaled / 100, scaled % 100))
 }
 
@@ -205,4 +206,13 @@ pub fn settle(h: &mut Host, out: &mut Vec<Json>) {
 fn utc_on_leap_day() {
     assert_eq!(date(&n(1709164800)).text(), "2024-02-29T00:00:00+00:00");
     assert_eq!(percent(&Json::Num("0.019".to_string())).stringify(), "1.9");
+}
+
+#[test]
+fn canonical_bounded_percentages() {
+    for (fraction, expected) in [("0", "0"), ("0.5", "50"), ("1", "100"),
+        ("0.019", "1.9"), ("0.0002", "0.02"), ("0.12346", "12.35"),
+        ("0.99999", "99.99"), ("-1", "null"), ("1.0001", "null")] {
+        assert_eq!(percent(&Json::Num(fraction.to_string())).stringify(), expected);
+    }
 }

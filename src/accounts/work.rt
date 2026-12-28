@@ -16,7 +16,9 @@ pub struct Work {
     account: Json,
     verified: bool,
     committed: bool,
+    received: u64,
     models: bool,
+    version: Option<String>,
     names: bool,
     scope: bool,
 }
@@ -26,7 +28,7 @@ impl Work {
     pub fn live(&self) -> bool { matches!(self.stage, "running" | "cancel" | "kill") }
     pub fn finished(&self) -> bool { self.stage == "done" }
 
-    fn answer(&mut self, event: &Json, now: u64, epoch: u64, catalog: &mut super::catalog::Catalog) {
+    fn answer(&mut self, event: &Json, now: u64, epoch: u64) {
         match event.get("op").text() {
             "in" if self.stage == "running" => {
                 let line = event.get("line").text();
@@ -36,8 +38,9 @@ impl Work {
                 self.verified = frame.get("verified").flag();
                 self.account = report::account(&self.runtime, &frame);
                 self.result = report::windows(&frame, epoch.saturating_add(now / 1000));
+                self.version = None;
                 if self.kind == "usage" && self.verified && self.models {
-                    catalog.attach(&mut self.result, &frame, &self.runtime, &self.subscription, self.names, now);
+                    self.version = super::catalog::Catalog::prepare(&mut self.result, &frame, &self.runtime, self.names);
                 }
             }
             "exit" if self.live() => {
@@ -142,7 +145,9 @@ impl Accounts {
             owner, generation, stage: if denied { "report" } else { "new" },
             until: 0, retry: 0, result: Json::Null, account: Json::Null,
             verified: false, committed: false,
+            received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
+            version: None,
             scope: row.get("scoped_model").flag(),
         });
     }
@@ -151,15 +156,25 @@ impl Accounts {
         if !self.enabled { return; }
         self.now = now;
         let id = event.get("id").text();
-        if id == "svc-auth-poll" || (id == "svc-inbox" && event.get("tag").text() == "inbox-poll") {
+        if id == "svc-auth-poll" {
+            let continued = event.get("tag").text() == "claude-page";
             let index = match event.get("tag").text() {
                 "logins" => 0,
                 "refresh" => 1,
-                "claude" | "inbox-poll" => 2,
+                "claude" | "claude-page" => 2,
                 _ => return,
             };
             self.pending[index] = false;
-            if !(200..300).contains(&event.get("status").number()) { return; }
+            let status = event.get("status").number();
+            if !(200..300).contains(&status) {
+                if index == 2 {
+                    self.more_live.clear();
+                    if !continued && matches!(status, 404 | 405 | 422) {
+                        self.missing_live_until = now.saturating_add(600_000);
+                    }
+                }
+                return;
+            }
             let body = event.get("body");
             if index == 0 {
                 let wanted = body.get("logins").list();
@@ -182,11 +197,13 @@ impl Accounts {
                         }
                     }
                 }
-                for item in body.get("usage").list().iter().take(8) { self.offer(item, "usage"); }
-                for item in body.get("refreshes").list().iter().take(8) { self.offer(item, "recheck"); }
+                if !continued {
+                    for item in body.get("usage").list().iter().take(4) { self.offer(item, "usage"); }
+                    for item in body.get("refreshes").list().iter().take(4) { self.offer(item, "recheck"); }
+                }
             }
         } else if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-            job.answer(event, now, self.epoch, &mut self.catalog);
+            job.answer(event, now, self.epoch);
         }
     }
 
@@ -196,21 +213,29 @@ impl Accounts {
         self.now = now;
         self.expire(now);
         self.plans.sweep(now);
+        self.jobs.retain(|job| !job.finished() || now.saturating_sub(job.received) <
+            if matches!(job.kind.as_str(), "usage" | "recheck") { 1_800_000 } else { 3_600_000 });
         for (i, tag, path, every) in [
             (0, "logins", "runner-logins", 2000),
             (1, "refresh", "runner-subscription-refreshes", 15_000),
             (2, "claude", "runner-claude-logins", 60_000),
         ] {
-            if closed || self.pending[i] || now < self.due[i] ||
-                (i == 2 && config.get("synthetic_inbox").flag()) { continue; }
+            let continued = i == 2 && !self.more_live.is_empty();
+            if closed || self.pending[i] || (!continued && now < self.due[i]) ||
+                (i == 2 && now < self.missing_live_until) { continue; }
             let mut body = Json::Null;
             if i == 2 {
                 body = Json::new();
-                body.set("live", self.plans.report());
+                if !continued {
+                    self.more_live = self.plans.report().list().chunks(50)
+                        .map(|page| Json::List(page.to_vec())).collect();
+                }
+                let page = if self.more_live.is_empty() { Json::List(Vec::new()) } else { self.more_live.remove(0) };
+                body.set("live", page);
             }
-            actions.push(http("svc-auth-poll", tag, path, body));
+            actions.push(http("svc-auth-poll", if continued { "claude-page" } else { tag }, path, body));
             self.pending[i] = true;
-            self.due[i] = now.saturating_add(every);
+            if !continued { self.due[i] = now.saturating_add(every); }
         }
         let mut available = 4usize.saturating_sub(self.jobs.iter().filter(|j| j.live()).count());
         for job in &mut self.jobs {
@@ -253,6 +278,8 @@ impl Accounts {
                 if !job.committed && job.verified && job.kind != "connect" {
                     if self.rows[job.owner].generation != job.generation {
                         job.verified = false;
+                    } else if let Some(version) = &job.version {
+                        self.catalog.commit(&mut job.result, &job.subscription, version, now);
                     } else if job.kind == "remove" {
                         for entry in &mut self.rows {
                             if entry.profile != job.profile { continue; }
@@ -288,9 +315,6 @@ impl Accounts {
                 actions.push(job.message(false));
                 job.stage = "sending";
             }
-        }
-        if self.jobs.len() > 128 {
-            self.jobs.retain(|job| !job.finished() || now.saturating_sub(job.until) < 3_600_000);
         }
     }
 }

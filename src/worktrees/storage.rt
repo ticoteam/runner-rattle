@@ -2,7 +2,7 @@
 // own identity marker. One workspace lock covers even a first attachment.
 use super::{Answer, Json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const STATE: &str = ".rattle-worktrees";
@@ -57,6 +57,9 @@ pub fn workspace(config: &Json) -> Answer<String> {
     if !exists(root)? {
         fs::create_dir_all(root).map_err(|_| "Cannot create team workspace".to_string())?;
     }
+    if !fs::symlink_metadata(root).map(|info| info.is_dir()).unwrap_or(false) {
+        return Err("Expected team workspace directory".to_string());
+    }
     Ok(root.to_string())
 }
 
@@ -101,7 +104,10 @@ pub fn lock(root: &str) -> Answer<File> {
     if !exists(&state)? {
         fs::create_dir_all(state.as_str()).map_err(|_| "Cannot create worktree state".to_string())?;
     }
-    let file = File::open(state.as_str()).map_err(|_| "Cannot open worktree state".to_string())?;
+    // Linux O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK. A FIFO in the registry
+    // slot must never make the command wait for a writer.
+    let file = OpenOptions::new().read(true).custom_flags(0x30800)
+        .open(&state).map_err(|_| "Cannot open worktree state".to_string())?;
     file.try_lock().map_err(|_| "Task worktree operation already active".to_string())?;
     Ok(file)
 }
@@ -161,19 +167,9 @@ pub fn exclusive(root: &str, marker_path: &str, path: &str) -> Answer<()> {
 }
 
 pub fn store(root: &str, path: &str, row: &Json) -> Answer<()> {
-    let state = directory(root);
-    let stage = format!("{}/pending", state);
-    let err = "Cannot commit worktree marker";
-    if exists(&stage)? {
-        fs::remove_file(stage.as_str()).map_err(|_| err.to_string())?;
+    if !path.starts_with(&format!("{}/", directory(root))) {
+        return Err("Unexpected worktree marker location".to_string());
     }
-    let mut file = OpenOptions::new().write(true).create_new(true)
-        .mode(0o600).custom_flags(0x20000)
-        .open(stage.as_str()).map_err(|_| err.to_string())?;
-    file.write_all(row.stringify().as_bytes()).map_err(|_| err.to_string())?;
-    file.sync_all().map_err(|_| err.to_string())?;
-    fs::rename(stage.as_str(), path).map_err(|_| err.to_string())?;
-    File::open(state.as_str()).map_err(|_| err.to_string())?
-        .sync_all().map_err(|_| err.to_string())?;
-    Ok(())
+    crate::bot_files::regular::write(path, row.stringify().as_bytes(), 65536, false)
+        .map_err(|_| "Cannot commit worktree marker".to_string())
 }

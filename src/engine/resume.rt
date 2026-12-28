@@ -7,6 +7,7 @@ use crate::turn::continuity;
 pub struct Recovery {
     pub meter: crate::providers::meter::Meter,
     pub cache: crate::turn::cache::Cache,
+    pub prior_report: Option<Json>,
     pub compacting: bool,
     pub ready: bool,
     pub restarting: bool,
@@ -31,6 +32,7 @@ impl Worker {
 
     pub fn compact_or_begin(&mut self, now: u64) -> Result<(), String> {
         if !self.compact_first() { return self.begin(now); }
+        self.check_gateway(now)?;
         self.recovery.compacting = true;
         self.recovery.deadline = now + 540000;
         let mut req = Json::op("turn");

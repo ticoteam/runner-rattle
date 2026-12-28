@@ -191,6 +191,10 @@ impl Attempt {
             return false;
         }
         match op {
+            "prepared" if self.phase == "waiting" && !self.acknowledging => {
+                self.thread = event.get("thread").text().to_string();
+                self.inputs = event.get("inputs").text().to_string();
+            }
             "start_sent" => self.acknowledging = true,
             "start_rejected" => self.acknowledging = false,
             "start" | "acknowledged" => {

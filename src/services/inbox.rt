@@ -93,7 +93,7 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn busy(&self) -> bool { !self.stage.is_empty() }
-    pub fn hint(&mut self) { self.next_poll = 0; }
+    pub fn trigger(&mut self) { self.wake = true; }
 
     fn discard(&mut self) {
         if !self.directory.is_empty() && files::safe(&self.directory, false) {
@@ -172,13 +172,13 @@ impl Inbox {
         }
     }
 
-    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, live: &Json, actions: &mut Vec<Json>) {
+    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
         if !config.get("synthetic_inbox").flag() { return; }
-        if !closed && !self.polling && now >= self.next_poll {
+        if !config.get("synthetic_accounts").flag() && !closed && !self.polling && now >= self.next_poll {
             self.polling = true;
             self.next_poll = now.saturating_add(60_000);
             let mut query = Json::new();
-            query.set("live", live.clone());
+            query.set("live", Json::List(Vec::new()));
             actions.push(http(WORKER, "inbox-poll", "runner-claude-logins", "", query));
         }
         if self.stage == "next" && (self.count >= 24 || closed || now.saturating_sub(self.started) >= 80_000) {

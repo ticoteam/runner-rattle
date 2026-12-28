@@ -154,6 +154,10 @@ impl Host {
 
     pub fn accepted(&self) -> bool { self.provider != "codex" || self.accepted_turn }
 
+    // Input eligibility and the receipt for a specific prompt are separate.
+    // A spawn, a queued stdin write or a prepared thread alone is not a receipt.
+    pub fn took_prompt(&self) -> bool { self.accepted_turn }
+
     pub fn steer_read(&self, mid: &str) -> bool {
         !matches!(self.provider.as_str(), "codex" | "pi") || self.recorded.iter().any(|seen| seen == mid)
     }

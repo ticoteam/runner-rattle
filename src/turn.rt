@@ -56,11 +56,12 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     if row.get("rejected").flag() && !row.get("subscribed").flag() { return None; }
     let primary = slot(text(c, "runtime"), text(c, "model"));
     let place = slot(runtime, model);
-    if place == primary || contains(a.get("fallback_tried"), &place) { return None; }
+    let separate_model = named && runtime == "pi" && model != text(c, "model");
+    if (place == primary && !separate_model) || contains(a.get("fallback_tried"), &place) { return None; }
+    if place == "tico-gateway" && !a.get("gateway_ready").flag() { return None; }
     if !named {
         if contains(c.get("blocked_fallback_runtimes"), runtime) { return None; }
         if place == "tico-gateway" {
-            if !a.get("gateway_ready").flag() { return None; }
             let pick = text(c, "gateway_fallback");
             if pick.starts_with("tico-") { model = pick; }
         } else {
@@ -97,10 +98,25 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     Some(next)
 }
 
+// A hold is already established by the fixture hub. Do not charge a
+// second limit, retry the primary, or reassign a continuation.
+pub fn held_primary(a: &mut Json) {
+    a.remove("_held_login");
+    if text(a.get("config"), "primary_held").is_empty() || yes(a.get("paid_by")) ||
+        yes(a.get("source_continuation")) || yes(a.get("fallback_side")) { return; }
+    a.set("_held_login", Json::Flag(true));
+    if !text(a, "continue_thread").is_empty() || text(a, "lane").starts_with("entity:") ||
+        !crate::events::voice_call(a).is_empty() { return; }
+    let mut hold = Json::new();
+    hold.set("held", Json::Flag(true));
+    if let Some(next) = fallback(a, &hold) { *a = next; }
+}
+
 pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
-    let limited = failure.get("limit").flag() || failure.get("limited").flag() ||
+    let held = failure.get("held").flag() && attempt.get("_held_login").flag();
+    let limited = held || failure.get("limit").flag() || failure.get("limited").flag() ||
         text(failure, "class") == "usage_limit";
-    if limited && !failure.get("capacity").flag() {
+    if limited && !held && !failure.get("capacity").flag() {
         quota::settle(attempt, "limit", failure.get("reset_epoch").number());
     }
     // Never repeat a turn whose tools may already have changed something.
@@ -116,7 +132,7 @@ pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
     let named = c.get("fallback");
     if yes(named.get("off")) { return None; }
     if !text(named, "harness").is_empty() {
-        if text(named, "harness") != text(c, "runtime") || !limited {
+        if text(named, "harness") != text(c, "runtime") || !limited || text(c, "runtime") == "pi" {
             return choose(attempt, named, true);
         }
     }

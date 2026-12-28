@@ -112,14 +112,15 @@ impl Worker {
     }
 
     pub fn finish_session(&mut self) -> Result<(), String> {
+        self.finish_hold();
         let cache = &self.recovery.cache;
         let profile = self.attempt.get("_selected_profile").text();
         if !profile.is_empty() && self.started && (self.completion.has("thread_id") || self.completion.has("usage")) {
             self.completion.set("profile_used", Json::Text(profile.chars().take(80).collect()));
         }
-        if (self.attempt.get("run_notes").flag() || self.attempt.get("features").get("run_notes").flag()) &&
-            self.completion.get("outcome").text() == "completed" {
-            if let Some(report) = cache.reported() { self.completion.set("notes", report); }
+        if self.attempt.get("run_notes").flag() || self.attempt.get("features").get("run_notes").flag() {
+            let report = if cache.delivered { cache.reported() } else { self.recovery.prior_report.clone() };
+            if let Some(notes) = report { self.completion.set("notes", notes); }
         }
         if self.completion.get("outcome").text() == "completed" {
             crate::turn::quota::settle(&self.attempt, "success", 0);
@@ -134,7 +135,8 @@ impl Worker {
         }
         if self.completion.has("thread_id") {
             if let Some(mut metadata) = cache.metadata.clone() {
-                let valid = self.completion.get("outcome").text() == "completed" && !cache.compacted;
+                let valid = cache.delivered && self.completion.get("outcome").text() == "completed" &&
+                    !cache.compacted && self.recovery.claude_thread.is_empty();
                 if valid {
                     metadata.set("context", Json::uint(cache.tokens));
                     if !crate::turn::sessions::update(&self.attempt, &self.directory,

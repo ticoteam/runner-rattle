@@ -27,8 +27,8 @@ class Hub(Endpoint):
                 return self.answer({})
             who = ids[len(h.given)]
             h.given.append(who)
-            job = dict(id=who, bot=who, lease_seconds=90, prompt="id-" + who, start_reserved=True,
-                       start_reservation_seconds=180, message=dict(from_actor="human:fixture"),
+            job = dict(id=who, bot=who, lease_seconds=90, start_reserved=True,
+                       start_reservation_seconds=180, message=dict(from_actor="human:fixture", body="id-" + who),
                        config=dict(runtime="claude", harness="claude"))
             if who == "plan":
                 job["synthetic_subscription"] = dict(id="demo", runtime="claude", kind="claude_login",
@@ -81,7 +81,7 @@ for line in sys.stdin:
     proc = subprocess.Popen([sys.executable, adapter, "--root", root, "--binary", binary, "run"],
                             stdout=subprocess.DEVNULL)
     try:
-        assert h.waiting.wait(6), (h.given, h.places, h.starts)
+        assert h.waiting.wait(6), (h.given, h.places, h.starts, h.done, (root / "owner").exists())
         assert h.pressure.wait(6)
         assert h.starts == ["owner", "plan"] and h.done == {"plan": "completed"}
         assert (root / "owner").exists() and not (root / "queued").exists()

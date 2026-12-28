@@ -12,7 +12,10 @@ from wire import validate_completion
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
-         "near", "unknown", "older", "pi-first", "pi-again", "modern", "legacy")
+         "near", "unknown", "older", "lost", "afterlost", "shortagain", "failed",
+         "command", "afterfailed", "pi-first", "pi-again", "modern", "legacy",
+         "declined", "postfailed", "silentexit")
+CODEX = ("modern", "legacy", "declined", "postfailed")
 FIXTURE = r'''
 import json, sys, os
 
@@ -23,7 +26,9 @@ def read():
     return json.loads(sys.stdin.readline())
 
 case = os.environ["TICO_FIXTURE_CASE"]
-if case in ("modern", "legacy"):
+if case == "silentexit":
+    sys.exit(1)
+if case in ("modern", "legacy", "declined", "postfailed"):
     version = "0.172.0" if case == "modern" else "0.170.0"
     send(id=read()["id"], result=dict(userAgent="tico-keeper/" + version))
     assert read()["method"] == "initialized"
@@ -33,23 +38,46 @@ if case in ("modern", "legacy"):
     question = data["input"][0]["text"]
     fixed = "".join(item["value"] for item in data.get("additionalContext", {}).values())
     assert ("an AI teammate at" in fixed) == (case == "modern")
-    assert ("an AI teammate at" in question) == (case == "legacy")
+    assert ("an AI teammate at" in question) == (case != "modern")
     for label in ("Example", "pipeline-data", "body-" + case, "header-" + case, "balance-data"):
         assert label in question and label not in fixed
+    if case == "declined":
+        send(id=request["id"], error=dict(message="synthetic prompt declined"))
+        sys.stdin.read()
+        sys.exit(0)
     send(id=request["id"], result=dict(turn=dict(id="one")))
     send(method="turn/started", params=dict(threadId="demo", turn=dict(id="one")))
-    send(method="turn/completed", params=dict(threadId="demo", turn=dict(id="one", status="completed")))
+    turn = dict(id="one", status="completed")
+    if case == "postfailed":
+        turn.update(status="failed", error=dict(message="synthetic failure"))
+    send(method="turn/completed", params=dict(threadId="demo", turn=turn))
     sys.stdin.read()
     sys.exit(0)
 pi = case.startswith("pi-")
 session = "stored-pi" if pi else "stored-claude"
 msg = read()["message"]
 text = msg if pi else msg["content"][0]["text"]
+if case == "lost":
+    if "--resume" in sys.argv:
+        assert "pipeline-data" not in text and "repo-rules" not in text
+        assert "standing context of this conversation is unchanged" in text
+        assert "own-history" not in text and "other-history" in text
+        send(type="result", is_error=True, errors=["No conversation found with session ID: stored-claude"])
+        sys.exit(1)
+    assert sys.argv[sys.argv.index("--session-id") + 1] == session
+    assert "New session: your previous session here was not on this computer" in text
+    assert "own-history" in text and "other-history" in text and "old-history" not in text
+if case == "command":
+    assert text == "/context"
+    send(type="system", subtype="init", session_id=session)
+    send(type="result", result="ok")
+    sys.stdin.read()
+    sys.exit(0)
 if not pi:
     send(type="system", subtype="init", session_id=session)
 else:
     send(type="session", id=session)
-short = case in ("again", "moved", "retired", "boundary", "older", "pi-again")
+short = case in ("again", "moved", "retired", "boundary", "older", "shortagain", "failed", "pi-again")
 assert ("standing context of this conversation is unchanged" in text) == short
 assert ("pipeline-data" not in text) == (short or case == "changed")
 assert ("task show job" in text) == (short or case == "changed")
@@ -67,7 +95,9 @@ if case == "boundary":
         assert "repo-rules" in again and "pipeline-data" in again and "body-" not in again
 
 tokens = 170000 if case == "changed" else 0 if case == "near" else 1000
-if pi:
+if case == "failed":
+    send(type="result", is_error=True, result="synthetic failure")
+elif pi:
     send(type="message_end", message=dict(role="assistant", content="ok", usage=dict(input=tokens, output=1)))
     send(type="agent_settled")
 else:
@@ -101,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             case = CASES[i]
             server.index += 1
             runtime = "pi" if case.startswith("pi-") else "claude"
-            if case in ("modern", "legacy"):
+            if case in CODEX:
                 runtime = "codex"
             notes = dict(pipeline="pipeline-data")
             if case in ("first", "again", "pi-first", "pi-again"):
@@ -115,6 +145,16 @@ class Handler(BaseHTTPRequestHandler):
                          _repo_rules="repo-rules", run_header="header-" + case, finance=dict(lines=["balance-data"]),
                          message=dict(id="m-" + case, from_actor="human:tester", body="body-" + case),
                          conversation=dict(id="room", kind="task"), task=dict(id="job", title="Example"))
+            if case == "lost":
+                claim.update(run_session=True, history=[
+                    dict(id="m-older", from_actor="human:tester", body="old-history"),
+                    dict(id="own", from_actor="bot:bot-claude", same_session=True, body="own-history"),
+                    dict(id="other", from_actor="human:tester", body="other-history"),
+                ])
+            if case == "command":
+                claim["message"].update(body="/context", refs=dict(command="context"))
+            if case == "silentexit":
+                claim["bot"] = "bot-silent"
             self.reply(dict(attempt=claim))
         elif self.path.endswith("/events"):
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
@@ -158,15 +198,21 @@ def run(root, binary, hub):
     for case in CASES:
         row = hub.done[case]
         validate_completion(row)
-        check(row["outcome"] == "completed" and (case in ("modern", "legacy") or row["text"] == "ok"),
-              "prompt content " + case)
-        held = case in ("again", "moved", "retired", "changed", "pi-again")
+        if case in ("failed", "declined", "postfailed", "silentexit"):
+            check(row["outcome"] == "failed", "failure outcome " + case)
+        else:
+            check(row["outcome"] == "completed" and (case in CODEX or row["text"] == "ok"),
+                  "prompt content " + case)
+        if case == "lost":
+            check(row["session"]["why"] == "not_found", "missing session replacement")
+        held = case in ("again", "moved", "retired", "changed", "shortagain", "failed", "pi-again")
         expected = dict(pipeline="held" if held else "given")
         if case in ("first", "again", "moved", "pi-first", "pi-again"):
             expected["stage"] = "held" if case in ("again", "pi-again") else "given"
         if case == "retired":
             expected["stage"] = "retracted"
-        check(row.get("notes") == (None if case == "older" else expected), "note report " + case)
+        omitted = case in ("older", "command", "declined", "silentexit")
+        check(row.get("notes") == (None if omitted else expected), "note report " + case)
         print("PASS prompt reuse", case)
     state = root / "state-reuse"
     with closing(sqlite3.connect(state / "runner.sqlite")) as db:

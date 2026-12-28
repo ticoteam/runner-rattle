@@ -20,12 +20,15 @@ def run(root):
                   repos={"bot": "projects/repos/app"}, worktrees={"bot": {}})
     spec = config["worktrees"]["bot"]
 
-    def git(cwd, *args):
+    def raw_git(cwd, *args, code=0):
         env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_ALLOW_PROTOCOL="file",
                    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
-        return subprocess.check_output(
-            ["git", *args], cwd=cwd, env=env, text=True, stderr=subprocess.DEVNULL
-        ).strip()
+        result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=15)
+        assert result.returncode == code, (args[0], result.returncode)
+        return result.stdout
+
+    def git(cwd, *args):
+        return raw_git(cwd, *args).decode().strip()
 
     def call(*args, ok=True):
         (root / "runner.json").write_text(json.dumps(config))
@@ -65,6 +68,11 @@ def run(root):
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "seed")
     head = git(repo, "rev-parse", "HEAD")
+    registry = projects / ".rattle-worktrees"
+    os.mkfifo(registry)
+    call("add", "bot", ok=False)
+    assert registry.is_fifo()
+    registry.unlink()
 
     # Reject untrusted paths, branches and ambiguous ownership without changing
     # any existing checkout. The symlink target stays inside the synthetic root.
@@ -90,11 +98,27 @@ def run(root):
     assert ready["checkout_state"] == "checkout_ready" and ready["setup_pending"]
     tree = root / ready["workspace_path"]
     assert (tree / ".git").is_file() and ready["head"] == head
+    marker, = registry.glob("*.json")
+    saved = marker.with_suffix(".saved")
+    marker.rename(saved)
+    os.mkfifo(marker)
+    call("inspect", "bot", ok=False)
+    assert marker.is_fifo()
+    marker.unlink()
+    marker.write_bytes(b" " * 65537)
+    call("inspect", "bot", ok=False)
+    assert marker.stat().st_size == 65537
+    marker.unlink()
+    saved.rename(marker)
     (tree / "tracked").unlink()
     spec["setup_command"] = "verify-index"
     call("setup", "bot", ok=False)
     (tree / "tracked").write_text("before")
+    # The old scratch slot does not belong to this write.
+    os.mkfifo(registry / "pending")
     setup = call("setup", "bot")
+    assert (registry / "pending").is_fifo()
+    (registry / "pending").unlink()
     assert setup["checkout_state"] == "ready" and setup["state"] == "present"
     assert call("add", "app")["link_id"] == setup["link_id"]
     assert call("inspect", "bot")["unpushed"] == 0
@@ -166,6 +190,11 @@ def run(root):
     (tree / "target" / ".git").mkdir()
     call("remove", "bot", ok=False)
     (tree / "target" / ".git").rmdir()
+    tag = tree / "target" / "CACHEDIR.TAG"
+    os.mkfifo(tag)
+    call("remove", "bot", ok=False)
+    assert tag.is_fifo()
+    tag.unlink()
     assert call("remove", "bot")["state"] == "removed"
     assert not tree.exists()
     assert call("inspect", "bot")["state"] == "removed"
@@ -242,6 +271,8 @@ def run(root):
     moved.rename(second)
     call("discard", "roomB", "a2")
     print("personal room isolation and safe disposal passed")
+    import conflicts
+    conflicts.exercise(root, config, raw_git, call)
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:

@@ -194,7 +194,17 @@ impl Engine {
     }
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        let aid = attempt.get("id").text();
+        if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
+            return Err("invalid or duplicate attempt".to_string());
+        }
+        // Registration must precede any blocking fixture I/O, including
+        // profile refresh, the durable claim and repository preparation.
+        let mut lease = event("claim", aid, now);
+        if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
+        if !self.lifecycle.apply(&lease).get("ok").flag() { return Err("lease refused".to_string()); }
         crate::turn::source::apply(&mut attempt);
+        crate::turn::held_primary(&mut attempt);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         let profile = crate::accounts::select(&self.config, &attempt, true);
         let requested = attempt.get("profile").text().to_string();
@@ -218,10 +228,6 @@ impl Engine {
             "attempt_thread", "source_continue"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
-        let aid = attempt.get("id").text();
-        if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
-            return Err("invalid or duplicate attempt".to_string());
-        }
         crate::state::claim(&self.directory, &attempt)?;
         if self.workers.is_empty() && self.parked.is_empty() &&
             self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
@@ -241,8 +247,7 @@ impl Engine {
         } else {
             worktrees::assigned(&self.config, bot, task)
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path));
-        let mut reg = event("claim", aid, now);
-        if attempt.has("lease_seconds") { reg.set("lease_seconds", attempt.get("lease_seconds").clone()); }
+        let mut reg = event("prepared", aid, now);
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
@@ -276,7 +281,7 @@ impl Engine {
             attempt.get("bot_session_epoch").clone(),
             Json::Text(workspace.clone().unwrap_or_default())]);
         reg.set("inputs", Json::Text(identity.stringify()));
-        if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
+        if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         self.services.account_start(&w.attempt);
         w.admission.configure(&self.config, &w.attempt);
@@ -478,9 +483,17 @@ impl Engine {
                 if self.events.take(key) { self.services.account_hint(key); }
             }
             self.services.pushed(self.events.pushed());
-            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() {
-                let changed = self.worktree_maintenance.tick(&self.config, &self.hub, now);
-                if self.disk_maintenance.tick(&self.config, now) || changed { self.beat = now; }
+            if self.parked.is_empty() && self.claim.is_none() {
+                if self.worktree_maintenance.due(&self.config, now, self.workers.is_empty()) {
+                    let active: Vec<(&Json, &str)> = self.workers.iter()
+                        .map(|w| (&w.attempt, w.cwd.as_str())).collect();
+                    if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
+                        self.beat = now;
+                    }
+                }
+                if self.workers.is_empty() && self.disk_maintenance.tick(&self.config, now) {
+                    self.beat = now;
+                }
             }
             if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
                 self.repositories.tick(&mut self.config, &self.hub, now) {
@@ -556,6 +569,11 @@ impl Engine {
                     return Err("cannot persist provider output".to_string());
                 }
                 let mut starting = self.requests.iter().any(|r| r.purpose == "started" && r.aid == w.aid);
+                if !w.started && !starting && !w.admission.unconfirmed() && !w.interrupted &&
+                    !w.completion.has("outcome") && !s.get("stopped").flag() &&
+                    now >= s.get("deadline_ms").number() {
+                    w.fail("Lease expired before the turn started");
+                }
                 // Resolve an ambiguous in-flight key even when a drain closes
                 // admission. Never create a fresh start during a drain.
                 if !w.started && !w.interrupted && !w.completion.has("outcome") && !starting &&
@@ -591,7 +609,7 @@ impl Engine {
                 w.drive_busy(now, permitted);
                 let prepared = s.get("prepared_handle").number();
                 let allocated = self.parked.iter().find(|p| p.handle == prepared);
-                let held = self.health.held.filter(|_| !w.started && !w.host.allocated() && allocated.is_none() && w.admission.body.is_empty());
+                let held = self.health.held.filter(|_| !w.started && !w.host.allocated() && allocated.is_none() && !w.admission.unconfirmed());
                 if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     w.poll_material(&self.hub, now);
                 }
@@ -625,6 +643,8 @@ impl Engine {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
+                    self.services.usage(&mut w.windows, now);
+                    self.services.limits(&w.attempt, &mut w.completion, now);
                     let mut finished = w.finish(now, park)?;
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
@@ -643,7 +663,7 @@ impl Engine {
                         w.exited = true;
                     }
                     self.next_claim = now;
-                } else if permitted && !w.interrupted && !w.waiting_capacity() {
+                } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
                     if wake { w.next_input = now; }
                     let limit = if admission::person(w.attempt.get("message")) { state.get("capacity").number() }
                         else { state.get("routine_limit").number() };
@@ -660,7 +680,7 @@ impl Engine {
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
             let pending = w.sealed && !w.outbox.closed();
-            for window in w.windows.drain(..) { self.services.usage(window, now); }
+            self.services.usage(&mut w.windows, now);
             w.upload(&self.hub, &mut self.load, now * 1000);
             if pending && w.outbox.closed() {
                 self.lifecycle.apply(&event("delivered", &w.aid, now));

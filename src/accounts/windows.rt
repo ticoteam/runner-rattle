@@ -17,9 +17,17 @@ pub struct Window {
     plan: String,
 }
 
+pub fn subscribed(attempt: &Json, kind: &str) -> bool {
+    let spec = attempt.get("synthetic_subscription");
+    if spec.get("runtime").text() == kind && !super::binding(attempt).is_empty() {
+        return !spec.get("kind").text().ends_with("_key");
+    }
+    attempt.get("_billing").get(kind).text() == "subscription"
+}
+
 pub fn window(attempt: &Json, event: &Json) -> Option<Window> {
     let kind = attempt.get("config").get("runtime").text();
-    if !matches!(kind, "claude" | "codex" | "antigravity") { return None; }
+    if !matches!(kind, "claude" | "codex" | "antigravity") || !subscribed(attempt, kind) { return None; }
     let source = attempt.get("synthetic_subscription");
     let subscription = source.get("runtime").text() == kind && !super::binding(attempt).is_empty();
     let profile = if subscription { "" } else { attempt.get("profile").text() };
@@ -93,6 +101,36 @@ impl Accounts {
             owner.account = account;
         }
         self.changed = true;
+    }
+
+    pub fn limits(&self, attempt: &Json, completion: &mut Json, now: u64) {
+        if !self.enabled || !completion.get("limited").flag() || completion.has("limit_resets_at") ||
+            !(attempt.get("limit_resets_at").flag() || attempt.get("features").get("limit_resets_at").flag()) {
+            return;
+        }
+        let runtime = attempt.get("config").get("runtime").text();
+        if !subscribed(attempt, runtime) { return; }
+        let plan = attempt.get("synthetic_subscription");
+        let external = runtime == plan.get("runtime").text() && !super::binding(attempt).is_empty();
+        let profile = if external { "" } else { attempt.get("profile").text() };
+        let Some(owner) = self.rows.iter().find(|r| r.runtime == runtime && r.profile == profile && !r.removed)
+            else { return };
+        let clock = self.epoch.saturating_add(now / 1000);
+        let mut last = None;
+        for field in ["weekly", "five_hour"] {
+            let value = owner.usage.get(field);
+            if external {
+                if value.get("subscription_id").text() != plan.get("id").text() { continue; }
+            } else if value.get("origin").text() == "subscription" { continue; }
+            let spent = match value.get("used_percent") {
+                Json::Num(raw) => raw.parse::<f64>().is_ok_and(|v| v >= 100.0),
+                _ => false,
+            };
+            if !spent && value.get("status").text() != "rejected" { continue; }
+            let Some(at) = super::credits::timestamp(value.get("resets_at").text()) else { continue };
+            if at > clock && at - clock <= 691_200 { last = last.max(Some(at)); }
+        }
+        if let Some(reset) = last.and_then(stamp) { completion.set("limit_resets_at", Json::Text(reset)); }
     }
 }
 

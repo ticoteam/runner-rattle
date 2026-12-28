@@ -1,8 +1,10 @@
 //! Loopback skill preparation and a synthetic per-process lease.
 use super::{Call, Hub, Json, Worker};
 use crate::turn::{environment, skills};
+mod gateway;
 
 pub struct Material {
+    gateway: gateway::Gate,
     done: bool,
     deadline: u64,
     pending: Option<Call>,
@@ -18,6 +20,7 @@ pub struct Material {
 impl Material {
     pub fn new(a: &Json) -> Material {
         Material {
+            gateway: gateway::Gate::default(),
             done: !a.get("company_skills").flag(), deadline: 0, pending: None,
             listed: false, receipt: false, wanted: Vec::new(), index: 0,
             bundles: Vec::new(), path: String::new(), lease: environment::Lease::new(),
@@ -86,6 +89,7 @@ impl Material {
 
 impl Worker {
     pub fn poll_material(&mut self, hub: &Hub, now: u64) {
+        if let Err(reason) = self.check_gateway(now) { self.fail(&reason); return; }
         self.material.advance(hub, now, &self.directory, &self.bot, &self.aid);
     }
 

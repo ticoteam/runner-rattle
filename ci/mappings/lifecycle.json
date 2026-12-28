@@ -3,6 +3,8 @@
   "src/accounts.rs:508": ["tests/accounts/cases.py","stale_reads"],
   "src/accounts.rs:525": ["tests/accounts/cases.py","plans"],
   "src/accounts.rs:701": ["tests/accounts/cases.py","identity"],
+  "src/claude_login.rs:969": ["tests/accounts/cases.py","plan_pages"],
+  "src/claude_login.rs:989": ["tests/accounts/cases.py","plan_pages"],
   "src/claude_login.rs:1077": ["tests/accounts/cases.py","claude_usage"],
   "src/claude_login.rs:1120": ["tests/accounts/cases.py","claude_usage"],
   "src/claude_login.rs:1171": ["tests/accounts/cases.py","claude_usage"],

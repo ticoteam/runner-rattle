@@ -197,8 +197,11 @@ pub fn remove(base: &str, path: &str) -> Answer<()> {
                 }
                 continue;
             }
-            if entry.file_type().map_err(|_| err.to_string())?.is_dir() {
+            let kind = entry.file_type().map_err(|_| err.to_string())?;
+            if kind.is_dir() {
                 todo.push(format!("{}/{}", folder, name));
+            } else if !kind.is_file() && !kind.is_symlink() {
+                return Err(err.to_string());
             }
         }
     }

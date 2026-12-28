@@ -81,7 +81,16 @@ def run(root, events, settings=config, bots=()):
     return result
 
 
+def shared_poll(root):
+    rows = run(root, [tick(), answer("claude", dict(inbox_rewrites=True), child="svc-auth-poll"), tick()],
+               dict(config, synthetic_inbox=True, synthetic_accounts=True))["states"]
+    calls = [a for row in rows for a in row["actions"] if a["op"] == "http"]
+    assert sum(a["path"] == "runner-claude-logins" for a in calls) == 1
+    assert any(a["path"] == "runner-inbox-rewrites/claim" for a in calls)
+
+
 def readiness(root):
+    shared_poll(root)
     second = dict(assignment, bot="bot2", profile="", config=dict(runtime="antigravity", model="gemini-4-hydrogen"),
                   subscriptions=dict(antigravity="synthetic-plan"))
     other = root / "bots" / "emp-bot2"

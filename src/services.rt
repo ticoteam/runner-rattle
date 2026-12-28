@@ -121,8 +121,11 @@ impl Services {
         self.accounts.hint(key);
     }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
-    pub fn usage(&mut self, reading: crate::accounts::Window, now: u64) {
-        self.accounts.remember(reading, now);
+    pub fn usage(&mut self, windows: &mut Vec<crate::accounts::Window>, now: u64) {
+        for reading in windows.drain(..) { self.accounts.remember(reading, now); }
+    }
+    pub fn limits(&self, attempt: &Json, completion: &mut Json, now: u64) {
+        self.accounts.limits(attempt, completion, now);
     }
     pub fn refused(&mut self, attempt: &Json, now: u64) -> Option<Json> {
         self.accounts.refused(attempt, now)
@@ -188,8 +191,11 @@ impl Services {
             self.optional.event(e, self.now);
         } else if id.starts_with("svc-auth-") {
             self.accounts.event(e, self.now);
+            if id == "svc-auth-poll" && e.get("tag").text() == "claude" &&
+                (200..300).contains(&e.get("status").number()) && e.get("body").get("inbox_rewrites").flag() {
+                self.inbox.trigger();
+            }
         } else if id.starts_with("svc-inbox") {
-            self.accounts.event(e, self.now);
             self.inbox.event(e, self.now);
         } else if id.starts_with("svc-watch-") {
             self.watchers.event(e);
@@ -210,8 +216,7 @@ impl Services {
             self.harness.tick(self.now, &mut actions);
         }
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
-        if config.get("synthetic_inbox").flag() && self.accounts.shared_due(self.now) { self.inbox.hint(); }
-        self.inbox.tick(config, self.now, self.jobs.closing, &self.accounts.plans.report(), &mut actions);
+        self.inbox.tick(config, self.now, self.jobs.closing, &mut actions);
         self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
         self.side.tick(config, self.now, &mut actions);
         actions

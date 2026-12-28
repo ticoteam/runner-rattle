@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
-from wire import validate_start, validate_completion
+from wire import validate_start, validate_completion, validate_events
 
 ROOT = Path(__file__).resolve().parents[2]
 GOAL = dict(status="active", objective="case objective", updated_at="one", id="case-goal")
@@ -32,12 +32,22 @@ CASES = {
     "unsupported": ("codex", "new", None, "new", "none_saved"),
     "supported": ("codex", "new", None, "new", None),
     "managed": ("codex", "new", None, None, "none_saved"),
+    "expired": ("pi", None, None, None, None),
+    "heldexpired": ("pi", None, None, None, None),
+    "heldnone": ("pi", None, None, None, None),
+    "heldready": ("pi", "reserved", None, None, "fallback_side"),
+    "heldmanaged": ("pi", "new", None, None, "fallback_side"),
+    "heldrefused": ("pi", "reserved", None, None, "fallback_side"),
+    "shortlimit": ("pi", None, None, None, None),
 }
 
 FIXTURE = r'''
 import json, os, sys
+from pathlib import Path
 
 case = os.environ["TICO_FIXTURE_CASE"]
+with (Path(__file__).parent / (case + ".launch")).open("a") as log:
+    log.write("launch\n")
 
 def emit(**data):
     print(json.dumps(data), flush=True)
@@ -50,7 +60,13 @@ def rpc(method):
     assert req["method"] == method
     return None if method == "initialized" else req["id"]
 
-if case in ("review", "compact"):
+if case == "heldmanaged":
+    emit(id=rpc("initialize"), result={})
+    rpc("initialized")
+    emit(id=rpc("thread/start"), result=dict(thread=dict(id="new")))
+    emit(id=rpc("turn/start"), error=dict(
+        message="invalid value for `approval_policy`: `Granular(detail)` is not in the allowed set [OnRequest]"))
+elif case in ("review", "compact"):
     emit(id=rpc("initialize"), result={})
     rpc("initialized")
     emit(id=rpc("thread/resume"), result=dict(thread=dict(id="old")))
@@ -101,7 +117,9 @@ elif case in ("replace", "unconfirmed"):
             emit(method="turn/completed", params=dict(threadId="new", turn=dict(id="t", status="completed")))
         else:
             emit(id=call, error=dict(message="synthetic refusal"))
-elif case == "nofork":
+elif case in ("nofork", "heldready"):
+    if case == "heldready":
+        assert sys.argv[sys.argv.index("--model") + 1] == "fixture-fallback"
     assert "--resume" not in sys.argv and "--fork-session" not in sys.argv
     assert sys.argv[sys.argv.index("--session-id") + 1] == "reserved"
     req = read()
@@ -170,13 +188,39 @@ class Handler(BaseHTTPRequestHandler):
                 attempt.update(compact_first=True, message=dict(body=text, refs=dict(command=case)))
             if case in ("unsupported", "supported", "managed"):
                 attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])), run_failure=True)
+            if case.startswith("held") or case in ("expired", "shortlimit"):
+                config = attempt["config"]
+                config.update(model="fixture-primary", max_run_minutes=2880)
+                attempt["synthetic_gateway_age_ms"] = 0
+                if case.startswith("held"):
+                    config.update(primary_held="2099-01-01T00:00:00Z")
+                    if case != "heldnone":
+                        config.update(fallback=dict(harness="pi", model="fixture-fallback"))
+                    if case == "heldexpired":
+                        attempt["synthetic_gateway_fallback_elapsed_ms"] = 2 * 86400000
+                    if case == "heldmanaged":
+                        config["fallback"]["harness"] = "codex"
+                        attempt.update(run_failure=True)
+                    if case == "heldrefused":
+                        attempt["start_reservation_seconds"] = 180
+                if case == "expired":
+                    attempt["synthetic_gateway_age_ms"] = 2 * 86400000
+                if case == "shortlimit":
+                    config["max_run_minutes"] = 0
             self.reply(dict(attempt=attempt))
         elif action == "events":
+            hub.events.setdefault(aid, []).extend(data["events"])
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
         elif action == "heartbeat":
             self.reply(dict(turns_at_once=1, features=dict(attempt_thread=True)))
+        elif action == "start-place" and aid == "heldrefused":
+            hub.waits += 1
+            self.reply(dict(reserved=True))
         elif action in ("started", "thread", "complete"):
             hub.calls.setdefault(aid, []).append((action, data, self.headers.get("Idempotency-Key")))
+            if action == "started" and aid == "heldrefused":
+                self.reply(dict(error=dict(code="start_wait", message="fixture refused")), 409)
+                return
             if action == "complete":
                 hub.done[aid] = data
             self.reply({}, 503 if aid == "decline" and action == "thread" else 200)
@@ -203,7 +247,7 @@ def run(root, binary, hub):
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        assert hub.end.wait(45), f"thread cases stopped at {hub.index}"
+        assert hub.end.wait(75), f"thread cases stopped at {hub.index}"
         child.terminate()
         assert child.wait(timeout=10) == 0, "thread shutdown"
     finally:
@@ -218,6 +262,46 @@ def run(root, binary, hub):
         saved = dict(db.execute("SELECT bot,thread FROM sessions"))
     for case, (_, start, confirmed, kept, reason) in CASES.items():
         calls = hub.calls[case]
+        if case == "heldrefused":
+            assert [c[0] for c in calls] == ["started"] * 5 + ["complete"]
+            assert hub.waits >= 5
+            for i, (_, body, key) in enumerate(calls[:-1]):
+                validate_start(body)
+                assert body == calls[0][1] and body["thread_id"] == "reserved"
+                assert key == "started:heldrefused" + (f":{i}" if i else "")
+            row = hub.done[case]
+            validate_completion(row)
+            assert row["outcome"] == "interrupted" and row["primary_held"]
+            assert "limited" not in row and "fallback" not in row
+            assert not (root / "fake" / (case + ".launch")).exists()
+            assert agent(case) not in saved
+            print("PASS provider thread", case)
+            continue
+        if not start or case == "heldready":
+            events = hub.events[case]
+            validate_events({"events": events})
+            notes = [row["payload"] for row in events if row["kind"] == "diagnostic"]
+            clamped = [n for n in notes if "24 hours from when it received its key" in n.get("text", "")]
+            assert len(clamped) == (0 if case == "shortlimit" else 1), "gateway clamp " + case
+            assert any(n.get("fallback") == "pi" for n in notes) == (case in ("heldexpired", "heldready"))
+            if case in ("expired", "heldexpired", "shortlimit"):
+                reason_label = ("max_run_minutes (0 minutes)" if case == "shortlimit"
+                                else "Gateway credential lifetime (24 hours)")
+                assert any(n.get("end_reason") == "Timeout: " + reason_label for n in notes)
+                marker = "fallback harness interrupted" if case == "heldexpired" else "Tico Gateway run time limit reached"
+                assert any(marker in n.get("text", "") for n in notes)
+            row = hub.done[case]
+            validate_completion(row)
+            assert row.get("primary_held", False) == case.startswith("held")
+            trace = root / "fake" / (case + ".launch")
+            if not start:
+                assert [name for name, _, _ in calls] == ["complete"], "expired start " + case
+                assert not trace.exists() and agent(case) not in saved, "expired launch " + case
+                assert row["outcome"] == "failed" and not row.get("fallback")
+                assert row.get("limited", False) == case.startswith("held")
+                print("PASS provider thread", case)
+                continue
+            assert trace.read_text().splitlines() == ["launch"] and row.get("fallback") == "pi"
         expected = ["started", "thread", "complete"] if confirmed else ["started", "complete"]
         actions = [action for action, _, _ in calls]
         assert actions == expected, "thread order " + case + " " + ",".join(actions)
@@ -227,10 +311,15 @@ def run(root, binary, hub):
             assert calls[1][1:] == ({"thread_id": confirmed}, "thread:" + case), "confirmation " + case
         row = hub.done[case]
         validate_completion(row)
-        expected = "failed" if case in ("unconfirmed", "managed") else "completed"
+        expected = "failed" if case in ("unconfirmed", "managed", "heldmanaged") else "completed"
         assert row["outcome"] == expected, "outcome " + case
         if case == "managed":
             assert row["failure"]["code"] == "codex_requirements"
+        if case == "heldmanaged":
+            assert row["failure"]["code"] == "codex_requirements"
+            assert row["limited"] and row["primary_held"] and "fallback" not in row
+            assert "login held" in row["text"] and "approval policy `Granular`" in row["text"]
+            assert "detail" not in row["text"]
         assert row["session"]["why"] == reason, "session " + case
         assert saved.get(agent(case)) == kept, "persistence " + case
         print("PASS provider thread", case)
@@ -238,7 +327,8 @@ def run(root, binary, hub):
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
-        hub.done, hub.calls, hub.index, hub.end = {}, {}, 0, Event()
+        hub.done, hub.calls, hub.events, hub.index, hub.end = {}, {}, {}, 0, Event()
+        hub.waits = 0
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)

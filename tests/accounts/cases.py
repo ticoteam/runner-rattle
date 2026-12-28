@@ -121,6 +121,20 @@ def usage_catalog():
     shown = read(dict(job, scoped_model=True), data)
     assert shown["scoped_model"] == "Demo" and shown["claude_models"][0]["slug"] == "claude-demo"
     assert "claude_models" not in read(job, dict(data, initialize=None))
+    # A valid-looking result followed by a failed exit cannot occupy the
+    # plan's cache. Only the first verified result is reused within an hour.
+    schedule = [tick]
+    for i, (slug, code) in enumerate([("discard", 1), ("current", 0), ("later", 0)], 1):
+        request = dict(job, id=f"read-{i}", subscription="fixture", synthetic=True)
+        child = f"svc-auth-{i}"
+        init["response"]["response"]["models"] = [dict(resolvedModel=slug)]
+        schedule.extend([answer("claude", dict(usage=[request])), tick,
+                         dict(op="in", id=child, line=json.dumps(data)),
+                         dict(op="exit", id=child, code=code), tick])
+    rows = run(*schedule)
+    reports = [a["body"] for row in rows for a in row["actions"] if a.get("tag") == "result"]
+    assert reports[0]["state"] == "failed"
+    assert [r["claude_models"][0]["slug"] for r in reports[1:]] == ["current", "current"]
 
 
 def session():
@@ -166,6 +180,30 @@ def selections():
     settings["features"] = {"computer_logins_v1": True}
     result = run(modern, request, settings=settings)
     assert [row["actions"][0] for row in result] == ["primary", "other"]
+
+
+def plan_pages():
+    attempts = [dict(op="start", id=f"a-{i}", synthetic_subscription=dict(
+        synthetic=True, runtime="claude", kind="claude_login", id=f"plan-{i}", revision=2))
+        for i in range(50)]
+    attempts.append(dict(op="start", id="a-50", synthetic_subscription=dict(
+        synthetic=True, runtime="codex", kind="codex_login", id="plan-50", revision=2)))
+    first = answer("claude", dict(revisions=[dict(synthetic=True, subscription="plan-3", revision=3)]))
+    rows = run(*attempts, tick, first, tick, answer("claude-page", {}, 503), tick)
+    initial = next(a for a in rows[-5]["actions"] if a.get("tag") == "claude")
+    assert len(initial["body"]["live"]) == 50
+    assert rows[-3]["actions"][0]["body"]["live"] == [dict(subscription="plan-50", revision=2)]
+    assert rows[-3]["actions"][0]["tag"] == "claude-page"
+    assert rows[-1]["live"][3]["revision"] == 3
+    assert rows[-1]["actions"][0]["body"]["live"][3]["revision"] == 3
+    # Jobs repeated on the second response were already offered once.
+    duplicate = dict(usage=[dict(id="one", provider="codex", synthetic=True, subscription="held")])
+    rows = run(*attempts, tick, answer("claude", duplicate), tick,
+               answer("claude-page", dict(usage=[dict(duplicate["usage"][0], id="two")])), tick)
+    assert sum(a["op"] == "spawn" for row in rows for a in row["actions"]) == 1
+    rows = run(tick, answer("claude", {}, 422), dict(op="hint", channel="claude_logins"),
+               dict(tick, at_ms=599999), dict(tick, at_ms=600000))
+    assert not rows[-2]["actions"] and rows[-1]["actions"][0]["tag"] == "claude"
 
 
 def plans():
@@ -475,6 +513,7 @@ identity()
 claude_usage()
 usage_catalog()
 session()
+plan_pages()
 plans()
 selections()
 stale_reads()

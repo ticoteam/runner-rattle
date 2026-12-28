@@ -8,6 +8,7 @@ import threading
 import time
 
 assert __debug__
+preparing = sys.argv[2:] == ["prepare"]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import supervisor
@@ -44,12 +45,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if len(during_pause) >= 3:
                     self.answer(dict(stop=True, stop_reason="synthetic stop"))
-                    stopped.set()
+                    # A subsequent request proves the previous stop response
+                    # reached the independent renewal worker.
+                    if len(during_pause) >= 4:
+                        stopped.set()
                     return
             self.answer(dict(lease_seconds=60))
+        elif self.path.endswith("/attempts/turn/started"):
+            starts.append(body)
+            self.answer({})
         elif self.path.endswith("/attempts/turn/events"):
             self.answer({"ack_seq": body["events"][-1]["seq"]})
         elif self.path.endswith("/attempts/turn/complete"):
+            outcomes.append(body["outcome"])
             self.answer({})
             complete.set()
         elif self.path.endswith("/attempts/turn/inputs"):
@@ -64,9 +72,14 @@ class Stalled(supervisor.Processes):
         frame = None
         if request["op"] == "out":
             frame = json.loads(request["encoded"]) if "encoded" in request else request["frame"]
-        if isinstance(frame, dict) and frame.get("type") == "prompt":
-            result = super().action(request)
+        if request["op"] == "spawn":
+            children.append(request["id"])
+        prompt = isinstance(frame, dict) and frame.get("type") == "prompt"
+        claim = request["op"] == "sqlite" and request["statements"][0][0] == "insert"
+        if prompt:
             prompts.append(request["id"])
+        if (claim if preparing else prompt):
+            result = super().action(request)
             stalled.set()
             assert stopped.wait(5), "no independent renewals during the stalled supervisor call"
             stalled.clear()
@@ -81,6 +94,7 @@ stopped = threading.Event()
 complete = threading.Event()
 during_pause = []
 prompts = []
+starts, children, outcomes = [], [], []
 supervisor.Processes = Stalled
 deadline = time.monotonic() + 15
 with tempfile.TemporaryDirectory(prefix="runner-rattle-lease-", dir="/tmp") as tmp:
@@ -102,9 +116,14 @@ for line in sys.stdin:
         sys.argv = [sys.argv[0], "--root", tmp, "--binary", str(Path(sys.argv[1]).resolve()), "run"]
         try:
             assert supervisor.main() == 0 and complete.is_set()
-            assert len(prompts) == 1 and stopped.is_set(), "the test must actually block the one Pi prompt"
-            assert len(during_pause) >= 3 and all(row == {} for row in during_pause)
+            assert stopped.is_set() and len(during_pause) >= 4 and all(row == {} for row in during_pause)
+            assert outcomes == ["interrupted"], outcomes
+            if preparing:
+                assert not starts and not children and not prompts, (starts, children, prompts)
+            else:
+                assert len(prompts) == len(starts) == len(children) == 1, (starts, children, prompts)
         finally:
             server.shutdown()
             worker.join(timeout=5)
-print("Lease worker renewed through a blocked supervisor and a transient refusal")
+print("Lease worker handled 503 and stop while blocked at", "claim commit" if preparing else "prompt",
+      "renewals", len(during_pause), "starts", len(starts), "outcomes", outcomes)

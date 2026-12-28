@@ -107,10 +107,7 @@ impl Meter {
         }
         let cfg = a.get("config");
         let runtime = cfg.get("runtime").text();
-        let sub = a.get("synthetic_subscription");
-        let explicit = !crate::accounts::binding(a).is_empty() && sub.get("runtime").text() == runtime;
-        let subscribed = if explicit { !sub.get("kind").text().ends_with("_key") }
-            else { a.get("_billing").get(runtime).text() == "subscription" };
+        let subscribed = crate::accounts::subscribed(a, runtime);
         let billing = if subscribed { "subscription" } else { "api" };
         let mut row = tag("billing", billing);
         let profile = a.get("_selected_profile").text();
