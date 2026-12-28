@@ -439,15 +439,10 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
     }
     let mut event = failure(text);
     if limit(text) || text.contains("RESOURCE_EXHAUSTED") {
-        event.set("limit", Json::Flag(true));
         let capacity = text.to_lowercase().contains("capacity");
-        event.set("class", s("usage_limit"));
-        event.set("code", s(if capacity { "api_error_529" } else { "api_error_429" }));
-        event.set("capacity", Json::Flag(capacity));
-        event.set("retryable", Json::Flag(true));
         let now = h.config.get("now").number();
         let raw = if h.acp_history.notice.is_empty() { text } else { h.acp_history.notice.as_str() };
-        if let Some(reset) = acp_limit::reset(raw, now) { event.set("resets_at", reset); }
+        acp_limit::quota(&mut event, capacity, raw, now);
     } else if text.contains("401") || text.contains("UNAUTHENTICATED") || text.contains("needs account verification") {
         event.set("class", s("permission_error"));
         let verify = text.contains("needs account verification");

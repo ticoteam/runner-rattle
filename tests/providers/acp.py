@@ -15,7 +15,7 @@ from wire import validate_completion, validate_events, validate_start
 
 STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link")
 CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
-         "broken", "strictbroken", "afterbroken", "last", "command", "schedule") + STEPS
+         "broken", "strictbroken", "afterbroken", "last", "command", "schedule", "closed") + STEPS
 REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
          "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
 FAKE = r'''
@@ -77,6 +77,12 @@ assert ("earlier-history" in text) == replay
 assert "audience-limited" not in text
 assert "body-" + case in text and text.endswith("header-" + case)
 record("checked")
+if case == "closed":
+    print("Error: RESOURCE_EXHAUSTED (code 429): Quota exhausted.", file=sys.stderr)
+    stamp = dict(quotaResetDelay="10s", quotaResetTimeStamp="2027-01-01T01:00:00Z", private="fixture-withheld")
+    error = dict(code=429, status="RESOURCE_EXHAUSTED", details=[dict(reason="QUOTA_EXHAUSTED", metadata=stamp)])
+    print(json.dumps(dict(error=error), indent=2), file=sys.stderr)
+    sys.exit(1)
 if case in ("command", "schedule"):
     def update(tag, **fields):
         emit(method="session/update", params=dict(sessionId=remote, update=dict(sessionUpdate=tag, **fields)))
@@ -165,6 +171,9 @@ class Hub(Handler):
             if case in STEPS:
                 a.update(run_failure=True, limit_resets_at=True)
                 a["config"].update(synthetic_acp_steps=True, now=1798761600)
+            if case == "closed":
+                a.update(run_failure=True, limit_resets_at=True)
+                a["config"].update(now=1798761600)
             self.reply(dict(attempt=a))
             return
         if op == "events":
@@ -239,7 +248,7 @@ def run(root, binary, hub):
                     "failed": "failed", "network": "failed",
                     "race": "failed", "late": "failed", "logged": "failed", "early404": "failed",
                     "twice": "failed", "refused": "failed", "cancelled": "interrupted", "quota": "failed",
-                    "auth": "failed"}.get(case, "completed")
+                    "auth": "failed", "closed": "failed"}.get(case, "completed")
         assert row["outcome"] == expected, "ACP outcome " + case
         if case == "strictbroken":
             assert hub.detached == [{"needs_history": True}] * 2
@@ -253,6 +262,9 @@ def run(root, binary, hub):
             expected_calls += 1
         if case in ("command", "schedule"):
             assert row["text"] == "finished " + case and (row["tokens_in"], row["tokens_out"]) == (40, 5), case
+        if case == "closed":
+            assert row["failure"]["code"] == "api_error_429" and row["limited"]
+            assert row["limit_resets_at"] == "2027-01-01T01:00:00Z" and "fixture-withheld" not in json.dumps(row)
         if case in STEPS:
             both = case in ("continued", "twice")
             assert (row["tokens_in"], row["tokens_out"]) == ((120, 10) if both else (100, 7)), case

@@ -1,0 +1,107 @@
+//! Retain a narrowly recognized unfinished fixture clone before retrying.
+//! No directory is discarded. A completed clone requires a normal marker.
+use super::{fs, mirror, safety, R};
+use crate::bot_files::regular;
+use std::os::unix::fs::MetadataExt;
+
+const REFUSE: &str = "unverified partial checkout retained";
+
+pub(super) struct Start {
+    path: String,
+    text: String,
+}
+
+impl Start {
+    pub(super) fn complete(self, base: &str) -> R<()> {
+        let done = format!("{base}/.git/tico-clone-receipt");
+        if safety::exists(&done)? || regular::text(&self.path, 512)? != self.text {
+            return Err(REFUSE.to_string());
+        }
+        fs::rename(self.path, done).map_err(|_| REFUSE.to_string())
+    }
+}
+
+fn unstarted(config: &str, leaf: &str) -> bool {
+    if !safety::fixture_config(config) { return false; }
+    let mut remote = false;
+    let mut seen = false;
+    let mut url = false;
+    for line in config.lines() {
+        let item = line.trim();
+        if item.starts_with('[') {
+            remote = item == "[remote \"tico-mirror\"]";
+            if remote {
+                if seen { return false; }
+                seen = true;
+            } else if item != "[core]" { return false; }
+        } else if let Some((key, value)) = item.split_once('=') {
+            if remote && key.trim() == "url" {
+                if url || value.trim() != format!("../../mirrors/{leaf}") { return false; }
+                url = true;
+            } else if remote && key.trim() != "fetch" { return false; }
+            else if !remote && key.trim() == "bare" && value.trim() != "false" { return false; }
+        }
+    }
+    !seen || url
+}
+
+fn bare_start(base: &str, leaf: &str, owner: u32, dev: u64) -> R<()> {
+    let mut stack = vec![String::new()];
+    let mut count = 0;
+    while let Some(relative) = stack.pop() {
+        let dir = if relative.is_empty() { base.to_string() } else { format!("{base}/{relative}") };
+        let info = fs::symlink_metadata(&dir).map_err(|_| REFUSE.to_string())?;
+        if !info.is_dir() || info.dev() != dev || info.uid() != owner { return Err(REFUSE.to_string()); }
+        for entry in fs::read_dir(&dir).map_err(|_| REFUSE.to_string())? {
+            count += 1;
+            if count > 96 { return Err(REFUSE.to_string()); }
+            let item = entry.map_err(|_| REFUSE.to_string())?;
+            let name = item.file_name().into_string().map_err(|_| REFUSE.to_string())?;
+            let key = if relative.is_empty() { name } else { format!("{relative}/{name}") };
+            let stat = item.path().symlink_metadata().map_err(|_| REFUSE.to_string())?;
+            if stat.uid() != owner || stat.dev() != dev { return Err(REFUSE.to_string()); }
+            if stat.is_dir() {
+                if !matches!(key.as_str(), ".git" | ".git/hooks" | ".git/info" |
+                    ".git/refs" | ".git/refs/heads" | ".git/refs/tags" |
+                    ".git/objects" | ".git/objects/info" | ".git/objects/pack") {
+                    return Err(REFUSE.to_string());
+                }
+                stack.push(key);
+            } else if !stat.is_file() || stat.nlink() != 1 || stat.len() > 65536 ||
+                !(matches!(key.as_str(), ".git/config" | ".git/HEAD" | ".git/description" | ".git/info/exclude") ||
+                    (key.starts_with(".git/hooks/") && key.ends_with(".sample"))) {
+                return Err(REFUSE.to_string());
+            }
+        }
+    }
+    if count == 0 { return Ok(()); }
+    let config = regular::text(&format!("{base}/.git/config"), 4096)?;
+    let head = regular::text(&format!("{base}/.git/HEAD"), 128)?;
+    if !unstarted(&config, leaf) || head.trim() != "ref: refs/heads/main" { return Err(REFUSE.to_string()); }
+    Ok(())
+}
+
+pub(super) fn begin(base: &str, mirror: &str, source: &str, leaf: &str, expected: &str)
+    -> R<Option<Start>> {
+    let dev = mirror::private_root()?;
+    let owner = fs::metadata(".").map_err(|_| REFUSE.to_string())?.uid();
+    let path = format!("repository-fixture/{leaf}.clone-start");
+    let pending = safety::exists(&path)?;
+    let exists = safety::exists(base)?;
+    if !pending && exists { return Ok(None); }
+    let stamp = mirror::stamp(mirror, source)?;
+    let text = format!("{owner}/{leaf}/{stamp}/{expected}");
+    if pending {
+        if regular::text(&path, 512)? != text { return Err(REFUSE.to_string()); }
+        if exists {
+            let saved = format!("repository-fixture/retained/{leaf}.partial");
+            if safety::exists(&saved)? { return Err(REFUSE.to_string()); }
+            bare_start(base, leaf, owner, dev)?;
+            fs::create_dir(&saved).map_err(|_| REFUSE.to_string())?;
+            fs::rename(base, format!("{saved}/original")).map_err(|_| REFUSE.to_string())?;
+        }
+    } else {
+        regular::write(&path, text.as_bytes(), 512, true)?;
+    }
+    Ok(Some(Start { path, text }))
+}

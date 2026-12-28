@@ -11,6 +11,7 @@ mod credits;
 pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
+pub(crate) mod activation;
 mod work;
 mod progress;
 pub use plans::binding;
@@ -361,8 +362,10 @@ impl Accounts {
         self.rejected.retain(|(_, _, until)| now < *until);
         self.changed |= old != self.rejected.len();
     }
-    pub fn start(&mut self, attempt: &Json) {
-        if self.enabled && self.plans.acquire(attempt) { self.due[2] = 0; }
+    pub fn start(&mut self, attempt: &Json) -> bool {
+        if !self.enabled || !self.plans.acquire(attempt) { return false; }
+        self.due[2] = 0;
+        true
     }
     pub fn end(&mut self, aid: &str, park: bool, now: u64) {
         if !self.enabled { return; }

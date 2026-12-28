@@ -214,6 +214,7 @@ impl Engine {
                 "source_continuation", "burst_repository", "synthetic_lease"] { attempt.remove(key); }
         }
         crate::turn::source::apply(&mut attempt);
+        let plans_ok = crate::accounts::activation::prepare(&self.config, &mut attempt);
         crate::turn::held_primary(&mut attempt);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         let profile = crate::accounts::select(&self.config, &attempt, true);
@@ -285,6 +286,7 @@ impl Engine {
             logical.as_str()
         } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("_managed_plans").flag()
             && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
@@ -321,7 +323,7 @@ impl Engine {
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         w.checkout = checkout;
-        self.services.account_start(&w.attempt);
+        if plans_ok && w.material.plans.ready() { self.services.account_start(&w.attempt); }
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
         w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
@@ -339,7 +341,8 @@ impl Engine {
             }
         }
         w.mark("claimed", now);
-        if let Err(reason) = profile {
+        if !plans_ok { w.fail("Invalid synthetic subscription request"); }
+        else if let Err(reason) = profile {
             w.fail(&reason);
             crate::providers::failure::unavailable(&w.attempt, &reason, &mut w.completion);
         }
@@ -733,7 +736,14 @@ impl Engine {
                 let allocated = self.parked.iter().find(|p| p.handle == prepared);
                 let held = self.health.held.filter(|_| !w.started && !w.host.allocated() && allocated.is_none() && !w.admission.unconfirmed());
                 if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
-                    w.poll_material(&self.hub, now);
+                    if !w.material.plans.ready() {
+                        match w.material.plans.poll(&mut w.attempt, &self.hub, &mut self.services, now) {
+                            Ok(true) => w.admission.configure(&self.config, &w.attempt),
+                            Ok(false) => {}
+                            Err(reason) => w.fail(reason),
+                        }
+                    }
+                    if w.material.plans.ready() { w.poll_material(&self.hub, now); }
                 }
                 let call_id = crate::events::voice_call(&w.attempt);
                 let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);
@@ -755,7 +765,21 @@ impl Engine {
                     // A fallback retains the acknowledged server place. Only
                     // local pressure can delay a new allocation at this point.
                     if !w.exited || self.health.held.is_none() {
-                        if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                        let ready = if w.exited && !w.recovery.restarting {
+                            if let Some(next) = &mut w.fallback {
+                                w.material.plans.poll(next, &self.hub, &mut self.services, now)
+                            } else { Ok(false) }
+                        } else { Ok(true) };
+                        match ready {
+                            Ok(true) => {
+                                if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                            }
+                            Ok(false) => {}
+                            Err(reason) => {
+                                w.fail(reason);
+                                w.completion.set("limited", Json::Flag(true));
+                            }
+                        }
                     }
                 } else if w.completion.has("outcome") {
                     if w.auth_refused && permitted && !w.interrupted &&

@@ -2,7 +2,7 @@
 // No credential fields, environment mutations or real homes are involved.
 use super::{Json, label};
 
-fn valid(spec: &Json) -> bool {
+pub(super) fn valid(spec: &Json) -> bool {
     spec.get("synthetic").flag() && !spec.has("value") && label(spec.get("id").text()) &&
         matches!((spec.get("runtime").text(), spec.get("kind").text()),
             ("codex", "codex_login" | "codex_key") | ("claude", "claude_token" | "claude_login" | "claude_key") |

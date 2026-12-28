@@ -547,7 +547,9 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let mut event = failure(&text);
     event.set("process_exit", Json::Flag(true));
     event.set("exit_code", code.clone());
-    if text.contains("401") {
+    if h.provider == "antigravity" {
+        acp_limit::exited(&mut event, &h.error, stderr, h.config.get("now").number());
+    } else if text.contains("401") {
         event.set("class", s("permission_error"));
         event.set("code", s("api_error_401"));
         event.set("retryable", Json::Flag(false));

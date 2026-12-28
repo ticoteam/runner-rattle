@@ -5,6 +5,7 @@ mod gateway;
 
 pub struct Material {
     gateway: gateway::Gate,
+    pub plans: crate::accounts::activation::Gate,
     done: bool,
     deadline: u64,
     pending: Option<Call>,
@@ -21,13 +22,14 @@ impl Material {
     pub fn new(a: &Json) -> Material {
         Material {
             gateway: gateway::Gate::default(),
+            plans: crate::accounts::activation::Gate::new(a),
             done: !a.get("company_skills").flag(), deadline: 0, pending: None,
             listed: false, receipt: false, wanted: Vec::new(), index: 0,
             bundles: Vec::new(), path: String::new(), lease: environment::Lease::new(),
         }
     }
 
-    pub fn ready(&self) -> bool { self.done }
+    pub fn ready(&self) -> bool { self.done && self.plans.ready() }
 
     fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
         if self.done { return; }

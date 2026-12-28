@@ -197,6 +197,7 @@
   "src/hosts/antigravity.rs:7535": ["tests/providers/replay.py","acp_steer"],
   "src/hosts/antigravity.rs:7772": ["tests/providers/replay.py","acp_setup network, refresh and local transport"],
   "src/hosts/antigravity.rs:7811": ["tests/providers/acp.py","JSON logged quota reset through completion contract"],
+  "src/hosts/antigravity.rs:7890": ["tests/providers/acp.py","closed process with quota stamp and delay in stderr body"],
   "src/hosts/antigravity.rs:7927": ["tests/providers/replay.py","acp_events structured, auth and capacity"],
   "src/hosts/claude.rs:4714": ["tests/services/runtime.py","synthetic Claude release threshold in probe"],
   "src/hosts/claude.rs:4750": ["tests/providers/replay.py","claude_flags older and proxy advice"],

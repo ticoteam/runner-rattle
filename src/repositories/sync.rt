@@ -1,6 +1,7 @@
 use super::{Json, R, names, safety, git, fs};
 mod mirror;
 mod configure;
+mod partial;
 
 const ROOT: &str = "repository-fixture";
 const INDEX: &str = "repository-fixture/index.json";
@@ -100,6 +101,9 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     if repair && new {
         row.set("mirror_stamp", Json::Text(mirror::stamp(&mirror, &source)?));
     }
+    let receipt = if spec.get("recover_partial").flag() {
+        partial::begin(&base, &mirror, &source, &leaf, &expected)?
+    } else { None };
     let fresh = !safety::exists(&base)?;
     if fresh {
         git(&mirror, &["clone", "-q", "--no-local", "--", ".", &format!("../../bases/{leaf}")])?;
@@ -144,6 +148,7 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     mark.set("revision", Json::Text(expected));
     mark.set("adopted", Json::Flag(adopted));
     safety::write(&path, &super::markers::compact(&mark))?;
+    if let Some(start) = receipt { start.complete(&base)?; }
     row.set("size_mb", size_mb(&base)?);
     row.set("adopted", Json::Flag(adopted));
     row.set("managed", Json::Flag(true));

@@ -1,0 +1,132 @@
+//! Resolve only synthetic plan labels at the boundary of a provider
+//! switch. A pending candidate never serves as an already delivered plan.
+use super::{Json, label, plans};
+use crate::{hub::{Call, Hub}, services::Services};
+
+const MISSING: &str = "Synthetic subscription is unavailable";
+const REFUSED: &str = "Automatic fallback subscription could not be activated";
+
+fn metadata(row: &Json) -> bool {
+    row.get("synthetic").flag() && label(row.get("id").text()) &&
+        matches!(row.get("runtime").text(), "claude" | "codex") &&
+        matches!(row.get("activate"), Json::Null | Json::Flag(_)) &&
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "activate"))
+}
+
+fn delivery(row: &Json) -> bool {
+    plans::valid(row) && matches!(row.get("runtime").text(), "claude" | "codex") &&
+        matches!(row.get("revision"), Json::Num(raw) if raw.parse::<i64>().is_ok_and(|n| n > 0)) &&
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "kind" | "revision"))
+}
+
+pub fn prepare(config: &Json, a: &mut Json) -> bool {
+    a.remove("_managed_plans");
+    let requests = a.get("subscriptions").list();
+    if requests.is_empty() || !requests.iter().any(|r| r.get("synthetic").flag()) { return true; }
+    let valid = config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
+        !a.has("attempt_credential") && !a.has("synthetic_subscription") && requests.len() <= 2 &&
+        requests.iter().all(metadata) && (requests.len() == 1 ||
+            (requests[0].get("runtime").text() != requests[1].get("runtime").text() &&
+             requests[0].get("id").text() != requests[1].get("id").text()));
+    if !valid {
+        a.remove("subscriptions");
+        return false;
+    }
+    a.set("_managed_plans", Json::Flag(true));
+    true
+}
+
+pub fn available(a: &Json, runtime: &str) -> bool {
+    a.get("_managed_plans").flag() && a.get("subscriptions").list().iter()
+        .any(|row| metadata(row) && row.get("runtime").text() == runtime)
+}
+
+fn matches_request(request: &Json, row: &Json) -> bool {
+    request.get("runtime").text() == row.get("runtime").text() &&
+        request.get("id").text() == row.get("id").text()
+}
+
+fn read(reply: &Json, activation: bool) -> Option<Vec<Json>> {
+    if activation && !reply.get("subscription_activated").flag() { return None; }
+    if !reply.fields().iter().all(|(k, _)| matches!(k.as_str(), "subscriptions" | "subscription_activated")) {
+        return None;
+    }
+    let rows = reply.get("subscriptions").list();
+    if rows.is_empty() || rows.len() > 2 || !rows.iter().all(delivery) { return None; }
+    Some(rows.to_vec())
+}
+
+pub(crate) struct Gate {
+    waiting: Option<Call>,
+    expected: bool,
+    direct: Vec<Json>,
+    loaded: bool,
+    active: String,
+}
+
+impl Gate {
+    pub fn new(a: &Json) -> Self {
+        let expected = a.get("_managed_plans").flag();
+        let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
+        Self { waiting: None, expected, direct: Vec::new(), loaded: !upfront, active: String::new() }
+    }
+
+    pub fn ready(&self) -> bool { !self.expected || !self.active.is_empty() }
+
+    fn fetch(&mut self, hub: &Hub, runtime: &str) -> Result<Option<Vec<Json>>, &'static str> {
+        let automatic = !runtime.is_empty();
+        let reason = if automatic { REFUSED } else { MISSING };
+        let Some(call) = &mut self.waiting else {
+            let path = if automatic { format!("credential-runtime?subscription_runtime={runtime}") }
+                else { "credential-runtime".to_string() };
+            self.waiting = Some(hub.send(&path, "", ""));
+            return Ok(None);
+        };
+        let Some(reply) = call.poll() else { return Ok(None) };
+        self.waiting = None;
+        if !reply.ok() { return Err(reason); }
+        read(&reply.body, automatic).map(Some).ok_or(reason)
+    }
+
+    pub fn poll(&mut self, a: &mut Json, hub: &Hub, services: &mut Services, now: u64)
+        -> Result<bool, &'static str> {
+        if !self.expected { return Ok(true); }
+        let runtime = a.get("config").get("runtime").text().to_string();
+        if runtime.is_empty() { return Err(MISSING); }
+        if self.active == runtime { return Ok(true); }
+        if !self.active.is_empty() {
+            services.account_end(a.get("id").text(), false, now);
+            self.active.clear();
+        }
+        a.remove("synthetic_subscription");
+        let declared = a.get("subscriptions").list();
+        if !self.loaded {
+            let Some(rows) = self.fetch(hub, "")? else { return Ok(false) };
+            for row in &rows {
+                if !declared.iter().any(|request| !request.get("activate").flag() && matches_request(request, row)) {
+                    return Err(MISSING);
+                }
+            }
+            self.direct = rows;
+            self.loaded = true;
+        }
+        if let Some(target) = declared.iter().find(|r| r.get("runtime").text() == runtime) {
+            let automatic = target.get("activate").flag();
+            let candidates = if automatic {
+                if !a.get("fallback_side").flag() || a.get("fallback_named").flag() || !metadata(target) {
+                    return Err(REFUSED);
+                }
+                let Some(rows) = self.fetch(hub, &runtime)? else { return Ok(false) };
+                rows
+            } else { self.direct.clone() };
+            let mut hits = candidates.iter().filter(|row| matches_request(target, row));
+            let failure = if automatic { REFUSED } else { MISSING };
+            let selected = hits.next().ok_or(failure)?.clone();
+            if hits.next().is_some() { return Err(failure); }
+            a.set("synthetic_subscription", selected);
+            if !services.account_start(a) { return Err(failure); }
+        }
+        self.active = runtime;
+        Ok(true)
+    }
+}

@@ -161,6 +161,14 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
                 h.call(out, "thread/unarchive", params);
                 return;
             }
+            if h.prestart && h.config.get("voice").flag() &&
+                crate::turn::continuity::refusal(&msg) == "not_found" {
+                // Only an explicit missing rollout permits a replacement.
+                // The controller must still ask the hub for a fresh primer.
+                h.session.clear();
+                select_thread(h, out);
+                return;
+            }
         }
         if h.waiting == "thread/goal/set" && h.goal.get("action").text() == "pause" {
             let params = tag("threadId", &h.thread);

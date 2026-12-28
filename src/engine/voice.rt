@@ -11,6 +11,9 @@ pub struct Voice {
     warming: bool,
     stopping: bool,
     restart: bool,
+    previous: String,
+    replacing: bool,
+    checkpoint: bool,
     closing: bool,
     cancel_at: Option<u64>,
     phase: String,
@@ -36,7 +39,8 @@ impl Voice {
         let codex = matches!(a.get("config").get("runtime").text(), "codex" | "");
         Voice {
             enabled, codex, warmed: false, warming: false, stopping: false,
-            restart: false, closing: false, cancel_at: None, phase: String::new(),
+            restart: false, previous: String::new(), replacing: false, checkpoint: false,
+            closing: false, cancel_at: None, phase: String::new(),
             ticket: String::new(), pending: None, poll_start: 0, next: 0,
             notes: meeting.get("notes_stamp").text().to_string(), question: String::new(),
             last: String::new(), spoken: String::new(), answer: String::new(),
@@ -45,6 +49,7 @@ impl Voice {
     }
 
     pub fn enabled(&self) -> bool { self.enabled }
+    pub fn codex(&self) -> bool { self.enabled && self.codex }
     pub fn stopping(&mut self) { self.stopping = true; self.pending = None; }
 
     fn begin(&mut self, question: &str, now: u64) {
@@ -106,7 +111,11 @@ impl Voice {
                     completion.set("outcome", s("failed"));
                     completion.set("error", s("Voice provider failed"));
                 }
+            } else if self.warming && self.codex && data.get("status").text() != "completed" {
+                completion.set("outcome", s("failed"));
+                completion.set("error", s("Voice primer did not complete"));
             } else if self.warming {
+                self.checkpoint = self.codex;
                 self.warmed = true;
             } else if !canceled && !self.question.is_empty() {
                 self.note("first_frame_ms", now);
@@ -161,6 +170,44 @@ impl Voice {
 }
 
 impl Worker {
+    pub(super) fn open_voice(&mut self, now: u64) -> Result<(), String> {
+        self.voice.previous = crate::turn::session(&self.attempt, &self.directory);
+        let previous = self.voice.previous.clone();
+        self.voice_host(now, "codex", &previous)
+    }
+
+    pub(super) fn voice_started(&mut self) {
+        if self.voice.codex() && !self.voice.previous.is_empty() {
+            if self.host.session_id() == self.voice.previous.as_str() {
+                self.voice.warmed = true;
+                self.voice.notes.clear();
+            } else {
+                self.voice.replacing = true;
+            }
+        }
+    }
+
+    pub(super) fn save_voice(&mut self) -> Result<(), String> {
+        if self.voice.checkpoint {
+            self.voice.checkpoint = false;
+            if !crate::turn::remember(&self.attempt, &self.directory, &self.admission.thread) {
+                return Err("Voice session state unavailable".to_string());
+            }
+            self.voice.previous = self.admission.thread.clone();
+        }
+        if self.voice.codex() && self.voice.closing && self.completion.get("outcome").text() == "completed" &&
+            !self.voice.previous.is_empty() {
+            // Change only the record that this attempt actually opened.
+            let mut clear = Json::new();
+            clear.set("session", s(""));
+            if !crate::turn::sessions::update(&self.attempt, &self.directory, &self.voice.previous, &clear) {
+                return Err("Cannot retire voice session".to_string());
+            }
+            self.voice.previous.clear();
+        }
+        Ok(())
+    }
+
     fn speak(&mut self, now: u64, question: &str, prompt: String) -> Result<(), String> {
         self.voice.begin(question, now);
         let mut turn = Json::op("turn");
@@ -169,37 +216,43 @@ impl Worker {
         self.handle(&turn, now)
     }
 
-    fn prime(&mut self, now: u64, state: &Json) -> Result<(), String> {
+    fn voice_host(&mut self, now: u64, provider: &str, session: &str) -> Result<(), String> {
         let mut open = self.attempt.get("config").clone();
-        let provider = match open.get("runtime").text() {
-            "" | "codex" => "codex",
-            "claude" | "claude-code" | "claude_code" => "claude",
-            _ => return Err("Voice calls require a supported provider".to_string()),
-        };
-        let primer = if self.voice.restart {
-            self.voice.notes = state.get("notes_stamp").text().to_string();
-            voice::primer(state.get("primer").text(), "", self.voice.codex)
-        } else {
-            voice::primer(self.attempt.get("message").get("body").text(),
-                self.attempt.get("run_header").text(), self.voice.codex)
-        };
-        if self.voice.restart && state.get("primer").text().is_empty() {
-            return Err("Missing replacement voice primer".to_string());
-        }
-        self.voice.restart = false;
-        self.voice.warmed = false;
         self.host = crate::providers::Host::new();
         open.set("op", s("open"));
         open.set("provider", s(provider));
         open.set("thread_id", s(&id()?));
-        open.set("session_id", s(""));
+        open.set("session_id", s(session));
         open.set("cwd", s(&self.cwd));
         open.set("home", s(&self.directory));
         open.set("keep", Json::Flag(true));
         open.set("voice", Json::Flag(true));
         open.set("supervised", Json::Flag(true));
         self.prepare_material(&mut open)?;
-        self.handle(&open, now)?;
+        self.handle(&open, now)
+    }
+
+    fn prime(&mut self, now: u64, state: &Json) -> Result<(), String> {
+        let replacing = self.voice.restart || self.voice.replacing;
+        let primer = if replacing {
+            self.voice.notes = state.get("notes_stamp").text().to_string();
+            voice::primer(state.get("primer").text(), "", self.voice.codex)
+        } else {
+            voice::primer(self.attempt.get("message").get("body").text(),
+                self.attempt.get("run_header").text(), self.voice.codex)
+        };
+        if replacing && state.get("primer").text().is_empty() {
+            return Err("Missing replacement voice primer".to_string());
+        }
+        self.voice.restart = false;
+        self.voice.replacing = false;
+        self.voice.warmed = false;
+        if !self.voice.codex {
+            if !matches!(self.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code") {
+                return Err("Voice calls require a supported provider".to_string());
+            }
+            self.voice_host(now, "claude", "")?;
+        }
         self.speak(now, "", primer)
     }
 
@@ -210,6 +263,11 @@ impl Worker {
                 else { self.voice.restart = true; self.kill(); }
                 self.voice.cancel_at = None;
             }
+            return Ok(());
+        }
+        if self.voice.restart && self.voice.codex {
+            self.admission.yielding = true;
+            self.completion.set("outcome", s("interrupted"));
             return Ok(());
         }
         if self.voice.restart && !self.exited {
@@ -243,7 +301,7 @@ impl Worker {
                 } else { self.completion.set("outcome", s("completed")); }
                 return Ok(());
             }
-            if self.exited {
+            if self.exited || (self.voice.codex && !self.voice.warmed && !self.voice.warming) {
                 self.stopping = 0;
                 return self.prime(now, state);
             }
@@ -261,8 +319,9 @@ impl Worker {
             }
         }
         if now < self.voice.next || self.voice.cancel_at.is_some() { return Ok(()); }
-        let phase = if self.voice.restart { "restart" }
-            else if !self.voice.warmed || !self.voice.question.is_empty() { "busy" } else { "ready" };
+        let phase = if self.voice.restart || self.voice.replacing { "restart" }
+            else if self.voice.phase.is_empty() || !self.voice.warmed || !self.voice.question.is_empty() { "busy" }
+            else { "ready" };
         if self.voice.phase != phase || self.voice.ticket.is_empty() {
             self.voice.ticket = format!("voice-input:{}", id()?);
         }

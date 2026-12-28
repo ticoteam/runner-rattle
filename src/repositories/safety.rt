@@ -141,7 +141,7 @@ pub(crate) fn turn_stamp(root: &str) -> R<String> {
 
 // The generated checkouts need a small subset of git-config. Reject other
 // syntax before invoking Git, including includes and local execution settings.
-fn fixture_config(config: &str) -> bool {
+pub(super) fn fixture_config(config: &str) -> bool {
     let mut allowed: &[&str] = &[];
     let mut version = None;
     let mut hash = false;

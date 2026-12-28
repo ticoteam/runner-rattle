@@ -53,7 +53,8 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
         model.is_empty() || present(text(row, "harness"), runtime).trim() != runtime { return None; }
     let requested = if a.has("_requested_profile") { text(a, "_requested_profile") } else { text(a, "profile") };
     if !requested.is_empty() && !matches!(runtime, "codex" | "claude") { return None; }
-    if row.get("rejected").flag() && !row.get("subscribed").flag() { return None; }
+    let plan = crate::accounts::activation::available(a, runtime);
+    if row.get("rejected").flag() && !row.get("subscribed").flag() && !plan { return None; }
     let primary = slot(text(c, "runtime"), text(c, "model"));
     let place = slot(runtime, model);
     let separate_model = named && runtime == "pi" && model != text(c, "model");
@@ -66,7 +67,7 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
             if pick.starts_with("tico-") { model = pick; }
         } else {
             if runtime == text(c, "runtime") || quota::held(a, runtime) { return None; }
-            if !(row.get("ready").flag() || contains(a.get("ready_runtimes"), runtime)) { return None; }
+            if !(plan || row.get("ready").flag() || contains(a.get("ready_runtimes"), runtime)) { return None; }
             if runtime == "pi" && !contains(a.get("fixture_keys"), "OPENROUTER_API_KEY") { return None; }
         }
     }

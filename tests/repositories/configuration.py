@@ -6,7 +6,7 @@ from gitrun import observed
 
 
 def exercise(binary, create, git, fixture):
-    for case in ("install", "edit", "pending", "replacement"):
+    for case in ("install", "edit", "pending", "replacement", "readonly"):
         with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
             root = Path(tmp)
             work = root / "repository-fixture"
@@ -31,7 +31,9 @@ def exercise(binary, create, git, fixture):
                 if lock.exists() != during:
                     return
                 assert config.read_bytes() == original
-                if case in ("install", "edit"):
+                if case == "readonly":
+                    folder.chmod(0o555)
+                elif case in ("install", "edit"):
                     result = subprocess.run(["/usr/bin/git", "config", "--local", "user.name", "Other writer"],
                                             cwd=base, env=env, capture_output=True, timeout=5)
                     assert (result.returncode != 0) == during
@@ -43,7 +45,12 @@ def exercise(binary, create, git, fixture):
                     lock.write_bytes(b"pending writer")
                 changed.append(config.read_bytes())
 
-            result = observed(root, binary, req, interfere)
+            original_mode = folder.stat().st_mode & 0o777
+            try:
+                result = observed(root, binary, req, interfere)
+            finally:
+                if case == "readonly":
+                    folder.chmod(original_mode)
             assert len(changed) == 1
             if case == "install":
                 assert result["state"] == "ready" and not lock.exists()
@@ -59,7 +66,10 @@ def exercise(binary, create, git, fixture):
             else:
                 assert result["state"] == "failed" and not backup.exists()
                 assert config.read_bytes() == changed[0]
-                if case == "edit":
+                if case == "readonly":
+                    assert "read-only repository" in result["error"] and not lock.exists()
+                    assert config.read_bytes() == original and not list(folder.glob("*repair*"))
+                elif case == "edit":
                     assert not lock.exists() and git(base, "config", "user.name") == "Other writer"
                 else:
                     assert lock.read_bytes() == b"pending writer"

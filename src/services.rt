@@ -126,7 +126,7 @@ impl Services {
         self.runtime.request();
         self.accounts.hint(key);
     }
-    pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
+    pub fn account_start(&mut self, attempt: &Json) -> bool { self.accounts.start(attempt) }
     pub fn host_identity(&self, config: &Json, attempt: &mut Json) -> Json {
         self.accounts.host(config, attempt)
     }

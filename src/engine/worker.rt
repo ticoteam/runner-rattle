@@ -168,7 +168,7 @@ impl Worker {
             self.mark("started", now);
             self.started = true;
         }
-        if self.voice.enabled() { return Ok(()); }
+        if self.voice.enabled() { self.voice_started(); return Ok(()); }
         if self.admission.lost_continuation {
             self.interrupted = true;
             return Err("Capacity continuation requires its original session. Held for review".to_string());
@@ -352,6 +352,11 @@ impl Worker {
                         continue;
                     }
                     if self.voice.enabled() {
+                        if kind == "tokens" {
+                            if let Some(report) = self.recovery.meter.add(payload.get("usage"), &self.attempt) {
+                                self.completion.set("usage", report);
+                            }
+                        }
                         self.voice.event(&kind, &payload, now, &mut self.completion, &mut rows);
                         continue;
                     }
@@ -497,7 +502,7 @@ impl Worker {
         if !self.outbox.stage(events, now * 1000) { return Err("journal append failed".to_string()); }
         if self.voice.enabled() {
             if exit { self.voice.exited(now, &mut self.completion); }
-            return Ok(());
+            return self.save_voice();
         }
         if self.recovery.restarting { return Ok(()); }
         let session = self.host.session_id();
@@ -640,7 +645,8 @@ impl Worker {
             self.completion.set("yielded", Json::Flag(true));
             self.completion.remove("text");
         }
-        if !self.voice.enabled() { self.finish_session(now)?; }
+        if self.voice.enabled() { self.save_voice()?; }
+        else { self.finish_session(now)?; }
         self.finish_source();
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);

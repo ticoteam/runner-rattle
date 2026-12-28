@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread, Event
 
 ROOT = Path(__file__).resolve().parents[2]
-CASES = ("codex", "restart", "cancel", "closed", "missing", "lost", "stop")
+CASES = ("codex", "restart", "cancel", "closed", "missing", "lost",
+         "other", "idle", "resume", "stop", "replace", "fresh", "partial", "afterpartial")
 CLAUDE = r'''
 import json, sys
 
@@ -44,34 +45,63 @@ for line in sys.stdin:
 '''
 
 CODEX = r'''
-import json, sys
+import json, sys, time
+from pathlib import Path
 
 def emit(**kwargs):
     print(json.dumps(kwargs), flush=True)
 
-thread = "call-thread"
+folder = Path(__file__).parent
+case = (folder / "case").read_text()
+thread = "call-" + ("lost" if case in ("resume", "idle") else case)
 turn = "0"
 for line in sys.stdin:
     f = json.loads(line)
     method, params = f["method"], f["params"]
     if method == "initialize":
         emit(id=f["id"], result={})
+    elif method == "thread/resume":
+        assert params["excludeTurns"] is True
+        assert case in ("resume", "idle", "replace")
+        assert params["threadId"] == ("call-stop" if case == "replace" else "call-lost")
+        if case == "replace":
+            emit(id=f["id"], error=dict(message="no rollout found for thread"))
+        else:
+            emit(id=f["id"], result=dict(thread=dict(id=thread)))
+            turn = "1"
+            if case == "idle":
+                while not (folder / "idle-busy").exists():
+                    time.sleep(.01)
+                break
     elif method == "thread/start":
+        assert case not in ("resume", "idle")
         emit(id=f["id"], result=dict(thread=dict(id=thread)))
     elif method == "turn/start":
+        assert (folder / (case + "-ack")).exists()
         turn = str(int(turn) + 1)
         text = params["input"][0]["text"]
         emit(id=f["id"], result=dict(turn=dict(id=turn)))
         emit(method="turn/started", params=dict(threadId=thread, turn=dict(id=turn)))
         if turn == "1":
-            assert "one or two short spoken sentences" in text and text.endswith("run header\n\nwarmup")
+            assert "one or two short spoken sentences" in text
+            if case == "replace":
+                assert text.endswith("updated primer") and "run header" not in text
+            else:
+                assert text.endswith("run header\n\nwarmup")
+            if case == "partial":
+                emit(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="interrupted")))
+                continue
             spoken, answer = "warm secret", "warm secret"
         else:
             assert text.endswith("Participant utterance:\nfirst") or text.endswith("Participant utterance:\nnext") or text.endswith("hold")
-            assert ("Updated call notes" in text) == (turn == "2")
+            assert ("Updated call notes" in text) == (turn == "2" and case != "replace")
             if text.endswith("hold"):
                 continue
             spoken, answer = "Hello", "Hello there"
+        def usage(n):
+            return dict(inputTokens=75*n, cachedInputTokens=25*n, outputTokens=4*n, totalTokens=79*n)
+        emit(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
+             tokenUsage=dict(total=usage(int(turn)), last=usage(1))))
         emit(method="item/agentMessage/delta", params=dict(threadId=thread, turnId=turn, delta=spoken))
         emit(method="item/completed", params=dict(threadId=thread, turnId=turn,
              item=dict(type="agentMessage", text=answer, phase="final_answer", id="answer")))
@@ -108,7 +138,9 @@ class Handler(BaseHTTPRequestHandler):
         hub.keys.add(key)
         phase_list.append(phase)
         state = {}
-        if case == "closed":
+        if case == "idle":
+            (hub.fake / "idle-busy").touch()
+        elif case == "closed":
             state["closed"] = True
         elif phase == "restart":
             if case != "missing":
@@ -132,21 +164,30 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         path = self.path.removeprefix("/api/v2/")
         if path == "jobs/claim":
-            if hub.index == len(CASES) or hub.index != len(hub.done):
+            if hub.pause.is_set() or hub.index == len(CASES) or hub.index != len(hub.done):
                 self.reply({})
                 return
             case = CASES[hub.index]
             hub.index += 1
             runtime = "claude" if case in ("restart", "missing") else "codex"
-            meeting = dict(voice_call="synthetic", notes_stamp="")
-            self.reply(dict(attempt=dict(id=case, bot="voice", config=dict(runtime=runtime),
+            (hub.fake / "case").write_text(case)
+            meeting = dict(voice_call="synthetic", notes_stamp=hashlib.sha256(b"agenda").hexdigest()
+                           if case == "resume" else "")
+            self.reply(dict(attempt=dict(id=case, bot="voice", job_id="other" if case == "other" else "same",
+                       config=dict(runtime=runtime),
                        lease_seconds=90, run_header="run header", message=dict(sender_id="keeper",
                        body="primer\n\nwarmup", refs=dict(live_meeting=meeting)))))
         elif path == "runners/heartbeat":
             self.reply(dict(turns_at_once=1, voice_inputs_v1=True))
         elif path.startswith("attempts/"):
             case, route = path.split("/")[1:3]
-            if route.startswith("inputs?voice="):
+            if route == "started":
+                if case in hub.starts:
+                    hub.errors.append("duplicate start")
+                hub.starts[case] = body
+                (hub.fake / (case + "-ack")).touch()
+                self.reply({})
+            elif route.startswith("inputs?voice="):
                 self.inputs(case, route.split("=")[1])
             elif route == "inputs":
                 hub.errors.append("ordinary input poll")
@@ -162,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
                     hub.events.setdefault(case, {})[row["seq"]] = row
                 self.reply(dict(ack_seq=body["events"][-1]["seq"]))
             elif route == "complete":
+                if case == "lost" and case not in hub.done:
+                    hub.pause.set()
                 hub.done[case] = body
                 self.reply({})
                 if len(hub.done) == len(CASES):
@@ -180,14 +223,22 @@ def check(value, message):
 def run(root, binary, hub):
     fake = root / "fake"
     fake.mkdir()
+    hub.fake, hub.starts, hub.pause = fake, {}, Event()
     (fake / "codex.py").write_text(CODEX)
     (fake / "claude.py").write_text(CLAUDE)
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="voice", capacity=1,
                projects_dir="projects", token="synthetic", synthetic_renew_ms=600)
     (root / "runner.json").write_text(json.dumps(cfg))
-    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root,
-                             "--binary", binary, "run"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def launch():
+        return subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root,
+                                 "--binary", binary, "run"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    child = launch()
     try:
+        check(hub.pause.wait(45), f"voice restart blocked after {len(hub.done)} jobs")
+        child.terminate()
+        check(child.wait(timeout=10) == 0, "first controller shutdown")
+        hub.pause.clear()
+        child = launch()
         check(hub.finished.wait(65), f"voice controller blocked after {len(hub.done)} jobs")
         child.terminate()
         child.wait(timeout=10)
@@ -204,9 +255,20 @@ def run(root, binary, hub):
     for case in CASES:
         result = hub.done[case]
         phases = hub.phases[case]
-        check(phases[0] == "busy", case + " start")
-        expected = "failed" if case == "missing" else "interrupted" if case in ("lost", "stop") else "completed"
+        check(phases[0] == ("restart" if case == "replace" else "busy"), case + " start")
+        if case not in ("restart", "missing"):
+            thread = "call-" + ("lost" if case in ("resume", "idle") else case)
+            check(hub.starts[case].get("thread_id") == thread and
+                  hub.starts[case].get("harness_allocated") is True, case + " prepared identity")
+        expected = "failed" if case in ("missing", "partial") else "interrupted" if case in ("lost", "stop", "idle") else "completed"
         check(result["outcome"] == expected, case + " result")
+        if case == "idle":
+            check(result.get("yielded") is True, "idle app server exit returns the call")
+        if case in ("resume", "codex"):
+            count = 2 if case == "resume" else 3
+            usage = result["usage"]
+            check((usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"]) ==
+                  (75 * count, 25 * count, 4 * count), case + " session metering")
         rows = list(hub.events.get(case, {}).values())
         check(len(rows) == result["last_seq"], case + " sequence")
         check(all(row["kind"] in ("delta", "message") for row in rows), case + " unexpected event")
@@ -217,7 +279,7 @@ def run(root, binary, hub):
         if case in ("stop", "lost"):
             check(case in hub.stopped, case + " renewal")
         final = [row["payload"] for row in rows if row["kind"] == "message"]
-        ids = ["question-1", "question-2"] if case in ("restart", "codex") else (
+        ids = ["question-1", "question-2"] if case in ("restart", "codex", "other", "resume", "replace", "fresh", "afterpartial") else (
             ["question-2"] if case == "cancel" else ["question-1"] if case == "missing" else [])
         check([v["voice_turn"] for v in final] == ids, case + " question sequence")
         for row in final:

@@ -152,12 +152,13 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
         w.admission.permit = false;
         match gate {
             Gate::Entry => {
-                w.admission.gate = if w.voice.enabled() { Gate::Ack } else { Gate::Host };
+                w.admission.gate = if w.voice.enabled() && !w.voice.codex() { Gate::Ack } else { Gate::Host };
             }
             Gate::Host => {
                 w.prepared_handle = parked.map(|p| p.handle);
                 if parked.is_none() {
-                    w.open_host(now)?;
+                    if w.voice.codex() { w.open_voice(now)?; }
+                    else { w.open_host(now)?; }
                     if !w.admission.lost_continuation { operation(w, "prepare", now)?; }
                 }
                 w.admission.gate = Gate::Thread;
@@ -191,7 +192,7 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
                     *login_busy = true;
                 }
                 let thread = if w.admission.lost_continuation { w.attempt.get("continue_thread").text() }
-                    else if w.voice.enabled() { w.attempt.get("thread_id").text() }
+                    else if w.voice.enabled() && !w.voice.codex() { w.attempt.get("thread_id").text() }
                     else if let Some(p) = parked { p.host.session_id() }
                     else { w.host.prepared_id() };
                 w.admission.prepare(w.threads.told(thread), actual, snapshot)?;

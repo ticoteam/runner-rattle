@@ -142,10 +142,19 @@ fn compatible(record: &Json, a: &Json, logical: &str) -> bool {
         record.get("fence").number() == a.get("session_fence").number()
 }
 
+// A call lives across claims for the same job, never across ordinary chat
+// turns. Keep account, profile, epoch and fence checks in the shared store.
+fn logical_key(a: &Json) -> String {
+    let call = crate::events::voice_call(a);
+    if call.is_empty() { return key(a); }
+    let parts = Json::List(vec![Json::string(call), a.get("job_id").clone(), Json::Text(key(a))]);
+    format!("call-voice:{}", parts.stringify())
+}
+
 pub fn record(a: &Json, dir: &str) -> Json {
     if !reusable(a) { return Json::Null; }
     let Some(store) = open(dir, false) else { return Json::Null };
-    let logical = key(a);
+    let logical = logical_key(a);
     let mut record = store.records.get(&scope(a, &logical));
     if matches!(record, Json::Null) && logical.starts_with("root:") && a.get("session_fence").number() == 0 {
         let old = format!("conversation:{}", text(a.get("conversation"), "root_id"));
@@ -156,6 +165,7 @@ pub fn record(a: &Json, dir: &str) -> Json {
 }
 
 pub fn can_import(a: &Json, dir: &str) -> Result<bool, String> {
+    if !crate::events::voice_call(a).is_empty() { return Ok(false); }
     if !reusable(a) || dir.is_empty() { return Ok(false); }
     let Some(store) = open(dir, true) else { return Err("cannot read local session ledger".to_string()) };
     let name = key(a);
@@ -191,7 +201,7 @@ fn persist(a: &Json, dir: &str, id: &str, changes: &Json, importing: bool) -> bo
     if !reusable(a) { return true; }
     if id.is_empty() || id.len() > 1024 { return false; }
     let Some(mut store) = open(dir, true) else { return false };
-    let logical = key(a);
+    let logical = logical_key(a);
     let name = scope(a, &logical);
     let prior = store.records.get(&name);
     if importing && store.records.has(&name) { return false; }

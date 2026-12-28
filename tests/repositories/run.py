@@ -24,6 +24,7 @@ import instructions
 import formats
 import mirrors
 import configuration
+import partial
 
 
 def boundaries(root, work):
@@ -446,6 +447,7 @@ names()
 groups()
 mirrors.exercise(BINARY, create, git, fixture)
 configuration.exercise(BINARY, create, git, fixture)
+partial.exercise(BINARY, create, git, fixture)
 for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities,
              boundaries, placement, catch_up, instruction_links, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:

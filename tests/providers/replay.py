@@ -1560,6 +1560,47 @@ def acp_events(program, case):
             check("quota reached" not in json.dumps(host.events), "notice leaked")
 
 
+def acp_exit(program, case):
+    with fake(program, "antigravity", supervised=True, now=1798761600) as host:
+        host.send("turn", prompt="test")
+        host.ack("initialize")
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="active")
+        stamp = {"past": "2026-12-30T09:00:00Z", "distant": "2027-02-01T12:00:00Z",
+                 "invalid": "2027-01-32T00:00:00Z"}.get(case, "2027-01-01T00:30:00.001Z")
+        values = dict(quotaResetTimeStamp=stamp, quotaResetDelay="20m", retryDelay="42s",
+                      private="fixture-withheld")
+        quota = "Error: RESOURCE_EXHAUSTED (code 429): Quota exhausted"
+        auth = "Error: Error 401, Message: Sign in, Status: UNAUTHENTICATED"
+        if case == "quota":
+            host.send("in", line=quota)
+            raw = json.dumps(values, indent=2)
+        elif case == "latest":
+            raw = quota + "\n" + auth
+        elif case == "capacity":
+            raw = "Error: RESOURCE_EXHAUSTED (code 429): Model at capacity.\n" + json.dumps(values)
+        elif case == "external":
+            raw = "mcp-server: RESOURCE_EXHAUSTED (code 429): Quota exhausted"
+        elif case == "other":
+            raw = auth + "\nError: UNAVAILABLE (code 503): failed"
+        else:
+            raw = quota + "\n" + json.dumps(values)
+        host.send("exit", code=1, stderr=raw)
+        failure, = [r for r in host.events if r["kind"] == "turn_failed"]
+        check(failure.get("process_exit") and "fixture-withheld" not in json.dumps(host.events), "child detail")
+        if case in ("other", "external"):
+            check("code" not in failure and not failure["limit"], "ignore unanchored or irrelevant codes")
+        elif case == "latest":
+            check(failure["code"] == "api_error_401" and not failure["limit"], "last anchored status")
+        elif case == "capacity":
+            check(failure["code"] == "api_error_529" and failure["capacity"] and "resets_at" not in failure,
+                  "do not hold login for temporary capacity")
+        else:
+            reset = "2027-01-01T00:30:01Z" if case == "quota" else "2027-01-01T00:20:00+00:00"
+            check(failure["code"] == "api_error_429" and failure["limit"], "structured quota")
+            compare(failure["resets_at"], reset, "reset precedence")
+
+
 def acp_late(program, case):
     mask = "synthetic-prior-marker"
     with fake(program, "antigravity", keep=True) as host:
@@ -1956,6 +1997,8 @@ def main(program, fixtures=None):
     cases += [("acp/late/" + k, acp_late, k) for k in
               ("ordinary", "quiet", "cut", "after", "talking", "untitled", "unheard", "permission",
                "disabled", "stale", "bounded")]
+    cases += [("acp/exit/" + k, acp_exit, k) for k in
+              ("quota", "past", "distant", "invalid", "latest", "capacity", "external", "other")]
     cases += [("acp/child/" + k, acp_child, k) for k in
               ("invoke", "start", "failed", "external", "execute", "foreign", "reported", "link", "roster",
                "full", "absent", "named", "list", "post")]

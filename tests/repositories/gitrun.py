@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from supervisor import Processes, git_capture
 
 
-def observed(root, binary, request, before_reply):
+def observed(root, binary, request, before_reply, before_action=None):
     """Run the fixture once, interleaving a local editor at known I/O boundaries."""
     host = Processes(root)
     (root / "repository-fixture.json").write_text(json.dumps(request))
@@ -29,6 +29,8 @@ def observed(root, binary, request, before_reply):
                 return row
             op = json.loads(line[1:])
             assert op["op"] in ("sha256", "git")
+            if before_action is not None:
+                before_action(op)
             reply = host.action(op)
             before_reply(op, host.env)
             runner.stdin.write(json.dumps(reply) + "\n")
