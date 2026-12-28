@@ -179,6 +179,7 @@
   "src/keeper.rs:783": ["tests/lifecycle/retiring.py","replacement waits for supervisor to confirm exit"],
   "src/keeper.rs:803": ["tests/lifecycle/cases.py","sessions"],
   "src/keeper.rs:814": ["tests/lifecycle/cases.py","sessions"],
+  "src/keeper.rs:858": ["tests/lifecycle/retiring.py","turn user label retained through delayed supervisor exit"],
   "src/keeper.rs:902": ["tests/lifecycle/cases.py","sessions"],
   "src/keeper.rs:945": ["tests/lifecycle/cases.py","sessions"],
   "src/keeper.rs:971": ["tests/lifecycle/cases.py","release_cases"],

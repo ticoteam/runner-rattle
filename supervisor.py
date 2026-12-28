@@ -179,7 +179,9 @@ def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
 def marked_git(root, cwd, args):
     """Bind write arguments to one opted-in generated repository and its registration."""
     catchup = args[:1] in (["diff-tree"], ["diff-index"], ["restore"]) or args[:2] == ["cat-file", "-s"]
-    if catchup:
+    archive = args == ["stash", "create"] or (len(args) == 4 and args[0] == "update-ref" and
+                                               args[1].startswith("refs/rattle/session-wip/"))
+    if catchup or archive:
         scope = []
     elif args[:3] == ["add", "-N", "--"]:
         scope = args[3:]
@@ -188,7 +190,7 @@ def marked_git(root, cwd, args):
         scope = args[6:]
     else:
         return False
-    if not catchup and scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
+    if not catchup and not archive and scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
         return False
     location = re.fullmatch(r"projects/(sessions/)?bot-([a-z][a-z0-9_-]{0,49})(?:/([a-z][a-z0-9_-]{0,49}))?",
                             cwd.relative_to(root).as_posix())
@@ -207,13 +209,16 @@ def marked_git(root, cwd, args):
     config = json.loads(text(root / "runner.json"))
     runner = config.get("runner_id", "")
     option = "synthetic_branch_catchup" if catchup else "synthetic_note_commits"
+    if archive:
+        option = "synthetic_session_archives"
     if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner) or config.get(option) is not True or
             config.get("synthetic_session_checkouts") is not True or config.get("projects_dir") != "projects" or
             config.get("repos", {}).get(bot) != base.relative_to(root).as_posix() or
             below(root, common) != common or not common.is_dir()):
         return False
     inode = f"{common.stat().st_dev}-{common.stat().st_ino}"
-    if not catchup and json.loads(text(common / "rattle-notes")) != dict(runner=runner, bot=bot, admin=inode):
+    if not catchup and not archive and json.loads(text(common / "rattle-notes")) != dict(
+            runner=runner, bot=bot, admin=inode):
         return False
     # The generated fixture starts with just the four Git init defaults.
     lines = [s.strip().lower() for s in text(common / "config").splitlines()]
@@ -241,6 +246,36 @@ def marked_git(root, cwd, args):
                admin / "REVERT_HEAD", admin / "rebase-merge", admin / "rebase-apply"]
     if any(p.exists() or p.is_symlink() for p in refused):
         return False
+    if archive:
+        policy = config.get("synthetic_session_departures", {})
+        if (not task or row.get("branch") != branch or row.get("link_id") != f"session-{bot}-{task}" or
+                row.get("setup_pending") is not False or config.get("closed_tasks", {}).get(task) is not True or
+                policy.get("apply") is not True or not policy.get("low_space") or
+                any(os.path.lexists(admin / name) for name in ("locked", "index.lock", "sequencer", "BISECT_START")) or
+                below(root, admin / "index") != admin / "index" or not (admin / "index").is_file() or
+                (admin / "index").stat().st_nlink != 1):
+            return False
+        permit = json.loads(text(common / "rattle-archive"))
+        current = text(common / "refs/heads" / branch).strip()
+        if (not re.fullmatch("[0-9a-f]{40}", current) or permit.get("runner") != runner or
+                permit.get("bot") != bot or permit.get("admin") != inode or
+                permit.get("tasks", {}).get(task) != current):
+            return False
+        names = []
+        for child in cwd.iterdir():
+            if child.name == ".git":
+                continue
+            if len(names) >= 16 or not re.fullmatch(r"[a-z][a-z0-9._-]{0,79}", child.name):
+                return False
+            names.append(child.name)
+        if not regular_blobs(cwd, ["hash-object", "--no-filters", "--", *names]):
+            return False
+        ref = f"refs/rattle/session-wip/{runner}/{bot}/{task}"
+        if below(root, common / ref) != common / ref or os.path.lexists(common / ref):
+            return False
+        return args == ["stash", "create"] or (
+            args[:2] == ["update-ref", ref] and re.fullmatch("[0-9a-f]{40}", args[2]) and
+            int(args[2], 16) != 0 and args[3] == "0" * 40)
     if catchup:
         if not task or row.get("branch") != branch or row.get("link_id") != f"session-{bot}-{task}":
             return False
@@ -633,7 +668,7 @@ class Processes:
             if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
                 below(self.root, cwd / args[args.index("--") + 1])
             git_env = self.env
-            if args[0] == "commit":
+            if args[0] == "commit" or args == ["stash", "create"]:
                 git_env = dict(self.env, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                                GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
             proc = subprocess.Popen(

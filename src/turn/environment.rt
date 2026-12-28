@@ -40,16 +40,17 @@ pub struct Lease {
 impl Lease {
     pub fn new() -> Lease { Lease { folder: String::new() } }
 
-    pub fn lend(&mut self, dir: &str, child: &str, aid: &str) -> Result<String, String> {
+    pub fn lend(&mut self, dir: &str, child: &str, aid: &str) -> Result<(String, String), String> {
         let root = format!("{dir}/warm");
         let folder = format!("{root}/{child}");
         if !crate::engine::safe(child) || !crate::engine::safe(aid) ||
             !skills::folder(&root) || !skills::folder(&folder) {
             return Err("Invalid warm fixture directory".to_string());
         }
-        replace(&folder, &format!("fixture-{aid}")).map_err(|_| "Cannot lend warm fixture".to_string())?;
+        let label = format!("fixture-{aid}");
+        replace(&folder, &label).map_err(|_| "Cannot lend warm fixture".to_string())?;
         self.folder = folder;
-        Ok(format!("{}/lease-token", self.folder))
+        Ok((format!("{}/lease-token", self.folder), label))
     }
 
     pub fn revoke(&mut self) -> Result<(), String> {
@@ -73,4 +74,40 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.revoke();
     }
+}
+
+#[test]
+fn dropped_fixture_labels_are_revoked_without_recreating_a_removed_home() {
+    let dir = format!("/tmp/runner-rattle-labels-{}", crate::engine::id().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let lend = |child: &str| {
+        let mut owner = Lease::new();
+        let (file, label) = owner.lend(&dir, child, child).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), label);
+        (owner, file)
+    };
+    let (label, file) = lend("ordinary");
+    drop(label);
+    assert_eq!(fs::read_to_string(file).unwrap(), "");
+
+    let (label, file) = lend("occupied");
+    let pending = format!("{dir}/warm/occupied/lease-pending");
+    fs::write(&pending, b"leave alone").unwrap();
+    drop(label);
+    assert_eq!(fs::read_to_string(pending).unwrap(), "leave alone");
+    assert!(fs::symlink_metadata(file).is_err());
+
+    let (mut label, file) = lend("replaced");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(label.revoke().is_err());
+    drop(label);
+    assert!(fs::symlink_metadata(file).unwrap().is_dir());
+
+    let (label, _) = lend("removed");
+    let removed = format!("{dir}/warm/removed");
+    fs::remove_dir_all(&removed).unwrap();
+    drop(label);
+    assert!(fs::symlink_metadata(removed).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

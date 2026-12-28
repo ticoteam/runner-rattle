@@ -30,13 +30,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         aid, op = self.path.split("/")[-2:]
-        if op == "claim" and len(claimed) < 3:
+        if op == "claim" and len(claimed) < count:
             name = ["first", "replacement", "parallel"][len(claimed)]
             if name == "replacement" and "first" not in outcomes:
                 return self.reply({})
             if name == "parallel" and not delayed.is_set():
                 return self.reply({})
-            bot = "other" if name == "parallel" else "fixture"
+            bot = "other" if name == "parallel" or (scarce and name == "replacement") else "fixture"
             attempt = dict(id=name, bot=bot, prompt=name, thread_id=bot + "-kept",
                            config=dict(runtime="pi"), lease_seconds=60)
             if name == "replacement":
@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         if op == "complete":
             outcomes[aid] = data["outcome"]
             self.reply({})
-            if len(outcomes) == 3:
+            if len(outcomes) == count:
                 finished.set()
             return
         self.reply({})
@@ -85,7 +85,8 @@ class DelayedExit(supervisor.Processes):
                     events.remove(item)
                     delayed.set()
             if self.held:
-                if "parallel" in outcomes and renewals and (not cancel or "replacement" in outcomes):
+                ready = len(renewals) >= 2 if scarce else "parallel" in outcomes and renewals
+                if ready and (not cancel or "replacement" in outcomes):
                     events.append(self.held)
                     self.held = None
                     released.set()
@@ -95,7 +96,9 @@ class DelayedExit(supervisor.Processes):
 
 
 FAKE = """
-import json, sys
+import json, os, sys
+if scarce:
+    assert os.environ["TICO_FIXTURE_TURN_USER"] == "10100"
 for line in sys.stdin:
     req = json.loads(line)
     if req["type"] != "prompt":
@@ -108,17 +111,22 @@ for line in sys.stdin:
 
 supervisor.Processes = DelayedExit
 binary = str(Path(sys.argv[1]).resolve())
-for cancel in (False, True):
+for cancel, scarce in ((False, False), (True, False), (False, True)):
+    # With a single synthetic turn label a different thread needs the
+    # retiring process's resource, even when their inputs are independent.
+    count = 2 if scarce else 3
     delayed, released, finished = threading.Event(), threading.Event(), threading.Event()
     starts, claimed, launches, outcomes, signals, renewals = [], [], [], {}, [], []
     deadline = time.monotonic() + 20
     with tempfile.TemporaryDirectory(prefix="runner-rattle-stop-", dir="/tmp") as tmp:
         root = Path(tmp)
         (root / "fake").mkdir()
-        (root / "fake" / "pi.py").write_text(FAKE)
+        (root / "fake" / "pi.py").write_text("scarce = " + repr(scarce) + "\n" + FAKE)
         with HTTPServer(("127.0.0.1", 0), Handler) as hub:
             cfg = dict(runner_id="demo", projects_dir="projects", synthetic_renew_ms=75,
                        capacity=3, keep_warm=True, url=f"http://127.0.0.1:{hub.server_port}")
+            if scarce:
+                cfg.update(synthetic_turn_users=1, synthetic_integrations=dict(isolated=True))
             (root / "runner.json").write_text(json.dumps(cfg))
             worker = threading.Thread(target=hub.serve_forever, daemon=True)
             worker.start()
@@ -128,12 +136,19 @@ for cancel in (False, True):
             finally:
                 hub.shutdown()
                 worker.join(timeout=5)
-    expected = [("first", False), ("parallel", False)]
+    expected = [("first", False)]
+    if not scarce:
+        expected.append(("parallel", False))
     if not cancel:
         expected.append(("replacement", True))
     assert starts == expected, starts
     assert launches == [("turn-" + name, ready) for name, ready in expected], launches
     assert "KILL" in signals and renewals and all(item == {} for item in renewals)
-    assert outcomes == dict(first="completed", parallel="completed",
-                            replacement="interrupted" if cancel else "completed"), outcomes
+    wanted = dict(first="completed", replacement="interrupted" if cancel else "completed")
+    if scarce:
+        assert len(renewals) >= 2
+    else:
+        wanted.update(parallel="completed")
+    assert outcomes == wanted, outcomes
 print("Same-thread exit barrier, unrelated progress, concurrent renewal and stop passed")
+print("Single synthetic turn label remained reserved until confirmed exit")

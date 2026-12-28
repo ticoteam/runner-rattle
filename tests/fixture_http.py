@@ -20,14 +20,14 @@ class Fixture(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
     @contextmanager
-    def run(self, args, case):
+    def run(self, args, case, env=None):
         self.case, self.handlers, self.errors = case, [], []
         self.stopping, self.exited = threading.Event(), threading.Event()
         self.answered_heartbeat = threading.Event()
         serving = threading.Thread(target=self.serve_forever, args=(.02,))
         serving.start()
         try:
-            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL)
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, env=env)
             try:
                 yield proc
                 assert proc.poll() is None, (case, "premature supervisor exit")

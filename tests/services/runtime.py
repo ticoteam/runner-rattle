@@ -1,29 +1,20 @@
 """Typed runtime probes and gated model listings from fake children."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
-import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 
 
-class Hub(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, value):
-        raw = json.dumps(value).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
+class Hub(ReplyHandler):
     def do_GET(self):
         if self.path.endswith("/config"):
             self.server.asked = True
@@ -37,8 +28,9 @@ class Hub(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
-            self.server.reports.append(body["readiness"])
-            return self.reply(dict(subscription_accounts=True))
+            if self.reply(dict(subscription_accounts=True)):
+                self.server.reports.append(body["readiness"])
+            return
         self.reply({})
 
 
@@ -50,9 +42,8 @@ def exercise(root, server, legacy):
                   fixture_epoch_s=1760000000,
                   runtimes={name: dict(probe="demo") for name in ["antigravity", "claude", "codex"]})
     (root / "runner.json").write_text(json.dumps(config))
-    child = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
-                             stdout=subprocess.DEVNULL)
-    try:
+    args = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
+    with server.run(args, "runtime") as child:
         until = time.monotonic() + 15
         while child.poll() is None and time.monotonic() < until:
             if server.reports:
@@ -84,10 +75,6 @@ def exercise(root, server, legacy):
         assert sorted(receipt.read_text().splitlines()) == [
             "initialize claude", "probe antigravity", "probe claude", "probe codex"]
         assert "private-marker" not in json.dumps(server.reports)
-    finally:
-        child.terminate()
-        child.wait(timeout=10)
-        assert child.returncode == 0
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-runtime-", dir="/tmp") as directory:
@@ -113,13 +100,7 @@ elif kind == "claude":
                  version="2.1.320 (Claude Code)")
 print(json.dumps(reply))
 """)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(root, server, True)
-            exercise(root, server, False)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    with Fixture(("127.0.0.1", 0), Hub) as server:
+        exercise(root, server, True)
+        exercise(root, server, False)
 print("Synthetic runtime probes and legacy model-list negotiation passed")

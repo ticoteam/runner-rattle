@@ -129,6 +129,12 @@ The [space fixture](../tests/worktrees/space.py) sets a synthetic low_space.targ
 
 The reported estimate excludes Git records, directories and other filesystem effects. The fixture separately samples available filesystem bytes with os.statvfs around each Git removal and logs their signed changes. Concurrent disk activity can make this observation differ from the estimate. Neither value drives real disk management. The fixture checks that the third eligible tree survived the stop, all branch tips remain unchanged, and three distinct binary drafts are recoverable from the original commit, index and working tree. It keeps all local changes and unpublished history in place and does not create eviction refs.
 
+### Local archive of tracked edits
+
+The separate [archive fixture](../tests/worktrees/archives.py) adds synthetic_session_archives and a private rattle-archive marker under Git metadata. The marker binds the runner, bot, repository identity and task heads. The generated task must be a cleanly registered, unheld departure candidate with edits only to tracked regular files. This narrow path accepts up to 16 flat non-executable files and excludes untracked, ignored, linked, disputed and conflicted work. A local Git stash object keeps the original task head, staged tree and working tree. The runner checks all staged and working blob IDs and rechecks the original files before conditionally creating a previously absent ref under refs/rattle/session-wip with a runner, bot and task suffix.
+
+The fixture recovers all three binary versions directly from Git and checks the original branch, checkout and index remain intact, including in refusal cases. Archives count as zero reclaimed bytes. Existing refs are never overwritten. The feature does not apply a stash, remove a dirty checkout, publish a ref or implement the reference's full parking and recovery protocol. Interrupted object creation can leave unreferenced Git objects in the disposable fixture. This path assumes the generated single-writer environment.
+
 [Hosted storage job 161826835613](https://github.com/ticoteam/runner-rattle/actions/runs/52324345887/job/161826835613) passed the worktree fixtures through the departure sweep, including both recovery suites. [Job 161827640685](https://github.com/ticoteam/runner-rattle/actions/runs/52324574920/job/161827640685) passed the open release, pre-existing and concurrent edits, rollback, reoccupied path, merged paths and closed cleanup cases. Neither of these runs included the later resolved-commit comparison.
 
 ## Session capacity

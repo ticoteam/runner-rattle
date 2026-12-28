@@ -1,31 +1,23 @@
 """Named synthetic login cannot complete on a replaced registration or home."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 switch = dict(id="change", kind="switch", profile="work", runtime="claude", synthetic=True)
 
 
-class Hub(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, frame):
-        data = json.dumps(frame).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
+class Hub(ReplyHandler):
     def do_GET(self):
         if self.path.endswith("/runner-logins"):
             start = getattr(self.server, "start", None)
@@ -42,11 +34,13 @@ class Hub(BaseHTTPRequestHandler):
         if self.path.endswith("/runner-logins/change/report"):
             if body["state"] == "finishing":
                 self.server.update()
+            self.reply(dict(state=body["state"]))
             self.server.states.append(body["state"])
-            return self.reply(dict(state=body["state"]))
+            return
         if self.path.endswith("/runners/heartbeat") and hasattr(self.server, "start"):
-            self.server.reports.append(body.get("profiles", []))
-            return self.reply(dict(subscription_accounts=True))
+            if self.reply(dict(subscription_accounts=True)):
+                self.server.reports.append(body.get("profiles", []))
+            return
         self.reply({})
 
 
@@ -128,16 +122,12 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     def managed(update, expected):
         hub.states, hub.update = [], update
         before = launch.read_text()
-        worker = subprocess.Popen([*args, "run"], env=env, stdout=subprocess.DEVNULL)
-        try:
+        with hub.run([*args, "run"], "profile-switch", env) as worker:
             end = time.monotonic() + 15
             while len(hub.states) < 2:
                 assert worker.poll() is None and time.monotonic() < end, hub.states
                 time.sleep(.02)
-        finally:
-            worker.terminate()
-            worker.wait(timeout=10)
-        assert worker.returncode == 0 and hub.states == ["finishing", expected]
+        assert hub.states == ["finishing", expected]
         assert launch.read_text() == before + "switch\n"
 
     def change(**values):
@@ -161,8 +151,7 @@ print(json.dumps(dict(synthetic=True, authenticated="missing", installed=True)))
 """)
     hub.states, hub.update, hub.reports, hub.start = [], lambda: None, [], root / "started"
     before = launch.read_text()
-    worker = subprocess.Popen([*args, "run"], env=env, stdout=subprocess.DEVNULL)
-    try:
+    with hub.run([*args, "run"], "profile-refresh", env) as worker:
         end = time.monotonic() + 15
         while "new@example.test" not in json.dumps(hub.reports) or len(hub.states) < 2:
             assert worker.poll() is None and time.monotonic() < end, hub.states
@@ -173,19 +162,10 @@ print(json.dumps(dict(synthetic=True, authenticated="missing", installed=True)))
         rows = {p["name"]: p["runtimes"] for p in hub.reports[-1]}
         assert rows["work"]["claude"]["signed_in"]
         assert rows["work"]["claude"]["account"]["email"] == "new@example.test"
-    finally:
-        worker.terminate()
-        assert worker.wait(timeout=10) == 0
     assert not (root / "outside").exists()
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-profile-", dir="/tmp") as tmp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(Path(tmp), server)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    with Fixture(("127.0.0.1", 0), Hub) as server:
+        exercise(Path(tmp), server)
 print("Named synthetic CLI and switch checked home, inherited config, registration and replacement")

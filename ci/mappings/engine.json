@@ -1,4 +1,8 @@
 {
+  "src/warm.rs:186": ["src/turn/environment.rt", "dropped_fixture_labels_are_revoked_without_recreating_a_removed_home returns revoke error for directory collision. Worker::revoke_material kills without grace"],
+  "src/warm.rs:195": ["src/turn/environment.rt", "drop blanks the ordinary label"],
+  "src/warm.rs:208": ["src/turn/environment.rt", "drop unlinks an unblankable label, using pending file collision instead of privileged ownership"],
+  "src/warm.rs:232": ["src/turn/environment.rt", "drop leaves a removed synthetic folder absent"],
   "src/execute/tests.rs:451": ["tests/atomic_place.py", "two live leases share one slot under the pin's five place answers, four denials including explicit stop. Shared login wait is exercised separately in tests/cold.py"],
   "src/runner.rs:2666": ["tests/claim_fairness.py", "capacity heartbeat and one completion progress during a held claim, then the old empty response allows an immediate reask with the freed lane"],
   "src/execute/tests.rs:1994": ["tests/cold.py", "occupied synthetic reaper status file fails before launch, emits a process error and lets a second cold turn proceed"],

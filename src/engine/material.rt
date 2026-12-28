@@ -142,7 +142,10 @@ impl Worker {
             env.set("TICO_SKILLS_DIR", dir);
         }
         if self.attempt.get("synthetic_lease").flag() {
-            let path = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            let (path, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            let mut masks = open.get("redact_values").list().to_vec();
+            masks.push(Json::Text(label));
+            open.set("redact_values", Json::List(masks));
             env.set("TICO_LEASE_FILE", Json::Text(path));
         }
         env.remove("TICO_FIXTURE_TURN_USER");
@@ -155,7 +158,9 @@ impl Worker {
 
     pub fn renew_material(&mut self) -> Result<(), String> {
         if self.attempt.get("synthetic_lease").flag() {
-            self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            // An exit snapshot can include output buffered across both turns.
+            let (_, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            self.host.masks.add(&label);
         }
         Ok(())
     }

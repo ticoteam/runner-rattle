@@ -155,6 +155,7 @@
   "src/gittests.rs:3366": ["tests/worktrees/run.py", "resume checkout_ready after failed setup"],
   "src/gittests.rs:3426": ["tests/worktrees/run.py", "attach and reread a manually created linked worktree"],
   "src/gittests.rs:3961": ["tests/worktrees/rebased.py", "explicitly reviewed local main carries an equivalent task patch. Park the registered worktree and restore it with the original commit and inode"],
+  "src/gittests.rs:5732": ["tests/worktrees/archives.py", "local archive independently recovers both staged and unstaged binary changes, no remote, removal or cross-host restore"],
   "src/gittests.rs:3980": ["tests/worktrees/rebased.py", "one additional unmerged task commit prevents open release. A whitespace difference, stale main or unfinished review also keeps the task"],
   "src/gittests.rs:4350": ["tests/worktrees/maintenance.py", "one local ahead commit copied to its synthetic task ref and reported before fast-forward"],
   "src/gittests.rs:4502": ["tests/worktrees/run.py", "local backup CAS refuses a replacement by another writer"],

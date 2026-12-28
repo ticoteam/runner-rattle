@@ -287,9 +287,111 @@ def calls(root, binary, hub):
         check(child.wait(timeout=10) == 0, "calls shutdown")
 
 
+LEASE_CLI = r'''
+import fcntl, json, os, signal, sys
+from pathlib import Path
+
+folder = Path(__file__).parent
+labels = Path(os.environ["TICO_LEASE_FILE"])
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+def read(method):
+    frame = json.loads(sys.stdin.readline())
+    assert frame["method"] == method
+    return frame.get("id")
+
+def record():
+    print("observed " + labels.read_text(), file=sys.stderr, flush=True)
+
+if Path(__file__).stem == "claude":
+    for index in (1, 2):
+        request = json.loads(sys.stdin.readline())
+        assert request["type"] == "user"
+        emit(type="system", subtype="init", session_id="retained")
+        emit(type="user", isReplay=True, uuid=request["uuid"])
+        record()
+        if index == 1:
+            emit(type="result", result="done")
+else:
+    emit(id=read("initialize"), result={})
+    read("initialized")
+    emit(id=read("thread/start"), result=dict(thread=dict(id="retained")))
+    for turn in ("a", "b"):
+        emit(id=read("turn/start"), result=dict(turn=dict(id=turn)))
+        emit(method="turn/started", params=dict(threadId="retained", turn=dict(id=turn)))
+        record()
+        if turn == "a":
+            emit(method="turn/completed", params=dict(threadId="retained", turn=dict(id=turn, status="completed")))
+# The generated helper inherits stdout, stderr and the lock. No PID is
+# supplied by the hub or looked up outside the private fixture.
+held = (folder / "held").open("w")
+fcntl.flock(held, fcntl.LOCK_EX)
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True:
+        signal.pause()
+sys.exit(7)
+'''
+
+
+class Labels(Handler):
+    def do_POST(self):
+        hub = self.server
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if any(name in raw for name in (b"fixture-first", b"fixture-second")):
+            hub.leaked = True
+        body = json.loads(raw)
+        aid, op = self.path.split("/")[-2:]
+        if op == "claim" and len(hub.done) == hub.started and hub.started < 2:
+            name = ("first", "second")[hub.started]
+            hub.started += 1
+            return self.reply(dict(attempt=dict(id=name, bot="demo", prompt=name, thread_id="retained",
+                config=dict(runtime=hub.runtime), synthetic_lease=True, run_timings=True,
+                run_timings_turn=True, lease_seconds=60)))
+        if op == "heartbeat":
+            return self.reply(dict(turns_at_once=1, run_diagnostics=True))
+        if op == "events":
+            return self.reply(dict(ack_seq=body["events"][-1]["seq"]))
+        if op == "complete":
+            hub.done[aid] = body
+        if op == "diagnostics" and "tail" in body:
+            hub.tails.append((aid, body["tail"]))
+        self.reply({})
+        if len(hub.done) == 2 and hub.tails:
+            hub.finished.set()
+
+
+def leased(root, binary, hub):
+    import fcntl
+    (root / "fake").mkdir()
+    (root / "fake" / (hub.runtime + ".py")).write_text(LEASE_CLI)
+    cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="mask", projects_dir="projects",
+               token="synthetic", keep_warm=True, capacity=1, features=dict(run_diagnostics=True))
+    (root / "runner.json").write_text(json.dumps(cfg))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        check(hub.finished.wait(25), f"held output {hub.runtime} jobs={len(hub.done)} tails={len(hub.tails)}")
+        with (root / "fake/held").open("r") as released:
+            fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(not hub.leaked, "fixture label in an outbound request")
+        check(hub.tails == [("second", "observed ••••\nobserved ••••")], "both issued labels scrubbed")
+        check(hub.done["first"]["outcome"] == "completed", "first process turn")
+        check(hub.done["second"]["outcome"] == "failed" and hub.done["second"]["timings"]["warm"],
+              "retained child failed without replay")
+        print("PASS retained", hub.runtime, "labels scrubbed on exit, inherited pipes closed")
+    finally:
+        child.terminate()
+        check(child.wait(timeout=10) == 0, "masking shutdown")
+
+
 if __name__ == "__main__":
-    for handler, test in ((Handler, run), (Captured, calls)):
+    for handler, test, runtime in ((Handler, run, "pi"), (Captured, calls, "codex"),
+                                   (Labels, leased, "claude"), (Labels, leased, "codex")):
         with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
+            hub.runtime = runtime
             hub.started, hub.tools, hub.tails, hub.done = 0, [], [], {}
             hub.finished, hub.leaked = Event(), False
             Thread(target=hub.serve_forever, daemon=True).start()

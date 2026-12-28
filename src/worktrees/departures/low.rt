@@ -5,6 +5,7 @@ use super::{Json, POLICY, regular, review, storage};
 use crate::worktrees::git;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+mod archive;
 
 #[derive(Default)]
 pub(super) struct Reclaim {
@@ -40,8 +41,16 @@ fn sample(config: &Json, bot: &str, task: &str) -> Option<Sample> {
     let admin = git::metadata(base, &path).ok()?;
     if storage::exists(&format!("{admin}/locked")).ok()? { return None; }
     let info = git::inspect(base, &path, &branch).ok()?;
-    if info.get("dirty").flag() || info.get("operation_in_progress").flag() ||
-        info.get("unpushed").number() != 0 || info.get("head").text() != row.get("expected_head").text() {
+    if info.get("operation_in_progress").flag() { return None; }
+    if info.get("dirty").flag() {
+        if config.get("synthetic_session_archives").flag() {
+            // Success or failure, this is a retained checkout. Never count
+            // a backup as evidence that removal is authorized.
+            let _ = archive::save(config, bot, task, &path, &marker, info.get("head").text());
+        }
+        return None;
+    }
+    if info.get("unpushed").number() != 0 || info.get("head").text() != row.get("expected_head").text() {
         return None;
     }
     git::no_ignored(&path).ok()?;

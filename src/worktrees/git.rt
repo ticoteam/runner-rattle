@@ -213,7 +213,7 @@ pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bo
     Ok(())
 }
 
-fn registered_command(cwd: &str, marker: &str, args: Vec<Json>) -> Answer<String> {
+pub(super) fn registered_command(cwd: &str, marker: &str, args: Vec<Json>) -> Answer<String> {
     let mut command = Json::op("git");
     command.set("worktree_marker", Json::string(marker));
     command.set("cwd", Json::string(cwd));

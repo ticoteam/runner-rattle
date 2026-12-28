@@ -1,30 +1,22 @@
 """A synthetic operator sign-out survives the next runner session."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 assert __debug__
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fixture_http import Fixture, ReplyHandler
+
 binary = Path(sys.argv[1]).resolve()
 supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 runtimes = ("claude", "codex", "pi")
 
 
-class Hub(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, obj):
-        raw = json.dumps(obj).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
+class Hub(ReplyHandler):
     def do_GET(self):
         if self.path.endswith("/runners/assignments"):
             self.reply([dict(state="active", bot=name, runner_id="sim",
@@ -36,6 +28,8 @@ class Hub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.reply({}):
+            return
         if self.path.endswith("/runners/heartbeat"):
             bots = data["readiness"]["bots"]
             self.server.profiles.append({row["name"]: row["runtimes"] for row in data.get("profiles", [])})
@@ -44,16 +38,14 @@ class Hub(BaseHTTPRequestHandler):
             self.server.history.append(sorted(name for name in runtimes if not bots[name]["ready"]))
         elif self.path.endswith("/report") and "/runner-logins/" in self.path:
             self.server.results[self.path.split("/")[-2]] = data["state"]
-        self.reply({})
 
 
 def run(root, hub, initial, expected, kind="sign_out"):
     hub.jobs = [dict(id=f"op-{name}", kind=kind, synthetic=True, runtime=name)
                 for name in runtimes if (name in initial) != (name in expected)]
     hub.history, hub.results, hub.keys, hub.profiles = [], {}, [], []
-    worker = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
-                              stdout=subprocess.DEVNULL)
-    try:
+    args = [sys.executable, supervisor, "--root", root, "--binary", binary, "run"]
+    with hub.run(args, kind) as worker:
         until = time.monotonic() + 15
         while not (hub.history and hub.history[-1] == expected and len(hub.results) == len(hub.jobs)):
             assert worker.poll() is None and time.monotonic() < until, "missing synthetic sign-out update"
@@ -61,10 +53,6 @@ def run(root, hub, initial, expected, kind="sign_out"):
         assert hub.history[0] == initial
         state = {"sign_out": "signed_out", "sign_in": "signed_in", "use_shared_key": "done"}[kind]
         assert hub.results == {r["id"]: state for r in hub.jobs}
-    finally:
-        worker.terminate()
-        worker.wait(timeout=10)
-    assert worker.returncode == 0
 
 
 def exercise(root, hub):
@@ -158,12 +146,6 @@ def refused():
 
 refused()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-marks-", dir="/tmp") as temp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            exercise(Path(temp), server)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    with Fixture(("127.0.0.1", 0), Hub) as server:
+        exercise(Path(temp), server)
 print("Synthetic operator sign-outs remained scoped, private and durable across restarts")

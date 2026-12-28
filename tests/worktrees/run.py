@@ -318,6 +318,8 @@ import local_departures
 local_departures.exercise(BINARY, HOST)
 import space
 space.exercise(BINARY, HOST)
+import archives
+archives.exercise(BINARY, HOST)
 import release
 release.exercise(BINARY, HOST)
 import rebased

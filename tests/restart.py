@@ -17,7 +17,7 @@ PI = """
 import json, os, pathlib, sys, time
 home = pathlib.Path(os.environ['HOME'])
 with (home/'starts').open('a') as f:
-    f.write('started\\\\n')
+    print('started', file=f)
 for line in sys.stdin:
     if json.loads(line)['type'] != 'prompt':
         continue
