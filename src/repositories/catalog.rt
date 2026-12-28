@@ -138,8 +138,8 @@ impl Catalog {
             let history = catalog.get("history").get(bot).text();
             if history == "present" || (history != "empty" && row.get("generation").number() > 1) { continue; }
             let generation = row.get("generation").stringify();
-            let failed = if let Some(entry) = self.tried.iter().find(|(key, gen, until, _)|
-                key == bot && *gen == generation && now < *until) { entry.3 }
+            let failed = if let Some(entry) = self.tried.iter().find(|(key, previous, until, _)|
+                key == bot && *previous == generation && now < *until) { entry.3 }
             else {
                 self.tried.retain(|(key, _, _, _)| key != bot);
                 let bad = !matches!(safety::exists(path), Ok(false)) || materialize(BASE, path, cards.get(name)).is_err();

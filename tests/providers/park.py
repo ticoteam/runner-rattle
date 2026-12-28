@@ -9,7 +9,7 @@ from threading import Event, Thread
 
 from replay import fake, compare
 from threads import Handler, ROOT
-from wire import validate_completion
+from wire import validate_completion, validate_start
 
 FAKE = r'''
 from pathlib import Path
@@ -132,10 +132,105 @@ class ParkHub(Handler):
             self.reply({})
 
 
+ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "codex2", "codex3", "codex4", "codex5")
+CHILD = r'''
+from pathlib import Path
+import json, sys
+
+provider = Path(__file__).stem
+folder = Path(__file__).parent
+thread = provider + "-kept"
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+def log(action):
+    with (folder / (provider + ".log")).open("a") as file:
+        print(action, file=file)
+
+def rpc(method):
+    req = json.loads(sys.stdin.readline())
+    assert req["method"] == method
+    return req
+
+log("launch")
+if provider == "codex":
+    emit(id=rpc("initialize")["id"], result={})
+    rpc("initialized")
+    setup = json.loads(sys.stdin.readline())
+    log(setup["method"])
+    if setup["method"] == "thread/resume":
+        assert setup["params"]["threadId"] == thread
+    emit(id=setup["id"], result=dict(thread=dict(id=thread)))
+for line in sys.stdin:
+    req = json.loads(line)
+    if provider == "codex":
+        assert req["method"] == "turn/start"
+        name = req["params"]["input"][0]["text"]
+        log(name)
+        if name == "codex5":
+            # A retained process accepted a new prompt and crashed before
+            # the response arrived. A retry would duplicate that prompt.
+            sys.exit(1)
+        emit(id=req["id"], result=dict(turn=dict(id=name)))
+        emit(method="turn/started", params=dict(threadId=thread, turn=dict(id=name)))
+        emit(method="turn/completed", params=dict(threadId=thread, turn=dict(id=name, status="completed")))
+        if name == "codex1":
+            sys.exit(0)
+    elif provider == "pi":
+        name = req["message"]
+        log(name)
+        emit(type="session", id=thread)
+        emit(type="message_end", message=dict(role="assistant", content=name, usage=dict(input=348, output=1)))
+        emit(type="agent_settled")
+    else:
+        name = req["message"]["content"][0]["text"]
+        log(name)
+        emit(type="system", subtype="init", session_id=thread)
+        emit(type="result", result=name)
+'''
+
+
+class LifecycleHub(Handler):
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hub = self.server
+        aid, op = self.path.split("/")[-2:]
+        if op == "claim" and hub.count < len(ORDER) and hub.count == len(hub.done):
+            case = ORDER[hub.count]
+            hub.count += 1
+            provider = case[:-1]
+            config = dict(runtime=provider, rotate_at=1, rotate_after_turns=1)
+            if case in ("codex4", "codex5"):
+                config["model"] = "new-model"
+            self.reply(dict(attempt=dict(id=case, bot=provider, lease_seconds=90, prompt=case,
+                                         thread_id=provider + "-kept", config=config, run_session=True,
+                                         run_timings=True, run_timings_turn=True)))
+            return
+        if op == "events":
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+            return
+        if op == "heartbeat":
+            self.reply(dict(turns_at_once=1))
+            return
+        if op == "started":
+            hub.starts.append((aid, data))
+        if op == "complete":
+            hub.done[aid] = data
+        self.reply({})
+        if len(hub.done) == len(ORDER):
+            hub.end.set()
+
+
 def run(root, binary, hub):
     hub.folder = root / "fake"
     hub.folder.mkdir()
-    (hub.folder / "codex.py").write_text(FAKE)
+    cycles = hub.RequestHandlerClass is LifecycleHub
+    if cycles:
+        for provider in ("codex", "pi", "claude"):
+            (hub.folder / (provider + ".py")).write_text(CHILD)
+    else:
+        (hub.folder / "codex.py").write_text(FAKE)
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="park", projects_dir="projects",
                token="synthetic", keep_warm=True, capacity=1)
     (root / "runner.json").write_text(json.dumps(cfg))
@@ -153,6 +248,26 @@ def run(root, binary, hub):
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
+    if cycles:
+        assert [key for key, _ in hub.starts] == list(ORDER)
+        for case, body in hub.starts:
+            validate_start(body)
+            assert body["thread_id"] == case[:-1] + "-kept"
+            row = hub.done[case]
+            validate_completion(row)
+            assert row["outcome"] == ("failed" if case == "codex5" else "completed"), "outcome " + case
+            assert row["session"]["kind"] == ("new" if case.endswith("1") else "resumed"), "session " + case
+            assert row["timings"]["warm"] == (case in ("codex3", "codex5", "pi2", "pi3", "claude2")), "warm " + case
+            assert "rotated" not in row and "fallback" not in row
+            if not case.startswith("codex"):
+                assert row["text"] == case
+        assert (hub.folder / "pi.log").read_text().splitlines() == ["launch", "pi1", "pi2", "pi3"]
+        assert (hub.folder / "claude.log").read_text().splitlines() == ["launch", "claude1", "claude2"]
+        assert (hub.folder / "codex.log").read_text().splitlines() == [
+            "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
+            "launch", "thread/resume", "codex4", "codex5"]
+        print("PASS warm Pi and Claude, cold Codex resume, completed exit and unreplayed crash")
+        return
     assert (hub.folder / "trace").read_text().splitlines() == ["started"]
     for name in ("first", "second"):
         validate_completion(hub.done[name])
@@ -165,10 +280,11 @@ if __name__ == "__main__":
     for case in ("before", "after", "timeout", "refusal", "paused"):
         release(binary, case)
         print("PASS parked Codex", case)
-    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), ParkHub) as hub:
-        hub.done, hub.count, hub.end = {}, 0, Event()
-        Thread(target=hub.serve_forever, daemon=True).start()
-        try:
-            run(Path(tmp), binary, hub)
-        finally:
-            hub.shutdown()
+    for handler in (ParkHub, LifecycleHub):
+        with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
+            hub.done, hub.count, hub.end, hub.starts = {}, 0, Event(), []
+            Thread(target=hub.serve_forever, daemon=True).start()
+            try:
+                run(Path(tmp), binary, hub)
+            finally:
+                hub.shutdown()

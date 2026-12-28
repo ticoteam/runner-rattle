@@ -21,6 +21,7 @@ OUT.mkdir(exist_ok=True)
 
 NAME = re.compile(r"\b[A-Za-z_]\w*\b")
 FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)\b")
+IMPORT_ALIAS = re.compile(r"\buse\s+(?:[a-z_]\w*::)+[a-z_]\w*\s+as\s+([a-z_]\w*)\s*;")
 CALL = re.compile(r"(?P<prefix>\.|::)\s*(?P<name>[a-z_]\w*)\s*(?:::\s*<[^(){};]*?>)?\s*\(")
 ASSOC = re.compile(r"\b([A-Z]\w*)::([a-z_]\w*)\s*(?:::\s*<[^(){};]*?>)?\s*\(")
 MACRO = re.compile(r"\b([A-Za-z_]\w*)\s*!\s*[(\[{]")
@@ -83,6 +84,7 @@ for file in sorted(APP.rglob("*.rt")):
     text = code(file.read_text(encoding="utf-8"))
     application[file] = text
     local_fn.update(FN.findall(text))
+    local_fn.update(IMPORT_ALIAS.findall(text))
     local_type.update(DECL.findall(text))
     local_macros.update(re.findall(r"\bmacro_rules!\s*(\w+)", text))
 used = {hit["name"] for text in application.values() for hit in CALL.finditer(text)}
