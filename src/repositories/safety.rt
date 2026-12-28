@@ -1,6 +1,7 @@
 use super::{R, fs, git};
+use crate::bot_files::regular;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write, ErrorKind};
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,27 +29,12 @@ pub(super) fn exists(relative: &str) -> R<bool> {
 
 pub(super) fn read(name: &str) -> R<String> {
     if !exists(name)? { return Err(INSPECT.to_string()); }
-    let before = fs::symlink_metadata(name).map_err(inaccessible)?;
-    if !before.is_file() || before.nlink() != 1 { return Err(INSPECT.to_string()); }
-    let mut file = OpenOptions::new().read(true).custom_flags(NOFOLLOW_NONBLOCK)
-        .open(name).map_err(inaccessible)?;
-    let info = file.metadata().map_err(inaccessible)?;
-    if !info.is_file() || info.nlink() != 1 || info.len() > 262144
-        || before.dev() != info.dev() || before.ino() != info.ino() { return Err(INSPECT.to_string()); }
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).map_err(inaccessible)?;
-    Ok(contents)
+    regular::text(name, 262144).map_err(|_| INSPECT.to_string())
 }
 
 pub(super) fn write(name: &str, text: &str) -> R<()> {
     if exists(name)? { read(name)?; }
-    let tmp = format!("{name}.tmp");
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .custom_flags(NOFOLLOW_NONBLOCK).open(tmp.as_str()).map_err(inaccessible)?;
-    file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(inaccessible)?;
-    fs::rename(tmp, name).map_err(inaccessible)?;
-    let parent = Path::new(name).parent().ok_or(INSPECT.to_string())?;
-    File::open(parent).and_then(|f| f.sync_all()).map_err(inaccessible)
+    regular::write(name, text.as_bytes(), 262144, false).map_err(|_| INSPECT.to_string())
 }
 
 pub(super) fn lock(name: &str) -> R<File> {

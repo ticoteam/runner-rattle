@@ -70,6 +70,10 @@ impl Worker {
     // This request only informs the task of an already-saved id. A failure
     // is harmless since the next start names the saved thread again.
     pub fn poll_thread(&mut self, hub: &Hub, permitted: bool, now: u64) -> bool {
+        if self.started && self.host.parked() && permitted && !self.sealed && !self.completion.has("outcome") {
+            if !self.host.take_parked() { return true; }
+            if let Err(reason) = self.compact_or_begin(now) { self.fail(&reason); }
+        }
         if crate::turn::source::side(&self.attempt) {
             return match self.poll_source(hub, permitted, now) {
                 Ok(waiting) => waiting,

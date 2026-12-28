@@ -25,6 +25,7 @@ phase core providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/te
 phase core children python3 tests/providers/children.py "$bin" || fail=1
 phase core resume python3 tests/providers/restart.py "$bin" || fail=1
 phase core threads python3 tests/providers/threads.py "$bin" || fail=1
+phase core park python3 tests/providers/park.py "$bin" || fail=1
 phase core prompts python3 tests/providers/prompts.py "$bin" || fail=1
 phase core side python3 tests/providers/side.py "$bin" || fail=1
 phase core source python3 tests/providers/source.py "$bin" || fail=1
@@ -48,6 +49,7 @@ phase storage integrations python3 tests/integrations/check.py "$bin" || fail=1
 phase admission scenarios python3 tests/scenarios.py "$bin" || fail=1
 phase storage restart python3 tests/restart.py "$bin" || fail=1
 phase storage outage python3 tests/outage.py "$bin" || fail=1
+phase storage pending python3 tests/pending.py "$bin" || fail=1
 phase storage state python3 tests/state/run.py "$bin" "$ref" || fail=1
 phase storage voice python3 tests/voice/check.py "$bin" || fail=1
 phase storage disk python3 tests/disk/run.py "$bin" || fail=1

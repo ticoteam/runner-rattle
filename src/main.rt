@@ -9,6 +9,7 @@ mod providers;
 mod hub;
 mod process;
 mod engine;
+mod bot_files;
 mod services;
 mod turn;
 mod worktrees;

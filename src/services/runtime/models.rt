@@ -136,4 +136,7 @@ fn model_aliases_and_old_server_gates() {
     assert!(!allowed(&rows, true, false) && allowed(&rows, true, true));
     let text = (0..101).map(|n| format!("sample-{n}")).collect::<Vec<_>>().join("\n");
     assert!(agy(&text).is_empty());
+    let entries = (0..101).map(|n| format!(r#"{{"resolvedModel":"demo-{n}"}}"#)).collect::<Vec<_>>().join(",");
+    let too_many = Json::parse(&format!(r#"{{"response":{{"subtype":"success","request_id":"tico-models","response":{{"models":[{entries}]}}}}}}"#)).unwrap();
+    assert!(claude(&too_many).is_empty() && claude(&Json::Null).is_empty());
 }

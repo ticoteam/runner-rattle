@@ -1,6 +1,7 @@
 // All service files belong to the synthetic workspace. Refuse symlinks and
 // traversal before reading manifests or state left by a fake child.
 use crate::{json::Json, manifest};
+use crate::bot_files::{self, regular};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -52,7 +53,7 @@ pub fn repo(config: &Json, bot: &str) -> String {
 pub fn instructions(folder: &str) -> Option<String> {
     for name in ["AGENTS.md", "AGENT.md"] {
         let path = format!("{}/{}", folder, name);
-        if file(&path) { return fs::read_to_string(path.as_str()).ok(); }
+        if let Some(data) = bot_files::read(&path).ok()? { return Some(data); }
     }
     None
 }
@@ -61,7 +62,7 @@ pub fn document(folder: &str) -> Option<Json> {
     for name in ["bot.yaml", "employee.yaml"] {
         let path = format!("{}/{}", folder, name);
         if file(&path) {
-            let text = fs::read_to_string(path.as_str()).ok()?;
+            let text = regular::text(&path, regular::CONTENT).ok()?;
             return Some(manifest::parse(&text).unwrap_or(Json::Null));
         }
     }
@@ -113,7 +114,7 @@ pub fn record(id: &str) -> Option<Json> {
         Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
         _ => return Some(Json::Null),
     }
-    let saved = fs::read_to_string(path.as_str()).ok().and_then(|s| Json::parse(&s));
+    let saved = regular::text(&path, regular::CONTENT).ok().and_then(|s| Json::parse(&s));
     Some(saved.unwrap_or(Json::Null))
 }
 
@@ -150,9 +151,9 @@ impl Snapshot {
             let entry = item.ok()?;
             let path = format!("{}/{}", root, entry.file_name().to_str()?);
             if !file(&path) { return None; }
-            bytes = bytes.saturating_add(entry.metadata().ok()?.len());
-            if bytes > 1_048_576 { return None; }
-            files.push((path.clone(), fs::read(path.as_str()).ok()?));
+            let data = regular::read(&path, regular::CONTENT.saturating_sub(bytes)).ok()?;
+            bytes = bytes.saturating_add(data.len() as u64);
+            files.push((path, data));
         }
         Some(Self { root, files })
     }
@@ -169,9 +170,7 @@ impl Snapshot {
             }
         }
         for (path, data) in &self.files {
-            if let Ok(mut f) = OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.as_str()) {
-                let _ = f.write_all(data);
-            }
+            let _ = regular::write(path, data, regular::CONTENT, true);
         }
     }
 }

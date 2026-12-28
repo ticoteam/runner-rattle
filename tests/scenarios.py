@@ -145,7 +145,9 @@ def cases(root, binary):
             assert durable == received and len(durable) == done["t5"]["last_seq"]
             deltas = [r["payload"]["text"] for r in received if r["kind"] == "delta"]
             assert all(part.endswith("|") and len(part.encode()) <= 16*1024 for part in deltas)
-            assert "".join(deltas) == "".join(f"[fragment:{i:04d}]|" for i in range(1100))
+            expected = "".join(f"[fragment:{i:04d}]|" for i in range(1100))
+            assert len(expected.encode()) == 17600 > 16 * 1024
+            assert "".join(deltas) == expected
             assert server.lost and done["t6"]["outcome"] == "interrupted"
             print("Warm handoff, config eviction, fallback, tool fence, backpressure and lost lease passed")
         finally:

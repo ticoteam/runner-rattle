@@ -1,4 +1,7 @@
 {
+  "src/bot_files.rs:109": ["tests/repositories/files.py", "exercise skips symlink reads, replaces a leaf link with a private file, unlinks a second link and preserves its target"],
+  "src/bot_files.rs:131": ["tests/repositories/files.py", "exercise recognizes an ordinary .git directory and a linked-worktree pointer file, refusing symlink markers and absent metadata"],
+  "src/regular_file.rs:103": ["tests/repositories/files.py", "exercise rejects a held-open FIFO, hard links, oversized and nontext inputs under deadlines, then tests private creation and atomic replacement"],
   "src/gitrun.rs:425": ["tests/repositories/gitrun.py", "capture exercises exact stdout cap, truncates and drains oversized stderr, rejects excess stdout only after the producer completed"],
   "src/gitrun.rs:446": ["tests/repositories/gitrun.py", "cleanup times out an owned fixture group and verifies child exit through pidfd"],
   "src/gitrun.rs:463": ["tests/repositories/gitrun.py", "cleanup cancels the session through the caller callback and checks descendant exit"],

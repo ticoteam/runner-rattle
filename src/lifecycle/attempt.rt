@@ -48,7 +48,11 @@ impl Attempt {
     }
 
     pub fn due(&self, now: u64) -> bool {
-        self.active && !self.lost && now >= self.next_renew
+        self.registered() && !self.lost && now >= self.next_renew
+    }
+
+    pub fn registered(&self) -> bool {
+        self.active || self.phase == "uploading"
     }
 
     pub fn return_once(&mut self, reason: &'static str, drain: &mut Drain) {
@@ -171,11 +175,18 @@ impl Attempt {
         if exit {
             keeper.by_owner(&self.id, true, false);
         }
-        self.phase = "done";
+        self.phase = if event.get("delivery_pending").flag() { "uploading" } else { "done" };
         self.active = false;
     }
 
     pub fn event(&mut self, op: &str, event: &Json, now: u64, keeper: &mut Keeper, drain: &mut Drain) -> bool {
+        if self.phase == "uploading" {
+            match op {
+                "delivered" => { self.phase = "done"; return true; }
+                "renew" => return self.renew(event, now),
+                _ => return false,
+            }
+        }
         if !self.active {
             return false;
         }

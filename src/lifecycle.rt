@@ -80,7 +80,7 @@ impl Lifecycle {
     }
 
     pub fn can_recover(&self, aid: &str) -> bool {
-        !self.attempts.iter().any(|a| a.active && a.id == aid)
+        !self.attempts.iter().any(|a| a.registered() && a.id == aid)
     }
 
     fn active(&self) -> u64 {
@@ -153,7 +153,7 @@ impl Lifecycle {
                     }
                 }
                 let ok = self.attempts[i].event(op, event, self.now, &mut self.keeper, &mut self.drain);
-                if !self.attempts[i].active { self.renewer.remove(aid); }
+                if !self.attempts[i].registered() { self.renewer.remove(aid); }
                 return ok;
             }
         }
@@ -236,7 +236,7 @@ impl Lifecycle {
         out.set("ok", Json::Flag(ok));
         out.set("blocked", Json::Flag(blocked));
         self.observe(&mut out, event.get("aid").text());
-        self.attempts.retain(|a| a.active);
+        self.attempts.retain(|a| a.registered());
         out
     }
 }

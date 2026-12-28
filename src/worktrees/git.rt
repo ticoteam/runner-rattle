@@ -92,10 +92,11 @@ pub fn registered(base: &str, path: &str) -> Answer<bool> {
 // base have been inspected. No absolute path is retained in the result.
 pub fn metadata(base: &str, path: &str) -> Answer<String> {
     let dot = format!("{}/.git", path);
-    if !storage::exists(&dot)? || !fs::metadata(dot.as_str()).map_err(|_| "Missing Git file".to_string())?.is_file() {
+    if !storage::exists(&dot)? || !crate::bot_files::checkout(path) {
         return Err("Expected a linked Git worktree".to_string());
     }
-    let data = fs::read_to_string(dot.as_str()).map_err(|_| "Cannot read worktree pointer".to_string())?;
+    let data = crate::bot_files::regular::text(&dot, crate::bot_files::regular::SMALL)
+        .map_err(|_| "Cannot read worktree pointer".to_string())?;
     let expected = format!("{}/.git/worktrees/", storage::canonical(base)?);
     let pointer = data.trim().strip_prefix("gitdir: ").unwrap_or("");
     let name = pointer.strip_prefix(expected.as_str()).unwrap_or("");

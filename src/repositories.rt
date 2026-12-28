@@ -59,6 +59,7 @@ fn run_fixture() -> R<Json> {
         return Err("missing repository fixture".to_string());
     }
     match input.get("op").text() {
+        "files" => crate::bot_files::fixture(&input),
         "sync" | "inspect" => sync::run(&input),
         "probe" | "release" => {
             let relative = input.get("candidate").text();

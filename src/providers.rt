@@ -12,6 +12,7 @@ mod goal_log;
 mod guards;
 mod mcp;
 pub mod meter;
+mod park;
 mod pi;
 mod permissions;
 mod usage;
@@ -42,6 +43,7 @@ pub struct Host {
     goal_check: Option<(u64, u64)>,
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
+    parking: park::Parking,
     command: bool,
     task_declined: bool,
     codex_totals: Json,
@@ -170,6 +172,7 @@ impl Host {
             goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
             goal_log: goal_log::Reader::default(),
             claude_held: None,
+            parking: park::Parking::default(),
             codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
@@ -404,6 +407,7 @@ fn prepare_thread(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 }
 
 fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.parked() && !h.take_parked() { reject(out, "waiting for goal pause"); return; }
     if h.provider.is_empty() || h.active || h.closing { reject(out, "host unavailable"); return; }
     if h.prestart && !h.prepared { reject(out, "provider is still preparing"); return; }
     h.prestart = false;
@@ -512,7 +516,10 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "prepare" => prepare(h, req, &mut out),
         "prepare_thread" => prepare_thread(h, req, &mut out),
         "turn" => turn(h, req, &mut out),
+        "park" => park::start(h, &mut out),
+        "in" if h.parked() => park::receive(h, &mut out, req.get("frame")),
         "in" => receive(h, req, &mut out),
+        "tick" if h.parked() => park::expire(h, &mut out),
         "tick" => {
             if h.prestart && !h.waiting.is_empty() && h.allocated() {
                 if let Some(started) = h.setup_since {
@@ -548,7 +555,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if !h.prestart && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+    if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && h.goal_log.enabled()) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))

@@ -1,0 +1,96 @@
+//! A Codex goal can start another turn without a prompt while no attempt
+//! owns the process. Pause that goal before the next worker reuses it.
+use super::{Host, Json, codex, obj, rpc, s, send};
+
+struct Pause {
+    id: u64,
+    turn: String,
+    since: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Parking {
+    active: bool,
+    sent: Vec<Pause>,
+}
+
+impl Host {
+    pub fn parked(&self) -> bool { self.parking.active }
+    pub fn pausing(&self) -> bool { !self.parking.sent.is_empty() }
+
+    pub fn take_parked(&mut self) -> bool {
+        if self.pausing() || self.closing { return false; }
+        self.parking.active = false;
+        true
+    }
+}
+
+fn pause(h: &mut Host, out: &mut Vec<Json>, thread: &str, turn: &str) {
+    if !h.goal_active || thread.is_empty() || thread != h.thread.as_str() || turn.is_empty() ||
+        !h.first(format!("parked:{turn}")) { return; }
+    if h.parking.sent.len() >= 32 {
+        h.stop(out, true);
+        return;
+    }
+    h.next_control += 1;
+    h.parking.sent.push(Pause { id: h.next_control, turn: turn.to_string(), since: h.elapsed_ms });
+    let args = obj(vec![("threadId", s(thread)), ("status", s("paused"))]);
+    send(out, rpc("thread/goal/set", args, h.next_control));
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>) {
+    if h.provider != "codex" || !h.running || h.closing || h.parking.active { return; }
+    h.parking.active = true;
+    h.goal_check = None;
+    if h.active {
+        let thread = h.thread.clone();
+        let turn = h.turn.clone();
+        pause(h, out, &thread, &turn);
+        h.active = false;
+    }
+}
+
+fn stop_turn(h: &mut Host, out: &mut Vec<Json>, pos: usize) {
+    let request = h.parking.sent.remove(pos);
+    h.next_control += 1;
+    let args = obj(vec![("threadId", s(&h.thread)), ("turnId", s(&request.turn))]);
+    send(out, rpc("turn/interrupt", args, h.next_control));
+}
+
+pub fn expire(h: &mut Host, out: &mut Vec<Json>) {
+    while let Some(pos) = h.parking.sent.iter().position(|req| h.elapsed_ms.saturating_sub(req.since) >= 5000) {
+        stop_turn(h, out, pos);
+    }
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    if h.closing { return; }
+    let method = frame.get("method").text();
+    if method.is_empty() {
+        let id = frame.get("id").number();
+        if let Some(pos) = h.parking.sent.iter().position(|req| req.id == id) {
+            if frame.get("result").get("goal").get("status").text() == "paused" { h.goal_active = false; }
+            stop_turn(h, out, pos);
+        }
+        return;
+    }
+    if frame.has("id") {
+        codex::receive(h, out, frame);
+        return;
+    }
+    let params = frame.get("params");
+    let thread = params.get("threadId").text();
+    if thread != h.thread.as_str() { return; }
+    match method {
+        "thread/goal/updated" => h.goal_active = params.get("goal").get("status").text() == "active",
+        "thread/goal/cleared" => h.goal_active = false,
+        "turn/started" => {
+            let turn = params.get("turn").get("id").text();
+            if turn != h.turn.as_str() {
+                pause(h, out, thread, turn);
+                h.turn = turn.to_string();
+            }
+        }
+        _ => {}
+    }
+}

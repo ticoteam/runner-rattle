@@ -42,6 +42,8 @@ def save(name, rows):
 # Only assign a candidate area where a corresponding use or test exists.
 # A per-feature match still needs review and a checked result.
 AREAS = {
+    "bot_files": ("src/bot_files.rt", "tests/repositories/files.py"),
+    "regular_file": ("src/bot_files/regular.rt", "tests/repositories/files.py"),
     "faults": ("src/engine/faults.rt", "tests/outage.py"),
     "health": ("src/health.rt", "tests/health.py"),
     "isolation": ("src/isolation.rt", "tests/isolation/run.py"),
@@ -73,6 +75,8 @@ AREAS = {
     "integrations": ("src/integrations.rt", "tests/integrations/check.py"),
 }
 NAMES = {
+    "bot_files": "bot_files",
+    "regular_file": "regular_file",
     "faults": "panics",
     "health": "idle_load perf",
     "isolation": "isolation sandbox",

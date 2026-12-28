@@ -16,7 +16,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
 from restart import Endpoint, PI
+import files
 import gitrun
+
+
+def boundaries(root, work):
+    files.exercise(root, work, BINARY)
 
 
 def policy(**row):
@@ -359,7 +364,7 @@ def managed_runner(root, work):
 
 names()
 groups()
-for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities):
+for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities, boundaries):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

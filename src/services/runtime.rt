@@ -39,7 +39,7 @@ pub struct Probes {
 fn inputs(config: &Json, assignments: &Json, kind: &str, probe: &Json) -> String {
     let mut data = vec![config.get("default_profile").clone(), probe.get("_login_generation").clone(),
         probe.get("signed_out").clone(), Json::Flag(probe.get("authenticated").text() == "rejected"),
-        Json::Flag(!probe.get("key").get("source").text().is_empty())];
+        Json::Flag(hold_listing(probe))];
     for (name, row) in config.get("profiles").fields() {
         data.push(Json::string(name));
         data.push(row.get("dir").clone());
@@ -52,6 +52,11 @@ fn inputs(config: &Json, assignments: &Json, kind: &str, probe: &Json) -> String
         data.push(config.get("bot_profiles").get(bot.get("bot").text()).clone());
     }
     Json::List(data).stringify()
+}
+
+fn hold_listing(row: &Json) -> bool {
+    row.get("managed_settings").flag() || !row.get("key").get("source").text().is_empty() ||
+        row.get("signed_out").flag() || row.get("authenticated").text() == "rejected"
 }
 
 impl Probe {
@@ -121,8 +126,7 @@ impl Probes {
                 None => {
                     self.entries.push(Probe {
                         runtime: kind.to_string(), label: label.to_string(), scope,
-                        keyed: !row.get("key").get("source").text().is_empty() ||
-                            row.get("signed_out").flag() || row.get("authenticated").text() == "rejected",
+                        keyed: hold_listing(row),
                         ..Probe::default()
                     });
                     self.entries.len() - 1
@@ -275,4 +279,26 @@ fn codex_status_and_claude_listing() {
     frame.set("models_output", Json::string("Please sign in to view available models."));
     probe.answer(&frame, 0);
     assert_eq!(probe.status, "missing");
+}
+
+#[test]
+fn version_wait_and_managed_probe() {
+    let mut config = Json::parse(r#"{"runtimes":{"claude":{"probe":"sample","managed_settings":true}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    let mut actions = Vec::new();
+    probes.tick(false, 0, &mut actions);
+    let id = actions[0].get("id").clone();
+    let mut frame = Json::op("in");
+    frame.set("id", id.clone());
+    frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready","version":"2.1.332 (Claude Code)"}"#));
+    probes.event(&frame, 6000);
+    let mut exit = Json::op("exit");
+    exit.set("id", id);
+    exit.set("code", Json::uint(0));
+    probes.event(&exit, 6001);
+    probes.prepare(&mut config, &Json::Null);
+    probes.tick(false, 6002, &mut actions);
+    assert_eq!(config.get("runtimes").get("claude").get("version").text(), "2.1.332 (Claude Code)");
+    assert_eq!(actions.len(), 1);
 }

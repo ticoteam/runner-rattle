@@ -12,6 +12,20 @@ pub struct Parked {
 }
 
 impl Parked {
+    pub fn parked_frame(&mut self, frame: Option<Json>, now: u64) -> Result<(), String> {
+        if !self.host.parked() || (frame.is_none() && !self.host.pausing()) { return Ok(()); }
+        let mut request = Json::op(if frame.is_some() { "in" } else { "tick" });
+        request.set("elapsed_ms", Json::uint(now));
+        if let Some(value) = frame { request.set("frame", value); }
+        for mut action in providers::dispatch(&mut self.host, &request) {
+            if matches!(action.get("op").text(), "out" | "signal" | "close") {
+                action.set("id", Json::string(&self.child));
+                process::exchange(&action)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn stop(&self) {
         let mut action = Json::op("signal");
         action.set("id", Json::string(&self.child));
@@ -211,6 +225,7 @@ impl Worker {
         self.renew_material()?;
         let session = self.host.session_id().to_string();
         self.prepare_session(&session)?;
+        if self.host.parked() && !self.host.take_parked() { return Ok(()); }
         self.compact_or_begin(now)
     }
 
@@ -528,6 +543,11 @@ impl Worker {
     }
 
     pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
+        if park {
+            let mut request = Json::op("park");
+            request.set("elapsed_ms", Json::uint(now));
+            self.handle(&request, now)?;
+        }
         self.revoke_material()?;
         if self.admission.returned {
             if self.started || !self.outbox.returned() { return Err("cannot seal returned attempt".to_string()); }

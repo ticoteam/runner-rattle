@@ -620,7 +620,8 @@ impl Engine {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
-                    let finished = w.finish(now, park)?;
+                    let mut finished = w.finish(now, park)?;
+                    finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
                     if w.completion.get("outcome").text() == "completed" &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
@@ -653,7 +654,11 @@ impl Engine {
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
+            let pending = w.sealed && !w.outbox.closed();
             w.upload(&self.hub, &mut self.load, now * 1000);
+            if pending && w.outbox.closed() {
+                self.lifecycle.apply(&event("delivered", &w.aid, now));
+            }
             if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
             if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
                 let room = worktrees::room(&w.attempt);
@@ -693,6 +698,9 @@ impl Engine {
             if let Some(i) = self.parked.iter().position(|p| p.child == key) {
                 if row.get("op").text() == "in" {
                     self.watches.late(&self.parked[i].owner, row.get("line").text());
+                    if self.parked[i].host.parked() {
+                        self.parked[i].parked_frame(Json::parse(row.get("line").text()), now)?;
+                    }
                 }
                 if row.get("op").text() == "exit" {
                     let old = self.parked.remove(i);
@@ -714,6 +722,9 @@ impl Engine {
                 w.outbox.begin_drain();
                 if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
             }
+        }
+        for item in &mut self.parked {
+            if item.host.pausing() { item.parked_frame(None, now)?; }
         }
         // Only paced, later text may cross a poll boundary. Check every owner
         // even when another owner's journal failed.
