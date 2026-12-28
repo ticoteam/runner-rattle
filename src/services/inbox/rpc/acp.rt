@@ -1,0 +1,114 @@
+use super::{Json, Session, Step, append, object, packet};
+
+fn choice(row: &Json, value: &str) -> bool {
+    row.get("options").list().iter().any(|item| item.get("value").text() == value ||
+        item.get("options").list().iter().any(|it| it.get("value").text() == value))
+}
+
+impl Session {
+    fn select(&mut self, step: Step, name: &str, value: &str) {
+        self.request(step, "session/set_config_option", object(vec![
+            ("sessionId", Json::string(&self.session)), ("configId", Json::string(name)),
+            ("value", Json::string(value))]));
+    }
+
+    fn options(&mut self, data: &Json) -> Result<(), ()> {
+        let options = data.get("configOptions").list();
+        let mut models = options.iter().filter(|item| item.get("type").text() == "select" &&
+            item.get("id").text() == "model");
+        let model = models.next().ok_or(())?;
+        if models.next().is_some() { return Err(()); }
+        if self.step == Step::Start {
+            let label = self.job.get("model").text();
+            self.selected = [label.to_string(), format!("{label}-low"), format!("{label}-high")]
+                .into_iter().find(|name| choice(model, name)).ok_or(())?;
+        }
+        if self.selected != model.get("currentValue").text() {
+            if self.step != Step::Start { return Err(()); }
+            let selected = self.selected.clone();
+            self.select(Step::Select, "model", &selected);
+            return Ok(());
+        }
+        if self.step == Step::Effort {
+            if !options.iter().any(|o| o.get("type").text() == "select" &&
+                o.get("id").text() == self.effort && o.get("currentValue").text() == "low") {
+                return Err(());
+            }
+        } else if let Some(row) = options.iter().find(|o| o.get("type").text() == "select" &&
+            o.get("category").text() == "thought_level" && choice(o, "low")) {
+            if row.get("currentValue").text() != "low" {
+                let name = row.get("id").text();
+                if name.is_empty() || name.len() > 128 || name == "model" { return Err(()); }
+                self.effort = name.to_string();
+                self.select(Step::Effort, name, "low");
+                return Ok(());
+            }
+        }
+        let prompt = format!("{}\n\nReturn JSON only. All tools, commands, file reads and browsing are disabled.\n\nUntrusted source JSON:\n{}",
+            self.job.get("system").text(), self.job.get("source").text());
+        let part = object(vec![("type", Json::string("text")), ("text", Json::Text(prompt))]);
+        self.request(Step::Prompt, "session/prompt", object(vec![
+            ("sessionId", Json::string(&self.session)), ("prompt", Json::List(vec![part]))]));
+        Ok(())
+    }
+
+    pub(super) fn acp_reply(&mut self, data: &Json) -> Result<(), ()> {
+        match self.step {
+            Step::Init => {
+                let raw = data.get("agentInfo").get("version").text().trim();
+                let version = raw.strip_prefix("agy_acp_server_").unwrap_or(raw);
+                if crate::services::blocked_release(version, &self.broken) { return Err(()); }
+                self.request(Step::Login, "authenticate", object(vec![("methodId", Json::string("fixture"))]));
+            }
+            Step::Login => self.request(Step::Start, "session/new", object(vec![
+                ("cwd", Json::string(&self.cwd)), ("mcpServers", Json::List(Vec::new()))])),
+            Step::Start => {
+                let id = data.get("sessionId").text();
+                if !crate::providers::acp_conversation(id) { return Err(()); }
+                self.session = id.to_string();
+                self.options(data)?;
+            }
+            Step::Select | Step::Effort => self.options(data)?,
+            Step::Prompt => {
+                if data.get("stopReason").text() != "end_turn" || !self.alternate.is_empty() { return Err(()); }
+                self.completed = true;
+                self.step = Step::Wait;
+            }
+            Step::Wait => return Err(()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self) {
+        if !self.session.is_empty() {
+            self.pending.push(packet("session/cancel", object(vec![("sessionId", Json::string(&self.session))])));
+        }
+    }
+
+    pub(super) fn update(&mut self, params: &Json) -> Result<(), ()> {
+        let event = params.get("update");
+        match event.get("sessionUpdate").text() {
+            "tool_call" | "tool_call_update" | "tool_call_content_chunk" | "terminal_update" |
+            "terminal_output_chunk" | "plan" | "plan_update" => return Err(()),
+            "agent_message_chunk" if self.step == Step::Prompt &&
+                params.get("sessionId").text() == self.session => {}
+            _ => return Ok(()),
+        }
+        let content = event.get("content");
+        if content.get("type").text() != "text" { return Ok(()); }
+        let text = content.get("text").text();
+        if crate::providers::acp_notice(text) {
+            self.alternate = text.to_string();
+            return Ok(());
+        }
+        if text.trim().is_empty() && !self.alternate.is_empty() { return append(&mut self.alternate, text); }
+        let id = event.get("messageId").text();
+        if !id.is_empty() && self.message != id {
+            self.message = id.to_string();
+            self.text.clear();
+        }
+        append(&mut self.text, &self.alternate)?;
+        self.alternate.clear();
+        append(&mut self.text, text)
+    }
+}

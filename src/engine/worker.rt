@@ -343,6 +343,7 @@ impl Worker {
         if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
         if self.sealed || self.recovery.restarting { return Ok(()); }
         let actions = providers::dispatch(&mut self.host, req);
+        self.codex_diagnostics(req, &actions);
         self.actions(actions, req.get("op").text() == "exit", now)?;
         if req.get("op").text() == "in" { self.refresh_after_compaction(req.get("frame"), now)?; }
         Ok(())

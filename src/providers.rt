@@ -152,6 +152,7 @@ impl Host {
         self.provider == "codex" && !thread.is_empty() && self.children.has(thread)
     }
     pub fn is_active(&self) -> bool { self.active }
+    pub(crate) fn idle_pi(&self) -> bool { self.provider == "pi" && !self.active }
 
     pub fn missing_prompts(&self) -> Vec<Json> {
         if self.provider != "claude" { return Vec::new(); }

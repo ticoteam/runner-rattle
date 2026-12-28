@@ -48,6 +48,7 @@ enum Gate {
 
 #[derive(Default)]
 pub struct Admission {
+    pub user: Option<u64>,
     pub release_pending: Option<crate::lifecycle::Preparation>,
     pub local: bool,
     pub thread: String,
@@ -155,7 +156,8 @@ fn operation(w: &mut Worker, op: &str, now: u64) -> Result<(), String> {
 // even with a retained grant, except for Claude's deferred launch. No
 // model prompt is issued here, including after a failed resume.
 pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
-    parked: Option<&Parked>, snapshot: &Option<Json>, login_busy: &mut bool) -> Result<(), String> {
+    parked: Option<&Parked>, snapshot: &Option<Json>, login_busy: &mut bool,
+    pool: &mut super::users::Pool, idle: Option<&Parked>) -> Result<(), String> {
     let late = matches!(w.attempt.get("config").get("runtime").text(),
         "claude" | "claude-code" | "claude_code");
     w.admission.local = true;
@@ -184,6 +186,7 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
         w.admission.permit = false;
         match gate {
             Gate::Entry => {
+                if !pool.admit(w, parked, idle, hub, queue, now)? { return Ok(()); }
                 w.admission.gate = if w.voice.enabled() && !w.voice.codex() { Gate::Ack } else { Gate::Host };
             }
             Gate::Host => {

@@ -1,6 +1,7 @@
 //! Synthetic IDs and snapshots plus narrowly scoped temporary file fixtures.
 //! No calls to a process launcher or operating-system privilege APIs.
 mod limits;
+pub(crate) use limits::pool as valid_pool;
 mod adoption;
 mod leases;
 mod workspace;

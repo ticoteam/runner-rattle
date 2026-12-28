@@ -27,8 +27,8 @@ config = dict(runner_id="sim", projects_dir="bots", watcher_redactions=["SYNTHET
                         "antigravity": dict(installed=True, authenticated="missing")})
 assignment = dict(state="active", runner_id="sim", bot="demo", profile="named",
                   config=dict(runtime="codex", model="fixture"))
-rewrite = dict(id="fixture", system="rewrite", source='{"message":"demo"}', model="gpt-demo",
-               subscription=dict(synthetic=True, runtime="codex", kind="codex_login"))
+rewrite = dict(id="fixture", system="rewrite", source='{"message":"demo"}', model="claude-haiku-5-5",
+               subscription=dict(synthetic=True, runtime="claude", kind="claude_token"))
 manifest = """
 name: demo
 forward_to: ["Test@example.test", "TEST@example.test"]
@@ -673,7 +673,12 @@ def inbox(root):
     assert rows[7]["actions"][0]["body"] == {"id": "fixture", "result": "ok"}
     assert rows[9]["actions"][0]["tag"] == "inbox-claim"
     assert not rows[-1]["busy"] and not any((root / ".rattle-rewrites").iterdir())
-    for bad in [dict(rewrite, source="bad"), dict(rewrite, model="claude-demo"),
+    assert rows[4]["actions"][1]["frame"]["effort"] == "low"
+    for model in ("claude-demo", "claude-sonnet-5-6"):
+        variant = opening + [reply("claim", dict(job=dict(rewrite, model=model))), tick()]
+        row = run(root, variant + [event("exit", key, code=0)], options)["states"][4]
+        assert row["actions"][1]["frame"].get("effort") == ("low" if model.endswith("5-6") else None)
+    for bad in [dict(rewrite, source="bad"), dict(rewrite, model="gpt-demo"),
                 dict(rewrite, subscription=dict(rewrite["subscription"], synthetic=False)),
                 dict(rewrite, subscription=dict(rewrite["subscription"], billing="api"))]:
         rows = run(root, opening + [reply("claim", dict(job=bad)), tick()], options)["states"]

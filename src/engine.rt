@@ -2,6 +2,7 @@
 //! progress independently of the child stream and of other attempts.
 mod worker;
 mod admission;
+mod users;
 mod checkouts;
 mod capture;
 mod thread;
@@ -85,6 +86,7 @@ struct Engine {
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
     parked: Vec<Parked>,
+    users: users::Pool,
     requests: Vec<Pending>,
     load: delivery::Load,
     claim: Option<Claim>,
@@ -905,7 +907,16 @@ impl Engine {
                         state.get("routine_limit").number(), admission::person(w.attempt.get("message")));
                     let occupied = w.started || w.admission.local;
                     if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || room {
-                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot, &mut login_busy);
+                        let idle = if self.users.full() {
+                            self.parked.iter().find(|p| !p.busy && p.host.idle_pi() && !self.lifecycle.preparing(p.handle))
+                        } else { None };
+                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot,
+                            &mut login_busy, &mut self.users, idle);
+                        if let Some(i) = self.parked.iter().position(|p| self.users.retiring(&p.child)) {
+                            let old = self.parked.remove(i);
+                            self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                            old.stop();
+                        }
                         if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
                             self.lifecycle.apply(&event("start_sent", &w.aid, now));
                         }
@@ -915,6 +926,7 @@ impl Engine {
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
+            if w.sealed && w.exited { self.users.release(&w.child); }
             let pending = w.sealed && !w.outbox.closed();
             self.services.usage(&mut w.windows, now);
             w.upload(&self.hub, &mut self.load, now * 1000);
@@ -963,6 +975,9 @@ impl Engine {
         for row in poll.get("events").list() {
             let key = row.get("id").text();
             if key.starts_with("svc-") { self.services.event(row); continue; }
+            if row.get("op").text() == "exit" && !self.workers.iter().any(|w| w.child == key) {
+                self.users.release(key);
+            }
             if self.watches.event(row) { continue; }
             if let Some(i) = self.parked.iter().position(|p| p.child == key) {
                 if row.get("op").text() == "in" {
@@ -982,6 +997,8 @@ impl Engine {
                 if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
                     req.get("frame").get("type").text() == "fixture_background_kept" {
                     self.watches.keep(&w.aid, &w.bot, w.host.session_id(), req.get("frame"), now)?;
+                    // The detached child still owns its label until its exit event.
+                    w.child.clear();
                     w.keep = false;
                     w.exited = true;
                     w.completion.set("outcome", Json::string("completed"));
@@ -1018,7 +1035,8 @@ impl Engine {
 }
 
 fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64,
-    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>, login_busy: &mut bool) {
+    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>, login_busy: &mut bool,
+    pool: &mut users::Pool, idle: Option<&Parked>) {
     let aid = w.aid.as_str();
     let pending = queue.iter().any(|r| r.aid == aid &&
         matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
@@ -1036,7 +1054,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if !w.goal.ready() || !w.material.ready() { return; }
     if !w.started && now >= w.next_start &&
         !pending {
-        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot, login_busy) {
+        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot, login_busy, pool, idle) {
             w.fail(&reason);
         }
     } else if w.started && !w.voice.enabled() && !w.interrupted &&
@@ -1102,6 +1120,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         repositories: crate::repositories::Manager::new(),
         worktree_maintenance: worktrees::Maintenance::new(),
         disk_maintenance: crate::disk::Maintenance::new(),
+        users: users::Pool::new(&config),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000,
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),

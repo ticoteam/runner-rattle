@@ -129,6 +129,12 @@ The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_
 
 The [loopback fixture](../tests/worktrees/session_sizes.py) compares heartbeat totals with independent Python filesystem queries. It includes a sparse file, links within and across bots, malformed names, symlinked directories, a permission change and more than 200 valid bots. A 750 ms test interval replaces the ordinary 30-minute cadence. The ordinary interval, live mount changes and concurrent hostile replacements remain untested. This pass ran from about 13:12 to 13:15 UTC on 2026-12-28.
 
+## Managed personal rooms
+
+The [managed private room fixture](../tests/worktrees/personal.py) exercises a personal Assistant chat and a personal Make page. A fake Claude child commits, reverts, commits again and writes a loose draft in a disposable clone. It sees committed shared files and no origin. The shared repository retains its uncommitted file and original history. A separate bare comparison clone retains only the initial commit. The page verifies an empty workspace except for its ownership marker. Both directories and their external copy records must disappear after settlement.
+
+The supervisor receives synthetic placeholder variables in a minimal test environment. The fake children require those names to be absent and verify the restricted Git configuration. There are no credentials, push attempts, grant refreshes or helper invocation in this test. The host uses an environment allowlist, so this covers the child boundary and leaves the pinned helper rewriting behavior unverified. A stale memory ledger prevents a personal room at the same path from being allocated or discarded.
+
 ## Memory passes
 
 In a private generated test root, a memory pass requires a registered session branch. It runs in a fresh independent clone at the session's committed HEAD with its origin removed. It cannot use an ordinary task fallback, a warm child, afterwatch or automatic file publication. After provider exit the runner checks both checkout and Git directory identities against a separate owner record. It drops the copy and records changed files or commits in the event stream before terminal settlement. A conflicting registration, changed directory, pending upload, preservation marker, nested checkout or Git lock instead leaves the copy for review.

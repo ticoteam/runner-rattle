@@ -1,4 +1,7 @@
 {
+  "src/execute/tests.rs:1020": ["tests/turn_users.py", "empty synthetic pool records a nonretryable error before starting a provider"],
+  "src/execute/tests.rs:1045": ["tests/turn_users.py", "one busy label, two waits returning the grant, renew and retry without completion"],
+  "src/execute/tests.rs:1078": ["tests/turn_users.py", "idle Pi evicted while a matching session reuses its child, synthetic labels only"],
   "src/execute/tests.rs:955": ["tests/grants.py", "held fallback waits after start_wait and an unreserved response before the second start"],
   "src/execute/tests.rs:5899": ["tests/grants.py", "drain while waiting for an initial or renewed place, one planned handback and durable ack"],
   "src/execute/tests.rs:1867": ["tests/lazy.py", "absent Claude before allocation, Pi on same acknowledged start and no replay on actual exit"],

@@ -172,12 +172,115 @@ def run(root, binary, hub):
     print("PASS diagnostic masks, isolated delivery, rolling caps, transient retry and terminal refusal")
 
 
+CALLS = r'''
+import json, sys
+
+
+def emit(**row):
+    print(json.dumps(row), flush=True)
+
+
+def receive(method):
+    row = json.loads(sys.stdin.readline())
+    assert row["method"] == method
+    return row["id"]
+
+
+def item(turn, event, **call):
+    emit(method="item/" + event, params=dict(threadId="shared", turnId=turn, item=call))
+
+
+emit(id=receive("initialize"), result={})
+receive("initialized")
+emit(id=receive("thread/start"), result=dict(thread=dict(id="shared")))
+for turn in ("earlier", "current"):
+    emit(id=receive("turn/start"), result=dict(turn=dict(id=turn)))
+    emit(method="turn/started", params=dict(threadId="shared", turn=dict(id=turn)))
+    if turn == "earlier":
+        item(turn, "started", type="commandExecution", id="stale", command="demo")
+    else:
+        item("earlier", "completed", type="commandExecution", id="stale", status="failed",
+             command="demo", aggregatedOutput="stale-result", exitCode=2)
+        item(turn, "completed", type="commandExecution", id="good", status="completed",
+             command="demo", aggregatedOutput="unused-result", exitCode=0)
+        item(turn, "completed", type="commandExecution", id="ui", status="failed", exitCode=1,
+             command="demo synthetic-old-marker test",
+             aggregatedOutput="oldline\n" * 45 + "synthetic-new-marker\nlast-result")
+        item(turn, "completed", type="dynamicToolCall", id="node", tool="node", status="failed",
+             arguments=dict(code="fixture synthetic-new-marker"),
+             contentItems=[dict(text="node-result")])
+        item(turn, "completed", type="dynamicToolCall", id="node", tool="node", status="failed",
+             arguments=dict(code="second-copy"), contentItems=[dict(text="second-copy")])
+        item(turn, "completed", type="mcpToolCall", id="mcp", server="sample", tool="demo", status="failed",
+             arguments=dict(path="opaque-input"), result=dict(content=[dict(text="server-result")]))
+    emit(method="turn/completed", params=dict(threadId="shared", turn=dict(id=turn, status="completed")))
+sys.stdin.read()
+'''
+
+
+class Captured(Handler):
+    def do_POST(self):
+        hub = self.server
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        row = json.loads(raw)
+        aid, action = self.path.split("/")[-2:]
+        if any(x.encode() in raw for x in [OLD, NEW, "stale-result", "second-copy", "unused-result", "opaque-input"]):
+            hub.leaked = True
+        if action == "claim" and len(hub.done) == hub.started and hub.started < 2:
+            aid, mask = [("earlier", OLD), ("current", NEW)][hub.started]
+            hub.started += 1
+            return self.reply(dict(attempt=dict(id=aid, bot="demo", prompt=aid, thread_id="shared", lease_seconds=60,
+                             config=dict(runtime="codex"), redact_values=[mask])))
+        if action == "heartbeat":
+            return self.reply(dict(turns_at_once=1, run_diagnostics=True))
+        if action == "events":
+            if any(x in raw for x in (b"output_tail", b"command", b"-result", b"oldline")):
+                hub.leaked = True
+            return self.reply(dict(ack_seq=row["events"][-1]["seq"]))
+        if action == "diagnostics":
+            if aid != "current":
+                hub.leaked = True
+            hub.tools.extend(row.get("failed_tools", []))
+        if action == "complete":
+            hub.done[aid] = row
+        self.reply({})
+        if len(hub.done) == 2 and len(hub.tools) >= 3:
+            hub.finished.set()
+
+
+def calls(root, binary, hub):
+    (root / "fake").mkdir()
+    (root / "fake/codex.py").write_text(CALLS)
+    config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="calls", keep_warm=True,
+                  features=dict(run_diagnostics=True), capacity=1)
+    (root / "runner.json").write_text(json.dumps(config))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        check(hub.finished.wait(30), f"missing calls jobs={len(hub.done)} calls={len(hub.tools)}")
+        check(all(row["outcome"] == "completed" for row in hub.done.values()), "warm continuation")
+        check(not hub.leaked, "stale, repeated or private result")
+        rows = {item["item_id"]: item for item in hub.tools}
+        check(len(hub.tools) == 3 and set(rows) == {"ui", "node", "mcp"}, "accepted failures only")
+        shell = rows["ui"]
+        check(shell["tool"] == "shell" and shell["exit_code"] == 1 and "••••" in shell["command"], "shell fields")
+        check(len(shell["output_tail"].splitlines()) == 40 and shell["output_tail"].endswith("last-result"),
+              "shell tail")
+        check("••••" in rows["node"]["command"] and rows["node"]["output_tail"] == "node-result", "dynamic result")
+        check(rows["mcp"]["command"] == "" and rows["mcp"]["output_tail"] == "server-result", "nested output")
+        print("PASS Codex diagnostics exclude earlier turns, repeated frames and successful calls")
+    finally:
+        child.terminate()
+        check(child.wait(timeout=10) == 0, "calls shutdown")
+
+
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
-        hub.started, hub.tools, hub.tails, hub.done = 0, [], [], {}
-        hub.finished, hub.leaked = Event(), False
-        Thread(target=hub.serve_forever, daemon=True).start()
-        try:
-            run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
-        finally:
-            hub.shutdown()
+    for handler, test in ((Handler, run), (Captured, calls)):
+        with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
+            hub.started, hub.tools, hub.tails, hub.done = 0, [], [], {}
+            hub.finished, hub.leaked = Event(), False
+            Thread(target=hub.serve_forever, daemon=True).start()
+            try:
+                test(Path(tmp), Path(sys.argv[1]).resolve(), hub)
+            finally:
+                hub.shutdown()

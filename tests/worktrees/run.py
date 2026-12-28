@@ -284,6 +284,17 @@ def run(root):
     second.rmdir()
     moved.rename(second)
     call("discard", "roomB", "a2")
+    disputed = registry / "9-synthetic-3-bot-tidy.memory"
+    disputed.write_text("{}")
+    call("personal", "memory-tidy", "ordinary", ok=False)
+    assert disputed.read_text() == "{}"
+    disputed.unlink()
+    ordinary = root / call("personal", "memory-tidy", "ordinary")["workspace_path"]
+    disputed.write_text("{}")
+    call("discard", "memory-tidy", "ordinary", ok=False)
+    assert ordinary.is_dir() and disputed.read_text() == "{}"
+    disputed.unlink()
+    call("discard", "memory-tidy", "ordinary")
     print("personal room isolation and safe disposal passed")
     import conflicts
     conflicts.exercise(root, config, raw_git, call)
@@ -313,3 +324,5 @@ import fallback
 fallback.exercise(BINARY, HOST)
 import memory
 memory.exercise(BINARY, HOST)
+import personal
+personal.exercise(BINARY, HOST)

@@ -83,6 +83,10 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub(crate) fn preparing(&self, handle: u64) -> bool {
+        self.attempts.iter().any(|a| a.active && a.prepared(&self.keeper) == Some(handle))
+    }
+
     pub fn new(config: &Json) -> Self {
         Self {
             now: 0, capacity: number_or(config, "capacity", 1),

@@ -10,7 +10,15 @@ fn paths(root: &str, runner: &str, bot: &str, room: &str) -> Answer<(String, Str
         return Err("Invalid room or bot".to_string());
     }
     let path = format!(".rattle-personal/{}/{}/{}", runner, bot, room);
-    let ledger = format!("{}/{}-{}-{}-{}-{}.copy", storage::directory(root), runner.len(), runner, bot.len(), bot, room);
+    let prefix = format!("{}/{}-{}-{}-{}-", storage::directory(root), runner.len(), runner, bot.len(), bot);
+    if let Some(aid) = room.strip_prefix("memory-") {
+        // A disputed memory owner can outlive its directory. Never let a
+        // normal personal room adopt that location or erase the evidence.
+        if storage::exists(&format!("{prefix}{aid}.memory"))? {
+            return Err("Memory pass owns this private checkout".to_string());
+        }
+    }
+    let ledger = format!("{prefix}{room}.copy");
     Ok((path, ledger))
 }
 

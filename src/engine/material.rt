@@ -144,6 +144,10 @@ impl Worker {
             let path = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
             env.set("TICO_LEASE_FILE", Json::Text(path));
         }
+        env.remove("TICO_FIXTURE_TURN_USER");
+        if let Some(label) = self.admission.user {
+            env.set("TICO_FIXTURE_TURN_USER", Json::Text(label.to_string()));
+        }
         open.set("fixture_env", env);
         Ok(())
     }

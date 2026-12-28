@@ -3,6 +3,7 @@
 use crate::json::Json;
 use super::{files, http, signal, spawn};
 use std::fs;
+mod rpc;
 
 const WORKER: &str = "svc-inbox";
 
@@ -23,7 +24,12 @@ fn request(job: &Json) -> Option<Json> {
     let sub = job.get("subscription");
     let runtime = sub.get("runtime").text();
     let kind = sub.get("kind").text();
-    if !sub.get("synthetic").flag() || sub.has("value") ||
+    if !sub.get("synthetic").flag() ||
+        sub.fields().iter().any(|(key, _)| !matches!(key.as_str(),
+            "synthetic" | "kind" | "runtime" | "billing" | "id" | "encoding")) ||
+        (sub.has("id") && !crate::engine::safe(sub.get("id").text())) ||
+        (sub.has("encoding") && (runtime != "antigravity" ||
+            !matches!(sub.get("encoding").text(), "legacy" | "unified"))) ||
         (sub.has("billing") && sub.get("billing").text() != "subscription") ||
         !matches!((runtime, kind), ("claude", "claude_login" | "claude_token") |
             ("codex", "codex_login") | ("antigravity", "antigravity_login")) {
@@ -47,8 +53,8 @@ fn request(job: &Json) -> Option<Json> {
     Some(frame)
 }
 
-// All three fake children answer in a common, single-result format. There
-// is no tool-call or permission exchange on this input channel.
+// The isolated Claude fixture emits one bounded result. The two interactive
+// formats use the state machine in rpc.rt and never accept tool requests.
 fn result(line: &str) -> Option<String> {
     if line.len() > 262_144 { return None; }
     let answer = Json::parse(line)?;
@@ -87,6 +93,8 @@ pub struct Inbox {
     directory: String,
     deadline: u64,
     child: String,
+    interactive: Option<rpc::Session>,
+    end_by: u64,
     answer: Option<String>,
     invalid: bool,
 }
@@ -159,11 +167,20 @@ impl Inbox {
                     self.invalid = true;
                     return;
                 }
-                self.answer = result(event.get("line").text());
-                self.invalid = self.answer.is_none();
+                let line = event.get("line").text();
+                if let Some(session) = &mut self.interactive {
+                    match session.receive(line) {
+                        Ok(answer) => self.answer = answer,
+                        Err(()) => self.invalid = true,
+                    }
+                } else {
+                    self.answer = result(line);
+                    self.invalid = self.answer.is_none();
+                }
             }
             "exit" => {
                 if self.invalid || event.get("code").stringify() != "0" { self.answer = None; }
+                self.interactive = None;
                 self.child.clear();
                 self.discard();
                 self.stage = "report";
@@ -204,17 +221,32 @@ impl Inbox {
                     self.stage = "running";
                     let cwd = format!("{}/work", self.directory);
                     actions.push(spawn(&self.child, "rewrite", &cwd, Vec::new()));
-                    let mut out = Json::op("out");
-                    out.set("id", Json::string(&self.child));
-                    out.set("frame", frame);
-                    actions.push(out);
-                    let mut close = Json::op("close");
-                    close.set("id", Json::string(&self.child));
-                    actions.push(close);
+                    if frame.get("runtime").text() == "claude" {
+                        actions.push(send(&self.child, Some(frame)));
+                        actions.push(send(&self.child, None));
+                    } else {
+                        self.interactive = Some(rpc::Session::new(frame, &cwd, config));
+                    }
                 }
             }
         }
-        if self.stage == "running" && (self.invalid || now >= self.deadline) {
+        if self.stage == "running" && now < self.deadline {
+            if let Some(session) = &mut self.interactive {
+                for frame in std::mem::take(&mut session.pending) {
+                    if self.invalid && frame.has("method") && frame.get("method").text() != "session/cancel" {
+                        continue;
+                    }
+                    actions.push(send(&self.child, Some(frame)));
+                }
+                if self.answer.is_some() || self.invalid {
+                    actions.push(send(&self.child, None));
+                    self.stage = "ending";
+                    self.end_by = now.saturating_add(150).min(self.deadline);
+                }
+            }
+        }
+        if (self.stage == "running" && (self.invalid || now >= self.deadline)) ||
+            (self.stage == "ending" && now >= self.end_by) {
             self.invalid = true;
             self.stage = "stopping";
             actions.push(signal(&self.child, "KILL"));
@@ -233,4 +265,11 @@ impl Inbox {
         if !self.child.is_empty() { actions.push(signal(&self.child, "KILL")); }
         self.discard();
     }
+}
+
+fn send(child: &str, frame: Option<Json>) -> Json {
+    let mut action = Json::op(if frame.is_some() { "out" } else { "close" });
+    action.set("id", Json::string(child));
+    if let Some(row) = frame { action.set("frame", row); }
+    action
 }
