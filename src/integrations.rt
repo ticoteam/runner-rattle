@@ -3,6 +3,7 @@
 use crate::json::Json;
 
 mod browser;
+pub(crate) use browser::Browser;
 mod searches;
 mod relays;
 
@@ -36,7 +37,7 @@ fn on(value: &Json) -> bool {
         matches!(value.text().trim().to_lowercase().as_str(), "1" | "true" | "on" | "yes")
 }
 
-fn screen(config: &Json, session: &Json) -> Json {
+pub(crate) fn screen(config: &Json, session: &Json) -> Json {
     let env = config.get("screen_override");
     let (enabled, source) = if !env.text().trim().is_empty() { (on(env), "TICO_SCREEN") }
         else if config.has("screen") { (on(config.get("screen")), "runner config") }

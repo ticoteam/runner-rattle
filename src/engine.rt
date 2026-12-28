@@ -212,6 +212,8 @@ impl Engine {
             return Err("invalid or duplicate attempt".to_string());
         }
         crate::state::claim(&self.directory, &attempt)?;
+        self.services.display(&self.config, &mut attempt);
+        let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let task = attempt.get("task").get("id").text();
         let workspace = if attempt.get("personal").flag() {
@@ -235,6 +237,7 @@ impl Engine {
             logical.as_str()
         } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
             && crate::events::voice_call(&attempt).is_empty()
@@ -376,11 +379,11 @@ impl Engine {
                         }
                     }
                     "place" if reply.ok() && body.get("reserved").flag() && !body.get("stop").flag() => {
-                        w.admission.grant = Some(r.sent);
+                        w.admission.reserved(r.sent);
                         w.next_start = now;
                     }
                     "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => w.interrupt(now),
-                    "place" if reply.ok() => w.admission.local = false,
+                    "place" if reply.ok() || reply.retry() => w.admission.release(),
                     "waiting" if reply.status == 422 => {
                         let call = self.hub.send(&format!("attempts/{aid}/start-place"), "",
                             r#"{"waiting":"pre-start requirements"}"#);
@@ -433,7 +436,8 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
-            if self.services.account_changed() { self.beat = now; }
+            self.services.screen_wake(self.events.take("screen"), self.events.screen_pushed());
+            if self.services.readiness_changed() { self.beat = now; }
             for key in ["logins", "refresh", "claude_logins", "keys"] {
                 if self.events.take(key) { self.services.account_hint(key); }
             }
@@ -513,8 +517,8 @@ impl Engine {
                     w.interrupt(now);
                 }
                 if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
-                if w.started && !w.completion.has("outcome") {
-                    w.tick(now)?;
+                if (w.started || w.host.prestart()) && !w.completion.has("outcome") {
+                    if let Err(reason) = w.tick(now) { w.fail(&reason); }
                 }
                 let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
                     self.stopping, state.get("draining").flag());
@@ -526,7 +530,7 @@ impl Engine {
                 w.drive_busy(now, permitted);
                 let prepared = s.get("prepared_handle").number();
                 let allocated = self.parked.iter().find(|p| p.handle == prepared);
-                let held = self.health.held.filter(|_| !w.started && allocated.is_none() && w.admission.body.is_empty());
+                let held = self.health.held.filter(|_| !w.started && !w.host.allocated() && allocated.is_none() && w.admission.body.is_empty());
                 if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     w.poll_material(&self.hub, now);
                 }
@@ -649,8 +653,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
         matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
     if let Some(pct) = held {
         if !pending && now >= w.next_start && w.attempt.has("start_reservation_seconds") {
-            w.admission.grant = None;
-            w.admission.local = false;
+            w.admission.release();
             let mut wait = Json::new();
             wait.set("waiting", Json::Text(format!("computer busy: memory {pct}%")));
             let call = hub.send(&format!("attempts/{aid}/start-place"), "", &wait.stringify());
@@ -662,34 +665,8 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if !w.goal.ready() || !w.material.ready() { return; }
     if !w.started && now >= w.next_start &&
         !pending {
-        w.next_start = now + 1000;
-        w.admission.local = true;
-        if w.attempt.has("start_reservation_seconds") &&
-            !w.admission.valid(now, w.attempt.get("start_reservation_seconds").number()) {
-            let place = if allocated.is_some() { r#"{"harness_allocated":true}"# } else { "{}" };
-            let call = hub.send(&format!("attempts/{aid}/start-place"), "", place);
-            schedule(queue, "place", aid, call, now);
-        } else {
-            // A retry of an ambiguous /started request owns its initial choice.
-            // A child lost before this request may be resumed cold.
-            if w.admission.body.is_empty() {
-                w.prepared_handle = allocated.map(|p| p.handle);
-                let mut thread = allocated.map(|p| p.host.session_id()).unwrap_or("").to_string();
-                if thread.is_empty() {
-                    if let Err(reason) = crate::state::continuity::restore(&w.attempt, &w.directory) {
-                        w.fail(&reason);
-                        return;
-                    }
-                    thread = crate::turn::session(&w.attempt, &w.directory);
-                    if thread.is_empty() { thread = w.attempt.get("thread_id").text().to_string(); }
-                }
-                if let Err(reason) = w.admission.prepare(&thread, allocated.is_some(), snapshot) {
-                    w.fail(&reason);
-                    return;
-                }
-            }
-            let call = hub.send(&format!("attempts/{aid}/started"), &w.admission.key(aid), &w.admission.body);
-            schedule(queue, "started", aid, call, now);
+        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot) {
+            w.fail(&reason);
         }
     } else if w.started && !w.voice.enabled() && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
         !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {

@@ -1,0 +1,193 @@
+"""Opt-in synthetic display and browser session schedules."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+assert __debug__
+binary = Path(sys.argv[1]).resolve()
+supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
+page = dict(url="http://127.0.0.1:8756/page", elements=[dict(role="link", href="unused")])
+config = dict(synthetic_screen=True, screen=True, fake_vnc=True, runner_id="sim",
+              projects_dir="bots", synthetic_integrations=dict(
+                  displays=[dict(bot="demo", display=":121"), dict(bot="bad", display=":7")],
+                  pages=[page], browser_version="123"))
+features = dict(features=dict(screen_v1=True, screen_displays_v1=True))
+session = dict(session_id="demo", control=True, authorized=True, display=":121")
+sessions = dict(sessions=[session, dict(session), dict(session, session_id="../skip"),
+                          dict(session_id="view", control=True)])
+
+
+def replay(root, settings, events):
+    query = dict(config=settings, events=events)
+    run = subprocess.run([binary, "--services"], input=json.dumps(query) + "\n", cwd=root,
+                         env={"TICO_SYNTHETIC": "1", "HOME": str(root)}, text=True,
+                         capture_output=True, check=True, timeout=15)
+    return [row["actions"] for row in json.loads(run.stdout)["states"]]
+
+
+def answer(tag, body, status=200):
+    return dict(id="svc-optional", op="answer", tag=tag, status=status, body=body)
+
+
+def tick(ms):
+    return dict(op="tick", at_ms=ms)
+
+
+def timing(root):
+    rows = replay(root, config, [
+        tick(0), answer("features", features), dict(op="screen_wake", pushed=True), tick(1),
+        answer("sessions", sessions), tick(2), dict(op="readiness"), tick(19999), tick(20001),
+        answer("sessions", sessions), tick(20002), dict(op="screen_wake", pushed=False), tick(20003),
+        answer("sessions", {}), tick(30002), tick(30003), dict(op="shutdown"),
+    ])
+    assert rows[0][0]["path"] == "runners/desired"
+    assert rows[3][0]["path"] == "runners/me/screen/sessions"
+    assert [row["args"] for row in rows[5]] == [["demo", "control", ":121"], ["view", "view", ":99"]]
+    assert rows[6][0]["screen"]["displays"] == [{"bot": "demo", "display": ":121"}]
+    assert not rows[7] and rows[8] == rows[3] and not rows[10]
+    assert rows[12] == rows[3] and not rows[14] and rows[15] == rows[3]
+    assert [row["signal"] for row in rows[16]] == ["KILL", "KILL"]
+    absent = replay(root, dict(config, fake_vnc=False),
+                    [tick(0), answer("features", features), tick(2), dict(op="readiness")])
+    assert not absent[2] and absent[-1][0]["screen"] == dict(available=False, reason="VNC is not running")
+    off = replay(root, config, [tick(0), answer("features", {}, 404), tick(2), dict(op="readiness")])
+    assert not off[2] and "screen" not in off[-1][0]
+    rows = replay(root, dict(config, synthetic_screen=False, synthetic_browser=True), [
+        tick(0), answer("commands", {}, 503), tick(999), tick(1000),
+        answer("commands", {}, 404), tick(300999), tick(301000),
+        answer("commands", {"commands": []}), tick(305999), tick(306000),
+    ])
+    assert rows[0][0]["path"] == "runner-browser-commands?wait=25"
+    assert not rows[2] and not rows[5] and not rows[8] and rows[0] == rows[3] == rows[6] == rows[9]
+    def display(aid):
+        attempt = dict(id=aid, bot="bot:demo", integrations=dict(screen=True))
+        return dict(op="display", attempt=attempt)
+    rows = replay(root, config, [
+        tick(0), answer("features", features), display("a"), display("b"), display("a"),
+        dict(op="readiness"), dict(op="display_end", id="a"), display("c"),
+        dict(op="display_end", id="b"), dict(op="display_end", id="c"), dict(op="readiness"),
+    ])
+    assert [rows[i] for i in (2, 3, 4, 7)] == [["122"], ["123"], ["122"], ["122"]]
+    assert [d["display"] for d in rows[5][0]["screen"]["displays"]] == [":122", ":123", ":121"]
+    assert len(rows[-1][0]["screen"]["displays"]) == 1
+    disabled = dict(config, synthetic_integrations=dict(turn_displays="OFF"))
+    assert replay(root, disabled, [display("a")]) == [[None]]
+
+
+class Hub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, code=200):
+        payload = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        if self.path.endswith("/runners/desired"):
+            self.reply(features)
+        elif self.path.endswith("/runners/me/screen/sessions"):
+            self.reply(sessions)
+        elif self.path.endswith("/runner-browser-commands?wait=25"):
+            self.server.reads += 1
+            commands = [
+                dict(id="first", verb="open", profile="test", args=dict(url=page["url"])),
+                dict(id="read", verb="read", profile="test"),
+                dict(id="bad", verb="fill", profile="test", value="must-be-omitted"),
+                dict(id="late", verb="open", profile="test", expires_in=0),
+            ] if self.server.reads == 1 else []
+            self.reply(dict(commands=commands))
+        else:
+            self.reply([])
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/jobs/claim") and not self.server.claimed:
+            self.server.claimed = True
+            self.reply(dict(attempt=dict(id="holder", bot="demo", prompt="fixture",
+                       config=dict(runtime="pi"), integrations=dict(screen=True), lease_seconds=60)))
+            return
+        if self.path.endswith("/attempts/holder/events"):
+            self.reply(dict(ack_seq=body["events"][-1]["seq"]))
+            return
+        if self.path.endswith("/attempts/holder/complete"):
+            self.server.result = body
+        if self.path.endswith("/runners/heartbeat"):
+            self.server.beats.append(body)
+        if self.path.endswith("/report"):
+            name = self.path.split("/")[-2]
+            self.server.reports.setdefault(name, []).append((self.headers["Idempotency-Key"], body))
+            if name == "read" and len(self.server.reports[name]) == 1:
+                self.reply({}, 503)
+                return
+        self.reply({})
+
+
+def exercise(root, server):
+    (root / "fake").mkdir()
+    (root / "fake/screen.py").write_text("""
+import pathlib, sys
+session, mode, display = sys.argv[1:]
+pathlib.Path(session).write_text(mode + " " + display)
+""")
+    (root / "fake/pi.py").write_text("""
+import os, sys, json
+assert "DISPLAY" not in os.environ
+for line in sys.stdin:
+    if json.loads(line).get("type") == "prompt":
+        label = os.environ["TICO_FIXTURE_DISPLAY"]
+        print(json.dumps(dict(type="message_end",message=dict(role="assistant",content=label))),flush=True)
+        print(json.dumps(dict(type="agent_settled")),flush=True)
+""")
+    server.result, server.claimed = {}, False
+    server.reports, server.reads, server.beats = {}, 0, []
+    settings = dict(config, synthetic_browser=True, url=f"http://127.0.0.1:{server.server_port}")
+    (root / "runner.json").write_text(json.dumps(settings))
+    child = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 12
+        reports = server.reports
+        while not (server.result and len(reports.get("read", [])) == 2 and server.reads >= 2 and
+                   (root / "demo").is_file() and (root / "view").is_file() and any(
+                       b["readiness"]["browser"]["open"] == 1 and "screen_v1" in b["capabilities"]
+                       for b in server.beats)):
+            assert time.monotonic() < end, "optional fixtures did not settle"
+            time.sleep(.02)
+        assert (root / "demo").read_text() == "control :121"
+        assert server.result["outcome"] == "completed" and server.result["text"] == "122"
+        assert (root / "view").read_text() == "view :99"
+        assert "browser_v1" in server.beats[0]["capabilities"]
+        assert "screen_v1" not in server.beats[0]["capabilities"]
+        assert "must-be-omitted" not in json.dumps(reports)
+        assert reports["first"] == [("browser-report-first", dict(ok=True, signed_in=None))]
+        assert reports["bad"][0][1]["error"] == "credentials_disabled"
+        assert reports["late"][0][1]["error"] == "expired"
+        first, second = reports["read"]
+        assert first == second and first[0] == "browser-report-read"
+        assert json.loads(first[1]["text"]) == [dict(role="link", ref="e1")]
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+    assert child.returncode == 0
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-optional-", dir="/tmp") as tmp:
+    folder = Path(tmp)
+    timing(folder)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
+        thread = threading.Thread(target=hub.serve_forever, daemon=True)
+        thread.start()
+        try:
+            exercise(folder, hub)
+        finally:
+            hub.shutdown()
+            thread.join(timeout=5)
+print("Synthetic display and browser capability negotiation, polling, reporting and retry passed")

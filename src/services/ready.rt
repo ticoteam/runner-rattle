@@ -368,6 +368,12 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     if config.has("harness_versions") { doc.set("harnesses", super::releases::report(config)); }
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
+    if config.get("synthetic_screen").flag() && config.has("screen_report") {
+        doc.set("screen", config.get("screen_report").clone());
+    }
+    if config.get("synthetic_browser").flag() && config.has("browser_report") {
+        doc.set("browser", config.get("browser_report").clone());
+    }
     let compute = config.get("compute");
     if matches!(compute.get("plain"), Json::Flag(_)) {
         let mut clean = Json::new();

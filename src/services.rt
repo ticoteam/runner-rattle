@@ -8,6 +8,7 @@ mod gzip;
 mod files;
 mod inbox;
 mod jobs;
+mod optional;
 mod probes;
 mod ready;
 mod releases;
@@ -59,6 +60,7 @@ struct Pending {
 
 pub struct Services {
     artifacts: artifacts::Outbox,
+    optional: optional::Optional,
     accounts: crate::accounts::Accounts,
     now: u64,
     jobs: jobs::Jobs,
@@ -73,6 +75,7 @@ impl Services {
     pub fn new() -> Self {
         Self {
             artifacts: artifacts::Outbox::default(),
+            optional: optional::Optional::default(),
             accounts: crate::accounts::Accounts::default(),
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
             inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
@@ -90,10 +93,13 @@ impl Services {
     pub fn completed(&mut self, config: &Json, attempt: &Json) {
         self.artifacts.completed(config, attempt);
     }
-    pub fn account_changed(&mut self) -> bool { self.accounts.changed() }
+    pub fn readiness_changed(&mut self) -> bool { self.accounts.changed() | self.optional.changed() }
+    pub fn screen_wake(&mut self, hint: bool, pushed: bool) { self.optional.wake(hint, pushed); }
+    pub fn display(&mut self, config: &Json, attempt: &mut Json) { self.optional.display(config, attempt); }
     pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
     pub fn account_end(&mut self, aid: &str, park: bool, now: u64) {
+        self.optional.release(aid);
         self.accounts.end(aid, park, now);
     }
     pub fn account_keepers(&mut self, parked: &Json) { self.accounts.keepers(parked); }
@@ -109,6 +115,7 @@ impl Services {
     }
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
         self.accounts.project(config, now);
+        self.optional.project(config);
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
         if config.has("job_probe") {
             let report = self.jobs.compute(config);
@@ -129,7 +136,9 @@ impl Services {
 
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
-        if id.starts_with("svc-auth-") {
+        if id.starts_with("svc-optional") {
+            self.optional.event(e, self.now);
+        } else if id.starts_with("svc-auth-") {
             self.accounts.event(e, self.now);
         } else if id.starts_with("svc-inbox") {
             self.accounts.event(e, self.now);
@@ -146,6 +155,7 @@ impl Services {
     fn plan(&mut self, config: &Json, assignments: &Json) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.tick(config, self.now, &mut actions);
+        self.optional.tick(config, self.now, self.jobs.closing, &mut actions);
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
         if config.get("synthetic_inbox").flag() && self.accounts.shared_due(self.now) { self.inbox.hint(); }
         self.inbox.tick(config, self.now, self.jobs.closing, &self.accounts.plans.report(), &mut actions);
@@ -209,6 +219,7 @@ impl Services {
     fn stop(&mut self) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.shutdown(&mut actions);
+        self.optional.shutdown(&mut actions);
         self.accounts.shutdown(&mut actions);
         self.inbox.shutdown(&mut actions);
         self.watchers.shutdown(&mut actions);
@@ -241,6 +252,7 @@ pub fn request(input: &Json) -> Json {
         settings.set("compute", report);
     }
     state.accounts.project(&mut settings, 0);
+    state.optional.project(&mut settings);
     out.set("readiness", readiness(&settings, assignments));
     let mut published = Json::new();
     let mut page = Json::new();
@@ -257,6 +269,17 @@ pub fn request(input: &Json) -> Json {
             "accepted" => publish(&mut published, &page),
             "mcp" => actions.push(mcp_for_run(&settings, e.get("assignment"))),
             "release" => actions.push(releases::inspect(e)),
+            "screen_wake" => state.screen_wake(e.get("hint").flag(), e.get("pushed").flag()),
+            "display" => {
+                let mut attempt = e.get("attempt").clone();
+                state.display(&settings, &mut attempt);
+                actions.push(attempt.get("fixture_environment").get("TICO_FIXTURE_DISPLAY").clone());
+            }
+            "display_end" => state.optional.release(e.get("id").text()),
+            "readiness" => {
+                state.optional.project(&mut settings);
+                actions.push(readiness(&settings, assignments));
+            }
             "probe" => {
                 if e.has("job_probe") { settings.set("job_probe", e.get("job_probe").clone()); }
                 actions.push(state.jobs.compute(&settings));

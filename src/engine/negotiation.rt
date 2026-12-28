@@ -34,7 +34,9 @@ pub fn capabilities(config: &Json) -> Json {
             "compute_jobs_v1" => config.has("job_probe"),
             "compute_jobs_v2" => config.get("compute").get("plain").flag(),
             "inbox_rewrites_v1" | "inbox_rewrites_v2" => config.get("synthetic_inbox").flag(),
-            "screen_v1" => config.get("screen").flag(),
+            "screen_v1" => config.get("screen_report").get("available").flag(),
+            "browser_v1" => config.get("browser_report").get("chrome").flag() ||
+                config.get("fixture_capabilities").list().iter().any(|v| v.text() == name),
             "burst_lease_v1" => config.get("burst_managed").flag(),
             "relay_hints_v1" | "voice_inputs_v1" => config.get("synthetic_events").flag(),
             "push_hints_v1" => config.get("sync_bots").flag() && config.get("synthetic_events").flag(),

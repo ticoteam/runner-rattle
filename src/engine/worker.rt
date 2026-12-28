@@ -116,10 +116,21 @@ impl Worker {
     }
 
     pub fn start(&mut self, now: u64) -> Result<(), String> {
-        crate::state::running(&self.directory, &self.aid)?;
-        self.mark("started", now);
-        self.started = true;
+        if !self.started {
+            crate::state::running(&self.directory, &self.aid)?;
+            self.mark("started", now);
+            self.started = true;
+        }
         if self.voice.enabled() { return Ok(()); }
+        if self.admission.lost_continuation {
+            self.interrupted = true;
+            return Err("Capacity continuation requires its original session. Held for review".to_string());
+        }
+        if !self.host.prestart() { self.open_host(now)?; }
+        self.compact_or_begin(now)
+    }
+
+    pub(super) fn open_host(&mut self, now: u64) -> Result<(), String> {
         self.timings.harness(false);
         let mut open = self.attempt.get("config").clone();
         if !matches!(open, Json::Object(_)) { open = Json::new(); }
@@ -137,6 +148,11 @@ impl Worker {
                 self.attempt.set("_replaced", Json::Flag(true));
                 String::new()
             };
+        if !self.started && !self.attempt.get("continue_thread").text().is_empty()
+            && self.attempt.get("continue_thread").text() != session {
+            self.admission.lost_continuation = true;
+            return Ok(());
+        }
         self.require_thread(&session)?;
         self.prepare_session(&session)?;
         self.replacement_notice(now)?;
@@ -148,15 +164,18 @@ impl Worker {
         open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
-        let thread = if self.admission.thread.is_empty() || !self.recovery.replacement.is_empty() ||
-            self.completion.has("fallback") { id()? } else { self.admission.thread.clone() };
+        let supplied = self.attempt.get("thread_id").text();
+        let thread = if !self.recovery.replacement.is_empty() || self.completion.has("fallback") {
+            id()?
+        } else if !self.admission.thread.is_empty() { self.admission.thread.clone() }
+        else if !supplied.trim().is_empty() { supplied.to_string() }
+        else { id()? };
         open.set("thread_id", Json::Text(thread));
         open.set("home", Json::string(&self.directory));
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
         self.prepare_material(&mut open)?;
-        self.handle(&open, now)?;
-        self.compact_or_begin(now)
+        self.handle(&open, now)
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
@@ -352,7 +371,7 @@ impl Worker {
         }
         if self.recovery.restarting { return Ok(()); }
         let session = self.host.session_id();
-        if !session.is_empty() && self.completion.get("thread_id").text() != session {
+        if self.started && !session.is_empty() && self.completion.get("thread_id").text() != session {
             if !turn::remember(&self.attempt, &self.directory, session) {
                 return Err("session state unavailable".to_string());
             }
@@ -431,6 +450,11 @@ impl Worker {
             completion.set("primary_limited", Json::Flag(true));
         }
         self.completion = completion;
+        if !self.started {
+            self.admission.restart();
+            self.next_start = now;
+            return Ok(());
+        }
         self.start(now)
     }
 

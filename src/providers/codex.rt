@@ -79,6 +79,37 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     }
 }
 
+pub fn setup(h: &mut Host, out: &mut Vec<Json>) {
+    let dir = h.config.get("skills_dir").text();
+    if dir.is_empty() {
+        select_thread(h, out);
+    } else {
+        let roots = Json::List(vec![s(&format!("{dir}/.claude/skills"))]);
+        h.call(out, "skills/extraRoots/set", obj(vec![("extraRoots", roots)]));
+    }
+}
+
+fn select_thread(h: &mut Host, out: &mut Vec<Json>) {
+    let mut args = policy(h);
+    args.set("sandbox", s("danger-full-access"));
+    let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);
+    let setting = h.config.get("compact_at");
+    let threshold = setting.number().max(setting.text().trim().parse::<u64>().unwrap_or(0));
+    let mut config = obj(vec![("shell_environment_policy", env), ("features.memories", Json::Flag(false)),
+        ("model_auto_compact_token_limit", n(if threshold == 0 { 250000 } else { threshold }))]);
+    if !h.effort.is_empty() { config.set("model_reasoning_effort", s(&h.effort)); }
+    let servers = mcp::settings(h);
+    if !servers.fields().is_empty() { config.set("mcp_servers", servers); }
+    args.set("config", config);
+    if h.session.is_empty() {
+        h.call(out, "thread/start", args);
+    } else {
+        args.set("threadId", s(&h.session));
+        if h.prestart { args.set("excludeTurns", Json::Flag(true)); }
+        h.call(out, "thread/resume", args);
+    }
+}
+
 fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let key = frame.get("id").number().to_string();
     if h.steer_ids.has(&key) && h.active {
@@ -91,7 +122,8 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         }
         return;
     }
-    if frame.get("id").number() != h.rpc || !h.active || h.waiting.is_empty() { return; }
+    if frame.get("id").number() != h.rpc || (!h.active && !h.prestart) ||
+        !h.running || h.closing || h.waiting.is_empty() { return; }
     let result = frame.get("result");
     if !null(frame.get("error")) && h.waiting != "skills/extraRoots/set" {
         if h.waiting == "thread/goal/set" && h.goal.get("action").text() == "pause" {
@@ -105,38 +137,18 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         return;
     }
     match h.waiting.as_str() {
-        "initialize" | "skills/extraRoots/set" => {
-            if h.waiting == "initialize" {
-                h.keeps_context = context::retained(result.get("userAgent").text());
-                send(out, rpc("initialized", Json::new(), 0));
-                let dir = h.config.get("skills_dir").text();
-                if !dir.is_empty() {
-                    let roots = Json::List(vec![s(&format!("{dir}/.claude/skills"))]);
-                    h.call(out, "skills/extraRoots/set", obj(vec![("extraRoots", roots)]));
-                    return;
-                }
-            }
-            let mut args = policy(h);
-            args.set("sandbox", s("danger-full-access"));
-            let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);
-            let setting = h.config.get("compact_at");
-            let threshold = setting.number().max(setting.text().trim().parse::<u64>().unwrap_or(0));
-            let mut config = obj(vec![("shell_environment_policy", env), ("features.memories", Json::Flag(false)),
-                ("model_auto_compact_token_limit", n(if threshold == 0 { 250000 } else { threshold }))]);
-            if !h.effort.is_empty() { config.set("model_reasoning_effort", s(&h.effort)); }
-            let servers = mcp::settings(h);
-            if !servers.fields().is_empty() { config.set("mcp_servers", servers); }
-            args.set("config", config);
-            if h.session.is_empty() {
-                h.call(out, "thread/start", args);
-            } else {
-                args.set("threadId", s(&h.session));
-                h.call(out, "thread/resume", args);
-            }
+        "initialize" => {
+            h.keeps_context = context::retained(result.get("userAgent").text());
+            send(out, rpc("initialized", Json::new(), 0));
+            h.waiting.clear();
+            if !h.prestart || h.thread_requested { setup(h, out); }
+            else { h.setup_since = None; }
         }
+        "skills/extraRoots/set" => select_thread(h, out),
         "thread/start" | "thread/resume" => {
             let offered = result.get("thread").get("id").text();
-            if offered.is_empty() || (h.waiting == "thread/resume" && offered != h.session.as_str()) {
+            if offered.trim().is_empty() || (h.prestart && offered.chars().count() > 200) ||
+                (h.waiting == "thread/resume" && offered != h.session.as_str()) {
                 let mut refused = failure(if offered.is_empty() { "Missing thread id" }
                     else { "Provider returned the wrong thread" });
                 refused.set("mismatch", Json::Flag(true));
@@ -145,7 +157,11 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
                 h.stop(out, true);
             } else {
                 h.thread = offered.to_string();
-                prompt(h, out);
+                if h.prestart {
+                    h.waiting.clear();
+                    h.prepared = true;
+                    h.setup_since = None;
+                } else { prompt(h, out); }
             }
         }
         "turn/start" => {
@@ -438,6 +454,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let method = frame.get("method").text();
     if method.is_empty() { response(h, out, frame); return; }
     if !null(frame.get("id")) { respond(h, out, frame); return; }
+    if h.prestart { return; }
     let p = frame.get("params");
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();

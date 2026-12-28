@@ -253,7 +253,12 @@ impl Outbox {
             self.broken = true;
             return false;
         }
-        if self.sqlite && crate::state::mirror(&self.directory, &self.aid, &record).is_err() {
+        // The request boundary and previous ack are durable together above.
+        // A range reservation has no separate SQLite representation. Never
+        // put its ack-only UPDATE ahead of an already committed control row.
+        // The next batch, seal or idle checkpoint mirrors the cumulative ack.
+        if self.sqlite && op != "sending" &&
+            crate::state::mirror(&self.directory, &self.aid, &record).is_err() {
             // A committed journal prefix repairs the interrupted transaction.
             self.broken = true;
             return false;

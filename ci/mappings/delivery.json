@@ -1,4 +1,5 @@
 {
+  "src/upload_pace/streamed.rs:669": ["tests/state/run.py", "stalled_ack holds a SQLite writer past first acknowledgement and requires the committed tool upload before release, then repeats across SIGKILL"],
   "src/afterwatch.rs:457": ["tests/afterwatch/run.py", "limit kills both retained synthetic processes and reports both exit statuses"],
   "src/afterwatch.rs:627": ["tests/afterwatch/run.py", "late posts redacted text and questions for a parked fake Pi attempt, without observing wake outcome"],
   "src/afterwatch.rs:652": ["tests/afterwatch/run.py", "crash restores persisted metadata after SIGKILL and retries the same withheld notification"],
@@ -59,5 +60,8 @@
   "src/repositories.rs:3321": ["tests/repositories/run.py", "independent malformed mirror and synchronize retained stale ref lock"],
   "src/repositories.rs:3282": ["tests/repositories/run.py", "independent skips a busy repository gate and updates another"],
   "src/state.rs:861": ["tests/state/run.py", "retention_and_refresh preserves a completed result and skips the already synced attempt after an intervening assignment read"],
+  "src/state.rs:698": ["tests/state/run.py", "session_changes clears stale runtime and side mappings while keeping unrelated bot, room, profile and task rows"],
+  "src/state.rs:809": ["tests/state/run.py", "session_changes observes a first nonzero epoch before start, then the replacement session resumes at the same epoch"],
+  "src/state.rs:1100": ["tests/state/run.py", "sqlite_release reports actual host and pinned image SQLite versions, mismatches remain an explicit gap"],
   "src/state.rs:895": ["tests/state/run.py", "retention_and_refresh checks two capped removals, input and event cleanup and majority-free startup vacuum"]
 }

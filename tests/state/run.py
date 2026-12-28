@@ -44,6 +44,17 @@ REQUEST = definitions("requests.json")
 ANSWER = definitions("wire.json")
 
 
+def sqlite_release():
+    versions = subprocess.check_output(["git", "-C", sys.argv[2], "show", PIN + ":docker/versions.env"],
+                                       text=True)
+    pin, = re.findall(r"""^SQLITE_VERSION=["']?([0-9]+(?:\.[0-9]+)+)["']?[ \t]*(?:#.*)?$""", versions, re.M)
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        actual, = db.execute("SELECT sqlite_version()").fetchone()
+    assert actual == sqlite3.sqlite_version
+    print("SQLite host and pinned image versions", actual, pin,
+          "same" if actual == pin else "known mismatch", flush=True)
+
+
 def closed(shape, obj):
     assert set(shape["required"]) <= obj.keys() <= shape["properties"].keys()
 
@@ -116,6 +127,8 @@ class Hub(Endpoint):
             return self.answer(dict(turns_at_once=1, features=hub.features))
         if path == "jobs/claim" and not hub.claimed:
             hub.claimed = True
+            if hub.session_job:
+                return self.answer(dict(attempt=hub.session_job))
             return self.answer(dict(attempt=dict(id="active", bot="pi", prompt="synthetic",
                                                  attempt_credential="synthetic-only",
                                                  config=dict(runtime="pi"), lease_seconds=90)))
@@ -125,6 +138,7 @@ class Hub(Endpoint):
                 hub.transfers.append((self.headers.get("Idempotency-Key"), aid, operation, body))
             if operation == "started":
                 hub.launches.append(aid)
+                hub.thread = body.get("thread_id")
                 hub.starting.set()
                 hub.accept.wait(8)
             if operation == "renew" and hub.lose.is_set():
@@ -137,6 +151,20 @@ class Hub(Endpoint):
             if operation == "events":
                 if aid == "gap":
                     return self.refusal(409, "event_gap")
+                if hub.stall:
+                    kinds = {event["kind"] for event in body["events"]}
+                    if "delta" in kinds and not hub.first.is_set():
+                        hub.first.set()
+                        hub.allow_first.wait(8)
+                    if "tool" in kinds and not hub.control.is_set():
+                        hub.arrived = time.monotonic()
+                        hub.control.set()
+                        if hub.stall == "stall-crash":
+                            # The first tool upload was stored. Lose its
+                            # answer, then accept the duplicate after restart.
+                            hub.release_control.wait(8)
+                            self.close_connection = True
+                            return
                 hub.rows.setdefault(aid, []).extend(body["events"])
                 answer = dict(ack_seq=body["events"][-1]["seq"], historical=hub.lost.is_set())
                 closed(ANSWER["EventsAnswer"], answer)
@@ -423,6 +451,130 @@ def legacy_wire(root, hub):
     assert not hub.launches
 
 
+def stalled_ack(root, hub):
+    state = root / "state-test"
+    for name in ("first", "allow_first", "control", "release_control"):
+        setattr(hub, name, threading.Event())
+    script = PI.replace("    delta('one')", """
+    for i in range(5):
+        delta(str(i))
+    while not (home/'queue-tool').exists():
+        time.sleep(.005)
+    emit(type='tool_execution_start', toolName='fixture')
+    """)
+    (root / "fake/pi.py").write_text(script)
+    hub.accept.set()
+    interrupted = hub.stall == "stall-crash"
+    with running(root) as proc:
+        try:
+            wait_for(hub.first.is_set, proc)
+            (root / "queue-tool").touch()
+            wait_for(lambda: select(state, "SELECT seq FROM events WHERE kind='tool'"), proc)
+            # The queue and tool are committed. Withhold the previous answer
+            # until an independent connection really owns the write lock.
+            with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+                db.execute("BEGIN IMMEDIATE")
+                old_ack = db.execute("SELECT ack FROM attempts WHERE id='active'").fetchone()[0]
+                began = time.monotonic()
+                hub.allow_first.set()
+                assert hub.control.wait(.8), "control upload blocked behind previous SQL acknowledgement"
+                assert 0 <= hub.arrived - began < .8
+                assert select(state, "SELECT ack FROM attempts WHERE id='active'") == [(old_ack,)]
+                if interrupted:
+                    crash(proc, BINARY)
+                    assert in_flight(state) == 1
+                else:
+                    time.sleep(max(0, 1.05 - (time.monotonic()-began)))
+                    assert proc.poll() is None and in_flight(state) == 1
+                db.rollback()
+            if not interrupted:
+                (root / "append").touch()
+                wait_for(lambda: phase(state) == "synced", proc)
+        finally:
+            hub.allow_first.set()
+            hub.release_control.set()
+    if interrupted:
+        with running(root) as proc:
+            wait_for(lambda: phase(state) == "synced", proc)
+    assert hub.launches == ["active"]
+    events = [(key, body) for key, _, op, body in hub.transfers if op == "events"]
+    controls = [(key, body) for key, body in events if any(e["kind"] == "tool" for e in body["events"])]
+    assert len(controls) == (2 if interrupted else 1)
+    assert controls[0] == controls[-1]
+    stored = [dict(seq=seq, kind=kind, payload=json.loads(payload)) for seq, kind, payload in
+              select(state, "SELECT seq,kind,payload FROM events WHERE attempt_id='active' ORDER BY seq")]
+    assert hub.rows["active"] == stored
+    assert select(state, "SELECT ack FROM attempts WHERE id='active'") == [(len(stored),)]
+    result, = hub.completed["active"]
+    assert result["last_seq"] == len(stored)
+    assert result["outcome"] == ("interrupted" if interrupted else "completed")
+    assert in_flight(state) == 0
+
+
+def session_changes(root, hub):
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    # Pi confirms a newly allocated thread before its first output.
+    script = PI.replace("    delta('one')",
+                        "    emit(type='session', id=sys.argv[sys.argv.index('--session-id')+1])\n    delta('one')")
+    (root / "fake/pi.py").write_text(script)
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    def scoped(profile):
+        return "scoped:" + json.dumps(["pi", "pi", profile, "", "bot", "side"], separators=(",", ":"))
+
+    with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        db.executemany("INSERT INTO sessions VALUES(?,?,?,?)", [
+            ("pi", "bot", "pi", "original"), ("pi", "bot", "codex", "alternate"),
+            ("pi", "bot#side:small", "claude", "legacy-side"),
+            ("pi", scoped(""), "pi", "scoped-side"),
+            ("pi", scoped("separate"), "pi", "protected"),
+            ("pi", "task:separate", "pi", "task"),
+            ("other", "bot", "pi", "another-bot"),
+            ("pi", "conversation:room", "pi", "old-room"),
+            ("pi", "conversation:room#side:small", "codex", "room-side"),
+            ("pi", "conversation:room2", "pi", "neighbor"),
+        ])
+        db.execute("INSERT INTO session_epochs VALUES(?,?,?,?)", ("pi", "\0computer", "conversation:room", 0))
+        db.commit()
+    (root / "append").touch()
+    previous = None
+    for n in (1, 2, 3):
+        aid = f"epoch-{n}"
+        job = dict(id=aid, bot="pi", prompt="synthetic", config=dict(runtime="pi"), lease_seconds=90)
+        if n == 3:
+            job.update(conversation=dict(id="room"), session_fence=2, session_epoch=0)
+            job["config"]["session"] = "task"
+        else:
+            job["bot_session_epoch"] = 1
+        hub.session_job = job
+        hub.claimed = False
+        hub.starting.clear()
+        hub.accept.clear()
+        with running(root) as proc:
+            wait_for(hub.starting.is_set, proc)
+            # Observe deletion before the first provider can save a new
+            # thread. Every runtime and only this exact room are affected.
+            remaining = {t for t, in select(state, "SELECT thread FROM sessions")}
+            assert {"protected", "neighbor", "task", "another-bot"} <= remaining
+            assert not {"original", "alternate", "legacy-side", "scoped-side"} & remaining
+            if n == 1:
+                assert {"old-room", "room-side"} <= remaining
+                assert hub.thread and hub.thread != "original"
+            elif n == 2:
+                assert previous and hub.thread == previous
+            else:
+                assert not {"old-room", "room-side"} & remaining
+                assert previous in remaining
+                assert select(state, "SELECT epoch FROM session_epochs WHERE session='conversation:room' AND epoch=2") == [(2,)]
+            hub.accept.set()
+            wait_for(lambda: select(state, "SELECT count(*) FROM attempts WHERE phase='synced'") == [(n,)], proc)
+            assert hub.completed[aid][0]["outcome"] == "completed"
+        if n == 1:
+            previous, = select(state, "SELECT thread FROM sessions WHERE bot='pi' AND conversation='bot'")[0]
+    assert select(state, "SELECT epoch FROM session_epochs WHERE session='bot' AND bot='pi' AND conversation_id=''") == [(1,)]
+
+
 def storage_guards(root):
     sys.path.insert(0, str(TESTS.parent))
     import sqlite_bridge
@@ -471,6 +623,8 @@ def exercise(root, hub, case):
     (root / "runner.json").write_text(json.dumps(config))
     hub.claimed, hub.launches, hub.rows, hub.completed = False, [], {}, {}
     hub.transfers = []
+    hub.session_job = None
+    hub.stall = case if case in ("stall", "stall-crash") else None
     hub.features = dict(run_timings=case in ("complete", "loss"), run_timings_turn=case == "complete")
     hub.starting, hub.accept = threading.Event(), threading.Event()
     hub.lose, hub.lost = threading.Event(), threading.Event()
@@ -484,6 +638,10 @@ def exercise(root, hub, case):
             retention_and_refresh(root, hub)
         elif case == "legacy-wire":
             legacy_wire(root, hub)
+        elif hub.stall:
+            stalled_ack(root, hub)
+        elif case == "sessions":
+            session_changes(root, hub)
         else:
             active(root, hub, case)
         wire_checks(hub)
@@ -494,10 +652,11 @@ def exercise(root, hub, case):
         hub.shutdown()
 
 
+sqlite_release()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 
-for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire"):
+for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash", "sessions"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

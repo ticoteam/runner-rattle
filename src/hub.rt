@@ -15,6 +15,7 @@ pub struct Call {
     written: usize,
     response: Vec<u8>,
     started: Instant,
+    timeout: Duration,
 }
 
 impl Reply {
@@ -56,6 +57,9 @@ impl Hub {
     fn begin(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool) -> Call {
         let mut call = Call {
             socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
+            timeout: Duration::from_secs(if path == "runner-browser-commands?wait=25" && body.is_empty() {
+                40
+            } else { 10 }),
         };
         if path.is_empty() || path.starts_with('/') || path.contains("..") ||
             !path.bytes().chain(key.bytes()).all(|c| c.is_ascii_graphic()) {
@@ -104,7 +108,7 @@ impl Hub {
 
 impl Call {
     pub fn poll(&mut self) -> Option<Reply> {
-        if self.started.elapsed() > Duration::from_secs(10) { return Some(Reply::failed()); }
+        if self.started.elapsed() > self.timeout { return Some(Reply::failed()); }
         let Some(socket) = self.socket.as_mut() else { return Some(Reply::failed()) };
         while self.written < self.bytes.len() {
             match socket.write(&self.bytes[self.written..]) {

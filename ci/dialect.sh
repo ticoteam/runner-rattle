@@ -14,6 +14,12 @@ TICO_BUILD_ID=$(python3 ci/stamp.py)
 export TICO_BUILD_ID
 flags=(--edition=2024 --remap-path-prefix="$out=diagnostic" -A dead_code)
 export MEASURE_FLAVOR=diagnostic
+if [[ ${DIALECT_LANE:-all} == wire ]]; then
+    test "$(git -C reference rev-parse HEAD)" = c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+    python3 ci/resources.py compile-wire rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
+    python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$out/runner" "$PWD/reference"
+    exit 0
+fi
 python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
 python3 ci/resources.py unit "$out/unit" --test-threads=1
 python3 ci/resources.py compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"

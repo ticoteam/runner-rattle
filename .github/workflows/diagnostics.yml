@@ -7,6 +7,10 @@ permissions:
   contents: read
 jobs:
   diagnostic:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [core, wire]
     if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
     runs-on: ubuntu-24.04
     steps:
@@ -23,20 +27,22 @@ jobs:
             formal
             runner-rs
             runner_support
+            docker
           persist-credentials: false
       - name: Exercise common syntax and synthetic tests
         env:
+          DIALECT_LANE: ${{ matrix.lane }}
           PACE_CONTROL: ${{ contains(github.event.head_commit.message, '[pace-check]') }}
         run: bash ci/dialect.sh
       - name: Verify phase accounting and expected failure capture
-        if: always()
+        if: always() && matrix.lane == 'core'
         run: python3 ci/check_resources.py
       - name: Reject skipped, incomplete, failed or duplicate study rounds
-        if: always()
+        if: always() && matrix.lane == 'core'
         run: python3 ci/check_report.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: resources-diagnostics
+          name: resources-diagnostics-${{ matrix.lane }}
           path: measurements/
           if-no-files-found: warn

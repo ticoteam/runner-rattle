@@ -1,7 +1,18 @@
 //! Start reservations are distinct from the attempt lease. A request that
 //! lost its response retains its original serialized body until resolved.
 mod rules;
-use crate::json::Json;
+use super::{Hub, Json, Parked, Pending, Worker, schedule};
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Gate {
+    #[default]
+    Entry,
+    Host,
+    Thread,
+    Preparing,
+    Ack,
+    Sent,
+}
 
 #[derive(Default)]
 pub struct Admission {
@@ -9,10 +20,31 @@ pub struct Admission {
     pub thread: String,
     pub body: String,
     pub grant: Option<u64>,
+    pub lost_continuation: bool,
+    gate: Gate,
+    permit: bool,
     refusals: u64,
 }
 
 impl Admission {
+    pub fn restart(&mut self) {
+        self.gate = Gate::Host;
+        self.permit = false;
+    }
+
+    pub fn reserved(&mut self, sent: u64) {
+        // An explicit reservation permits the current operation. Repeated
+        // checks cannot extend the lifetime of the original kept grant.
+        if self.grant.is_none() { self.grant = Some(sent); }
+        self.permit = true;
+    }
+
+    pub fn release(&mut self) {
+        self.local = false;
+        self.permit = false;
+        self.grant = None;
+    }
+
     pub fn valid(&self, now: u64, seconds: u64) -> bool {
         let Some(at) = self.grant else { return false };
         let age = now.saturating_sub(at);
@@ -20,8 +52,8 @@ impl Admission {
     }
 
     pub fn refused(&mut self, now: u64) -> Option<u64> {
-        self.local = false;
-        self.grant = None;
+        self.release();
+        self.gate = Gate::Ack;
         self.refusals += 1;
         if self.refusals >= 5 { return None; }
         Some(now.saturating_add(1000 << (self.refusals - 1)))
@@ -42,6 +74,80 @@ impl Admission {
         if let Some(value) = snapshot { data.set("load_snapshot", value.clone()); }
         self.body = data.stringify();
         Ok(())
+    }
+}
+
+fn operation(w: &mut Worker, op: &str, now: u64) -> Result<(), String> {
+    let mut req = Json::op(op);
+    req.set("elapsed_ms", Json::uint(now));
+    w.handle(&req, now)
+}
+
+// Run to the next IO boundary. The host and thread gates explicitly ask
+// even with a retained grant, except for Claude's deferred launch. No
+// model prompt is issued here, including after a failed resume.
+pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
+    parked: Option<&Parked>, snapshot: &Option<Json>) -> Result<(), String> {
+    let late = matches!(w.attempt.get("config").get("runtime").text(),
+        "claude" | "claude-code" | "claude_code");
+    w.admission.local = true;
+    loop {
+        let gate = w.admission.gate;
+        let actual = w.host.allocated() || w.prepared_handle.is_some() && parked.is_some();
+        if w.prepared_handle.is_some_and(|picked| !parked.is_some_and(|p| p.handle == picked)) {
+            return Err("Prepared provider exited during admission. Held for review".to_string());
+        }
+        let force = !late && matches!(gate, Gate::Host | Gate::Thread);
+        let reserve = w.attempt.get("start_reservation_seconds").number();
+        if w.attempt.has("start_reservation_seconds") && !matches!(gate, Gate::Preparing | Gate::Sent)
+            && !w.admission.permit && (force || !w.admission.valid(now, reserve)) {
+            let place = if actual { r#"{"harness_allocated":true}"# } else { "{}" };
+            let call = hub.send(&format!("attempts/{}/start-place", w.aid), "", place);
+            schedule(queue, "place", &w.aid, call, now);
+            w.next_start = now + 1000;
+            return Ok(());
+        }
+        w.admission.permit = false;
+        match gate {
+            Gate::Entry => {
+                w.admission.gate = if w.voice.enabled() { Gate::Ack } else { Gate::Host };
+            }
+            Gate::Host => {
+                w.prepared_handle = parked.map(|p| p.handle);
+                if parked.is_none() {
+                    w.open_host(now)?;
+                    if !w.admission.lost_continuation { operation(w, "prepare", now)?; }
+                }
+                w.admission.gate = Gate::Thread;
+            }
+            Gate::Thread => {
+                if w.prepared_handle.is_none() && !w.admission.lost_continuation {
+                    operation(w, "prepare_thread", now)?;
+                }
+                w.admission.gate = Gate::Preparing;
+            }
+            Gate::Preparing => {
+                if w.prepared_handle.is_none() && !w.admission.lost_continuation &&
+                    w.host.prepared_id().is_empty() { return Ok(()); }
+                w.admission.gate = Gate::Ack;
+            }
+            Gate::Ack => {
+                let thread = if w.admission.lost_continuation { w.attempt.get("continue_thread").text() }
+                    else if w.voice.enabled() { w.attempt.get("thread_id").text() }
+                    else if let Some(p) = parked { p.host.session_id() }
+                    else { w.host.prepared_id() };
+                w.admission.prepare(thread, actual, snapshot)?;
+                w.admission.gate = Gate::Sent;
+            }
+            Gate::Sent => {
+                let aid = &w.aid;
+                let call = hub.send(&format!("attempts/{aid}/started"), &w.admission.key(aid), &w.admission.body);
+                schedule(queue, "started", aid, call, now);
+                w.next_start = now + 1000;
+                return Ok(());
+            }
+        }
+        if w.completion.has("outcome") || w.interrupted { return Ok(()); }
     }
 }
 

@@ -149,7 +149,7 @@ def supervised(root, hub):
         return [data for path, data in hub.requests if path.endswith("/"+ending)]
 
     assert bodies("start-place") == [dict(waiting="computer busy: memory 95%"),
-                                     dict(waiting="pre-start requirements"), {}]
+                                     dict(waiting="pre-start requirements"), {}, {}, {}]
     assert bodies("started")[0]["load_snapshot"]["mem_pct"] == 70
     assert bodies("complete")[0]["load_snapshot"]["mem_pct"] == 70
     assert bodies("complete")[0]["outcome"] == "completed"

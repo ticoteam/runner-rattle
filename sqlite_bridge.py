@@ -57,6 +57,8 @@ SQL = {
     "input-get": "SELECT message_id,phase FROM inputs WHERE attempt_id=?",
     "session-set": "INSERT OR REPLACE INTO sessions(bot,conversation,runtime,thread) VALUES(?,?,?,?)",
     "session-get": "SELECT thread FROM sessions WHERE bot=? AND conversation=? AND runtime=?",
+    "session-scopes": "SELECT DISTINCT conversation FROM sessions WHERE bot=? AND substr(conversation,1,7)='scoped:'",
+    "session-clear": "DELETE FROM sessions WHERE bot=?1 AND (conversation=?2 OR substr(conversation,1,length(?3))=?3)",
     "rules-set": "INSERT OR REPLACE INTO session_repo_rules(thread,digest) VALUES(?,?)",
     "rules-get": "SELECT digest FROM session_repo_rules WHERE thread=?",
     "epoch-set": "INSERT OR REPLACE INTO session_epochs(bot,conversation_id,session,epoch) VALUES(?,?,?,?)",

@@ -21,6 +21,7 @@ struct Address {
     room: Json,
     epoch: u64,
     fence: u64,
+    has_fence: bool,
 }
 
 impl Address {
@@ -37,6 +38,7 @@ impl Address {
             bot: a.get("bot").clone(), conversation: s(&name),
             provider: s(if runtime.is_empty() { "codex" } else { runtime }),
             room: s(room), epoch: sessions::epoch(a, &key), fence: a.get("session_fence").number(),
+            has_fence: matches!(a.get("session_fence"), Json::Num(_)),
         }
     }
 
@@ -55,17 +57,60 @@ fn first(dir: &str, name: &str, args: Vec<Json>, key: &str) -> Result<Json, Stri
     Ok(match rows.first() { Some(row) => row.get(key).clone(), None => Json::Null })
 }
 
+// The registration lease excludes a second runner writer. Record movement
+// and delete every stale runtime in the same transaction, even when a turn
+// fails before a replacement thread is assigned.
+fn advance(a: &Json, dir: &str, address: &Address) -> Result<(), String> {
+    let mut moved = false;
+    let mut commands = Vec::new();
+    for fence in [false, true] {
+        if fence && !address.has_fence { continue; }
+        let expected = if fence { address.fence } else { address.epoch };
+        let mut key = address.epoch_key(fence);
+        let old = first(dir, "epoch-get", key.clone(), "epoch")?;
+        if !matches!(old, Json::Null) && old.number() == expected { continue; }
+        if old.number() > expected { return Err("session generation regressed".to_string()); }
+        moved |= expected > 0;
+        key.push(Json::uint(expected));
+        commands.push(statement("epoch-set", key));
+    }
+    if moved {
+        let mut targets = vec![address.conversation.clone()];
+        // A synthetic scoped key encodes bot, runtime, profile, room,
+        // logical name and optional side model. Clear across runtimes and
+        // models only within the exact same profile and room.
+        let scope = sessions::scope(a, &sessions::key(a));
+        let current = Json::parse(&scope).ok_or("invalid session scope".to_string())?;
+        let target = current.list();
+        if target.len() < 6 { return Err("incomplete session scope".to_string()); }
+        for row in query(dir, "session-scopes", vec![address.bot.clone()])? {
+            let name = row.get("conversation").text();
+            if name == address.conversation.text() { continue; }
+            let Some(encoded) = name.strip_prefix("scoped:") else { continue };
+            let Some(entry) = Json::parse(encoded) else { continue };
+            let parts = entry.list();
+            if parts.len() >= 6 && [0usize, 2, 3, 4].iter().all(|&i|
+                matches!(&parts[i], Json::Text(_)) && parts[i].text() == target[i].text()) {
+                targets.push(s(name));
+            }
+        }
+        for name in targets {
+            let side = s(&format!("{}#side:", name.text()));
+            commands.push(statement("session-clear", vec![address.bot.clone(), name, side]));
+        }
+    }
+    if !commands.is_empty() { transaction(dir, commands)?; }
+    Ok(())
+}
+
 pub fn restore(a: &Json, dir: &str) -> Result<(), String> {
-    if !sessions::can_import(a, dir)? { return Ok(()); }
+    if !sessions::reusable(a) { return Ok(()); }
     let address = Address::new(a);
+    advance(a, dir, &address)?;
+    if !sessions::can_import(a, dir)? { return Ok(()); }
     let thread = first(dir, "session-get", address.session_key(), "thread")?;
     let id = thread.text();
     if id.is_empty() || id.len() > 1024 { return Ok(()); }
-    for fence in [false, true] {
-        let expected = if fence { address.fence } else { address.epoch };
-        let old = first(dir, "epoch-get", address.epoch_key(fence), "epoch")?;
-        if old.number() != expected { return Ok(()); }
-    }
     let mut metadata = Json::new();
     for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision"), ("side", "side_ran")] {
         let tag = s(&format!("{name}:{id}"));
@@ -104,6 +149,7 @@ pub fn save(a: &Json, dir: &str) -> Result<(), String> {
     args.push(thread.clone());
     let mut commands = vec![statement("session-set", args)];
     for fence in [false, true] {
+        if fence && !address.has_fence { continue; }
         let mut key = address.epoch_key(fence);
         key.push(Json::uint(if fence { address.fence } else { address.epoch }));
         commands.push(statement("epoch-set", key));

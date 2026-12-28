@@ -83,7 +83,11 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, now: u64) -> Json {
     let verb = text(cmd, "verb");
     let args = cmd.get("args");
     if !valid_id(profile) { return error("invalid_profile"); }
-    if cmd.has("expires_in") && cmd.get("expires_in").number() == 0 { return error("expired"); }
+    if let Json::Num(text) = cmd.get("expires_in") {
+        if text.parse::<f64>().ok().is_some_and(|seconds| seconds <= 0.25) {
+            return error("expired");
+        }
+    }
     let existing = open.iter().position(|p| p.profile == profile);
     if verb == "close" {
         if let Some(i) = existing { open.remove(i); }
@@ -109,20 +113,36 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, now: u64) -> Json {
     interaction(&mut open[i], pages, verb, args)
 }
 
+#[derive(Default)]
+pub(crate) struct Browser {
+    open: Vec<Page>,
+}
+
+impl Browser {
+    pub fn count(&mut self, now: u64) -> u64 {
+        self.open.retain(|p| now.saturating_sub(p.used) < 900000);
+        self.open.len() as u64
+    }
+
+    pub fn apply(&mut self, cmd: &Json, pages: &[Json], now: u64) -> Json {
+        let id = text(cmd, "id");
+        if id.is_empty() || id.len() > 200 { return error("invalid_id"); }
+        self.count(now);
+        perform(cmd, pages, &mut self.open, now)
+    }
+}
+
 pub fn run(req: &Json) -> Json {
     let pages = req.get("pages").list();
-    let mut open: Vec<Page> = Vec::new();
+    let mut browser = Browser::default();
     let mut replies = Vec::new();
     let mut now = 0;
     for cmd in req.get("commands").list() {
-        let id = text(cmd, "id");
-        if id.is_empty() || id.len() > 200 { replies.push(error("invalid_id")); continue; }
         now = now.max(cmd.get("at_ms").number());
-        open.retain(|p| now.saturating_sub(p.used) < 900000);
-        let reply = perform(cmd, pages, &mut open, now);
+        let reply = browser.apply(cmd, pages, now);
         replies.push(reply);
     }
     let mut answer = status(true, "results", Json::List(replies));
-    answer.set("open", Json::uint(open.len() as u64));
+    answer.set("open", Json::uint(browser.count(now)));
     answer
 }

@@ -21,6 +21,10 @@ pub struct Host {
     thread: String,
     effort: String,
     running: bool,
+    prestart: bool,
+    thread_requested: bool,
+    prepared: bool,
+    setup_since: Option<u64>,
     closing: bool,
     interrupted: bool,
     active: bool,
@@ -74,6 +78,12 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn prestart(&self) -> bool { self.prestart }
+    pub fn prepared_id(&self) -> &str {
+        if self.prestart && self.prepared && !self.closing { self.thread.as_str() } else { "" }
+    }
+    pub fn allocated(&self) -> bool { self.running && !self.closing }
+
     pub fn session_id(&self) -> &str {
         if self.provider == "antigravity" && !self.confirmed && self.config.get("session_id").text().is_empty() {
             return "";
@@ -126,6 +136,7 @@ impl Host {
             provider: String::new(), config: Json::Null, session: String::new(),
             thread: String::new(), effort: String::new(), running: false,
             closing: false, interrupted: false, active: false, confirmed: false,
+            prestart: false, thread_requested: false, prepared: false, setup_since: None,
             steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
             goal: Json::Null, goal_active: false, codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
@@ -208,6 +219,7 @@ impl Host {
     }
 
     fn call(&mut self, out: &mut Vec<Json>, method: &str, params: Json) {
+        if self.prestart && self.setup_since.is_some() { self.setup_since = Some(self.elapsed_ms); }
         self.rpc += 1;
         self.waiting = method.to_string();
         send(out, rpc(method, params, self.rpc));
@@ -319,8 +331,43 @@ fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     h.effort = req.get("effort").text().to_string();
 }
 
+// The server can decline a start after a provider has selected a thread.
+// A prepared host never sends a prompt, goal or compaction without a turn.
+fn prepare(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.prestart { return; }
+    if h.provider.is_empty() || h.active || h.closing || h.running || h.turns != 0 {
+        reject(out, "host unavailable for preparation");
+        return;
+    }
+    h.prestart = true;
+    if h.provider == "codex" {
+        if req.has("elapsed_ms") { h.setup_since = Some(h.elapsed_ms); }
+        codex::start(h, out);
+    }
+}
+
+fn prepare_thread(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if !h.prestart { reject(out, "host preparation required"); return; }
+    if h.thread_requested { return; }
+    h.thread_requested = true;
+    if h.provider == "codex" {
+        if !h.allocated() { reject(out, "provider exited before start"); return; }
+        if h.waiting.is_empty() {
+            if req.has("elapsed_ms") { h.setup_since = Some(h.elapsed_ms); }
+            codex::setup(h, out);
+        }
+    } else if !h.thread.trim().is_empty() && h.thread.chars().count() <= 200 {
+        // A fresh ACP conversation and a provider-confirmed id arrive after admission.
+        h.prepared = true;
+    } else { reject(out, "missing or invalid provisional thread"); }
+}
+
 fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     if h.provider.is_empty() || h.active || h.closing { reject(out, "host unavailable"); return; }
+    if h.prestart && !h.prepared { reject(out, "provider is still preparing"); return; }
+    h.prestart = false;
+    h.prepared = false;
+    h.setup_since = None;
     h.begin(req);
     let requested = req.get("effort").text();
     let changed = !requested.is_empty() && requested != h.effort.as_str();
@@ -369,8 +416,17 @@ fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 }
 
 fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    let lost = h.prestart && h.allocated();
     h.running = false;
     h.closing = false;
+    h.prepared = false;
+    h.setup_since = None;
+    if lost {
+        let mut event = failure("provider exited before start");
+        event.set("process_exit", Json::Flag(true));
+        emit(out, event);
+        return;
+    }
     if !h.active { return; }
     if h.provider == "claude" { claude::exited(h, out); }
     if !h.active { return; }
@@ -398,16 +454,30 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(req.get("elapsed_ms").number());
     match req.get("op").text() {
         "open" => open(h, req, &mut out),
+        "prepare" => prepare(h, req, &mut out),
+        "prepare_thread" => prepare_thread(h, req, &mut out),
         "turn" => turn(h, req, &mut out),
         "in" => receive(h, req, &mut out),
         "tick" => {
+            if h.prestart && !h.waiting.is_empty() && h.allocated() {
+                if let Some(started) = h.setup_since {
+                    if h.elapsed_ms.saturating_sub(started) >= 60000 {
+                        emit(&mut out, failure("provider preparation timed out"));
+                        h.stop(&mut out, true);
+                    }
+                } else { h.setup_since = Some(h.elapsed_ms); }
+            }
             if h.active && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
         }
         "interrupt" | "steer" | "background" => control(h, req, &mut out),
         "timeout" if h.interrupted && h.active => h.stop(&mut out, true),
         "exit" => exited(h, req, &mut out),
-        "close" => h.stop(&mut out, true),
+        "close" => {
+            h.prepared = false;
+            h.thread_requested = true;
+            h.stop(&mut out, true);
+        }
         _ => reject(&mut out, "unsupported operation"),
     }
     let granted = h.config.get("redact_values").list();
@@ -422,7 +492,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+    if !h.prestart && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.compact_since.is_none() { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
@@ -481,4 +551,45 @@ fn shell_labels(event: &mut Json, command: &str) {
         if lower.contains(phrase) { labels.push(s(label)); }
     }
     event.set("outside_actions", Json::List(labels));
+}
+
+#[test]
+fn prepared_local_id_does_not_imply_running_or_confirmed() {
+    for provider in ["pi", "claude", "antigravity"] {
+        let mut h = Host::new();
+        let open = obj(vec![("op", s("open")), ("provider", s(provider)), ("thread_id", s("reserved"))]);
+        assert!(dispatch(&mut h, &open).is_empty());
+        assert!(dispatch(&mut h, &tag("op", "prepare")).is_empty());
+        assert!(h.prestart() && !h.allocated() && h.prepared_id().is_empty());
+        assert_eq!(dispatch(&mut h, &tag("op", "turn"))[0].get("op").text(), "error");
+        assert!(dispatch(&mut h, &tag("op", "prepare_thread")).is_empty());
+        assert_eq!(h.prepared_id(), "reserved");
+        assert!(!h.allocated() && h.session_id().is_empty());
+        assert!(dispatch(&mut h, &tag("op", "close")).is_empty());
+        assert!(h.prepared_id().is_empty());
+        assert_eq!(dispatch(&mut h, &tag("op", "turn"))[0].get("op").text(), "error");
+    }
+}
+
+#[test]
+fn codex_prepares_a_thread_without_sending_a_turn() {
+    let mut h = Host::new();
+    let open = obj(vec![("op", s("open")), ("provider", s("codex")), ("thread_id", s("placeholder"))]);
+    assert!(dispatch(&mut h, &open).is_empty());
+    assert_eq!(dispatch(&mut h, &tag("op", "prepare")).len(), 2);
+    assert!(h.prestart() && h.allocated() && !h.is_active());
+    let init = Json::parse(r#"{"op":"in","frame":{"id":1,"result":{}}}"#).unwrap();
+    assert_eq!(dispatch(&mut h, &init).len(), 1);
+    assert!(h.prepared_id().is_empty());
+    assert!(tick(&mut h, 200000).is_empty());
+    assert_eq!(dispatch(&mut h, &tag("op", "prepare_thread")).len(), 1);
+    let started = Json::parse(r#"{"op":"in","frame":{"id":2,"result":{"thread":{"id":"offered"}}}}"#).unwrap();
+    assert!(dispatch(&mut h, &started).is_empty());
+    assert_eq!(h.prepared_id(), "offered");
+    assert!(h.session_id().is_empty());
+    let launch = dispatch(&mut h, &obj(vec![("op", s("turn")), ("prompt", s("request"))]));
+    assert_eq!(launch.len(), 1);
+    assert_eq!(launch[0].get("frame").get("method").text(), "turn/start");
+    assert_eq!(launch[0].get("frame").get("params").get("threadId").text(), "offered");
+    assert!(h.allocated() && !h.prestart() && h.is_active());
 }

@@ -766,6 +766,77 @@ def claude_failure(program, case):
         compare(error.get("resets_at"), "2027-01-01T" + reset + "+00:00" if reset else None, "reset")
 
 
+def preparation(program, case):
+    if case in ("pi", "claude", "antigravity"):
+        with fake(program, case, session_id="reserved") as host:
+            for op in ("prepare", "prepare", "prepare_thread", "prepare_thread", "tick"):
+                compare(host.send(op, elapsed_ms=70000), [], "premature local allocation")
+            host.send("turn", prompt="authorized")
+            check(len(host.args) == 1, "one allocation")
+            if case == "antigravity":
+                host.ack("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+                host.ack("authenticate")
+                compare(host.frames[-1]["method"], "session/resume", "local ACP record")
+                compare(host.frames[-1]["params"]["sessionId"], "reserved", "ACP session")
+            else:
+                option = "--resume" if case == "claude" else "--session-id"
+                compare(host.args[0][host.args[0].index(option) + 1], "reserved", "prepared local session")
+        return
+    opts = dict(session_id="saved") if case in ("resume", "mismatch", "refused", "compact") else {}
+    if case == "goal":
+        opts["goal"] = dict(action="set", objective="held until admission")
+    if case == "skills":
+        opts["skills_dir"] = "fixture"
+    with fake(program, "codex", **opts) as host:
+        host.send("prepare", elapsed_ms=100)
+        compare(host.send("prepare"), [], "duplicate allocation")
+        compare([row["method"] for row in host.frames], ["initialize"], "allocation boundary")
+        if case == "queued":
+            compare(host.send("prepare_thread"), [], "thread while initializing")
+        host.ack("initialize")
+        if case != "queued":
+            compare([row["method"] for row in host.frames], ["initialize", "initialized"], "thread before grant")
+            compare(host.send("tick", elapsed_ms=90000), [], "timeout without RPC")
+            host.send("prepare_thread", elapsed_ms=90000)
+        compare(host.send("prepare_thread"), [], "duplicate thread request")
+        if case == "skills":
+            host.ack("skills/extraRoots/set")
+        method = "thread/resume" if "session_id" in opts else "thread/start"
+        compare(host.frames[-1]["method"], method, "thread method")
+        if method == "thread/resume":
+            check(host.frames[-1]["params"]["excludeTurns"] is True and
+                  host.frames[-1]["params"]["threadId"] == "saved", "resume parameters")
+        rpc = host.frames[-1]["id"]
+        offered = "different" if case == "mismatch" else opts.get("session_id", "new")
+        before = len(host.frames)
+        if case == "timeout":
+            compare(host.send("tick", elapsed_ms=149999), [], "early timeout")
+            host.send("tick", elapsed_ms=150000)
+        elif case == "refused":
+            host.incoming(dict(id=rpc, error=dict(message="thread not found")))
+        else:
+            host.incoming(dict(id=rpc, result=dict(thread=dict(id=offered))))
+        compare(host.incoming(dict(id=rpc, result=dict(thread=dict(id="stale")))), [], "stale RPC")
+        compare(host.incoming(dict(method="turn/started", params=dict(threadId=offered, turn=dict(id="old")))),
+                [], "stale notification")
+        compare(len(host.frames), before, "prompt before admission")
+        if case == "closed":
+            host.send("close")
+            host.send("exit", code=0)
+            compare(host.events, [], "intentional close")
+            return
+        if case in ("lost", "mismatch", "timeout", "refused"):
+            host.send("exit", code=7)
+            compare([e["kind"] for e in host.events], ["turn_failed"], "single setup failure")
+            return
+        compare(host.events, [], "unconfirmed provisional thread")
+        host.send("turn", prompt="/compact" if case == "compact" else "authorized")
+        method = {"goal": "thread/goal/set", "compact": "thread/compact/start"}.get(case, "turn/start")
+        compare(host.frames[-1]["method"], method, "admitted request")
+        compare(host.frames[-1]["params"]["threadId"], offered, "admitted thread")
+        check(len(host.frames) == before + 1 and len(host.args) == 1, "allocated twice")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -783,6 +854,9 @@ def main(program, fixtures=None):
     cases += [("claude/failure/" + k, claude_failure, k) for k in
               ("credit", "balance", "wrapped", "busy", "size", "size_words", "version", "auth", "wording",
                "rejected", "empty", "errors", "status", "valid", "past", "distant", "unordered")]
+    cases += [("prepare/" + k, preparation, k) for k in
+              ("pi", "claude", "antigravity", "fresh", "resume", "goal", "compact", "skills", "queued",
+               "mismatch", "refused", "lost", "timeout", "closed")]
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]

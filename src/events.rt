@@ -98,7 +98,10 @@ impl Events {
         wait
     }
     pub fn relays(&self) -> bool {
-        self.live && self.relay && self.now.saturating_sub(self.heard) < 55_000
+        self.relay && self.screen_pushed()
+    }
+    pub fn screen_pushed(&self) -> bool {
+        self.live && self.now.saturating_sub(self.heard) < 55_000
     }
     fn pushing_voice(&self) -> bool {
         self.live && self.voice && self.now.saturating_sub(self.heard) < 25_000

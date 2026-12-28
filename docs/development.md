@@ -87,4 +87,7 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 
 | D5 13:05 | Agent integration | Track pending artifact publications through checkout cleanup, test stopping one compute job with a detached descendant, add structured Claude failures and measure selected billing. Provider preparation ahead of the start acknowledgement remains in progress. |
 
+| D5 13:05–13:09 | [2a70511](https://github.com/ticoteam/runner-rattle/actions/runs/52300930963) | Only wire failed. A recorded work notification uses the runner SSE frame, with work as its kind. The fixture reader used the kind for schema lookup. Split diagnostics into two workers to see wire failures earlier. Each worker accounts for its own temporary compilation. Checked builds still run the complete suite. The [graph](https://github.com/ticoteam/runner-rattle/actions/runs/52300930915) resolved both targets. |
+| D6 13:09 | Start gates | Inspection of execute/turn.rs 568–811 showed that a fresh claim saves the initial ask but only Claude can also keep it through host and thread setup. Split preparation from prompt delivery. Test real child allocation, local reservation, lost start reply, grant age and post-start fallback. The storage agent added stalled SQL writer and generation tests. Browser and screen fixtures use in-memory pages and labels only. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.
