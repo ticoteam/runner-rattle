@@ -109,6 +109,7 @@ pub struct Remote {
     commit: String,
     report_entry: bool,
     report_commit: bool,
+    features: Json,
 }
 
 impl Remote {
@@ -125,10 +126,15 @@ impl Remote {
             main_every: number_or(config, "checkout_poll_ms", 600_000).max(100),
             main_next: 0, checkout: None, direct: config.get("runner_entry").text() == "runner",
             commit: config.get("commit").text().to_string(), report_entry: false, report_commit: false,
+            features: Json::Null,
         }
     }
 
     pub fn waiting(&self) -> bool { self.enabled && self.initial }
+
+    pub fn features(&self) -> Option<&Json> {
+        if self.enabled { Some(&self.features) } else { None }
+    }
 
     fn load_hold(&self, f: &mut Follower) {
         if !f.docker { return; }
@@ -258,6 +264,10 @@ impl Remote {
             looked = true;
         }
         if let Some(reply) = receive(&mut self.desired) {
+            // A successful answer replaces the entire feature set, even if
+            // a pending launch prevents adoption of this particular release.
+            // Transport errors retain the last successful negotiation.
+            if reply.ok() { self.features = reply.body.get("features").clone(); }
             if self.launch.is_some() || f.queued.is_some() {
                 // The next complete poll observes the accepted launch.
             } else if reply.ok() || reply.status == 404 || reply.status == 405 {

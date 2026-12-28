@@ -2,8 +2,19 @@
 //! Keep raw provider errors and diagnostic output out of these fields.
 use super::{Json, s, tag};
 
-fn active(a: &Json, key: &str) -> bool {
-    a.get(key).flag() || a.get("features").get(key).flag()
+// Apply the last successful desired response exactly once at the journal
+// boundary. Standalone fixtures without the follower use the claim snapshot.
+pub fn negotiate(a: &Json, desired: Option<&Json>, completion: &mut Json) {
+    let active = |key: &str| match desired {
+        Some(features) => features.get(key).flag(),
+        None => a.get(key).flag() || a.get("features").get(key).flag(),
+    };
+    if !active("run_failure") || completion.get("outcome").text() != "failed" {
+        completion.remove("failure");
+    }
+    if !active("limit_resets_at") || !completion.get("limited").flag() {
+        completion.remove("limit_resets_at");
+    }
 }
 
 pub fn unavailable(a: &Json, reason: &str, completion: &mut Json) {
@@ -17,7 +28,7 @@ pub fn unavailable(a: &Json, reason: &str, completion: &mut Json) {
     completion.set("subscription_unavailable", row);
 }
 
-pub fn project(a: &Json, event: &Json, completion: &mut Json) {
+pub fn capture(event: &Json, completion: &mut Json) {
     if completion.get("outcome").text() != "failed" { return; }
     if event.get("code").text() == "codex_requirements" &&
         event.get("error").text().starts_with("Codex managed requirements prohibit the ") {
@@ -25,12 +36,12 @@ pub fn project(a: &Json, event: &Json, completion: &mut Json) {
         if completion.get("primary_limited").flag() { completion.set("limited", Json::Flag(true)); }
     }
     let limited = completion.get("limited").flag();
-    if limited && active(a, "limit_resets_at") {
+    if limited {
         let reset = event.get("resets_at").text();
         if !reset.is_empty() && reset.len() <= 40 { completion.set("limit_resets_at", s(reset)); }
     }
     let class = event.get("class").text();
-    if !active(a, "run_failure") || !matches!(class, "usage_limit" | "provider_error" |
+    if !matches!(class, "usage_limit" | "provider_error" |
         "transport_error" | "permission_error" | "validation_error" | "turn_memory_limit") { return; }
     let mut row = tag("kind", class);
     let code = event.get("code").text();
@@ -49,15 +60,20 @@ fn terminal_features_are_independent() {
     let event = obj(vec![("limit", Json::Flag(true)), ("class", s("usage_limit")),
         ("resets_at", s("2027-01-01T00:00:45+00:00")), ("error", s("fixture"))]);
     let mut row = obj(vec![("outcome", s("failed")), ("limited", Json::Flag(true))]);
-    project(&a, &event, &mut row);
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
     assert!(!row.has("failure") && !row.has("limit_resets_at"));
     a.set("run_failure", Json::Flag(true));
-    project(&a, &event, &mut row);
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
     assert!(null(row.get("failure").get("retryable")));
     assert!(!row.has("limit_resets_at") && !row.get("failure").has("error"));
     a.set("limit_resets_at", Json::Flag(true));
-    project(&a, &event, &mut row);
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
     assert_eq!(row.get("limit_resets_at").text(), event.get("resets_at").text());
+    negotiate(&a, Some(&Json::Null), &mut row);
+    assert!(!row.has("failure") && !row.has("limit_resets_at"));
 }
 
 // A service page can mention overload, login errors or credit in boilerplate.

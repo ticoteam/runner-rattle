@@ -144,6 +144,8 @@ impl Lifecycle {
         self.keeper.record_history(false);
     }
 
+    pub fn desired_features(&self) -> Option<&Json> { self.remote.features() }
+
     pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) -> bool {
         !self.drain.stopping() && self.remote.poll(&mut self.follower, hub, now_ms)
     }

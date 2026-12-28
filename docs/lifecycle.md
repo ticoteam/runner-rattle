@@ -150,3 +150,19 @@ The registration guard unlocks on release. Its unit test retains the
 same file with another owner through reacquisition, modeling inherited
 file lifetime without forking. The sizing test checks flock contention
 in both directions against a real managed process.
+
+### Reporting while a turn runs
+
+With the synthetic follower enabled, a successful desired poll replaces
+the feature set for structured failure and reset reporting. A 503 retains
+the previous set. The worker captures the provider's structured fields
+and filters once immediately before durable completion. The outbox then
+reuses the same body across feature changes. Without the follower the
+standalone claim configuration remains available. Other feature decisions
+taken at admission have not all been moved to this boundary.
+
+The reporting test holds a synthetic limited Codex turn through successive
+desired requests, exercises both transitions with and without transient
+errors, and withholds completion acceptance until a retry. The HTTP
+comparison is byte-for-byte. The SQLite assertion removes only the two
+internal fields suppressed on the wire.

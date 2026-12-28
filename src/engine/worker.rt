@@ -459,7 +459,7 @@ impl Worker {
                                     rows.push(("retry_notice".to_string(), self.busy_note()));
                                     continue;
                                 }
-                                providers::failure::project(&self.attempt, &payload, &mut self.completion);
+                                providers::failure::capture(&payload, &mut self.completion);
                                 rows.push((kind, payload));
                                 continue;
                             }
@@ -480,7 +480,7 @@ impl Worker {
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
                             self.completion.set("error", payload.get("error").clone());
                             self.completion.set("limited", payload.get("limit").clone());
-                            providers::failure::project(&self.attempt, &payload, &mut self.completion);
+                            providers::failure::capture(&payload, &mut self.completion);
                             if self.refused_transcript(&payload) {
                                 rows.push((kind, payload));
                                 let mut note = Json::new();
@@ -745,7 +745,7 @@ impl Worker {
         self.start(now)
     }
 
-    pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
+    pub fn finish(&mut self, now: u64, park: bool, desired: Option<&Json>) -> Result<Json, String> {
         if park {
             let mut request = Json::op("park");
             request.set("elapsed_ms", Json::uint(now));
@@ -778,6 +778,7 @@ impl Worker {
         let clean = turn::scrub_reply(self.completion.get("text").text());
         self.completion.set("text", Json::Text(clean));
         self.timings.project(&self.attempt, &mut self.completion);
+        providers::failure::negotiate(&self.attempt, desired, &mut self.completion);
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;

@@ -1083,7 +1083,7 @@ impl Engine {
                             }
                         }
                     }
-                    let mut finished = w.finish(now, park)?;
+                    let mut finished = w.finish(now, park, self.lifecycle.desired_features())?;
                     let busy = park && w.host.background(now);
                     if busy { finished.set("background", Json::Flag(true)); }
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
