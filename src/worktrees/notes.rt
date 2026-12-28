@@ -3,6 +3,7 @@
 use super::{Answer, Json, git, storage};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+mod append;
 
 const REFUSED: &str = "Cannot verify the synthetic notes checkout";
 const WITHHELD: &str = "Cannot confirm the local notes publication";
@@ -174,7 +175,13 @@ pub fn publish(config: &Json, attempt: &Json, path: &str) -> Answer<()> {
     let head = git::head(path, "HEAD")?;
     let prior = git::head(&dest, "refs/heads/main")?;
     if head == prior { return Ok(()); }
-    if !publishable(attempt, path, &head, &prior)? { return Err(WITHHELD.to_string()); }
+    let head = if config.get("synthetic_note_merge").flag() &&
+        append::parents(path, &head)? != vec![prior.clone()] {
+        append::reconcile(attempt, path, &dest, &head, &prior)?
+    } else {
+        if !publishable(attempt, path, &head, &prior)? { return Err(WITHHELD.to_string()); }
+        head
+    };
     // The receiver pulls one exact commit without force. The supervisor
     // separately verifies both seals, configurations and the revision.
     let source = format!("../../bot-{bot}");

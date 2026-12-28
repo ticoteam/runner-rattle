@@ -13,6 +13,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import sqlite_bridge
@@ -184,9 +185,13 @@ def initial_copy(root, cwd, args):
     if len(args) != 8 or args[:6] != ["fetch", "-q", "--no-tags", "--no-write-fetch-head",
                                      "--no-recurse-submodules", "--"]:
         return False
+    return sealed_pair(root, cwd, args[6], args[7])
+
+
+def sealed_pair(root, cwd, source_arg, refspec=None):
     location = re.fullmatch(r"projects/\.rattle-published/bot-([a-z][a-z0-9_-]{0,49})",
                             cwd.relative_to(root).as_posix())
-    if not location or args[6] != "../../bot-" + location[1]:
+    if not location or source_arg != "../../bot-" + location[1]:
         return False
     bot = location[1]
     source = root / "projects" / ("bot-" + bot)
@@ -199,6 +204,8 @@ def initial_copy(root, cwd, args):
         return path.read_text()
 
     config = json.loads(read(root / "runner.json"))
+    if refspec is None and (config.get("synthetic_note_merge") is not True or config.get("synthetic_note_commits") is not True):
+        return False
     if (any(config.get(k) is not True for k in ("synthetic_session_checkouts", "synthetic_session_waits",
                                                "synthetic_initial_publication")) or
             config.get("projects_dir") != "projects" or
@@ -229,7 +236,34 @@ def initial_copy(root, cwd, args):
             if below(root, folder / name) != folder / name:
                 return False
     head = read(admin / "refs/heads/main").strip()
-    return bool(re.fullmatch("[0-9a-f]{40}", head) and args[7] == head + ":refs/heads/main")
+    return bool(re.fullmatch("[0-9a-f]{40}", head) and (refspec is None or refspec == head + ":refs/heads/main"))
+
+
+def note_operation(root, cwd, args):
+    """Object I/O and fast-forward in the same opted-in, sealed publication pair."""
+    bot = cwd.name.removeprefix("bot-")
+    dest = root / "projects/.rattle-published" / cwd.name
+    prefix = ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"]
+    if (cwd != root / "projects" / ("bot-" + bot) or
+            not sealed_pair(root, dest, "../../bot-" + bot)):
+        return False
+    admin = cwd / ".git"
+    if any(os.path.lexists(admin / item) for item in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-apply",
+            "rebase-merge", "REVERT_HEAD", "info/attributes", "info/grafts", "refs/replace")):
+        return False
+    oid = r"[0-9a-f]{40}"
+    if args[:-1] == [*prefix, "../.rattle-published/" + cwd.name]:
+        return (re.fullmatch(oid, args[-1]) and
+                (dest / "refs/heads/main").read_text().strip() == args[-1])
+    if args in (["hash-object", "-w", "--stdin"], ["mktree", "-z"]):
+        return True
+    if args[:2] == ["ls-tree", "-z"] and len(args) == 3:
+        return re.fullmatch(oid + r"(:memory)?", args[2])
+    if args[:-1] in (["cat-file", "blob"], ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore"]):
+        return re.fullmatch(oid, args[-1])
+    return (len(args) == 8 and args[0] == "commit-tree" and args[2] == args[4] == "-p"
+            and args[6:] == ["-m", "Keep both additions to learnings"]
+            and all(re.fullmatch(oid, args[i]) for i in (1, 3, 5)))
 
 
 ALIAS_PROBE = ["ls-files", "--stage", "--", "AGENTS.md", "CLAUDE.md"]
@@ -766,7 +800,12 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if op == "git" and (fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args)):
+            joining = req.get("note_objects") is True
+            if joining:
+                if (op != "git" or not note_operation(self.root, cwd, args) or
+                        ("input" in req) != (args[0] in ("hash-object", "mktree"))):
+                    raise ValueError("invalid note operation")
+            elif op == "git" and (fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args)):
                 pass
             elif args in INSTRUCTION_READS or args == ALIAS_PROBE:
                 raise ValueError("expected generated base for instruction probe")
@@ -850,16 +889,31 @@ class Processes:
                     raise ValueError("session creation does not match checkout")
                 git_env = dict(self.env, GIT_COMMITTER_NAME="Session", GIT_COMMITTER_EMAIL=nonce+"@example.invalid")
                 pending = (cwd, nonce, ["update-ref", "--no-deref", "-d", "refs/heads/"+args[3], args[6]])
-            if args[0] == "commit" or args == ["stash", "create"]:
+            if args[0] in ("commit", "commit-tree") or args == ["stash", "create"]:
                 git_env = dict(self.env, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                                GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
-            proc = subprocess.Popen(
-                ["/usr/bin/git", *args],
-                cwd=cwd, env=git_env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=True)
+            if joining:
+                git_env = dict(git_env, GIT_NO_REPLACE_OBJECTS="1")
+            stream = None
             try:
-                code, data, _ = git_capture(proc, cancelled, cap=4096 if args in INSTRUCTION_READS else 256 << 20)
+                if joining and "input" in req:
+                    data = req["input"].encode("utf-8")
+                    if len(data) > 1 << 20:
+                        raise ValueError("note object too large")
+                    stream = tempfile.TemporaryFile(dir=self.root)
+                    stream.write(data)
+                    stream.seek(0)
+                proc = subprocess.Popen(
+                    ["/usr/bin/git", *args],
+                    cwd=cwd, env=git_env,
+                    stdin=stream or subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True)
+            finally:
+                if stream:
+                    stream.close()
+            try:
+                code, data, _ = git_capture(proc, cancelled, cap=(1 << 20) if joining else
+                                            4096 if args in INSTRUCTION_READS else 256 << 20)
             except subprocess.TimeoutExpired:
                 self.timed_out_add = pending
                 raise

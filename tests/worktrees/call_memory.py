@@ -15,9 +15,11 @@ from restart import Endpoint
 # Each job runs alone. The lane, not the call, selects publication.
 JOBS = (("call", "ops"), ("plain", "ops"), ("task", "ops"), ("failed", "ops"),
         ("secret", "vault"), ("code", "mixed"), ("diverged", "apart"),
-        ("held", "later"), ("retry", "later"))
+        ("held", "later"), ("retry", "later"), ("union", "union"), ("again", "union"), ("clash", "clash"))
+NOTE = "memory/learnings.md"
+THEIRS = dict(union="seed\ntheirs\n", clash="their edit\n")
 CALLS = ("call", "task", "failed", "secret", "code", "diverged", "held")
-WITHHELD = ["secret", "code", "diverged", "held"]
+WITHHELD = ["secret", "code", "diverged", "held", "clash"]
 BODY = "Remember to check the runbook."
 CLAUDE = r'''
 import json, os, pathlib, sys
@@ -28,9 +30,11 @@ key, bot = (root / "job").read_text().split()
 assert here == root / "projects" / ("sessions/bot-ops/task" if key == "task" else "bot-" + bot)
 line = sys.stdin.readline()
 assert json.loads(line)["type"] == "user" and "Remember to check the runbook." in line
-if key != "retry":
+if key not in ("retry", "again"):
     (here / "memory").mkdir(exist_ok=True)
     text = "password=synthetic-value" if key == "secret" else "rewritten by " + key
+    if key in ("union", "clash"):
+        text = (here / "memory/learnings.md").read_text() + "local\n"
     (here / "memory/learnings.md").write_text(text)
 print(json.dumps(dict(type="system", subtype="init", session_id="fixture-" + key)), flush=True)
 print(json.dumps(dict(type="result", result="synthetic", is_error=key == "failed")), flush=True)
@@ -52,6 +56,12 @@ class Calls(Endpoint):
             if hub.index == len(JOBS) or hub.index != len(hub.done):
                 return self.answer({})
             key, bot = JOBS[hub.index]
+            if key == "again":
+                # Recreate the restart boundary after local fast-forward but
+                # before the receiver accepted it. Only rewind our own fixture.
+                assert hub.remote["union"] == hub.local["union"]
+                git(hub.root, receiver(bot), "update-ref", "refs/heads/main", hub.siblings[bot],
+                    hub.remote["union"].strip())
             hub.index += 1
             (hub.root / "job").write_text(f"{key} {bot}")
             if key == "held":
@@ -99,6 +109,10 @@ def prepare(root, bot):
     (base / "AGENT.md").write_text("# Fixture\n")
     git(root, base.name, "init", "-q", "-b", "main")
     git(root, base.name, "add", "--", "AGENT.md")
+    if bot in THEIRS:
+        (base / "memory").mkdir()
+        (base / NOTE).write_text("seed\n")
+        git(root, base.name, "add", "--", NOTE)
     git(root, base.name, "commit", "-qm", "start")
     leaf = receiver(bot)
     bare = root / "projects" / leaf
@@ -115,12 +129,31 @@ def prepare(root, bot):
     return git(root, base.name, "rev-parse", "HEAD")
 
 
+def sibling(root, bot):
+    leaf = receiver(bot)
+    bare = root / "projects" / leaf
+    source = root / "peer-note"
+    source.write_text(THEIRS[bot])
+    blob = git(root, leaf, "hash-object", "-w", "--no-filters", "--", str(source)).strip()
+    git(root, leaf, "read-tree", "HEAD")
+    git(root, leaf, "update-index", "--cacheinfo", f"100644,{blob},{NOTE}")
+    tree = git(root, leaf, "write-tree").strip()
+    tip = git(root, leaf, "commit-tree", tree, "-p", "HEAD", "-m", "theirs").strip()
+    git(root, leaf, "update-ref", "refs/heads/main", tip)
+    (bare / "index").unlink()
+    source.unlink()
+    return tip
+
+
 def exercise(binary, supervisor):
     with (tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp,
             ThreadingHTTPServer(("127.0.0.1", 0), Calls) as hub):
         root = hub.root = Path(tmp)
         bots = list(dict.fromkeys(bot for _, bot in JOBS))
         seeds = {bot: prepare(root, bot) for bot in bots}
+        hub.siblings = {bot: sibling(root, bot) for bot in THEIRS}
+        configs = {p: p.read_bytes() for bot in THEIRS for p in (
+            root / f"projects/bot-{bot}/.git/config", root / "projects" / receiver(bot) / "config")}
         # Work outside the note folders must never leave with a memory commit.
         (root / "projects/bot-mixed/code.txt").write_text("local only")
         git(root, "bot-mixed", "add", "--", "code.txt")
@@ -132,7 +165,7 @@ def exercise(binary, supervisor):
         cfg = dict(projects_dir="projects", runner_id="calls", token="synthetic",
                    repos={bot: "projects/bot-" + bot for bot in bots}, url=f"http://127.0.0.1:{hub.server_port}",
                    synthetic_note_commits=True, synthetic_session_checkouts=True,
-                   synthetic_session_waits=True, synthetic_initial_publication=True)
+                   synthetic_session_waits=True, synthetic_initial_publication=True, synthetic_note_merge=True)
         (root / "runner.json").write_text(json.dumps(cfg))
         hub.index, hub.done, hub.warnings, hub.permit = 0, {}, [], None
         hub.local, hub.remote, hub.finished = {}, {}, threading.Event()
@@ -169,13 +202,28 @@ def exercise(binary, supervisor):
             # Every refusal leaves the receiver alone and keeps the commit.
             for key in WITHHELD:
                 bot = dict(JOBS)[key]
-                expected = other if key == "diverged" else seeds[bot].strip()
+                expected = other if key == "diverged" else hub.siblings.get(bot, seeds[bot].strip())
                 assert hub.remote[key].strip() == expected, key
                 assert hub.local[key] != hub.remote[key]
                 subject = git(root, "bot-" + bot, "log", "-1", "--format=%s", hub.local[key].strip())
                 assert subject.strip() == "Memory from run " + key
             # The next turn has no new notes and publishes the retained commit.
             assert hub.local["retry"] == hub.local["held"] == hub.remote["retry"]
+            assert hub.local["union"] == hub.remote["union"] == hub.local["again"] == hub.remote["again"]
+            for bot, peer in hub.siblings.items():
+                name, leaf = "bot-" + bot, receiver(bot)
+                base = root / "projects" / name
+                head, *parents = git(root, name, "rev-list", "--parents", "-n", "1", "HEAD").split()
+                local = parents[0] if bot == "union" else head
+                assert parents == ([local, peer] if bot == "union" else [seeds[bot].strip()])
+                assert git(root, name, "rev-parse", local + "^") == seeds[bot]
+                assert git(root, name, "show", local + ":" + NOTE) == "seed\nlocal\n"
+                expected = "seed\nlocal\ntheirs\n" if bot == "union" else "seed\nlocal\n"
+                assert (base / NOTE).read_bytes() == expected.encode()
+                assert git(root, leaf, "show", "main:" + NOTE) == (expected if bot == "union" else THEIRS[bot])
+                assert git(root, name, "status", "--porcelain") == ""
+                assert not any((base / path).exists() for path in (".gitattributes", ".git/info/attributes", ".git/MERGE_HEAD"))
+            assert all(path.read_bytes() == data for path, data in configs.items())
             assert not any(git(root, leaf, "remote") for bot in bots for leaf in ("bot-" + bot, receiver(bot)))
         finally:
             runner.terminate()
