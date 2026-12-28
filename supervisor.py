@@ -627,6 +627,7 @@ class Processes:
     def __init__(self, root, reaping=False):
         self.root = root
         self.reaping = reaping
+        self.timed_out_add = None
         self.reap_signal = ""
         self.writer = sqlite_bridge.Writer()
         self.live = {}
@@ -759,6 +760,10 @@ class Processes:
                 pass
             elif args in INSTRUCTION_READS or args == ALIAS_PROBE:
                 raise ValueError("expected generated base for instruction probe")
+            elif op == "git" and args[:3] == ["update-ref", "--no-deref", "-d"]:
+                pending, self.timed_out_add = self.timed_out_add, None
+                if (not pending or (cwd, req.get("rollback_add"), args) != pending):
+                    raise ValueError("expected one matching timed-out session add")
             elif len(args) == 4 and args[0] == "update-ref":
                 location = cwd.relative_to(self.root).parts
                 if not ((location == ("worktree-source",) or
@@ -815,6 +820,22 @@ class Processes:
             if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
                 below(self.root, cwd / args[args.index("--") + 1])
             git_env = self.env
+            pending = None
+            if "session_add" in req:
+                self.timed_out_add = None
+                nonce = req["session_add"]
+                if (op != "git" or len(args) != 7 or args[:3] != ["worktree", "add", "-b"]
+                        or args[4] != "--" or not re.fullmatch(r"[0-9a-f-]{36}", nonce)
+                        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", args[6])):
+                    raise ValueError("invalid session creation")
+                branch = args[3].split("/")
+                if (len(branch) != 3 or branch[0] != "rattle-session"
+                        or cwd != self.root / "projects" / ("bot-" + branch[1])
+                        or branch[2] in ("", ".", "..")
+                        or below(self.root, cwd / args[5]) != self.root / "projects/sessions" / cwd.name / branch[2]):
+                    raise ValueError("session creation does not match checkout")
+                git_env = dict(self.env, GIT_COMMITTER_NAME="Session", GIT_COMMITTER_EMAIL=nonce+"@example.invalid")
+                pending = (cwd, nonce, ["update-ref", "--no-deref", "-d", "refs/heads/"+args[3], args[6]])
             if args[0] == "commit" or args == ["stash", "create"]:
                 git_env = dict(self.env, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                                GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
@@ -823,7 +844,11 @@ class Processes:
                 cwd=cwd, env=git_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True)
-            code, data, _ = git_capture(proc, cancelled, cap=4096 if args in INSTRUCTION_READS else 256 << 20)
+            try:
+                code, data, _ = git_capture(proc, cancelled, cap=4096 if args in INSTRUCTION_READS else 256 << 20)
+            except subprocess.TimeoutExpired:
+                self.timed_out_add = pending
+                raise
             if code:
                 return dict(error=f"git {args[0]} failed ({code})")
             return dict(text=data.decode("utf-8"))

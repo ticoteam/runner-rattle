@@ -199,6 +199,34 @@ pub fn inspect(base: &str, path: &str, branch_name: &str) -> Answer<Json> {
     Ok(info)
 }
 
+// Only a new branch of the exact generated session can be rolled back. Git
+// removes its unfinished worktree on TERM. If it leaves any registration,
+// a moved ref or ambiguous history, leave the branch for review too.
+fn rollback(base: &str, path: &str, branch: &str, target: &str, nonce: &str) -> Answer<()> {
+    if storage::exists(path)? { return Ok(()); }
+    let reference = format!("refs/heads/{branch}");
+    let list = git(base, &["worktree", "list", "--porcelain"])?;
+    let place = format!("worktree {}/{}", storage::canonical(".")?, path);
+    let owner = format!("branch {reference}");
+    if !list.starts_with("worktree /") || list.lines().any(|s| s == place || s == owner) {
+        return Ok(());
+    }
+    let log = format!("{base}/.git/logs/{reference}");
+    let file = format!("{base}/.git/{reference}");
+    if !storage::exists(&log)? || !storage::exists(&file)? { return Ok(()); }
+    let entry = crate::bot_files::regular::text(&log, 1024)?;
+    let stamp = format!("{} {target} Session <{nonce}@example.invalid> ", "0".repeat(target.len()));
+    if entry.lines().count() != 1 || !entry.starts_with(&stamp) ||
+        crate::bot_files::regular::text(&file, 80)?.trim() != target { return Ok(()); }
+    let mut request = Json::op("git");
+    request.set("cwd", Json::string(base));
+    request.set("rollback_add", Json::string(nonce));
+    request.set("args", Json::List(vec![Json::string("update-ref"), Json::string("--no-deref"),
+        Json::string("-d"), Json::Text(reference), Json::string(target)]));
+    process::exchange(&request)?;
+    Ok(())
+}
+
 pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bool) -> Answer<()> {
     let destination = from_base(base, path);
     if existing {
@@ -207,6 +235,26 @@ pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bo
             return Err("Worktree branch moved during initialization".to_string());
         }
         git(base, &["worktree", "add", "--", &destination, branch_name])?;
+    } else if let Some(bot) = base.strip_prefix("projects/bot-") {
+        let task = path.strip_prefix(&format!("projects/sessions/bot-{bot}/")).unwrap_or("");
+        if !storage::component(bot) || !storage::component(task) ||
+            branch_name != format!("rattle-session/{bot}/{task}") {
+            git(base, &["worktree", "add", "-b", branch_name, "--", &destination, target])?;
+            return Ok(());
+        }
+        let nonce = crate::engine::id()?;
+        let mut request = Json::op("git");
+        request.set("cwd", Json::string(base));
+        request.set("session_add", Json::string(&nonce));
+        request.set("args", Json::List(vec![Json::string("worktree"), Json::string("add"),
+            Json::string("-b"), Json::string(branch_name), Json::string("--"), Json::Text(destination),
+            Json::string(target)]));
+        if let Err(error) = process::exchange(&request) {
+            if error == "TimeoutExpired" {
+                let _ = rollback(base, path, branch_name, target, &nonce);
+            }
+            return Err(error);
+        }
     } else {
         git(base, &["worktree", "add", "-b", branch_name, "--", &destination, target])?;
     }

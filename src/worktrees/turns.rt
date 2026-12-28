@@ -45,6 +45,10 @@ fn retry_empty(root: &str, base: &str, owner: &str, task: &str, spec: &Json) -> 
     if storage::exists(&path)? { return Ok(false); }
     let _gate = crate::repositories::guard(base)?;
     super::verify(&previous, task, owner, base)?;
+    if previous.get("existing_branch").flag() {
+        let reference = format!("refs/heads/{}", spec.get("branch").text());
+        return Ok(git::head(base, &reference)? == previous.get("expected_head").text());
+    }
     Ok(git::head(base, "HEAD")? == previous.get("expected_head").text())
 }
 

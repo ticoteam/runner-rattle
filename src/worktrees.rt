@@ -176,12 +176,13 @@ fn initialize(config: &Json, task: &str, key: &str, base: &str, attached: bool, 
     }
     git::branch(base, &branch)?;
     let mut target = git::head(base, "HEAD")?;
+    let mut row = Json::new();
     if attached {
         target = git::head(&path, "HEAD")?;
     } else if let Ok(previous) = git::head(base, &format!("refs/heads/{}", branch)) {
         target = previous;
+        row.set("existing_branch", Json::Flag(true));
     }
-    let mut row = Json::new();
     let link = spec.get("link_id").text();
     if !link.is_empty() && !storage::component(link) { return Err("Invalid task link".to_string()); }
     row.set("link_id", if link.is_empty() { Json::Text(format!("{}-{}", task, key)) } else { Json::string(link) });
@@ -438,6 +439,9 @@ fn recorded(config: &Json, args: &[String], releasing: bool, mut progress: Optio
         if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
         storage::store(&root, &marker, &row)?;
         let branch_exists = git::head(&base, &format!("refs/heads/{}", branch)).is_ok();
+        if op == "add" && row.get("existing_branch").flag() && !branch_exists {
+            return Err("Existing worktree branch disappeared".to_string());
+        }
         git::add(&base, &path, &branch, row.get("checkout_target").text(), branch_exists)?;
     }
     let info = git::inspect(&base, &path, &branch)?;

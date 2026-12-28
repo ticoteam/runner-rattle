@@ -75,6 +75,7 @@ done
 phase admission capacity python3 tests/providers/capacity.py "$bin" || fail=1
 phase core turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 phase storage worktrees python3 tests/worktrees/run.py "$bin" || fail=1
+phase storage interrupted-add python3 tests/worktrees/interrupted_add.py "$bin" || fail=1
 phase storage freshness python3 tests/worktrees/freshness.py "$bin" || fail=1
 phase storage copy-retry python3 tests/worktrees/copy_retry.py "$bin" || fail=1
 phase storage copy-overlap python3 tests/worktrees/copy_overlap.py "$bin" || fail=1

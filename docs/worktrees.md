@@ -302,3 +302,11 @@ and destination before placement. An exit or a stop can leave the staging
 folder behind. The optional `synthetic_background_fetch` flag applies to
 missing checkouts only. Existing checkouts still refresh synchronously.
 No external repository or network transport participates.
+
+### Interrupted session creation
+
+[The managed timeout control](../tests/worktrees/interrupted_add.py) gives the first real Git add a two-second deadline in its test wrapper only. A generated filter observes the locked Git registration, reciprocal pointer and requested branch while checkout is still writing. The normal process supervisor stops that Git process group. Git handles removal of its own unfinished worktree on TERM. A sibling locked worktree with an edit must survive.
+
+Only fresh branches at the exact generated bot session path receive a unique synthetic reflog identity. While the workspace and repository locks are held, the runner checks that the destination and registration are absent, the branch is unused, and the single creation record and loose ref match the attempted commit. The supervisor permits one matching conditional deletion after that timed-out command, without dereferencing a symbolic ref. Pre-existing branches never receive this permission. An empty failed initialization can retry on its existing unpublished commit if that branch still matches. A moved branch stays for review.
+
+The supervisor timeout, Git's signal cleanup and filesystem races are outside the proof target. If Git cannot clean up on TERM, a path remains, or the reflog is ambiguous, the runner leaves the uncertain state in place. No forced removal, global pruning or recovery from an arbitrary kill is claimed.
