@@ -245,3 +245,22 @@ running its Bazel unit command. The sample records host memory and swap,
 cumulative VM page counters, pressure and coarse activity of live descendants.
 CPU ticks for exited processes disappear from these snapshots. Use the final
 wait4 record for command totals. The samples do not run in the frozen study.
+
+## Development baseline A1, 2026-12-28 UTC
+
+The [original runtime job](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948649806) failed. The voice-hints interval was 2.873 s against the 2.9 s floor. The full suite and the job remain failed. The [separate audit](https://github.com/ticoteam/runner-rattle/actions/runs/52374240022) read that same artifact as data, verified the two failure records and required complete independent five-round groups. [Machine-readable results](results/a1-runtime.json) include each round, median and range. The optimized application was 5b4aea1, 8,368,928 bytes, fingerprint c8f05ee37c839e2f, under driver 1b85743. This development baseline predates later managed-flow fixes.
+
+Here are medians of per-round p95 times in milliseconds, upload counts and measured total CPU seconds. Each HTTP round delivered 2,000 deltas and 2,012 total rows per turn, checked at rest and against the loopback hub. The audit reconstructs nearest ranks from raw generated, emitted and committed timings. A first-event p95 at one or ten turns is the maximum of that small sample.
+
+| Turns | Policy | First emitted p95 | Control emitted p95 | First committed p95 | Control committed p95 | Uploads | CPU s |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | fixed | 46.000 | 110.046 | 45.141 | 49.451 | 538 | 1.042 |
+| 1 | adaptive | 2.154 | 95.673 | 0.481 | 3.498 | 315 | 0.926 |
+| 10 | fixed | 63.947 | 109.444 | 55.641 | 41.105 | 4,924 | 7.043 |
+| 10 | adaptive | 8.815 | 91.132 | 4.202 | 6.448 | 502 | 4.334 |
+| 30 | fixed | 115.583 | 366.131 | 75.748 | 244.738 | 5,322 | 9.562 |
+| 30 | adaptive | 48.193 | 121.300 | 0.852 | 41.050 | 1,313 | 6.658 |
+
+At 30 turns the adaptive control emitted p95 ranged from 37.542 to 169.385 ms and fixed from 132.071 to 641.712 ms. The ranges overlap. Corresponding adaptive median CPU charges were 1.295 s for the runner, 4.457 s for the adapter and 0.922 s for the hub. The adapter is a material part of the measured cost. Idle total CPU was 0.268 s over 60 s. Startup took 521 µs for the standalone probe.
+
+A separate managed Pi barrier held 1, 10 or 30 generated providers simultaneously. The median combined PSS of runner, supervisor and reapers was 19,775, 22,302 and 28,497 KiB respectively. With providers and hub included it was 38,814, 89,538 and 199,152 KiB. These totals sum each barrier snapshot before taking medians. At 30 the individual role medians were 7,012 KiB runner, 18,227 supervisor, 3,238 reapers, 158,639 providers and 12,016 hub. The HTTP event generator and this managed overlap experiment exercise different paths. Neither measures a live provider.

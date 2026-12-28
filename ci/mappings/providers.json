@@ -1,4 +1,6 @@
 {
+  "src/hosts/codex.rs:3259": ["tests/lifecycle/reap_wait.py","six-second cleanup diagnostic, held receipt and successor renewal"],
+  "src/hosts/codex.rs:3276": ["tests/lifecycle/reap_wait.py","injected failed wait, no invented leftover count"],
   "src/hosts/claude.rs:9804": ["tests/lifecycle/claude_race.py","sweep stop during the quiet check"],
   "src/hosts/claude.rs:9809": ["tests/lifecycle/claude_race.py","finish stop before sealing completion"],
   "src/hosts/claude/process.rs:255": ["tests/lifecycle/claude_race.py","restart with recap, partial managed analogue"],
