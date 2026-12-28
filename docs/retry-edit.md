@@ -2,7 +2,7 @@
 
 This is the maintenance edit in item 5 of the [comparison plan](../COMPARISON.md). A fresh agent made it after the baseline freeze, on top of `1b85743`.
 
-The worker ran no local checks. The [hosted diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497526) for `a9ae845` measured shortest gaps of 1.006 s by default, 0.206 s at 200 ms and 2.506 s at 2,500 ms. All 14 invalid cases and restart replay passed. The [core diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497443) passed deterministic deadlines. [Checked Rattle](https://github.com/ticoteam/runner-rattle/actions/runs/52360665486) is pending.
+The worker ran no local checks. The [hosted diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497526) for `a9ae845` measured shortest gaps of 1.006 s by default, 0.206 s at 200 ms and 2.506 s at 2,500 ms. All 14 invalid cases and restart replay passed. The [core diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52360665470/job/161951497443) passed deterministic deadlines. The [checked application suite](https://github.com/ticoteam/runner-rattle/actions/runs/52360665486/job/161951936351) passed at 19:09:07 UTC. Its checkpoint records 943.463 wall seconds, 123.297 CPU seconds and 112,956 KiB maximum single-process RSS. The included config-retry phase took 31.818 wall seconds and 1.973 CPU seconds with 22,684 KiB maximum single-process RSS. Both exit codes were zero. Unit and optimized outcomes are separate. A [later proof build](https://github.com/ticoteam/runner-rattle/actions/runs/52363385799/job/161961208702) accepted the two new retry predicates outside this exercise.
 
 ## Setting
 

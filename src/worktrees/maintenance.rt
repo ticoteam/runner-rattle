@@ -8,6 +8,7 @@ pub struct Maintenance {
     review: super::review::Review,
     departures: super::departures::Departures,
     listing: Option<Call>,
+    changed_during_list: bool,
     next: u64,
     actions: Vec<Json>,
     report: Json,
@@ -35,7 +36,7 @@ fn protects(active: &[(&Json, &str)], task: &str, path: &str) -> bool {
 impl Maintenance {
     pub fn new() -> Maintenance {
         Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
-            listing: None, next: 0, actions: Vec::new(), report: Json::Null,
+            listing: None, changed_during_list: false, next: 0, actions: Vec::new(), report: Json::Null,
             attempts: Json::new(), copies: super::review::copies::Copies::default(), deferred: false, pressure: None }
     }
 
@@ -85,6 +86,13 @@ impl Maintenance {
         for action in body.get("worktree_actions").list() {
             let link = action.get("link_id").text();
             if link.len() > 100 || !links.has(link) || self.actions.len() >= 256 { continue; }
+            // A heartbeat can install a restore while a list for a previous
+            // removal is still in transit. Never consume the newer action
+            // against a list requested before that action was known.
+            if self.listing.is_some() && !self.actions.iter().any(|prior|
+                prior.get("link_id").text() == link && prior.stringify() == action.stringify()) {
+                self.changed_during_list = true;
+            }
             self.actions.retain(|a| a.get("link_id").text() != link);
             self.actions.push(action.clone());
             self.next = 0;
@@ -239,6 +247,10 @@ impl Maintenance {
         let Some(call) = &mut self.listing else { return false };
         let Some(reply) = call.poll() else { return false };
         self.listing = None;
+        if std::mem::take(&mut self.changed_during_list) {
+            self.next = now;
+            return false;
+        }
         self.deferred = false;
         self.next = now.saturating_add(10_000);
         let mut retry = self.pressure.take();

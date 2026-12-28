@@ -30,6 +30,7 @@ class Hub(BaseHTTPRequestHandler):
             hub = self.server
             link = dict(LINK, id="approved", owner="bot:pi", updated="synthetic",
                         task_status="closed" if hub.commit and not hub.restore else "open")
+            hub.trace.append(("list", link["task_status"], hub.closing, hub.restore))
             if hub.closing and not hub.restore:
                 link["detail"] = dict(delete_requested=True, cleanup_retry_generation="next")
             elif hub.commit and not hub.restore:
@@ -83,6 +84,7 @@ class Hub(BaseHTTPRequestHandler):
             action.update(action="remove", cleanup_retry_generation="next")
         elif hub.commit:
             action.update(action="remove")
+        hub.trace.append(("action", action["action"], rows[0]["state"] if rows else "empty"))
         self.answer(dict(turns_at_once=1, worktree_actions=[action, dict(action, link_id="unknown")]))
 
 
@@ -112,6 +114,7 @@ def exercise(binary, supervisor):
         (disk / "request.json").write_text(json.dumps(dict(volume, recheck=volume)))
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.closing, hub.reports, hub.done = False, [], threading.Event()
+            hub.trace = []
             hub.probe, hub.restore = False, False
             hub.repo, hub.git, hub.commit = repo, git, ""
             cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", token="synthetic", runner_id="runner",
@@ -123,7 +126,7 @@ def exercise(binary, supervisor):
             proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                                     stdout=subprocess.DEVNULL)
             try:
-                assert hub.done.wait(18), (proc.poll(), hub.reports)
+                assert hub.done.wait(18), (proc.poll(), hub.trace[-24:], hub.reports[-4:])
                 assert all(len(rows) == 1 and rows[0]["link_id"] == "approved" for rows in hub.reports)
                 assert any(rows[0]["state"] == "present" for rows in hub.reports)
                 assert hub.commit and any(rows[0].get("backed_up") == hub.commit and rows[0]["ahead"] == 1
