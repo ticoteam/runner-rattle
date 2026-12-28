@@ -1,0 +1,101 @@
+// A fixture may supply an explicit local source per bot. Never use a
+// repository URL or command supplied by an assignment.
+use crate::{json::Json, process};
+use super::files;
+use std::fs;
+
+struct Failure {
+    bot: String,
+    source: String,
+    dest: String,
+    until: u64,
+}
+
+#[derive(Default)]
+pub struct Fetches {
+    failed: Vec<Failure>,
+    serial: u64,
+}
+
+fn git(cwd: &str, args: &[&str]) -> Option<String> {
+    process::git(cwd, args.iter().map(|s| s.to_string()).collect()).ok()
+}
+
+fn copy(source: &str, stage: &str, dest: &str) -> Option<String> {
+    let relative = format!("{}{}", "../".repeat(source.split('/').count()), stage);
+    git(source, &["clone", "-q", "--no-local", "--", ".", &relative])?;
+    git(stage, &["remote", "remove", "origin"])?;
+    let head = git(stage, &["rev-parse", "--verify", "HEAD"])?;
+    let revision = head.trim();
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|c| c.is_ascii_hexdigit()) ||
+        !files::safe(&format!("{}/.git", stage), false) ||
+        files::instructions(stage).is_none() || fs::symlink_metadata(dest).is_ok() {
+        return None;
+    }
+    fs::rename(stage, dest).ok()?;
+    Some(revision.to_string())
+}
+
+impl Fetches {
+    fn acquire(&mut self, source: &str, dest: &str) -> Option<String> {
+        if !files::relative(source) || source.split('/').any(|part| part == ".")
+            || !files::safe(&format!("{}/.git", source), false) || !files::relative(dest)
+            || dest.starts_with(".rattle-") || dest.split('/').any(|p| p == ".git")
+            || !files::safe(".rattle-fetch", true) {
+            return None;
+        }
+        if let Some((parent, _)) = dest.rsplit_once('/') {
+            if !files::safe(parent, true) { return None; }
+        }
+        for _ in 0..64 {
+            self.serial += 1;
+            let dir = format!(".rattle-fetch/stage-{}", self.serial);
+            if fs::create_dir(dir.as_str()).is_err() { continue; }
+            let revision = copy(source, &format!("{}/repo", dir), dest);
+            let _ = fs::remove_dir_all(dir.as_str());
+            return revision;
+        }
+        None
+    }
+
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        let sources = config.get("bot_sources");
+        if sources.fields().is_empty() { return; }
+        self.failed.retain(|f| now < f.until);
+        let mut notes = Json::new();
+        let mut revisions = match config.get("revisions") {
+            Json::Object(_) => config.get("revisions").clone(),
+            _ => Json::new(),
+        };
+        // Do bounded local work on a heartbeat. Previously existing paths,
+        // including empty directories, remain owned by the fixture.
+        let mut budget = 3;
+        for row in assignments.list() {
+            let bot = row.get("bot").text();
+            if bot.is_empty() || bot == "relationship-worker" || row.get("state").text() == "archived" ||
+                row.get("runner_id").text() != config.get("runner_id").text() ||
+                !row.get("config").get("shared_from").text().is_empty() || !sources.has(bot) {
+                continue;
+            }
+            let source = sources.get(bot).text();
+            let dest = files::repo(config, bot);
+            if fs::symlink_metadata(dest.as_str()).is_ok() { continue; }
+            if !self.failed.iter().any(|f| f.bot == bot && f.source == source && f.dest == dest) {
+                if budget == 0 {
+                    notes.set(bot, Json::string("Repository is waiting to be downloaded"));
+                    continue;
+                }
+                budget -= 1;
+                if let Some(head) = self.acquire(source, &dest) {
+                    revisions.set(bot, Json::Text(head));
+                    continue;
+                }
+                self.failed.push(Failure { bot: bot.to_string(), source: source.to_string(),
+                    dest, until: now.saturating_add(120_000) });
+            }
+            notes.set(bot, Json::string("Could not fetch a complete local bot checkout"));
+        }
+        config.set("fetch_problems", notes);
+        config.set("revisions", revisions);
+    }
+}

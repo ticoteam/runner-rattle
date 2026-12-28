@@ -81,6 +81,7 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64) {
+        self.services.prepare(&mut self.config, &self.assignments, now);
         let mut body = Json::new();
         body.set("version", Json::string("0.5.4"));
         body.set("platform", Json::string("linux"));
@@ -313,7 +314,7 @@ impl Engine {
                     w.interrupt(now);
                 }
                 if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
-                if w.started && !w.interrupted && !w.completion.has("outcome") {
+                if w.started && !w.completion.has("outcome") {
                     w.tick(now)?;
                 }
                 let input_pending = w.settle_inputs(now, &self.hub, !s.get("lost").flag() &&

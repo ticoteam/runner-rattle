@@ -2,8 +2,10 @@
 // the runner alongside turns. Tests can supply the same replies explicitly.
 mod access;
 mod archive;
+mod fetch;
 mod gzip;
 mod files;
+mod inbox;
 mod jobs;
 mod ready;
 mod side;
@@ -54,6 +56,8 @@ struct Pending {
 pub struct Services {
     now: u64,
     jobs: jobs::Jobs,
+    fetches: fetch::Fetches,
+    inbox: inbox::Inbox,
     watchers: watch::Watchers,
     side: side::Side,
     pending: Vec<Pending>,
@@ -63,6 +67,7 @@ impl Services {
     pub fn new() -> Self {
         Self {
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
+            inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
             side: side::Side::new(), pending: Vec::new(),
         }
     }
@@ -74,8 +79,11 @@ impl Services {
     }
 
     pub fn running(&self) -> Json { self.jobs.running() }
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
+    }
     pub fn resident(&self) -> u64 { self.side.resident() }
-    pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() }
+    pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() || self.inbox.busy() }
 
     pub fn holds_restart(&self) -> bool { self.jobs.holds() }
 
@@ -86,7 +94,9 @@ impl Services {
 
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
-        if id.starts_with("svc-watch-") {
+        if id.starts_with("svc-inbox") {
+            self.inbox.event(e, self.now);
+        } else if id.starts_with("svc-watch-") {
             self.watchers.event(e);
         } else if id.starts_with("svc-job-") {
             self.jobs.event(e, self.now);
@@ -98,6 +108,7 @@ impl Services {
     fn plan(&mut self, config: &Json, assignments: &Json) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.tick(config, self.now, &mut actions);
+        self.inbox.tick(config, self.now, self.jobs.closing, &mut actions);
         self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
         self.side.tick(config, self.now, &mut actions);
         actions
@@ -148,6 +159,7 @@ impl Services {
     fn stop(&mut self) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.shutdown(&mut actions);
+        self.inbox.shutdown(&mut actions);
         self.watchers.shutdown(&mut actions);
         self.side.shutdown(&mut actions);
         *self = Self::new();

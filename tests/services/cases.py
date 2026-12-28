@@ -25,6 +25,8 @@ config = dict(runner_id="sim", projects_dir="bots", watcher_redactions=["SYNTHET
                         "antigravity": dict(installed=True, authenticated="missing")})
 assignment = dict(state="active", runner_id="sim", bot="demo", profile="named",
                   config=dict(runtime="codex", model="fixture"))
+rewrite = dict(id="fixture", system="rewrite", source='{"message":"demo"}', model="gpt-demo",
+               subscription=dict(synthetic=True, runtime="codex", kind="codex_login"))
 manifest = """
 name: demo
 forward_to: ["Test@example.test", "TEST@example.test"]
@@ -261,6 +263,51 @@ def side(root):
     print("Services side job crash, backoff, hints and stop escalation passed")
 
 
+def inbox(root):
+    options = dict(config, synthetic_inbox=True)
+    key = "svc-inbox-1"
+
+    def reply(action, body, status=200):
+        return answer("inbox-" + action, body, status, "svc-inbox")
+
+    opening = [tick(), reply("poll", {"inbox_rewrites": True}), tick()]
+    running = opening + [reply("claim", {"job": rewrite}), tick()]
+    valid = dict(type="result", subtype="success", result="ok")
+    rows = run(root, running + [
+        event("in", key, line=json.dumps(valid)), event("exit", key, code=0), tick(),
+        reply("complete", {}), tick(), reply("claim", {}), tick(),
+    ], options)["states"]
+    assert rows[0]["actions"][0]["body"] == {"live": []}
+    assert [a["op"] for a in rows[4]["actions"]] == ["spawn", "out", "close"]
+    assert rows[4]["actions"][0]["args"] == []
+    assert rows[4]["actions"][1]["frame"]["source"] == rewrite["source"]
+    assert rows[7]["actions"][0]["body"] == {"id": "fixture", "result": "ok"}
+    assert rows[9]["actions"][0]["tag"] == "inbox-claim"
+    assert not rows[-1]["busy"] and not any((root / ".rattle-rewrites").iterdir())
+    for bad in [dict(rewrite, source="bad"), dict(rewrite, model="claude-demo"),
+                dict(rewrite, subscription=dict(rewrite["subscription"], synthetic=False)),
+                dict(rewrite, subscription=dict(rewrite["subscription"], billing="api"))]:
+        rows = run(root, opening + [reply("claim", dict(job=bad)), tick()], options)["states"]
+        assert rows[-1]["actions"][0]["body"]["result"] is None
+    for invalid in [dict(valid, permission=True), dict(valid, type="tool"), dict(valid, result="x" * 4097)]:
+        rows = run(root, running + [
+            event("in", key, line=json.dumps(invalid)), tick(), event("exit", key, code=0), tick(),
+        ], options)["states"]
+        assert rows[-3]["actions"][0]["signal"] == "KILL"
+        assert rows[-1]["actions"][0]["body"]["result"] is None
+    rows = run(root, running + [tick(25_000), event("exit", key, code=-9), tick()], options)["states"]
+    assert rows[-3]["actions"][0]["signal"] == "KILL" and rows[-1]["actions"][0]["body"]["result"] is None
+    bounded = list(opening)
+    for _ in range(24):
+        bounded.extend([reply("claim", {"job": dict(rewrite, source="")}), tick(), reply("complete", {}), tick()])
+    assert not run(root, bounded, options)["states"][-1]["busy"]
+    waiting = opening + [tick(60_000), reply("poll", {"inbox_rewrites": True}), tick(),
+                         reply("claim", {}, 503), tick(), reply("claim", {}), tick()]
+    rows = run(root, waiting, options)["states"]
+    assert not rows[-5]["actions"] and rows[-3]["actions"][0]["tag"] == "inbox-claim" and not rows[-1]["busy"]
+    print("Services serial inbox drain, limits, timeout, queued wake and refusal passed")
+
+
 def loopback(root, repo):
     # Run the actual event loop, sidecar, HTTP client and two fake children.
     source = root / "source"
@@ -272,14 +319,19 @@ def loopback(root, repo):
 
     git("init", "-q")
     (source / "source.txt").write_text("selected revision")
-    git("add", "source.txt")
+    (source / "AGENTS.md").write_text("fetched rules")
+    git("add", "source.txt", "AGENTS.md")
     git("-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-qm", "first")
     revision = git("rev-parse", "HEAD")
     (source / "source.txt").write_text("newer revision")
     git("-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-qam", "next")
+    newest = git("rev-parse", "HEAD")
     with_input = dict(job, repo="example/source", ref=revision, files_base64=archive())
     watched = threading.Event()
     finished = threading.Event()
+    rewritten = threading.Event()
+    claims = []
+    heartbeats = []
     frames = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -295,7 +347,8 @@ def loopback(root, repo):
 
         def do_GET(self):
             if self.path.endswith("/runners/assignments"):
-                self.reply(value=[assignment])
+                self.reply(value=[assignment, dict(assignment, bot="new"), dict(assignment, bot="error"),
+                                  dict(assignment, bot="old", state="archived")])
             elif self.path.endswith("/compute/" + jid):
                 self.reply(value=with_input)
             else:
@@ -304,7 +357,17 @@ def loopback(root, repo):
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path.endswith("/runners/heartbeat"):
+                heartbeats.append(data)
                 self.reply(value={"compute_jobs": [listed]})
+            elif self.path.endswith("/runner-claude-logins"):
+                self.reply(value={"inbox_rewrites": data == {"live": []}})
+            elif self.path.endswith("/runner-inbox-rewrites/claim"):
+                self.reply(value={"job": None if claims else rewrite})
+                claims.append(data)
+            elif self.path.endswith("/runner-inbox-rewrites/complete"):
+                frames.append(data)
+                self.reply()
+                rewritten.set()
             elif self.path.endswith("/runners/watchers"):
                 frames.append(data)
                 self.reply(503)
@@ -320,6 +383,17 @@ def loopback(root, repo):
                 self.reply(404)
 
     (root / "fake").mkdir()
+    (root / "fake" / "rewrite.py").write_text("""
+import os, sys, json
+from pathlib import Path
+assert Path(os.environ['HOME']) == Path.cwd().parent / 'home'
+assert not list(Path.cwd().iterdir()) and not list(Path.home().iterdir())
+assert not sys.argv[1:]
+frame = json.load(sys.stdin)
+assert frame['tools'] == [] and 'subscription' not in frame
+assert json.loads(frame['source']) == {'message': 'demo'}
+print(json.dumps(dict(type='result', subtype='success', result='rewritten')))
+""")
     (root / "fake" / "job.py").write_text("""
 import os, sys
 from pathlib import Path
@@ -341,11 +415,26 @@ print('job-log')
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
-        (root / "runner.json").write_text(json.dumps(dict(config, job_repos={"example/source": "source"}, url=f"http://127.0.0.1:{server.server_port}")))
+        sources = dict(new="source", demo="source", error="missing", old="source")
+        (root / "runner.json").write_text(json.dumps(dict(
+            config, job_repos={"example/source": "source"}, synthetic_inbox=True,
+            bot_sources=sources, url=f"http://127.0.0.1:{server.server_port}")))
         child = subprocess.Popen([sys.executable, str(supervisor), "--root", root,
                                   "--binary", binary, "run"], stdout=subprocess.DEVNULL)
         try:
-            assert watched.wait(12) and finished.wait(12)
+            assert watched.wait(12) and finished.wait(12) and rewritten.wait(12)
+            assert {"id": "fixture", "result": "rewritten"} in frames
+            assert not any((root / ".rattle-rewrites").iterdir())
+            fetched = root / "bots" / "bot-new"
+            assert (fetched / "source.txt").read_text() == "newer revision"
+            assert 'remote "origin"' not in (fetched / ".git" / "config").read_text()
+            assert not any((root / ".rattle-fetch").iterdir())
+            assert not (root / "bots" / "bot-old").exists()
+            readiness = heartbeats[0]["readiness"]["bots"]
+            assert readiness["new"]["ready"] and readiness["new"]["repository_revision"] == newest
+            assert not readiness["error"]["ready"] and "fetch" in readiness["error"]["problems"][0]
+            assert not readiness.get("old")
+            assert heartbeats[0]["agent_instructions"]["new"] == "fetched rules"
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and (not cursor.exists() or cursor.read_text() != "before"):
                 time.sleep(0.05)
@@ -362,7 +451,7 @@ print('job-log')
             server.shutdown()
             server_thread.join(timeout=5)
         assert child.returncode == 0
-    print("Services loopback, supervisor, fake job and watcher rollback passed")
+    print("Services loopback, local checkout, rewrite, fake job and watcher rollback passed")
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") as directory:
@@ -375,4 +464,5 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     jobs(root)
     pressure(root)
     side(root)
+    inbox(root)
     loopback(root, repository)

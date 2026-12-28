@@ -39,7 +39,11 @@ fn report(config: &Json, assignment: &Json) -> Json {
     let instructions = files::instructions(&repo);
     let present = bot != "relationship-worker" && instructions.is_some();
     if !present && bot != "relationship-worker" {
-        problems.push(Json::string("Missing bot repository or AGENTS.md"));
+        if config.get("fetch_problems").has(bot) {
+            problems.push(config.get("fetch_problems").get(bot).clone());
+        } else {
+            problems.push(Json::string("Missing bot repository or AGENTS.md"));
+        }
     }
     if let Some(rules) = instructions {
         let count = rules.lines().count();
@@ -123,7 +127,9 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     let mut bots = Json::new();
     for item in assignments.list() {
         let bot = item.get("bot").text();
-        if !bot.is_empty() { bots.set(bot, report(config, item)); }
+        if !bot.is_empty() && item.get("state").text() != "archived" {
+            bots.set(bot, report(config, item));
+        }
     }
     let mut doc = Json::new();
     doc.set("schema_version", Json::uint(1));
