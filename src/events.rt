@@ -51,6 +51,9 @@ pub struct Events {
     next: u64,
     delay: u64,
     down: Option<u64>,
+    hint_until: u64,
+    hint_delay: u64,
+    grace_until: u64,
     live: bool,
     heard: u64,
     release: Option<String>,
@@ -78,6 +81,7 @@ impl Events {
         Self {
             port, docker: config.get("kind").text() == "docker", stream: None, began: 0,
             now: 0, next: 0, delay: 1000, down: None, live: false, heard: 0,
+            hint_until: 0, hint_delay: 2000, grace_until: 0,
             release: None, cursor: None, resume: None, pending: Vec::new(), consumed: Vec::new(),
             notices: None, listeners: Vec::new(), voice: false, relay: false,
             seed: spread(config.get("runner_id").text()),
@@ -85,6 +89,13 @@ impl Events {
     }
 
     pub fn live(&self) -> bool { self.live }
+    pub fn empty_claim(&mut self, now: u64, fallback_ms: u64) -> u64 {
+        if !self.live && now >= self.grace_until { return fallback_ms; }
+        if now >= self.hint_until { return 300_000; }
+        let wait = self.hint_delay;
+        self.hint_delay = (wait * 2).min(60_000);
+        wait
+    }
     pub fn relays(&self) -> bool {
         self.live && self.relay && self.now.saturating_sub(self.heard) < 55_000
     }
@@ -127,6 +138,10 @@ impl Events {
         let Some(i) = self.pending.iter().position(|(k, t)| *k == channel && *t <= self.now)
             else { return false };
         self.pending.remove(i);
+        if channel == "claim" {
+            self.hint_until = self.now.saturating_add(150_000);
+            self.hint_delay = 2000;
+        }
         self.consumed.retain(|(k, _)| k != channel);
         self.consumed.push((channel.to_string(), self.now));
         true
@@ -187,6 +202,7 @@ impl Events {
         self.release = Some(release);
         self.live = true;
         self.down = None;
+        self.grace_until = 0;
         self.wake_voice();
         self.ask("screen", self.now);
     }
@@ -223,6 +239,7 @@ impl Events {
         let rollover = self.live && duration >= 240_000;
         if self.live {
             self.down = Some(self.now);
+            self.grace_until = self.now.saturating_add(5000 + self.seed % 10_001);
             self.wake_voice();
             self.notice(&[]);
         }
@@ -259,6 +276,11 @@ impl Events {
             self.notice(&[]);
             self.notices = None;
         }
+        if self.grace_until != 0 && now >= self.grace_until {
+            self.grace_until = 0;
+            self.ask("claim", now);
+            self.ask("heartbeat", now);
+        }
     }
 }
 
@@ -270,6 +292,10 @@ fn event_targets_and_fallback() {
     e.ready(&Json::new());
     for key in ALL { assert!(e.take(key) && !e.take(key)); }
     assert!(!e.take("keys"));
+    for wait in [2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000] {
+        assert!(e.empty_claim(10_000, 500) == wait);
+    }
+    assert!(e.empty_claim(150_000, 500) == 300_000);
     let mut beat = Json::new();
     beat.set("voice_inputs_v1", Json::Flag(true));
     beat.set("relay_hints_v1", Json::Flag(true));
@@ -295,4 +321,5 @@ fn event_targets_and_fallback() {
     assert!(!e.relays());
     e.disconnect();
     assert!(!e.live() && e.interval("a", "") == 1000 && e.inputs("v", "first", "call", 6));
+    assert!(e.empty_claim(80_000, 500) == 500);
 }

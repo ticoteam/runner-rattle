@@ -105,7 +105,7 @@ impl Engine {
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         self.negotiation.begin(body, now);
         self.post_heartbeat(now);
-        self.beat = now + 10_000;
+        self.beat = now + if self.events.live() { 60_000 } else { 10_000 };
     }
 
     fn post_heartbeat(&mut self, now: u64) {
@@ -250,7 +250,10 @@ impl Engine {
                         self.admit(body.get("attempt").clone(), now, replay)?;
                         self.wait = 250;
                         self.next_claim = now;
-                    } else { self.wait = (self.wait * 2).min(2000); }
+                    } else {
+                        self.wait = (self.wait * 2).min(2000);
+                        self.next_claim = now.saturating_add(self.events.empty_claim(now, self.wait));
+                    }
                 }
             }
             "renew" => {

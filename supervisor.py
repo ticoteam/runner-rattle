@@ -185,7 +185,11 @@ def main():
                 reply = children.action(json.loads(line[1:]))
             except (KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
                 reply = dict(error=type(exc).__name__)
-            send(proc.stdin, reply)
+            try:
+                send(proc.stdin, reply)
+            except BrokenPipeError:
+                # A crash while a supervisor reply is pending closes stdin.
+                return proc.wait(timeout=5)
         return proc.wait()
     finally:
         if proc.poll() is None:

@@ -119,6 +119,10 @@ def active(root, hub, case):
         assert (directory / "runner.sqlite").stat().st_mode & 0o777 == 0o600
         hub.accept.set()
         wait_for(lambda: hub.rows.get("active"), proc)
+        # The runner can upload its start event before the process runs.
+        # Gate the crash on the fake provider's own committed observation.
+        marker = root / "starts"
+        wait_for(lambda: marker.is_file() and "started" in marker.read_text(), proc)
         assert phase(directory) == "running" and in_flight(directory) == 1
         if case == "crash":
             crash(proc, BINARY)
