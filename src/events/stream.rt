@@ -23,6 +23,10 @@ struct Decoder {
     header: bool,
     chunked: bool,
     remaining: usize,
+    fixed: Option<u64>,
+    delimiter: bool,
+    trailers: bool,
+    trailer_bytes: usize,
     eof: bool,
     frame: Frame,
     line: Vec<u8>,
@@ -57,39 +61,81 @@ impl Decoder {
                 if self.bytes.len() > 16_384 { return Err(()); }
                 return Ok(());
             };
+            if end > 16_384 { return Err(()); }
             let headers = std::str::from_utf8(&self.bytes[..end]).map_err(|_| ())?;
             let mut lines = headers.lines();
-            let code = lines.next().and_then(|s| s.split_whitespace().nth(1));
-            self.answered = code.is_some();
-            if code != Some("200") { return Err(()); }
+            let mut status = lines.next().ok_or(())?.split_ascii_whitespace();
+            if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) { return Err(()); }
+            let code = status.next().ok_or(())?;
+            self.answered = !matches!(code, "502" | "503" | "504");
+            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) || !code.starts_with('2') {
+                return Err(());
+            }
             for field in lines {
-                if let Some((name, value)) = field.split_once(':') {
-                    if name.eq_ignore_ascii_case("transfer-encoding") {
-                        if !value.trim().eq_ignore_ascii_case("chunked") { return Err(()); }
-                        self.chunked = true;
+                let (name, raw) = field.split_once(':').ok_or(())?;
+                if name.is_empty() || name.trim() != name { return Err(()); }
+                let value = raw.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    if self.chunked || self.fixed.is_some() || !value.eq_ignore_ascii_case("chunked") {
+                        return Err(());
                     }
+                    self.chunked = true;
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    if self.chunked || self.fixed.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(());
+                    }
+                    self.fixed = Some(value.parse::<u64>().map_err(|_| ())?);
                 }
+            }
+            if code == "204" {
+                if self.chunked || self.fixed.unwrap_or(0) != 0 { return Err(()); }
+                self.fixed = Some(0);
             }
             i = end + 4;
             self.header = true;
         }
+        if self.fixed == Some(0) { self.eof = true; }
         while i < self.bytes.len() {
+            if self.eof { return Err(()); }
             if self.chunked && self.remaining == 0 {
-                let Some(len) = self.bytes[i..].iter().position(|b| *b == b'\n') else {
-                    if self.bytes.len() - i > 128 { return Err(()); }
+                if self.delimiter {
+                    if self.bytes.len() - i < 2 { break; }
+                    if &self.bytes[i..i+2] != b"\r\n" { return Err(()); }
+                    i += 2;
+                    self.delimiter = false;
+                }
+                let limit = if self.trailers { 4096 } else { 128 };
+                let Some(len) = self.bytes[i..].windows(2).position(|bytes| bytes == b"\r\n") else {
+                    if self.bytes.len() - i > limit + 1 { return Err(()); }
                     break;
                 };
-                let head = std::str::from_utf8(&self.bytes[i..i + len]).map_err(|_| ())?.trim();
-                i += len + 1;
-                if head.is_empty() { continue; }
+                if len > limit { return Err(()); }
+                let head = std::str::from_utf8(&self.bytes[i..i + len]).map_err(|_| ())?;
+                if head.contains('\r') || head.contains('\n') { return Err(()); }
+                i += len + 2;
+                if self.trailers {
+                    self.trailer_bytes += len + 2;
+                    if self.trailer_bytes > 4096 { return Err(()); }
+                    if head.is_empty() { self.eof = true; }
+                    else if !head.contains(':') { return Err(()); }
+                    continue;
+                }
                 let digits = head.split(';').next().ok_or(())?;
+                if !digits.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(()); }
                 self.remaining = usize::from_str_radix(digits, 16).map_err(|_| ())?;
-                if self.remaining == 0 { self.eof = true; break; }
+                if self.remaining == 0 { self.trailers = true; continue; }
             }
             if i >= self.bytes.len() { break; }
             let byte = self.bytes[i];
             i += 1;
-            if self.chunked { self.remaining -= 1; }
+            if self.chunked {
+                self.remaining -= 1;
+                self.delimiter = self.remaining == 0;
+            }
+            if let Some(left) = self.fixed {
+                self.fixed = Some(left - 1);
+                self.eof = left == 1;
+            }
             if byte == b'\n' { self.event_line(frames)?; } else { self.line.push(byte); }
             if self.line.len() > 262_144 || frames.len() > 2048 { return Err(()); }
         }
@@ -98,17 +144,21 @@ impl Decoder {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End { Complete, Quiet, Cut }
+
 pub struct Stream {
     socket: TcpStream,
     request: Vec<u8>,
     sent: usize,
     decoder: Decoder,
+    end: Option<End>,
     pub last: u64,
 }
 
 impl Stream {
     pub fn answered(&self) -> bool { self.decoder.answered }
-    pub fn ended(&self) -> bool { self.decoder.eof }
+    pub fn ended(&self) -> bool { self.end == Some(End::Complete) }
 
     pub fn new(port: u16, docker: bool, after: Option<u64>, now: u64) -> Option<Self> {
         if port < 1024 { return None; }
@@ -123,11 +173,21 @@ impl Stream {
         }
         let kind = if docker { "docker" } else { "linux" };
         let msg = format!("GET /api/v2/runners/me/events?{}kind={} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nUser-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n{}Connection: close\r\n\r\n", query, kind, address, cursor);
-        Some(Self { socket, request: msg.into_bytes(), sent: 0, decoder: Decoder::default(), last: now })
+        Some(Self { socket, request: msg.into_bytes(), sent: 0, decoder: Decoder::default(), end: None, last: now })
     }
 
     pub fn read(&mut self, now: u64, frames: &mut Vec<Frame>) -> bool {
-        if now.saturating_sub(self.last) >= 90_000 { return false; }
+        if self.end.is_some() { return false; }
+        if now.saturating_sub(self.last) >= 90_000 {
+            self.end = Some(End::Quiet);
+            return false;
+        }
+        let open = self.advance(now, frames);
+        if !open && self.end.is_none() { self.end = Some(End::Cut); }
+        open
+    }
+
+    fn advance(&mut self, now: u64, frames: &mut Vec<Frame>) -> bool {
         if self.sent < self.request.len() {
             match self.socket.write(&self.request[self.sent..]) {
                 Ok(0) => return false,
@@ -140,12 +200,16 @@ impl Stream {
         for _ in 0..16 {
             match self.socket.read(&mut chunk) {
                 Ok(0) => {
-                    self.decoder.eof = self.decoder.header && !self.decoder.chunked;
+                    if self.decoder.header && !self.decoder.chunked && self.decoder.fixed.is_none() {
+                        self.end = Some(End::Complete);
+                    }
                     return false;
                 }
                 Ok(n) => {
                     self.last = now;
-                    if self.decoder.feed(&chunk[..n], frames).is_err() || self.decoder.eof {
+                    if self.decoder.feed(&chunk[..n], frames).is_err() { return false; }
+                    if self.decoder.eof {
+                        self.end = Some(End::Complete);
                         return false;
                     }
                 }
@@ -164,4 +228,81 @@ fn fragmented_event_frames_and_chunks() {
     for b in text.bytes() { assert!(decoder.feed(&[b], &mut frames).is_ok()); }
     assert!(decoder.eof && frames.len() == 1);
     assert!(frames[0].name == "runner" && frames[0].id == Some(7) && frames[0].data == "{}");
+}
+
+#[test]
+fn stream_lengths_and_complete_chunk_boundaries() {
+    let mut frames = Vec::new();
+    for wire in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n:1\n\n",
+        "HTTP/1.0 204 No Content\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;hint=1\r\n:1\n\n\r\n0\r\nNote: ok\r\n\r\n",
+    ] {
+        let mut decoder = Decoder::default();
+        frames.clear();
+        for byte in wire.bytes() {
+            assert!(!decoder.eof);
+            assert!(decoder.feed(&[byte], &mut frames).is_ok());
+        }
+        assert!(decoder.eof);
+        assert_eq!(frames.len(), if wire.contains("204") { 0 } else { 1 });
+        assert!(decoder.feed(b"x", &mut frames).is_err());
+    }
+    for headers in [
+        "Content-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        "Content-Length: +3\r\n\r\n",
+        "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\nx0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\nunframed\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n+1\r\n",
+        "Content-Length: 1\r\n\r\nxx",
+    ] {
+        let wire = format!("HTTP/1.1 200 OK\r\n{headers}");
+        assert!(Decoder::default().feed(wire.as_bytes(), &mut frames).is_err());
+    }
+    for status in [401, 429, 500, 502, 503, 504, 505] {
+        let mut decoder = Decoder::default();
+        let wire = format!("HTTP/1.1 {status} Failure\r\n\r\n");
+        assert!(decoder.feed(wire.as_bytes(), &mut frames).is_err());
+        assert_eq!(decoder.answered, !matches!(status, 502 | 503 | 504));
+    }
+}
+
+#[test]
+fn quiet_or_cut_stream_cannot_roll_over() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+    for expected in [End::Quiet, End::Cut, End::Complete] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = Stream::new(listener.local_addr().unwrap().port(), false, None, 0).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut frames = Vec::new();
+        assert!(stream.read(0, &mut frames));
+        let length = if expected == End::Complete { "" } else { "Content-Length: 100\r\n" };
+        let wire = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{length}\r\n: keepalive\n\n");
+        server.write_all(wire.as_bytes()).unwrap();
+        for _ in 0..500 {
+            assert!(stream.read(1, &mut frames));
+            if !frames.is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(frames.len(), 1);
+        if expected == End::Quiet {
+            assert!(stream.read(90_000, &mut frames));
+            assert!(!stream.read(90_001, &mut frames));
+        } else {
+            // Consume the client's complete request before closing so the
+            // simulated server sends an ordinary EOF instead of a reset.
+            let mut request = vec![0u8; stream.request.len()];
+            server.read_exact(&mut request).unwrap();
+            drop(server);
+            for _ in 0..500 {
+                if !stream.read(2, &mut frames) { break; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(stream.end, Some(expected));
+        assert_eq!(stream.ended(), expected == End::Complete);
+    }
 }

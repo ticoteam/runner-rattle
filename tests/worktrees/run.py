@@ -314,6 +314,8 @@ import review
 review.exercise(BINARY, HOST)
 import open_idle
 open_idle.exercise(BINARY, HOST)
+import review_race
+review_race.exercise(BINARY, HOST)
 import departures
 departures.exercise(BINARY, HOST)
 import local_departures

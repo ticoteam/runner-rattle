@@ -565,10 +565,15 @@ if first:
     held = (root / "held").open("w")
     fcntl.flock(held, fcntl.LOCK_EX)
     if os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         while True:
             signal.pause()
     send(method="session/update", params=dict(sessionId="active", update=dict(
         sessionUpdate="tool_call", toolCallId="held", kind="execute", status="in_progress", title="Fixture")))
+    if (root / "exit-mode").exists():
+        while not (root / "observed").exists():
+            time.sleep(.02)
+        os._exit(7)
 sys.stdin.read()
 '''
 
@@ -582,6 +587,9 @@ class BusyHub(Handler):
         if op == "heartbeat":
             if "kept_sessions" in data:
                 hub.reports.append(data["kept_sessions"])
+                if hub.died:
+                    (hub.folder / "observed").touch()
+                    return self.reply(dict(turns_at_once=1))
                 return self.reply(dict(turns_at_once=1, end_kept=["kept-owner"]))
             if hub.reports:
                 hub.removed = True
@@ -612,7 +620,7 @@ class BusyHub(Handler):
         self.reply({})
 
 
-def busy_owner(binary):
+def busy_owner(binary, died):
     import time
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), BusyHub) as hub:
         root = Path(tmp)
@@ -620,6 +628,9 @@ def busy_owner(binary):
         hub.removed, hub.reports, hub.thread = False, [], str(uuid4())
         hub.folder = root / "fake"
         hub.folder.mkdir()
+        hub.died = died
+        if died:
+            (hub.folder / "exit-mode").touch()
         (hub.folder / "antigravity.py").write_text(BUSY)
         cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="kept", projects_dir="projects",
                    token="synthetic", keep_warm=True, capacity=1)
@@ -650,7 +661,8 @@ def busy_owner(binary):
             validate_completion(data)
             assert data["outcome"] == "completed" and data["text"] == name
             assert data["timings"]["warm"] is False
-        print("PASS ACP end_kept retires only the busy owner and child before cold resume")
+        print("PASS ACP owner exit removes helper before cold resume" if died else
+              "PASS ACP end_kept retires only the busy owner and child before cold resume")
 
 
 if __name__ == "__main__":
@@ -664,4 +676,5 @@ if __name__ == "__main__":
             hub.shutdown()
     for woke in (False, True, None):
         wake(Path(sys.argv[1]).resolve(), woke)
-    busy_owner(Path(sys.argv[1]).resolve())
+    for died in (False, True):
+        busy_owner(Path(sys.argv[1]).resolve(), died)
