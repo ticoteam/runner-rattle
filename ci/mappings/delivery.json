@@ -1,4 +1,5 @@
 {
+  "src/gittests.rs:1994": ["tests/worktrees/freshness.py","shared main turns, conflicting AGENT.md, clean fast-forward, dirty refusal and recovery, no rebase or remote publication"],
   "src/gittests.rs:4233": ["tests/worktrees/history.py","managed initial history classification only, no publication queue or automatic push"],
   "src/gittests.rs:2183": ["tests/worktrees/freshness.py","managed clone, occupied destination, empty source, replacement and interrupted stage preserved for review"],
   "src/gittests.rs:2130": ["tests/worktrees/freshness.py","partial, bounded owned checkout divergence in managed Pi prompt, suppressed on shared turns"],

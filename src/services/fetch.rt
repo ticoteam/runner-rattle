@@ -383,7 +383,10 @@ impl Fetches {
             !attempt.get("disposable").flag() && !attempt.get("config").get("memory_pass").flag();
         let place = self.placement(bot, folder, &source, &generation);
         if place.reuse(aid, now) { return Some((false, "fetch_skipped")); }
-        let recent = place.fresh(now, chat);
+        // Another writer can change a shared checkout between adjacent
+        // messages. Always inspect it before a new turn, even within a chat.
+        let shared = attempt.get("config").get("shared").flag();
+        let recent = !shared && place.fresh(now, chat);
         if recent && place.staged.is_empty() {
             place.requested = true;
             return Some((false, "fetch_skipped"));
@@ -411,7 +414,7 @@ impl Fetches {
         } else {
             warnings.set(bot, Json::string("Local checkout kept. Could not safely fast-forward to its source."));
             if let Some(problem) = divergence::notice(attempt, folder, &source) {
-                attempt.set("repo_sync_problem", Json::Text(problem));
+                attempt.set(if shared { "branch_sync_problem" } else { "repo_sync_problem" }, Json::Text(problem));
             }
         }
         config.set("sync_problems", warnings);

@@ -579,14 +579,50 @@ def divergence(binary):
                 assert "Local-only commits 1. Source-only commits 2. Both sides changed AGENT.md." in prompt
                 assert prompt.index("has diverged") < prompt.index("You are ")
             else:
-                assert "has diverged" not in prompt
+                assert "both the shared checkout and its source changed AGENT.md" in prompt
+                assert "has diverged" not in prompt and "Local-only commits" not in prompt
             assert "synthetic-change-" not in prompt
             assert f.revision(leaf) == local and f.revision(source) == peer
             assert marker.read_text() == f"projects/source\n{seed}\n"
             assert (tree / "AGENT.md").read_bytes() == b"bot-demo\n"
             assert not (tree / "notes.md").exists()
             assert not any((tree / ".git" / part).exists() for part in ("rebase-merge", "rebase-apply", "MERGE_HEAD"))
-    print("divergent owned checkout named in turn prompt and suppressed for shared turn")
+    print("divergent checkout, owner-only counts and shared instruction warning passed")
+
+
+def shared(binary):
+    """Reinspect a shared checkout between messages in the same generation."""
+    leaf, source = "bot-demo", "source"
+    with Fixture(binary, "shared", ["demo"], "pi", repos=dict(demo="projects/bot-demo"),
+                 bot_sources=dict(demo="projects/source"), synthetic_turn_fetch=True) as f:
+        seed = f.seed(source)
+        git(f.root, source, "clone", "-q", "--no-local", "--", ".", "../" + leaf)
+        git(f.root, leaf, "remote", "remove", "origin")
+        tree = f.root / "projects" / leaf
+        marker = tree / ".git/rattle-managed"
+        marker.write_text(f"projects/source\n{seed}\n")
+        advanced = f.commit(source, "notes.md")
+        f.start()
+        wait(lambda: f.hub.bots, lambda: f.hub.bots)
+        assert "notes.md" in f.turn("advance", "demo", "one", FIRST, shared=True)
+        assert f.revision(leaf) == advanced
+        warning = "the shared checkout has uncommitted changes or ignored files"
+        assert warning not in (f.root / "prompt-advance").read_text()
+        draft = tree / "notes.md"
+        original = draft.read_bytes()
+        draft.write_bytes(b"synthetic-private-draft\r\n")
+        later = f.commit(source, "later.md")
+        assert "later.md" not in f.turn("preserve", "demo", "one", FIRST, shared=True)
+        prompt = (f.root / "prompt-preserve").read_text()
+        assert warning in prompt and "synthetic-private-draft" not in prompt
+        assert draft.read_bytes() == b"synthetic-private-draft\r\n"
+        assert f.revision(leaf) == advanced and f.revision(source) == later
+        assert marker.read_text() == f"projects/source\n{advanced}\n"
+        draft.write_bytes(original)
+        assert "later.md" in f.turn("recovered", "demo", "one", FIRST, shared=True)
+        assert warning not in (f.root / "prompt-recovered").read_text()
+        assert f.revision(leaf) == later and not git(f.root, leaf, "status", "--porcelain")
+    print("shared checkout fresh advance, intervening draft and recovery passed")
 
 
 def exercise(binary):
@@ -594,6 +630,7 @@ def exercise(binary):
     busy(binary)
     dirty(binary)
     divergence(binary)
+    shared(binary)
     slow(binary)
     interrupted_clone(binary)
 

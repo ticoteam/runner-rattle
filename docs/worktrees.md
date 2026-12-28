@@ -321,8 +321,9 @@ so the runner skips it and tries a new name. This preserves leftovers for
 review and can exhaust the 64 attempts at reserving a stage. These checks
 do not detect arbitrary changes inside Git metadata, edits hidden from Git
 status, unrelated refs or a writer racing the final path operation.
-An empty source gives a generic
-failure. These additional checks await execution.
+An empty source gives a generic failure. The [storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52393600263/job/162064073958)
+passed the eight interruption controls and the paired slow and empty
+checkout cases at d1bc0ed. Checked Rattle results remain separate.
 
 ### Initial history and removal safety
 
@@ -415,11 +416,22 @@ their shared prefix. A turn-specific prompt names the bot checkout and
 the two remaining counts. It can identify a conflicting AGENT.md by
 comparing the three blob IDs. It omits commit text and machine paths.
 The managed fixture in tests/worktrees/freshness.py checks a one-versus-two
-divergence, a shared turn without the notice, untouched branch tips and
-an unchanged checkout. Execution is pending.
+divergence, a shared turn without the owner counts, untouched branch tips and
+an unchanged checkout. The d1bc0ed diagnostic passed the original case.
 
 This diagnostic applies to generated main-branch checkouts with a
 separate local source. It skips ambiguous ancestry, missing markers,
 shallow history and non-main turns. It does not merge, rebase, instruct
 the agent to push, or diagnose arbitrary conflicting files. A writer
 outside the checkout gates can still change the tips after inspection.
+
+For [shared checkout conflicts](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L1994),
+a new shared turn on an explicitly configured bot checkout rechecks the tree
+even within the chat freshness interval. The existing shared prompt can
+report uncommitted changes and name AGENT.md when both sides changed it
+to different contents. This is a three-blob comparison. It makes no claim
+about whether a merge could resolve those changes. The fixture also checks
+the next clean fast-forward after the writer restores its draft.
+These follow-up cases await execution. Checkouts selected through a
+different bot's shared_from field, arbitrary filenames, rebase and publication
+after rejection remain outside this diagnostic.

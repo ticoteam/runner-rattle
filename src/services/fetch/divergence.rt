@@ -45,13 +45,20 @@ pub(super) fn notice(attempt: &Json, folder: &str, source: &str) -> Option<Strin
     let bot = attempt.get("bot").text().trim_start_matches("bot:");
     if folder == source || !path_ok(folder) || !path_ok(source) || folder != format!("projects/bot-{bot}") ||
         !matches!(attempt.get("lane").text(), "" | "main") || attempt.get("personal").flag() ||
-        cfg.get("memory_pass").flag() || cfg.get("shared").flag() ||
+        cfg.get("memory_pass").flag() ||
         !cfg.get("shared_from").text().is_empty() || !attempt.get("task").get("id").text().is_empty() {
         return None;
     }
     let _local = crate::repositories::guard(folder).ok()?;
     let _peer = crate::repositories::guard(source).ok()?;
     let anchor = marked(source, folder)?;
+    let shared = cfg.get("shared").flag();
+    if shared {
+        let status = git(folder, &["status", "--porcelain=v1", "--untracked-files=all", "--ignored"])?;
+        if !status.is_empty() {
+            return Some("the shared checkout has uncommitted changes or ignored files".to_string());
+        }
+    }
     let local = line(folder, &anchor)?;
     let peer = line(source, &anchor)?;
     let common = difference(&local, &peer)?;
@@ -66,6 +73,13 @@ pub(super) fn notice(attempt: &Json, folder: &str, source: &str) -> Option<Strin
     if git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != left.as_str() ||
         git(source, &["rev-parse", "--verify", "HEAD"])?.trim() != right.as_str() ||
         marked(source, folder)? != anchor { return None; }
+    if shared {
+        return Some(if detail.is_empty() {
+            "the shared checkout and its source both have independent commits"
+        } else {
+            "both the shared checkout and its source changed AGENT.md"
+        }.to_string());
+    }
     Some(format!("Your checkout bot-{bot} has diverged from its source. Local-only commits {}. Source-only commits {}.{detail} Keep both histories intact and review the differences before editing.",
         local.len() - common, peer.len() - common))
 }

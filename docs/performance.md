@@ -292,7 +292,8 @@ inputs separately and verifying that a documentation edit leaves the ID
 unchanged. This follows the [reference test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/main.rs#L697)
 with a Rattle-specific manifest. Compiler, flags, machine and executable
 digest remain separate provenance fields. The additional check postdates
-the frozen studies and awaits execution.
+the frozen studies. The [ab296f2 core diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52393921115/job/162065155154)
+confirmed agreement, documentation exclusion and all five changes.
 
 ### Frozen development baseline, cold builds
 
