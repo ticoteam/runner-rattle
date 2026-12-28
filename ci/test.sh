@@ -78,6 +78,7 @@ phase core turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata"
 phase storage worktrees python3 tests/worktrees/run.py "$bin" || fail=1
 phase storage interrupted-add python3 tests/worktrees/interrupted_add.py "$bin" || fail=1
 phase storage freshness python3 tests/worktrees/freshness.py "$bin" || fail=1
+phase storage history python3 tests/worktrees/history.py "$bin" || fail=1
 phase storage copy-retry python3 tests/worktrees/copy_retry.py "$bin" || fail=1
 phase storage copy-overlap python3 tests/worktrees/copy_overlap.py "$bin" || fail=1
 phase storage standing python3 tests/worktrees/standing.py "$bin" || fail=1

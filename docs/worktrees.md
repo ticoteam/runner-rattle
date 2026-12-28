@@ -324,10 +324,31 @@ status, unrelated refs or a writer racing the final path operation.
 An empty source gives a generic
 failure. These additional checks await execution.
 
-The [turn-start shortcut](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L4233)
-for an already published upstream remains a gap. There is no general task
-branch publication at startup. The removal guard independently checks for
-commits outside the base checkout's history and retains the task branch.
+### Initial history and removal safety
+
+With `synthetic_history` enabled, a managed turn records its initial
+publication decision for a configured main bot checkout. Under the repository
+gate it resolves the branch, HEAD and Git's upstream. Only a fixed phase
+name goes to the local flight record. No repository address or ref name
+leaves the checkout. The [six cases](../tests/worktrees/history.py) use
+a generated bare peer and check refs, branch selections, config and a local
+commit after the turns. These cases await execution.
+
+| Checkout | Flight phase | Meaning |
+| --- | --- | --- |
+| Tracking, including a local commit ahead | history_current | The upstream resolves. The reference skips the initial publication queue here. |
+| New branch at the same commit, or tracking ref gone | history_local | No upstream resolved. The branch stays local. |
+| Detached or unborn | history_skipped | No checked-out branch with a commit. Normal checkout capture also refuses an unborn turn before provider launch. |
+| Repository gate refused | history_unavailable | No history observation. |
+
+The [reference shortcut](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/history.rs#L190)
+asks whether a branch tracks an upstream. It does not compare the tips.
+This fixture covers the [decision](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L4233).
+Rattle has no general publication queue or automatic push for the local case.
+Git lookup errors can also yield skipped or local. No cleanup action reads
+these phases. The task removal guard checks independently for commits
+outside the base checkout's history and retains the task branch even when
+its clean worktree can be removed.
 
 ### Interrupted session creation
 

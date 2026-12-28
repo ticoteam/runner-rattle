@@ -31,6 +31,7 @@ pub(crate) use rooms::{Receipt, pi_sessions};
 pub(crate) use git::rebuildable;
 pub(crate) use git::verify_tracked;
 pub(crate) use git::head as checkout_head;
+pub(crate) use git::initial_history;
 pub(crate) use storage::exists as checkout_exists;
 pub(crate) use storage::lock as workspace_guard;
 

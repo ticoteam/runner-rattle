@@ -88,6 +88,20 @@ pub fn named(path: &str) -> Answer<String> {
     Ok(name.trim().to_string())
 }
 
+// Initial publication asks whether the branch already tracks an upstream.
+// This does not prove HEAD is reachable from it. Never use this observation
+// to authorize removing a worktree, replacing a ref or skipping a backup.
+pub(crate) fn initial_history(path: &str) -> &'static str {
+    let Ok(_gate) = crate::repositories::guard(path) else { return "history_unavailable"; };
+    if named(path).is_err() || head(path, "HEAD").is_err() {
+        return "history_skipped";
+    }
+    match git(path, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
+        Ok(upstream) if !upstream.trim().is_empty() => "history_current",
+        _ => "history_local",
+    }
+}
+
 pub fn registered(base: &str, path: &str) -> Answer<bool> {
     if !storage::exists(path)? {
         return Ok(false);

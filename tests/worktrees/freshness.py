@@ -20,7 +20,8 @@ from lanes import git
 from restart import Endpoint
 
 assert __debug__
-PHASES = {"fetched_first", "fetch_skipped"}
+PHASES = {"fetched_first", "fetch_skipped", "history_current", "history_local",
+          "history_skipped", "history_unavailable"}
 FIRST, SKIPPED = {"fetched_first"}, {"fetch_skipped"}
 SEEN = r'''
 import json, os, pathlib, sys
@@ -199,7 +200,8 @@ class Fixture:
         self.hub.events.put((dict(kind=kind, bots=list(bots)), sent))
         assert sent.wait(5)
 
-    def turn(self, name, bot, generation, expected, write=False, actor="human:fixture", shared=False):
+    def turn(self, name, bot, generation, expected, write=False, actor="human:fixture", shared=False,
+             outcome="completed"):
         """Run one turn alone. Return the files its child found at the start."""
         self.markers[name] = expected
         (self.root / "plan.json").write_text(json.dumps(dict(name=name, folder="bot-" + bot, write=write)))
@@ -213,10 +215,14 @@ class Fixture:
             message=dict(id="request-" + name, body="fixture", from_actor=actor))
         self.notify("work", bot)
         wait(lambda: name in self.hub.done, lambda: (name, self.proc.poll(), self.hub.done))
-        assert self.hub.done[name] == "completed", self.hub.done
+        assert self.hub.done[name] == outcome, self.hub.done
         assert not (self.root / f"projects/bot-{bot}/.git/FETCH_HEAD").exists()
         time.sleep(.2)
-        return set(json.loads((self.root / ("seen-" + name)).read_text()))
+        seen = self.root / ("seen-" + name)
+        if outcome != "completed":
+            assert not seen.exists()
+            return set()
+        return set(json.loads(seen.read_text()))
 
     def traced(self, row):
         path = self.root / "trace"

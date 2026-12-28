@@ -210,7 +210,8 @@ pub fn record(flight: &Flight, dir: &str, aid: &str, phase: &str, elapsed_ms: u6
         "complete" => "done",
         _ => phase,
     };
-    if !PHASES.contains(&name) && !matches!(name, "start_asked" | "fetch_skipped" | "fetched_first") {
+    if !PHASES.contains(&name) && !matches!(name, "start_asked" | "fetch_skipped" | "fetched_first" |
+        "history_current" | "history_local" | "history_skipped" | "history_unavailable") {
         return;
     }
     let mut active = flight.active.borrow_mut();
