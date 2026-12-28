@@ -117,6 +117,7 @@ struct Engine {
     empty_claim: bool,
     slept: bool,
     live: u64,
+    usage_reader: bool,
     finished: u64,
 }
 
@@ -816,6 +817,7 @@ impl Engine {
         let mut check = event("check", "", now);
         check.set("job_hold", Json::Flag(self.services.holds_restart()));
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
+        check.set("usage_reader", Json::Flag(self.usage_reader));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
         check.set("first_delivery", Json::Flag(self.workers.iter().any(|w| w.sealed && w.outbox.hold_update())));
         let state = self.lifecycle.apply(&check);
@@ -1209,6 +1211,7 @@ impl Engine {
         let ms = if self.requests.is_empty() && self.workers.is_empty() { 100 } else { 3 };
         let poll = process::poll(ms)?;
         self.live = poll.get("live").number();
+        self.usage_reader = poll.get("usage_reader").flag();
         if poll.get("stopping").flag() && !self.stopping {
             self.stopping = true;
             let signal = poll.get("stop_signal").text();
@@ -1424,7 +1427,8 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         retiring: retiring::Retiring::default(),
         load: delivery::Load::configured(retry_ms), claim: None, lanes_after: 0, legacy_once: false, places: false,
-        ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
+        ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0,
+        usage_reader: false, finished: 0,
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);

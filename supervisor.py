@@ -708,6 +708,8 @@ class Processes:
                 batch.append(item)
             response = dict(events=batch, stopping=self.stopping, repeated_stop=self.repeated_stop,
                             live=len(self.live))
+            if "svc-auth-agy-usage" in self.live:
+                response["usage_reader"] = True
             if self.stop_signal:
                 response["stop_signal"] = self.stop_signal
             if self.reaping and self.reap_signal:

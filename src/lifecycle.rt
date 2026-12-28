@@ -9,6 +9,23 @@ pub use guards::{keep_sweep, stop_window};
 pub use guards::{free_lane, force_stop, negotiated};
 
 #[test]
+fn quota_reader_blocks_restart_without_consuming_a_turn() {
+    let mut lifecycle = Lifecycle::new(&Json::new());
+    let mut check = Json::op("check");
+    check.set("processes", Json::uint(1));
+    assert!(lifecycle.apply(&check).get("blocked").flag());
+    check.set("usage_reader", Json::Flag(true));
+    assert!(!lifecycle.apply(&check).get("blocked").flag());
+    assert!(lifecycle.busy());
+    check.set("processes", Json::uint(2));
+    assert!(lifecycle.apply(&check).get("blocked").flag());
+    check.set("processes", Json::uint(0));
+    check.remove("usage_reader");
+    assert!(!lifecycle.apply(&check).get("blocked").flag());
+    assert!(!lifecycle.busy());
+}
+
+#[test]
 fn stop_lane_and_reporting_policies() {
     for mask in 0..8 {
         let a = mask & 1 != 0;
@@ -122,6 +139,7 @@ pub struct Lifecycle {
     renewer: renew::Renewer,
     preparing: Option<preparation::Timer>,
     processes: u64,
+    usage_reader: bool,
     pending: bool,
     job_hold: bool,
 }
@@ -148,7 +166,7 @@ impl Lifecycle {
             drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
             renewer: renew::Renewer::default(),
             preparing: None,
-            processes: 0, pending: false, job_hold: false,
+            processes: 0, usage_reader: false, pending: false, job_hold: false,
         }
     }
 
@@ -191,7 +209,9 @@ impl Lifecycle {
         if self.start_places {
             return active >= self.capacity.saturating_mul(2);
         }
-        self.processes.max(active) >= self.capacity
+        // The reader counts for restart and shutdown but owns no turn slot.
+        // This flag and process count come from the same supervisor poll.
+        self.processes.saturating_sub(self.usage_reader as u64).max(active) >= self.capacity
     }
 
     fn tick(&mut self) {
@@ -323,6 +343,7 @@ impl Lifecycle {
             self.tick();
             if op == "check" {
                 self.processes = event.get("processes").number();
+                self.usage_reader = event.get("usage_reader").flag();
                 self.pending = event.get("pending_claim").flag();
                 if !self.drain.stopping() && !self.job_hold {
                     let busy = self.busy() || event.get("first_delivery").flag();

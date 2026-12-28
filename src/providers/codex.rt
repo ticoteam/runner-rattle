@@ -381,7 +381,8 @@ fn error(err: &Json, retry: bool) -> Json {
     let mut event = failure(&text);
     if quota || kind.contains("overloaded") || code == 503 { event.set("limit", Json::Flag(true)); }
     if retry { event.set("kind", s("error")); return event; }
-    if named && !quota && code != 429 && code != 503 && !kind.contains("overloaded") {
+    // A typed 401 already conveys rejection on the original host boundary.
+    if named && !quota && code != 401 && code != 429 && code != 503 && !kind.contains("overloaded") {
         event.set("auth_rejected", Json::Flag(true));
     }
     if code == 429 {
