@@ -60,6 +60,12 @@ isolation-limits-elapsed = grind_qf
 pub engine-admission-rules-fresh {𝓁} : needs.engine-admission-rules-fresh-needs {𝓁}
 engine-admission-rules-fresh = grind_qf
 
+pub engine-admission-rules-room {𝓁} : needs.engine-admission-rules-room-needs {𝓁}
+engine-admission-rules-room = grind_qf
+
+pub engine-admission-rules-fresh_allocation {𝓁} : needs.engine-admission-rules-fresh_allocation-needs {𝓁}
+engine-admission-rules-fresh_allocation = grind_qf
+
 pub engine-admission-rules-serial {𝓁} : needs.engine-admission-rules-serial-needs {𝓁}
 engine-admission-rules-serial = grind_qf
 

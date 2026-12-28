@@ -1,5 +1,33 @@
 #![dialect(Rattle)]
 
+// This tests a new reservation. An owner already holding a slot need
+// not reacquire it when it moves from one preparation step to another.
+#[total]
+pub fn room(occupied: u64, maximum: u64, routine: u64, human: bool) -> bool
+    ensures hard_bound { result ≡ true → occupied < maximum }
+    ensures held_back { human ≡ false → result ≡ true → occupied < routine }
+    ensures person { human ≡ true → occupied < maximum → result ≡ true }
+    ensures available { occupied < maximum → occupied < routine → result ≡ true }
+{
+    if occupied >= maximum { return false; }
+    if human { return true; }
+    occupied < routine
+}
+
+#[total]
+pub fn fresh_allocation(started: bool, allocated: bool, prepared: bool, resolving: bool) -> bool
+    ensures before_start { result ≡ true → started ≡ false }
+    ensures cold { result ≡ true → allocated ≡ false }
+    ensures no_keeper { result ≡ true → prepared ≡ false }
+    ensures no_replay { result ≡ true → resolving ≡ false }
+    ensures necessary { started ≡ false → allocated ≡ false → prepared ≡ false → resolving ≡ false → result ≡ true }
+{
+    if started { return false; }
+    if allocated { return false; }
+    if prepared { return false; }
+    !resolving
+}
+
 #[total]
 pub fn serial(expired: bool, plan: bool, allocated: bool) -> bool
     ensures needs_renewal { result ≡ true → expired ≡ true }

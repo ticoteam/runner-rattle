@@ -98,7 +98,7 @@ The standalone sync fixture accepts repair_mirror on a local source specificatio
 
 The later safe Git fixtures classify inert same-directory tool links in a generated tools folder, and test two refusals of unsupported repository credential settings alongside the existing offline helper. No tool on PATH is inspected or invoked by the link probe. The helper is called directly with a fixed synthetic query and never accesses a real credential store. The tests do not exercise an installed shim, live account, or real inherited helper chain.
 
-[Hosted storage job 161814354504](https://github.com/ticoteam/runner-rattle/actions/runs/52320673536/job/161814354504) passed the mirror recovery cases, concurrent configuration writer cases and actual Git reftable refusal and preservation. This diagnostic did not yet include interruption before a base clone.
+[Hosted storage job 161814354504](https://github.com/ticoteam/runner-rattle/actions/runs/52320673536/job/161814354504) passed the mirror recovery cases, concurrent configuration writer cases and actual Git reftable refusal and preservation. [Job 161816117414](https://github.com/ticoteam/runner-rattle/actions/runs/52321199522/job/161816117414) also passed the repository phase including interruption before a base clone and partial checkout preservation.
 
 ### Startup backlog
 

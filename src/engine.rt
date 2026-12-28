@@ -738,7 +738,8 @@ impl Engine {
                 w.drive_busy(now, permitted);
                 let prepared = s.get("prepared_handle").number();
                 let allocated = self.parked.iter().find(|p| p.handle == prepared);
-                let held = self.health.held.filter(|_| !w.started && !w.host.allocated() && allocated.is_none() && !w.admission.unconfirmed());
+                let held = self.health.held.filter(|_| admission::fresh_allocation(
+                    w.started, w.host.allocated(), allocated.is_some(), w.admission.unconfirmed()));
                 if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     if !w.material.plans.ready() {
                         match w.material.plans.poll(&mut w.attempt, &self.hub, &mut self.services, now) {
@@ -827,10 +828,10 @@ impl Engine {
                 } else if permitted && !w.interrupted && blocked.get(slot).copied().unwrap_or(false) {
                     checkouts::wait(w, &self.hub, &mut self.requests, now);
                 } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
-                    let limit = if admission::person(w.attempt.get("message")) { state.get("capacity").number() }
-                        else { state.get("routine_limit").number() };
+                    let room = admission::room(places, state.get("capacity").number(),
+                        state.get("routine_limit").number(), admission::person(w.attempt.get("message")));
                     let occupied = w.started || w.admission.local;
-                    if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || places < limit {
+                    if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || room {
                         drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot, &mut login_busy);
                         if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
                             self.lifecycle.apply(&event("start_sent", &w.aid, now));

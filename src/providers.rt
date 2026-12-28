@@ -86,6 +86,7 @@ pub struct Host {
     pi_clear: Option<u64>,
     pi_cutoff: bool,
     pi_agent: Option<pi_agent::Agent>,
+    pi_input: Option<pi::Pending>,
     waiting: String,
     turns: u64,
     turn: String,
@@ -172,7 +173,7 @@ impl Host {
             "antigravity" => acp::steerable(self),
             "claude" => self.claude_limit_at.is_none() && version::allows(&self.config, 296) &&
                 (!self.config.has("echo") || self.config.get("echo").flag()),
-            "pi" => true,
+            "pi" => self.pi_input.is_none(),
             _ => false,
         }
     }
@@ -215,7 +216,7 @@ impl Host {
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
             acp_history: acp_store::History::default(),
-            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false, pi_agent: None,
+            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false, pi_agent: None, pi_input: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
@@ -254,6 +255,7 @@ impl Host {
         self.acp_usage = Json::new();
         self.pi_queue.clear();
         self.pi_clear = None;
+        self.pi_input = None;
         self.pi_cutoff = false;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
@@ -494,6 +496,10 @@ fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 }
 
 fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if req.has("turn_number") && req.get("turn_number").number() != h.turns {
+        reject(out, "turn has ended");
+        return;
+    }
     if !h.running || !h.active || h.closing || h.interrupted {
         reject(out, "no controllable turn");
         return;
@@ -619,7 +625,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
-        h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
+        h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
             h.claude_limit_at.is_some())) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))

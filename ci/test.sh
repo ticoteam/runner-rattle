@@ -35,6 +35,7 @@ phase core afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
 phase admission isolation python3 tests/isolation/run.py "$bin" || fail=1
 phase admission health python3 tests/health.py "$bin" || fail=1
 phase admission pressure python3 tests/pressure.py "$bin" || fail=1
+phase admission reserved python3 tests/reserved.py "$bin" || fail=1
 phase admission cold python3 tests/cold.py "$bin" || fail=1
 phase admission catalog python3 tests/catalog.py "$bin" || fail=1
 phase admission page python3 tests/page.py "$bin" || fail=1

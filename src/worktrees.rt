@@ -3,6 +3,7 @@
 // the Git association independently of the saved state.
 mod storage;
 mod kept;
+mod recovery;
 mod git;
 mod rooms;
 pub mod relationship;
@@ -248,17 +249,24 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
     storage::identity(&base)?;
     let _gate = crate::repositories::guard(&base)?;
     let marker = storage::marker(&root, task, &key)?;
+    let spec = config.get("worktrees").get(&key);
     let mut row = match storage::read(&marker)? {
         Some(previous) => previous,
         None => {
-            if op != "add" && op != "attach" {
+            if op != "add" && op != "attach" && !(op == "restore" && spec.has("recovery")) {
                 return Err("No registered task worktree".to_string());
             }
-            initialize(config, task, &key, &base, op == "attach", value)?
+            let mut initial = initialize(config, task, &key, &base, op == "attach", value)?;
+            if spec.has("recovery") {
+                if op == "attach" || !matches!(spec.get("recovery"), Json::Object(_)) {
+                    return Err("Invalid recovery policy".to_string());
+                }
+                initial.set("synthetic_recovery", spec.get("recovery").clone());
+            }
+            initial
         }
     };
     verify(&row, task, &key, &base)?;
-    let spec = config.get("worktrees").get(&key);
     if spec.has("link_id") && (spec.get("link_id").text() != row.get("link_id").text()
         || spec.get("path").text() != row.get("path").text()
         || spec.get("branch").text() != row.get("branch").text()) {
@@ -313,7 +321,17 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
             return Err("Insufficient disk for worktree".to_string());
         }
-        if op == "restore" {
+        if row.has("synthetic_recovery") {
+            if preserve || (op != "restore" && row.get("checkout_state").text() != "initializing") {
+                return Err("Recovery needs an empty approved path".to_string());
+            }
+            let sha = recovery::select(config, &base, &mut row)?;
+            row.set("expected_head", Json::string(&sha));
+            row.set("checkout_target", Json::Text(sha));
+            state(&mut row, "initializing");
+        } else if spec.has("recovery") {
+            return Err("Cannot replace a registered task with a recovery link".to_string());
+        } else if op == "restore" {
             let sha = match git::head(&base, &format!("refs/heads/{}", branch)) {
                 Ok(id) => id,
                 Err(err) => {

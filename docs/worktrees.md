@@ -65,6 +65,14 @@ The next diagnostic at `daf20b1` passed queued directory replacement and prompt 
 
 [Hosted storage job 161793750732](https://github.com/ticoteam/runner-rattle/actions/runs/52314672317/job/161793750732) passed the confirmed PI digest case, queued directory replacement and failed initialization retry. Same-directory branch replacement and late-lock cases came later.
 
+## Choosing a saved history
+
+The [local recovery selector](../src/worktrees/recovery.rt) accepts a recovery object on an explicitly approved synthetic link in a disposable projects/repos checkout. Fixture preparation stages the local publication in refs/rattle/published and a saved snapshot in refs/rattle/wip under a task key. The runner compares those commits with the original local task branch. A candidate must include every commit on both required branches. A later snapshot can take precedence when it contains them both. An unrelated snapshot is recorded locally as skipped. The selected head must also contain the single recorded publication or every entry in published_heads, up to eight.
+
+If both generated references are absent the link must name a fresh fallback branch based on main. An existing task branch stays untouched. When the best candidate is ahead of that branch, recovery needs a different locally approved new_branch. A conflicting existing branch prevents the checkout. The runner rechecks the local link and all three sources before recording the selected commit. No source branch is moved during recovery.
+
+[The managed fixture](../tests/worktrees/recovery.py) feeds twelve prepare or restore actions through the loopback heartbeat, then compares the resulting commits, branches, worktree files and original refs. It includes a new fallback, an occupied fallback, diverging histories, a skipped snapshot and a later required publication. The test uses local Git objects supplied before startup. Remote discovery, fetches, in-place fast-forwards, legacy snapshot naming, publishing metadata changes to the hub and power-loss guarantees remain unverified. This pass began around 15:06 UTC on 2026-12-28.
+
 ## Preserving an obstructed checkout
 
 The synthetic link must explicitly enable keep_obstruction and a plain folder at the previously removed checkout must contain a regular .rattle-preserve file holding that link ID. The [restore guard](../src/worktrees/kept.rt) checks the current registration, task policy, pending file work, path ownership and Git worktree list. It refuses a checked-out branch, a Git folder, a generated cache location, symlinks, hardlinked files and trees over 4096 entries. A failed check keeps the original path intact.

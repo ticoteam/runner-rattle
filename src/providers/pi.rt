@@ -58,16 +58,80 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     send(out, req);
 }
 
+pub(super) struct Pending {
+    request: String,
+    message: String,
+    text: String,
+    since: u64,
+    settled: bool,
+    clearing: bool,
+}
+
 pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    if !h.interrupted && !h.supports_steer() {
+        reject(out, "Pi cannot accept an input now");
+        return;
+    }
     h.next_control += 1;
     let id = format!("control-{}", h.next_control);
     if h.interrupted {
+        if let Some(sent) = h.pi_input.take() {
+            h.refused.push(sent.message);
+            if sent.settled { end(h, out); return; }
+        }
         h.pi_clear = Some(h.elapsed_ms);
         send(out, obj(vec![("type", s("clear_queue")), ("id", s(&id))]));
     } else {
-        h.steer_ids.set(&id, req.get("uuid").clone());
+        h.pi_input = Some(Pending {
+            request: id.clone(), message: req.get("uuid").text().to_string(),
+            text: req.get("prompt").text().to_string(), since: h.elapsed_ms,
+            settled: false, clearing: false,
+        });
         send(out, obj(vec![("type", s("steer")), ("id", s(&id)), ("message", req.get("prompt").clone())]));
     }
+}
+
+fn uncertain(h: &mut Host, out: &mut Vec<Json>, reason: &str) {
+    if let Some(sent) = h.pi_input.take() { h.refused.push(sent.message); }
+    finish(h, out, failure(reason));
+    h.stop(out, true);
+}
+
+fn reply(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    let Some(sent) = &mut h.pi_input else { return };
+    let expected = if sent.clearing { "clear_queue" } else { "steer" };
+    if frame.get("command").text() != expected || !frame.get("success").flag() {
+        uncertain(h, out, "Pi did not accept the input request");
+        return;
+    }
+    if sent.settled && !sent.clearing {
+        // A late receipt alone does not say whether Pi used the message.
+        // Inspect the queue only before another turn can own this child.
+        sent.clearing = true;
+        sent.since = h.elapsed_ms;
+        h.next_control += 1;
+        sent.request = format!("control-{}", h.next_control);
+        send(out, obj(vec![("type", s("clear_queue")), ("id", s(&sent.request))]));
+        return;
+    }
+    if sent.clearing {
+        let Json::List(queue) = frame.get("data").get("steering") else {
+            uncertain(h, out, "Pi did not confirm its steering queue");
+            return;
+        };
+        if queue.iter().any(|v| !matches!(v, Json::Text(_))) {
+            uncertain(h, out, "Pi returned an invalid steering queue");
+            return;
+        }
+        if queue.iter().any(|v| v.text() == sent.text.as_str()) { h.refused.push(sent.message.clone()); }
+        else { h.recorded.push(sent.message.clone()); }
+        h.pi_input = None;
+        h.pi_queue.clear();
+        end(h, out);
+        return;
+    }
+    h.recorded.push(sent.message.clone());
+    h.pi_input = None;
 }
 
 fn queued(f: &Json) -> Vec<String> {
@@ -93,6 +157,10 @@ fn abort(h: &mut Host, out: &mut Vec<Json>, reply: &Json) {
 }
 
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if h.pi_input.as_ref().is_some_and(|sent| h.elapsed_ms.saturating_sub(sent.since) >= 120000) {
+        uncertain(h, out, "Pi did not confirm the pending input in time");
+        return;
+    }
     if let Some(started) = h.pi_clear {
         if h.elapsed_ms.saturating_sub(started) >= 2000 { abort(h, out, &Json::Null); }
     }
@@ -287,6 +355,12 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             if h.prompt == "/compact" { return; }
             h.accepted_turn = true;
             if f.get("aborted").flag() { h.interrupted = true; }
+            if !h.interrupted && h.config.get("supervised").flag() {
+                if let Some(pending) = &mut h.pi_input {
+                    pending.settled = true;
+                    return;
+                }
+            }
             if !h.interrupted && !h.pi_queue.is_empty() {
                 h.next_control += 1;
                 h.turn = format!("queued-{}", h.next_control);
@@ -300,12 +374,8 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         }
         "response" if h.pi_clear.is_some() &&
             f.get("id").text() == format!("control-{}", h.next_control).as_str() => abort(h, out, f),
-        "response" if h.steer_ids.has(f.get("id").text()) => {
-            let mid = h.steer_ids.get(f.get("id").text()).text().to_string();
-            h.steer_ids.remove(f.get("id").text());
-            if f.get("success").flag() { h.recorded.push(mid); }
-            else { reject(out, "pi refused the input"); }
-        }
+        "response" if h.pi_input.as_ref().is_some_and(|sent| f.get("id").text() == sent.request.as_str())
+            => reply(h, out, f),
         "response" if f.get("id").text() == h.turn.as_str() => {
             if !f.get("success").flag() {
                 h.error = f.get("error").text().to_string();

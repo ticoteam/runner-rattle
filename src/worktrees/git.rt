@@ -67,6 +67,22 @@ pub fn head(base: &str, target: &str) -> Answer<String> {
     Ok(sha.to_string())
 }
 
+pub(super) fn optional(base: &str, reference: &str) -> Answer<Option<String>> {
+    let pattern = format!("--glob={reference}*");
+    let refs = git(base, &["rev-parse", "--symbolic-full-name", &pattern])?;
+    if refs.lines().any(|item| item == reference) {
+        return Ok(Some(head(base, reference)?));
+    }
+    Ok(None)
+}
+
+pub(super) fn includes(base: &str, tip: &str, earlier: &str) -> Answer<bool> {
+    if tip == earlier { return Ok(true); }
+    let count = git(base, &["rev-list", "--count", earlier, "--not", tip])?;
+    let count = count.trim().parse::<u64>().map_err(|_| "Cannot verify saved history".to_string())?;
+    Ok(count == 0)
+}
+
 pub fn named(path: &str) -> Answer<String> {
     let name = git(path, &["symbolic-ref", "--short", "HEAD"])?;
     Ok(name.trim().to_string())

@@ -145,6 +145,8 @@ def exercise(binary, supervisor):
                 hub.shutdown()
         import kept
         kept.exercise(root, binary, supervisor, git)
+        import recovery
+        recovery.exercise(root, binary, supervisor, git)
         import turns
         turns.exercise(root, binary, supervisor)
     print("local backup, error precedence, generation-aware removal and disk heartbeat passed")

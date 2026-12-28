@@ -49,8 +49,9 @@ voice_sessions_v1 antigravity_acp_v1""".split())
 optional = set("""model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 inbox_rewrites_v1
 inbox_rewrites_v2 push_hints_v1 voice_inputs_v1 relay_hints_v1 burst_preparation_v1 compute_jobs_v1
 browser_v1 plan_usage_v1 computer_logins_v1 compute_jobs_v2 burst_lease_v1""".split())
-enabled = base | optional
-settings = dict(synthetic_accounts=True, features=dict(computer_logins_v1=True),
+managed = {"model_subscriptions_v1", "model_subscription_activation_v1"}
+enabled = base | optional | managed
+settings = dict(synthetic_accounts=True, synthetic_plans=True, features=dict(computer_logins_v1=True),
                 synthetic_events=True, sync_bots=True, synthetic_inbox=True, burst_managed=True,
                 synthetic_burst_checkouts=dict(demo=dict(source="demo", repository="demo/name")),
                 synthetic_browser=True, synthetic_integrations=dict(pages=[]), fake_docker=True,
@@ -134,6 +135,10 @@ def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=(), rej
 
 
 observe("default", {}, base, set(wire))
+observe("plans-without-accounts", dict(synthetic_plans=True), base, set(wire))
+observe("accounts-without-plans", dict(settings, synthetic_plans=False), enabled - managed, set(wire))
+for cap in sorted(managed):
+    observe("selective-" + cap, settings, enabled, enabled - {cap}, indexed=True)
 legacy = dict(bot="demo", state="active", config=dict(runtime="codex"))
 shared = dict(legacy, computer_logins_v1=True)
 archived = dict(legacy, bot="old", state="archived")

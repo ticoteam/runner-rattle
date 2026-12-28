@@ -18,6 +18,7 @@ TURNS += [("codex", case) for case in ("drop", "refused", "carry")]
 TURNS += [("codex", "goal"), ("codex", "stale-goal")]
 TURNS += [("codex", "imported"), ("codex", "fenced"), ("codex", "after-drop"),
           ("codex", "goal-repeat"), ("codex", "cursor")]
+TURNS += [("pi", "late-read"), ("pi", "late-return")]
 GOAL = dict(id="sample-goal", status="active", updated_at="r1", objective="sample objective")
 SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
 
@@ -52,7 +53,7 @@ def checked(prompt, resumed):
     elif prompt in ("first", "second"):
         assert prompt == ("second" if resumed else "first")
     else:
-        assert prompt in ("steer", "drop", "refused", "carry", "goal") and not resumed
+        assert prompt in ("steer", "drop", "refused", "carry", "goal", "late-read", "late-return") and not resumed
     return prompt
 
 if provider == "pi":
@@ -62,14 +63,29 @@ if provider == "pi":
     assert request["type"] == "prompt"
     prompt = checked(request["message"], resumed)
     emit(type="session", id=session)
-    if prompt == "steer":
+    if prompt in ("steer", "late-read", "late-return"):
         steer = json.loads(sys.stdin.readline())
         assert steer["type"] == "steer" and "fixture update" in steer["message"]
-        emit(type="response", command="steer", id=steer["id"], success=True)
+        if prompt == "steer":
+            emit(type="response", command="steer", id=steer["id"], success=True)
+        if prompt == "late-return":
+            emit(type="agent_settled")
+            emit(type="response", command="steer", id=steer["id"], success=True)
+            clear = json.loads(sys.stdin.readline())
+            assert clear["type"] == "clear_queue"
+            emit(type="response", command="clear_queue", id=clear["id"], success=True,
+                 data=dict(steering=[steer["message"]]))
+            follow = json.loads(sys.stdin.readline())
+            assert follow["type"] == "prompt" and follow["message"].count("fixture update") == 1
     emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=prompt))
     emit(type="message_end", message=dict(role="assistant", content=prompt, usage=dict(input=5, output=1)))
     emit(type="agent_end")
     emit(type="agent_settled")
+    if prompt == "late-read":
+        emit(type="response", command="steer", id=steer["id"], success=True)
+        clear = json.loads(sys.stdin.readline())
+        assert clear["type"] == "clear_queue"
+        emit(type="response", command="clear_queue", id=clear["id"], success=True, data=dict(steering=[]))
 elif provider == "claude":
     assert args[args.index("--input-format") + 1] == "stream-json"
     resumed = "--resume" in args
@@ -290,7 +306,7 @@ class FakeHub(BaseHTTPRequestHandler):
             aid = self.path.split("/")[-2]
             _, case = TURNS[int(aid[1:])]
             messages = []
-            if case in ("steer", "drop", "refused", "carry"):
+            if case in ("steer", "drop", "refused", "carry", "late-read", "late-return"):
                 m1 = dict(id="m1", body="fixture update", from_actor="human:sample")
                 messages = [m1, m1]
                 if case in ("carry", "refused"):
@@ -344,7 +360,8 @@ def sequence(provider, prompt):
         goals = ["goal"] if prompt in ("goal", "goal-repeat") else []
         return active + goals + ["delta", "message", "tokens"]
     answers = ["message"] * (2 if provider == "pi" else 1)
-    return ["status", "delta", "tokens"] + answers + ["status"]
+    extra = ["status", "status"] if prompt == "late-return" else []
+    return extra + ["status", "delta", "tokens"] + answers + ["status"]
 
 
 def run(root, binary, hub):
@@ -404,7 +421,7 @@ def run(root, binary, hub):
             statuses = [e for e in events.values() if e["kind"] == "goal"]
             check(len(statuses) == 1 and statuses[0]["payload"]["status"] == "met", "native goal")
         expected = []
-        if prompt == "steer":
+        if prompt in ("steer", "late-read", "late-return"):
             expected = ["m1", "m1"] if provider == "claude" else ["m1"]
         if prompt in ("carry", "refused"):
             expected = ["m1", "m2"]
@@ -452,7 +469,7 @@ def run(root, binary, hub):
     with closing(sqlite3.connect(database)) as db:
         phases = {(a, m): p for a, m, p in db.execute("SELECT attempt_id,message_id,phase FROM inputs")}
         for i, (_, case) in enumerate(TURNS):
-            if case in ("steer", "drop", "refused", "carry"):
+            if case in ("steer", "drop", "refused", "carry", "late-read", "late-return"):
                 phase = "carried" if case == "drop" else "acked"
                 check(phases.get((f"p{i}", "m1")) == phase, case + " input mirror")
             if case in ("refused", "carry"):

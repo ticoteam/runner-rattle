@@ -15,6 +15,7 @@ primary = dict(synthetic=True, runtime="codex", id="blue")
 candidate = dict(synthetic=True, runtime="claude", id="green")
 direct = dict(primary, kind="codex_login", revision=2)
 next_plan = dict(candidate, kind="claude_login", revision=4)
+offers = ["model_subscriptions_v1", "model_subscription_activation_v1"]
 live = {row["runtime"]: dict(subscription=row["id"], revision=row["revision"])
         for row in [direct, next_plan]}
 
@@ -69,6 +70,9 @@ class Hub(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             hub.beats.append(data["capabilities"])
+            if hub.case == "rejected" and len(hub.beats) == 1 and offers[1] in hub.beats[0]:
+                index = hub.beats[0].index(offers[1])
+                return self.reply(dict(error=dict(detail=f"body.capabilities.{index}: unknown")), 422)
         elif self.path.endswith("/jobs/claim") and not hub.sent:
             hub.sent = True
             return self.reply(dict(attempt=hub.attempt))
@@ -142,7 +146,10 @@ def exercise(root, hub, case):
         job["subscriptions"] = [dict(candidate, activate=True)]
     if case == "invalid":
         job["subscriptions"][1]["id"] = "../unused"
-    if case == "unused":
+    if case == "rejected":
+        job["subscriptions"] = [primary]
+        job.pop("fallback_models")
+    if case in ("unused", "rejected"):
         (root / "succeed").touch()
     hub.attempt = job
     cfg = dict(runner_id="sim", url=f"http://127.0.0.1:{hub.server_port}",
@@ -162,6 +169,11 @@ def exercise(root, hub, case):
         worker.terminate()
         worker.wait(timeout=10)
     assert not worker.returncode and not hub.early and hub.beats, case
+    assert [name for name in hub.beats[0] if name in offers] == ([] if case == "off" else offers), case
+    if case == "rejected":
+        assert len(hub.beats) >= 2
+        assert hub.beats[1] == [name for name in hub.beats[0] if name != offers[1]]
+        assert all(offers[0] in beat and offers[1] not in beat for beat in hub.beats[1:])
     started = (root / "started").read_text().splitlines() if (root / "started").exists() else []
     expected = [] if case in ("off", "invalid", "stale", "premature", "held") else ["codex"]
     if case in ("auto", "held", "named"):
@@ -169,14 +181,14 @@ def exercise(root, hub, case):
     assert started == expected, case
     assert hub.live == [[live[kind]] for kind in expected], case
     calls = [] if case in ("off", "invalid", "held") else ["direct"]
-    if case not in ("off", "invalid", "stale", "premature", "unused", "named"):
+    if case not in ("off", "invalid", "stale", "premature", "unused", "named", "rejected"):
         calls.append("activate")
     assert hub.fetch == calls, case
-    success = case in ("auto", "held", "named", "unused")
+    success = case in ("auto", "held", "named", "unused", "rejected")
     assert hub.done["outcome"] == ("completed" if success else "failed"), case
     if case in ("auto", "named"):
         assert hub.done["fallback"] == "claude", case
-    if case == "unused":
+    if case in ("unused", "rejected"):
         assert hub.done["usage"]["billing"] == "subscription", case
     if not success and started:
         assert hub.done["limited"], case
@@ -186,11 +198,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        for situation in ("auto", "unused", "named", "held", "off", "invalid", "stale", "premature",
+        for situation in ("auto", "unused", "named", "held", "off", "rejected", "invalid", "stale", "premature",
                           "rollback", "denied", "mismatch", "different", "ambiguous", "unmarked"):
             with tempfile.TemporaryDirectory(prefix="runner-rattle-activation-", dir="/tmp") as tmp:
                 exercise(Path(tmp), server, situation)
     finally:
         server.shutdown()
         thread.join(timeout=5)
-print("Synthetic plan handoff validated upfront, deferred, refused and stale candidate paths")
+print("Synthetic plan offers, selective refusal and upfront, deferred and stale candidate paths validated")

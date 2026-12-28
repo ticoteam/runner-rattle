@@ -198,6 +198,8 @@
   "src/model_subscriptions.rs:1749": ["tests/accounts/cases.py","plans"],
   "src/model_subscriptions.rs:1814": ["tests/accounts/cases.py","plans"],
   "src/model_subscriptions.rs:1880": ["tests/accounts/cases.py","plans"],
+  "src/model_subscriptions.rs:1959": ["tests/accounts/activation.py","exercise per-runtime live plan labels across two synthetic processes"],
+  "src/model_subscriptions.rs:2052": ["tests/accounts/activation.py","exercise deferred automatic activation and refusal of stale or absent labels"],
   "src/perbot.rs:121": ["tests/services/cases.py","declarations"],
   "src/perbot.rs:152": ["tests/services/cases.py","declarations"],
   "src/perbot.rs:181": ["tests/services/cases.py","declarations"],

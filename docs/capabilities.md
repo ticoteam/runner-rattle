@@ -38,11 +38,11 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 9 claude_login_v1 | Synthetic accounts | Managed revision reporting in accounts/cases.py. No real credentials or native sign-in. |
 | 10 turns_at_once_v1 | Default | Managed allocation and concurrent child barrier in integration.py and ci/overlap.py. |
 | 11 private_lanes_v1 | Default | Compatibility marker in the pin. No distinct runner-side behavior. |
-| 12 model_subscriptions_v1 | Off | Local synthetic plan labels cover a subset of plan selection. |
+| 12 model_subscriptions_v1 | Synthetic accounts and plans from D37 | [Managed D34](https://github.com/ticoteam/runner-rattle/actions/runs/52321199522/job/161816117414) verified upfront label selection and rejected missing, stale and ambiguous candidates. |
 | 13 inbox_rewrites_v1 | Synthetic inbox | Managed service in services/cases.py, version-specific behavior needs separate evidence. |
 | 14 inbox_rewrites_v2 | Synthetic inbox | Same service, two independent protocol versions remain to be compared. |
 | 15 attempt_credentials_v1 | Off | No real credential delivery. Synthetic label isolation only. |
-| 16 model_subscription_activation_v1 | Off | No full activation path. |
+| 16 model_subscription_activation_v1 | Synthetic accounts and plans from D37 | [Managed D34](https://github.com/ticoteam/runner-rattle/actions/runs/52321199522/job/161816117414) exercised a deferred switch from Codex to Claude and refused unconfirmed activation. Synthetic metadata only. |
 | 17 browser_exit_v1 | Off | Synthetic page commands do not implement an exit. |
 | 18 threads_v1 | Default | Managed provider continuity in providers/threads.py and state/run.py. |
 | 19 harness_allocation_v1 | Default | Managed started body differs for prepared and unallocated processes in wire.py. |

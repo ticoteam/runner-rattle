@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:7005": ["tests/reserved.py", "six simultaneous claims compete for three places, with two routine turns and a direct then carried human message"],
   "src/execute/tests.rs:740": ["tests/pressure.py", "acknowledged Pi yields to Claude only after memory recovers with renewals and no duplicate start or additional grant"],
   "src/execute/tests.rs:845": ["tests/pressure.py", "legacy claim under pressure stopped by renewal without asking for a grant or launching Pi"],
   "src/execute/tests.rs:1857": ["tests/pressure.py", "allocated Codex receives acknowledgement and starts despite a subsequent high Linux sample"],

@@ -956,6 +956,56 @@ def child_retry(program, scenario):
         compare(host.events[-1]["kind"], "turn_completed", "root cannot finish")
 
 
+def pi_pending(program, case):
+    with fake(program, "pi", supervised=case != "newer") as host:
+        host.send("turn", prompt="/compact" if case == "compact" else "run")
+        if case == "compact":
+            host.send("steer", expect_refusal=True, prompt="late")
+            compare([f["type"] for f in host.frames], ["compact"], "no steering during compaction")
+            return
+        host.send("steer", uuid="pending", elapsed_ms=5, prompt="late")
+        request = host.frames[-1]
+        answer = dict(type="response", id=request["id"], command="steer", success=True)
+        if case == "deadline":
+            compare(host.send("tick", elapsed_ms=120004), [], "early deadline")
+            host.send("tick", elapsed_ms=120005)
+        else:
+            host.incoming(dict(type="agent_settled"))
+            if case == "newer":
+                host.send("turn", prompt="second")
+                compare(host.incoming(answer), [], "obsolete receipt")
+                host.send("steer", turn_number=1, prompt="stale", expect_refusal=True)
+                compare([row["type"] for row in host.frames], ["prompt", "steer", "prompt"], "no duplicate clear")
+                return
+            check(not any(e["kind"] == "turn_completed" for e in host.events), "unconfirmed delivery")
+            if case == "cancel":
+                host.send("interrupt")
+                compare(host.incoming(answer), [], "late response after stop")
+                check(any(e.get("status") == "interrupted" for e in host.events), "held stop")
+                return
+            if case == "refused":
+                answer["success"] = False
+            if case == "wrong":
+                answer["command"] = "other"
+            host.incoming(answer)
+            if case not in ("refused", "wrong"):
+                clear = host.frames[-1]
+                compare(clear["type"], "clear_queue", "late receipt")
+                compare(host.incoming(answer), [], "duplicate accepted receipt")
+                if case == "clear_timeout":
+                    host.send("tick", elapsed_ms=120005)
+                else:
+                    data = {"malformed": {}, "array": dict(steering=[{}]), "accepted": dict(steering=[]),
+                            "returned": dict(steering=["late"])}[case]
+                    host.incoming(dict(type="response", id=clear["id"], command="clear_queue",
+                                       success=True, data=data))
+                    if case in ("accepted", "returned"):
+                        compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "settled once")
+                        return
+        compare(sum(e["kind"] == "turn_failed" for e in host.events), 1, "input not confirmed")
+        compare(host.signals, ["TERM"], "untrusted queue closed")
+
+
 def pi_files(program, case):
     base = "http://127.0.0.1:19177"
     model = "kimi-k3" if case == "router" else "tico-extra-9.0"
@@ -2077,6 +2127,9 @@ def main(program, fixtures=None):
     cases += [("pi/stream/" + k, pi_stream, k) for k in
               ("partial", "empty", "tool", "trailing", "usage", "late_abort", "stop")]
     cases += [("pi/files/" + k, pi_files, k) for k in ("router", "gateway", "invalid", "remote", "link")]
+    cases += [("pi/input/" + k, pi_pending, k) for k in
+              ("newer", "compact", "malformed", "array", "accepted", "returned", "cancel", "refused",
+               "wrong", "deadline", "clear_timeout")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]

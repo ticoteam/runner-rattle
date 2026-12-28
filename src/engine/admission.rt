@@ -1,6 +1,7 @@
 //! Start reservations are distinct from the attempt lease. A request that
 //! lost its response retains its original serialized body until resolved.
 mod rules;
+pub(super) use rules::{room, fresh_allocation};
 use super::{Hub, Json, Parked, Pending, Worker, schedule};
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -213,6 +214,21 @@ pub fn person(message: &Json) -> bool {
     message.get("from_actor").text().starts_with("human:") ||
         (message.get("sender_id").text() == "keeper" && !matches!(refs.get("carries"), Json::Null)
             && refs.get("from").text().starts_with("human:"))
+}
+
+#[test]
+fn pressure_and_capacity_boundaries() {
+    for mask in 0..16 {
+        assert_eq!(fresh_allocation(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+    }
+    for maximum in [0, 1, 2, 3, 32, 256, u64::MAX] {
+        let ordinary = crate::cli::sizing::routine_limit(maximum);
+        for count in [0, 1, 2, 3, ordinary, maximum, maximum.saturating_sub(1), u64::MAX] {
+            assert_eq!(room(count, maximum, ordinary, false), count < ordinary);
+            assert_eq!(room(count, maximum, ordinary, true), count < maximum);
+            assert_eq!(room(count, maximum, u64::MAX, false), count < maximum);
+        }
+    }
 }
 
 #[test]
