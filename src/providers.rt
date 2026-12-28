@@ -72,6 +72,7 @@ pub struct Host {
     goal_check: Option<(u64, u64)>,
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
+    claude_wait: claude::Wait,
     claude_limit_at: Option<u64>,
     claude_eof: Option<claude::Closed>,
     progress: progress::Progress,
@@ -213,6 +214,7 @@ impl Host {
             goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
             goal_log: goal_log::Reader::default(),
             claude_held: None,
+            claude_wait: claude::Wait::default(),
             claude_limit_at: None,
             claude_eof: None,
             progress: progress::Progress::default(),
@@ -657,13 +659,32 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
     out
 }
 
+pub(crate) fn transfer_ready(h: &Host) -> Option<Json> {
+    if h.provider != "claude" { return None; }
+    claude::transfer_ready(h)
+}
+
+// Only the engine can call this after the watch journal accepts ownership.
+pub(crate) fn transferred(h: &mut Host) -> Vec<Json> {
+    h.running = false;
+    h.closing = true;
+    let mut out = Vec::new();
+    claude::exited(h, &mut out, None);
+    if !h.masks.empty() {
+        for action in &mut out {
+            if action.get("op").text() == "event" { mask(action, &h.masks, 0); }
+        }
+    }
+    out
+}
+
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && !h.pausing() && !h.commands.pending() && !h.roots.pending() &&
         h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
-            h.claude_limit_at.is_some())) { return Vec::new(); }
+            h.claude_limit_at.is_some() || h.claude_wait.timing())) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

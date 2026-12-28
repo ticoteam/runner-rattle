@@ -1,6 +1,8 @@
 //! Claude stream-json. One provider session can span several processes.
 //! Non-kept processes settle on EOF so late task notifications are included.
 use super::*;
+mod wait;
+pub(super) use wait::{Wait, transfer_ready};
 
 fn send_user(out: &mut Vec<Json>, uuid: &str, text: &str, steer: bool) {
     let content = obj(vec![("role", s("user")), ("content", input(text))]);
@@ -75,6 +77,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     h.claude_held = None;
     h.claude_limit_at = None;
     h.children = Json::new();
+    wait::reset(h);
     let warm = h.running;
     if !warm {
         h.emitted.clear();
@@ -133,6 +136,7 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
             send(out, obj(vec![("type", s("control_request")), ("request_id", s(&request_id)), ("request", request)]));
         }
         h.echo.sent(&uuid);
+        wait::resumed(h);
         send_user(out, &uuid, req.get("prompt").text(), true);
         if !h.session.is_empty() && h.config.get("supervised").flag() {
             h.steer_ids.set(&uuid, obj(vec![("uuid", s(&uuid)), ("prompt", req.get("prompt").clone())]));
@@ -194,6 +198,10 @@ fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json, e
         emit(out, event.clone());
     }
     if early { event.set("_partial", Json::Flag(true)); }
+    if matches!(name, "Bash" | "Monitor") {
+        let target = wait::ci_watch(input.get("command").text());
+        if !null(&target) { event.set("_ci_watch", target); }
+    }
     event.remove("summary");
     event.remove("skill");
     event.remove("outside_actions");
@@ -205,6 +213,7 @@ fn tool_finished(h: &mut Host, out: &mut Vec<Json>, id: &str, state: &str, count
     let mut event = h.tools.get(id).clone();
     if null(&event) || !h.first(format!("finished:{}", id)) { return; }
     event.remove("_partial");
+    event.remove("_ci_watch");
     event.set("status", s(state));
     if !null(event.get("subagent")) {
         let mut agent = event.get("subagent").clone();
@@ -224,6 +233,7 @@ fn moved(h: &mut Host, out: &mut Vec<Json>, id: &str) {
     event.set("background", Json::Flag(true));
     h.tools.set(id, event.clone());
     event.remove("_partial");
+    event.remove("_ci_watch");
     event.remove("subagent");
     event.set("status", s("backgrounded"));
     emit(out, event);
@@ -246,6 +256,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         }
         "task_started" => {
             if !task.is_empty() && !id.is_empty() { h.children.set(task, s(id)); }
+            wait::started(h, task, id);
             if f.get("is_backgrounded").flag() { moved(h, out, id); }
         }
         "task_updated" if f.get("patch").get("is_backgrounded").flag() => {
@@ -255,6 +266,7 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "background_tasks_changed" => {
             h.claude_held = Some(f.get("tasks").list().iter().any(|item|
                 !item.get("ambient").flag() && !item.get("awaited").flag()));
+            wait::listed(h, f.get("tasks").list());
             release(h, out);
         }
         "task_notification" => {
@@ -370,8 +382,10 @@ pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
         } else if h.elapsed_ms.saturating_sub(started) >= 20000 {
             h.stop(out, true);
             exited(h, out, None);
+            return;
         }
     }
+    wait::tick(h, out);
 }
 
 #[test]
@@ -562,6 +576,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "result" => result(h, out, f),
         _ => {}
     }
+    wait::observe(h, f);
 }
 
 #[test]

@@ -348,6 +348,14 @@ impl Worker {
         self.handle(&begin, now)
     }
 
+    pub fn transferred(&mut self, now: u64) -> Result<(), String> {
+        self.child.clear();
+        self.keep = false;
+        self.exited = true;
+        let actions = providers::transferred(&mut self.host);
+        self.actions(actions, false, now)
+    }
+
     pub fn tick(&mut self, now: u64) -> Result<(), String> {
         if !self.interrupted { self.check_gateway(now)?; }
         self.compact_timeout(now);

@@ -282,3 +282,21 @@ lifetime of each fake child and a delayed exit receipt. They check effort,
 same-commit checkout replacement, an inert plan revision and a result racing
 with interrupt. They do not establish real login rotation, in-place changes
 within a revision, or the timing of other result and stop interleavings.
+
+### Claude background wait
+
+A reply with only background Bash or monitor tasks starts a wait of
+300 seconds by default. Zero disables it. New model work, a pending
+follow-up or an unfinished subagent prevents the timed transfer.
+The protocol fixture asks to stop a simulated process and awaits its exit.
+The managed runner instead transfers the group to the existing watch
+journal only when synthetic afterwatch is enabled and every task has
+a distinct generated pid and task id. Pids match exit receipts only.
+Signals are addressed to the supervisor for that attempt.
+
+The managed regression supplies two synthetic child processes that must
+finish after the answer, with exit status 7 and an idempotent notification.
+A command description in the fixture is data and never executed. The
+transfer keeps the group together. Selective preservation while sweeping
+unrelated descendants and automatic pid discovery remain open. A missing
+receipt leaves the turn waiting for natural settlement or cancellation.

@@ -941,6 +941,13 @@ impl Engine {
                 }
                 let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
                     self.stopping, state.get("draining").flag());
+                if permitted && w.watch && w.started && !w.exited && !w.interrupted &&
+                    !w.completion.has("outcome") && !w.reads.pending {
+                    if let Some(transfer) = crate::providers::transfer_ready(&w.host) {
+                        self.watches.keep(&w.aid, &w.bot, w.host.session_id(), &transfer, now)?;
+                        w.transferred(now)?;
+                    }
+                }
                 if permitted && !w.interrupted && !w.completion.has("outcome") && w.checkout.pending() {
                     checkouts::progress(w, &self.config, &self.hub, &mut self.requests, now,
                         blocked.get(slot).copied().unwrap_or(false))?;

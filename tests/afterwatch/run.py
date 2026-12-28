@@ -35,7 +35,20 @@ for name in ('first', 'second'):
     proc = subprocess.Popen([sys.executable, '-I', '-c', code, root / 'release'], start_new_session=True)
     kept.append(dict(pid=proc.pid, task_id=name, description='run synthetic-fixture-4462',
                      command='synthetic-fixture-4462', ci_watch=name=='first'))
-print(json.dumps(dict(type='fixture_background_kept', kept=kept)), flush=True)
+if (root / 'timed').exists():
+    def emit(**row):
+        print(json.dumps(row), flush=True)
+    block = dict(type="tool_use", id="call", name="Bash",
+                 input=dict(command="gh pr checks 41 --watch", run_in_background=True))
+    emit(type="assistant", message=dict(id="m", content=[block]))
+    emit(type="system", subtype="task_started", task_id="first", tool_use_id="call")
+    emit(type="system", subtype="background_tasks_changed", tasks=[
+        dict(task_id=t["task_id"], task_type="local_bash", description="generated", fixture_pid=t["pid"])
+        for t in kept])
+    (root / "answered").write_text(str(time.monotonic()))
+    emit(type="result", subtype="success", result="answer ready")
+else:
+    print(json.dumps(dict(type='fixture_background_kept', kept=kept)), flush=True)
 time.sleep(30)
 """
 LATE = PI + """
@@ -56,10 +69,11 @@ class Hub(Endpoint):
             hub.claimed = True
             runtime = "pi" if hub.mode == "late" else "claude"
             return self.answer(dict(attempt=dict(id="watch", bot="bot", prompt="synthetic",
-                thread_id="demo", config=dict(runtime=runtime), lease_seconds=90)))
+                thread_id="demo", config=dict(runtime=runtime, background_wait_s=0.4), lease_seconds=90)))
         if path == "attempts/watch/events":
             return self.answer(dict(ack_seq=json.loads(body)["events"][-1]["seq"]))
         if path == "attempts/watch/complete":
+            hub.result = json.loads(body)
             hub.completed.set()
         if path in ("attempts/watch/background-done", "attempts/watch/late-reply"):
             hub.posts.append((self.headers.get("Idempotency-Key"), body))
@@ -85,6 +99,8 @@ def exercise(root, hub, mode):
     journal = state / "background.json"
     (root / "fake").mkdir()
     (root / "fake/claude.py").write_text(CLAUDE)
+    if mode == "timed":
+        (root / "timed").touch()
     (root / "fake/pi.py").write_text(LATE)
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", token="synthetic", runner_id="test",
                projects_dir="projects", synthetic_afterwatch=True, synthetic_watch_retry_ms=100,
@@ -104,13 +120,17 @@ def exercise(root, hub, mode):
     command = [sys.executable, TESTS.parent / "supervisor.py", "--root", root, "--binary", BINARY, "run"]
     proc = subprocess.Popen(command, stdout=subprocess.DEVNULL)
     try:
-        if mode in ("normal", "limit", "late", "crash"):
+        if mode in ("normal", "limit", "late", "crash", "timed"):
             assert hub.completed.wait(8), (mode, proc.poll())
             if mode == "late":
                 (root / "late").touch()
             else:
                 assert MASK not in journal.read_text()
-                if mode == "normal":
+                if mode == "timed":
+                    assert time.monotonic() - float((root / "answered").read_text()) >= .39
+                    assert hub.result["outcome"] == "completed" and hub.result["text"] == "answer ready"
+                    assert (root / "started").read_text().splitlines() == ["started"]
+                if mode in ("normal", "timed"):
                     assert not hub.done.is_set()
                     (root / "release").touch()
                 if mode == "crash":
@@ -153,7 +173,7 @@ def exercise(root, hub, mode):
     print("background notification fixture passed", mode, flush=True)
 
 
-for case in ("normal", "limit", "legacy", "restored", "late", "crash"):
+for case in ("normal", "timed", "limit", "legacy", "restored", "late", "crash"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(directory), server, case)

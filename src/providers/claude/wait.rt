@@ -1,0 +1,202 @@
+//! End an answered turn that waits only on its own background commands.
+//! Model work, an unread follow-up or an unfinished subagent holds the turn.
+//!
+//! A supervised host waits until the engine can transfer its command group.
+use super::{Closed, Host, Json, emit, n, null, obj, s};
+
+const DEFAULT_SECONDS: f64 = 300.0;
+
+pub(crate) struct Wait {
+    since: Option<u64>,
+    held: Vec<Json>,
+    ci: Json,
+}
+
+impl Default for Wait {
+    fn default() -> Self { Self { since: None, held: Vec::new(), ci: Json::new() } }
+}
+
+impl Wait {
+    pub(crate) fn timing(&self) -> bool { self.since.is_some() }
+}
+
+pub(super) fn reset(h: &mut Host) { h.claude_wait = Wait::default(); }
+
+/// Milliseconds an answered turn may wait, or None to wait for its commands.
+fn bound(config: &Json) -> Option<u64> {
+    let seconds = match config.get("background_wait_s") {
+        Json::Num(raw) => raw.parse::<f64>().ok(),
+        Json::Text(raw) => raw.trim().parse::<f64>().ok(),
+        _ => None,
+    }.unwrap_or(DEFAULT_SECONDS);
+    if !seconds.is_finite() || seconds <= 0.0 { return None; }
+    Some(((seconds * 1000.0) as u64).max(1))
+}
+
+/// Tasks that hold the turn, from Claude's latest complete list.
+pub(super) fn listed(h: &mut Host, tasks: &[Json]) {
+    let mut held = Vec::new();
+    for task in tasks {
+        if task.get("ambient").flag() || task.get("awaited").flag() { continue; }
+        held.push(obj(vec![
+            ("id", task.get("task_id").clone()),
+            ("pid", task.get("fixture_pid").clone()),
+            ("name", Json::Text(task.get("description").text().chars().take(300).collect())),
+            ("command", Json::Flag(matches!(task.get("task_type").text(), "local_bash" | "monitor"))),
+        ]));
+    }
+    h.claude_wait.held = held;
+}
+
+/// Remember what a task watches. Its tool record may close before the task does.
+pub(super) fn started(h: &mut Host, task: &str, tool: &str) {
+    let target = h.tools.get(tool).get("_ci_watch").clone();
+    if task.is_empty() || null(&target) { return; }
+    h.claude_wait.ci.set(task, target);
+}
+
+fn idle(h: &Host) -> bool {
+    let held = &h.claude_wait.held;
+    h.active && !h.closing && !h.interrupted && h.claude_limit_at.is_none() && h.echo.answered() &&
+        h.pending.last().is_some_and(|row| !row.get("is_error").flag() &&
+            row.get("queued_turn_count").number() == 0) &&
+        !held.is_empty() && held.iter().all(|task| task.get("command").flag())
+}
+
+/// A follow-up was written, so the turn has work again.
+pub(super) fn resumed(h: &mut Host) {
+    h.claude_wait.since = None;
+}
+
+pub(super) fn observe(h: &mut Host, frame: &Json) {
+    let worked = match frame.get("type").text() {
+        "assistant" | "stream_event" | "user" => true,
+        "system" => frame.get("subtype").text() == "task_notification",
+        _ => false,
+    };
+    if worked || !idle(h) { resumed(h); }
+    else if !h.claude_wait.timing() { h.claude_wait.since = Some(h.elapsed_ms); }
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(started) = h.claude_wait.since else { return };
+    let Some(limit) = bound(&h.config) else { return };
+    if !idle(h) { resumed(h); return; }
+    if started == 0 {
+        h.claude_wait.since = Some(h.elapsed_ms);
+        return;
+    }
+    let waited = h.elapsed_ms.saturating_sub(started);
+    if waited >= limit && !h.config.get("supervised").flag() { end(h, out, waited / 1000); }
+}
+
+// Pids supplied by the synthetic child are for matching status records only.
+// Signals always go to the attempt's own reaper, never to these numbers.
+pub(crate) fn transfer_ready(h: &Host) -> Option<Json> {
+    let at = h.claude_wait.since?;
+    if !h.config.get("supervised").flag() || !idle(h) ||
+        h.elapsed_ms.saturating_sub(at) < bound(&h.config)? { return None; }
+    let mut rows = Vec::new();
+    for task in &h.claude_wait.held {
+        let id = task.get("id").text();
+        let pid = task.get("pid").number();
+        if pid == 0 || !crate::engine::safe(id) || id.len() > 100 || rows.len() >= 32 ||
+            rows.iter().any(|row: &Json| row.get("pid").number() == pid || row.get("task_id").text() == id) {
+            return None;
+        }
+        rows.push(obj(vec![("task_id", s(id)), ("pid", n(pid)), ("description", task.get("name").clone()),
+            ("ci_watch", Json::Flag(!null(h.claude_wait.ci.get(id))))]));
+    }
+    Some(obj(vec![("kept", Json::List(rows))]))
+}
+
+// Input closes in the same step as the decision. A later follow-up is refused
+// here and belongs to the next turn. The answer is released on process exit.
+fn end(h: &mut Host, out: &mut Vec<Json>, seconds: u64) {
+    let state = std::mem::take(&mut h.claude_wait);
+    let held = &state.held;
+    let mut names = Vec::new();
+    let mut targets = Vec::new();
+    for task in held {
+        let name = task.get("name").text().trim();
+        names.push(if name.is_empty() { "a background command" } else { name });
+        let target = state.ci.get(task.get("id").text());
+        if !null(target) { targets.push(target.clone()); }
+    }
+    let text = format!("Background wait ended after {} s. The answer was ready and only commands were left. They were stopped with Claude: {}.",
+        seconds, names.join("; "));
+    let mut wait = obj(vec![("waited_s", n(seconds)), ("commands", n(held.len() as u64)), ("kept", n(0))]);
+    if !targets.is_empty() { wait.set("ci_watch", Json::List(targets)); }
+    h.stop(out, false);
+    // A requested kill is a clean end for a turn that already has its result.
+    h.claude_eof = Some(Closed::Killed);
+    out.push(obj(vec![("op", s("signal")), ("signal", s("KILL"))]));
+    emit(out, obj(vec![("kind", s("diagnostic")), ("text", Json::Text(text)), ("background_wait", wait)]));
+}
+
+/// The pull request or workflow run a command watches, if watching is the last
+/// thing it does. Null for any other command. Nothing is run.
+pub(super) fn ci_watch(command: &str) -> Json {
+    // A line break separates commands unless it is escaped.
+    let flat = command.trim().replace("\\\n", " ").replace('\n', " ; ");
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    let mut at = 0;
+    while at + 2 < words.len() && !(words[at] == "gh" && matches!(words[at + 1], "pr" | "run")) { at += 1; }
+    if at + 2 >= words.len() { return Json::Null; }
+    let args = &words[at + 3..];
+    if args.iter().any(|word| *word == "&" || word.contains("&&") || word.contains("$(") ||
+        word.contains(';') || word.contains('|') || word.contains('`')) { return Json::Null; }
+    let label = match (words[at + 1], words[at + 2]) {
+        ("pr", "checks") if args.iter().any(|word| *word == "--watch") => "pr",
+        ("run", "watch") => "run",
+        _ => return Json::Null,
+    };
+    let mut value = false;
+    for word in args {
+        // An interval is a number too, but not the thing being watched.
+        if value { value = false; continue; }
+        if matches!(*word, "--interval" | "-i" | "--repo" | "-R") { value = true; continue; }
+        if word.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(number) = word.parse::<u64>() { return obj(vec![(label, n(number))]); }
+        }
+    }
+    Json::Null
+}
+
+#[test]
+fn recognizes_only_a_final_ci_watch() {
+    for (command, expected) in [
+        ("gh pr checks 41 --watch --interval 30", r#"{"pr":41}"#),
+        ("gh pr checks --watch --interval 30 41", r#"{"pr":41}"#),
+        ("cd /sample && gh pr checks --watch 41", r#"{"pr":41}"#),
+        ("gh run watch 7300000001 --exit-status", r#"{"run":7300000001}"#),
+        ("gh run watch \\\n 73", r#"{"run":73}"#),
+        ("gh pr checks 41", "null"),
+        ("gh pr checks 41 --watch && gh pr merge 41", "null"),
+        ("gh run watch 73; echo done", "null"),
+        ("gh run watch 73\necho done", "null"),
+        ("gh run watch 73 | tail", "null"),
+        ("gh run watch", "null"),
+        ("gh pr", "null"),
+        ("sample-test --quiet", "null"),
+        ("", "null"),
+    ] {
+        assert_eq!(ci_watch(command).stringify(), expected);
+    }
+}
+
+#[test]
+fn wait_setting_defaults_to_five_minutes_and_can_be_disabled() {
+    let mut config = Json::new();
+    assert_eq!(bound(&config), Some(300000));
+    for (value, expected) in [
+        (Json::Num("0.25".to_string()), Some(250)),
+        (s(" 2 "), Some(2000)),
+        (s("unreadable"), Some(300000)),
+        (n(0), None),
+        (Json::Num("-1".to_string()), None),
+    ] {
+        config.set("background_wait_s", value);
+        assert_eq!(bound(&config), expected);
+    }
+}
