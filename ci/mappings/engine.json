@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:5654": ["tests/drain_cap.py", "five simultaneous held reads and deadline, two yielded with saved Claude sessions. Native goal checks in tests/state/stops.py"],
   "src/runner.rs:2279": ["tests/lifecycle/cases.py", "old restart remains open at 1199999 ms and blocks at 1200000 ms, modern blocks immediately"],
   "src/runner.rs:2297": ["tests/restart_request.py", "UTC since in a new heartbeat, exact field rollback and fresh supervised process state"],
   "src/execute/tests.rs:7460": ["tests/drain_cap.py", "held primary switches to Claude and acts before a simulated updater caps its open inputs call"],

@@ -50,6 +50,11 @@ pub fn claim(directory: &str, attempt: &Json) -> Result<(), String> {
 }
 
 pub fn event_page(directory: &str, aid: &str, after: u64) -> Result<Vec<Json>, String> {
+    // Include malformed nonpositive sequence numbers on the first page.
+    // Later pages seek directly on the compound key.
+    if after == 0 {
+        return query(directory, "first-rows", vec![Json::string(aid), Json::uint(100)]);
+    }
     query(directory, "rows", vec![Json::string(aid), Json::uint(after), Json::uint(100)])
 }
 

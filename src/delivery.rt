@@ -10,6 +10,7 @@ use crate::json::Json;
 use std::collections::VecDeque;
 use std::fs::File;
 pub use journal::pending;
+pub(crate) use journal::checked_pending;
 pub use workload::command;
 
 const SECOND: u64 = 1_000_000;

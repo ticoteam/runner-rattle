@@ -272,6 +272,7 @@
   "src/hosts/claude.rs:8991": ["tests/providers/park.py","transcript tool, thought and refused trailing rows"],
   "src/hosts/claude.rs:9023": ["tests/providers/park.py","LifecycleHub claude10 changed and claude12 start race"],
   "src/hosts/claude.rs:9055": ["tests/providers/park.py","LifecycleHub claude11 missing transcript"],
+  "src/hosts/claude.rs:9086": ["tests/providers/park.py","LifecycleHub claude13 through claude15 atomic regular file replacement at unchanged mtime"],
   "src/hosts/claude.rs:9123": ["tests/providers/park.py","claude7 ignores stale output, claude8 starts cold"],
   "src/hosts/claude.rs:9299": ["tests/providers/park.py","echo stale output and LifecycleHub claude7 to claude8"],
   "src/hosts/claude.rs:9320": ["tests/providers/park.py","echo state before ID replay"],

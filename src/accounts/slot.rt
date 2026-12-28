@@ -1,7 +1,7 @@
 //! A private format marker for a fake child. Session receipts stay in
 //! the shared runner state. This directory never contains a login.
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 
@@ -10,6 +10,7 @@ pub(crate) struct Home {
     root: File,
     directory: File,
     marker: Option<File>,
+    receipt: Option<File>,
 }
 
 fn under(parent: &File, leaf: &str) -> String {
@@ -24,6 +25,10 @@ fn original(file: &File, path: &str) -> bool {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        if let Some(witness) = &self.receipt {
+            let file = under(&self.root, &format!(".rattle-slot-{}", self.name));
+            if original(witness, &file) { let _ = fs::remove_file(file); }
+        }
         let path = under(&self.root, &self.name);
         if !original(&self.directory, &path) { return; }
         if let Some(marker) = &self.marker {
@@ -32,6 +37,62 @@ impl Drop for Home {
             let _ = fs::remove_file(leaf);
         }
         let _ = fs::remove_dir(path);
+    }
+}
+
+fn signature(root: &File, directory: &File, marker: &File, name: &str, encoding: &str) -> Option<String> {
+    let base = root.metadata().ok()?;
+    let dir = directory.metadata().ok()?;
+    let leaf = marker.metadata().ok()?;
+    if !dir.is_dir() || dir.mode() & 0o777 != 0o700 || !leaf.is_file() ||
+        leaf.nlink() != 1 || leaf.mode() & 0o777 != 0o600 || leaf.len() != encoding.len() as u64 ||
+        dir.uid() != base.uid() || leaf.uid() != base.uid() { return None; }
+    Some(format!("{name} {encoding} {} {} {} {} {} {} {} {} {} {}",
+        base.dev(), base.ino(), dir.dev(), dir.ino(), dir.ctime(), dir.ctime_nsec(),
+        leaf.dev(), leaf.ino(), leaf.ctime(), leaf.ctime_nsec()))
+}
+
+fn private_text(path: &str, max: u64, owner: u32) -> Option<(File, String)> {
+    let file = OpenOptions::new().read(true).custom_flags(0x20800).open(path).ok()?;
+    let inode = file.metadata().ok()?;
+    if !inode.is_file() || inode.len() > max || inode.nlink() != 1 ||
+        inode.mode() & 0o777 != 0o600 || inode.uid() != owner { return None; }
+    let mut text = String::new();
+    (&file).take(max + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 != inode.len() { return None; }
+    Some((file, text))
+}
+
+fn recover(base: &File, saved: &str) -> Option<Home> {
+    let name = saved.strip_prefix(".rattle-slot-")?;
+    let tag = name.strip_prefix("attempt-plan-").or_else(|| name.strip_prefix("acp-plan-"))?;
+    if tag.len() != 36 || !tag.bytes().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+    }) { return None; }
+    let owner = base.metadata().ok()?.uid();
+    let (receipt, expected) = private_text(&under(base, saved), 512, owner)?;
+    let path = under(base, name);
+    let dir = OpenOptions::new().read(true).custom_flags(0x30000).open(&path).ok()?;
+    let (marker, encoding) = private_text(&under(&dir, "fixture-format"), 16, owner)?;
+    if (name.starts_with("acp-") && !matches!(encoding.as_str(), "legacy" | "unified")) ||
+        (name.starts_with("attempt-") && encoding != "attempt") ||
+        signature(base, &dir, &marker, name, &encoding)? != expected { return None; }
+    let mut entries = fs::read_dir(&path).ok()?;
+    if entries.next()?.ok()?.file_name() != "fixture-format" || entries.next().is_some() { return None; }
+    Some(Home { name: name.to_string(), root: base.try_clone().ok()?, directory: dir,
+        marker: Some(marker), receipt: Some(receipt) })
+}
+
+// Called once under the registration lock. Only this runner's private
+// format markers with an intact creation receipt are eligible for removal.
+pub(crate) fn sweep(directory: &str) {
+    if !directory.starts_with("state-") || !crate::engine::safe(directory) { return; }
+    let Ok(root) = OpenOptions::new().read(true).custom_flags(0x30000).open(directory) else { return };
+    let Ok(entries) = fs::read_dir(under(&root, ".")) else { return };
+    for entry in entries.take(8192) {
+        let Ok(file) = entry else { continue };
+        let name = file.file_name();
+        if let Some(saved) = name.to_str() { drop(recover(&root, saved)); }
     }
 }
 
@@ -47,12 +108,21 @@ pub(crate) fn create(root: &str, encoding: &str) -> Option<Home> {
     let path = under(&root, &name);
     fs::create_dir(&path).ok()?;
     let directory = OpenOptions::new().read(true).custom_flags(0x30000).open(&path).ok()?;
-    let mut home = Home { name, root, directory, marker: None };
+    let mut home = Home { name, root, directory, marker: None, receipt: None };
     home.directory.set_permissions(fs::Permissions::from_mode(0o700)).ok()?;
     home.marker = Some(OpenOptions::new().write(true).create_new(true).mode(0o600)
         .custom_flags(0x20000).open(under(&home.directory, "fixture-format")).ok()?);
     let file = home.marker.as_mut()?;
     file.write_all(encoding.as_bytes()).ok()?;
     file.sync_all().ok()?;
+    let saved = signature(&home.root, &home.directory, file, &home.name, encoding)?;
+    let receipt = under(&home.root, &format!(".rattle-slot-{}", home.name));
+    home.receipt = Some(OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(0x20000).open(receipt).ok()?);
+    let witness = home.receipt.as_mut()?;
+    witness.write_all(saved.as_bytes()).ok()?;
+    witness.sync_all().ok()?;
+    home.directory.sync_all().ok()?;
+    home.root.sync_all().ok()?;
     Some(home)
 }

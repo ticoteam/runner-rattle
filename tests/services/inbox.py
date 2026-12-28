@@ -226,6 +226,7 @@ def exercise(root, hub, legacy):
         assert proc.wait(timeout=10) == 0
     assert one in hub.beats[0] and two in hub.beats[0] and (two not in hub.beats[-1]) == legacy
     assert "model_subscriptions_v1" in hub.beats[-1] and hub.polls[0]["live"] == []
+    assert all("attempt_credentials_v1" in caps for caps in hub.beats)
     assert list(hub.done) == cases and not any(hub.folder.iterdir())
     for case in cases:
         assert hub.done[case] == ("answer" if case in accepted else None), case

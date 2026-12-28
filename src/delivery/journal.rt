@@ -2,7 +2,7 @@
 // cumulative ack. File locks exclude a second writer and the startup scanner.
 use super::{Json, Outbox, Row};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const EXT: &str = ".outbox";
@@ -20,21 +20,55 @@ fn valid_id(aid: &str) -> bool {
 }
 
 pub fn pending(directory: &str) -> Vec<String> {
+    scan(directory, false).unwrap_or_default()
+}
+
+pub(crate) fn checked_pending(directory: &str) -> Result<Vec<String>, String> {
+    scan(directory, true)
+}
+
+fn scan(directory: &str, strict: bool) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(directory) else { return found };
+    let error = "cannot inspect durable delivery journals";
+    let entries = fs::read_dir(directory).map_err(|_| error.to_string())?;
     for entry in entries {
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            if strict { return Err(error.to_string()); }
+            continue;
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(aid) = name.strip_suffix(EXT) else { continue };
+        if !valid_id(aid) { continue; }
         if let Some(log) = Outbox::load(directory, aid, false) {
             if !log.closed() {
                 found.push(aid.to_string());
             }
+        } else if strict {
+            return Err(error.to_string());
         }
     }
     found.sort();
-    found
+    Ok(found)
+}
+
+// Read one committed record at a time from the locked file. An unterminated
+// suffix can end inside a UTF-8 character. Do not decode it before repair.
+fn records(file: &mut File, mut visit: impl FnMut(&Json) -> Result<(), String>) -> Result<u64, String> {
+    let error = "invalid delivery journal";
+    file.rewind().map_err(|_| error.to_string())?;
+    let mut input = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut end = 0u64;
+    loop {
+        line.clear();
+        let len = input.read_until(b'\n', &mut line).map_err(|_| error.to_string())?;
+        if line.last() != Some(&b'\n') { return Ok(end); }
+        let text = std::str::from_utf8(&line).map_err(|_| error.to_string())?;
+        let record = Json::parse(text.trim_end()).ok_or_else(|| error.to_string())?;
+        visit(&record)?;
+        end = end.checked_add(len as u64).ok_or_else(|| error.to_string())?;
+    }
 }
 
 // Reclaim no more than three fully synced journals per completion. An active
@@ -125,6 +159,20 @@ impl Outbox {
         self.checkpoint()
     }
 
+    pub(crate) fn accepts_restore(&self, upto: u64) -> bool {
+        upto <= self.ack || (!self.closed() && (self.reserved_end == 0 || upto <= self.reserved_end))
+    }
+
+    pub(crate) fn inspect_records(&mut self, visit: impl FnMut(&Json) -> Result<(), String>) -> Result<(), String> {
+        let error = "delivery journal changed during recovery";
+        let file = self.file.as_mut().ok_or_else(|| error.to_string())?;
+        let end = records(file, visit)?;
+        if file.metadata().map_err(|_| error.to_string())?.len() != end {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
     pub fn open(directory: &str, aid: &str) -> Option<Outbox> {
         if !valid_id(aid) || directory.is_empty() {
             return None;
@@ -146,26 +194,13 @@ impl Outbox {
         let info = file.metadata().ok()?;
         if !info.is_file() || info.nlink() != 1 { return None; }
         file.try_lock().ok()?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).ok()?;
-        // Only a torn tail can be discarded. Invalid committed records make
-        // this attempt unavailable and leave all of its bytes in place.
-        let mut end = data.len();
-        while end != 0 && data[end - 1] != b'\n' {
-            end -= 1;
-        }
-        let torn = end != data.len();
-        data.truncate(end);
-        let text = String::from_utf8(data).ok()?;
         let mut log = Outbox::fresh(aid);
-        for line in text.lines() {
-            let record = Json::parse(line)?;
-            if !log.replay(&record) {
-                return None;
-            }
-        }
-        if torn {
-            file.set_len(end as u64).ok()?;
+        let end = records(&mut file, |record| {
+            if log.replay(record) { Ok(()) } else { Err("invalid outbox transition".to_string()) }
+        }).ok()?;
+        if end != info.len() {
+            if end > info.len() || file.metadata().ok()?.len() != info.len() { return None; }
+            file.set_len(end).ok()?;
             file.sync_all().ok()?;
         }
         if create && end == 0 {
@@ -179,8 +214,9 @@ impl Outbox {
     }
 
     fn replay(&mut self, record: &Json) -> bool {
-        let upto = record.get("ack").number();
-        if self.closed() || !matches!(record.get("ack"), Json::Num(_))
+        let Json::Num(value) = record.get("ack") else { return false };
+        let Ok(upto) = value.parse::<u64>() else { return false };
+        if self.closed()
             || (self.reserved_end > 0 && upto > self.reserved_end)
             || upto < self.ack || upto > self.last_seq() {
             return false;

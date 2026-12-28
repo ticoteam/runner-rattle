@@ -302,7 +302,11 @@ class Strict(Endpoint):
                 h.finished[i] = data
                 answer = dict(fixture("complete.ok"), attempt_id=aid)
         ANSWER.check(schema["answer"], answer)
-        self.answer(answer)
+        try:
+            self.answer(answer)
+        except (BrokenPipeError, ConnectionResetError) as err:
+            raise AssertionError(("reply disconnected", channel, h.seen.copy(),
+                                  sorted(h.finished))) from err
         if len(h.finished) == 6:
             h.done.set()
 

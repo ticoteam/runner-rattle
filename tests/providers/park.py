@@ -1,6 +1,7 @@
 """Observe Codex auto-goals during release, parking and process takeover."""
 from http.server import HTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -242,7 +243,8 @@ class ParkHub(Handler):
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
          "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
-         "claude7", "claude8", "claude9", "claude10", "claude11", "claude12", "codex2",
+         "claude13", "claude14", "claude15", "claude7", "claude8", "claude9", "claude10",
+         "claude11", "claude12", "codex2",
          "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
@@ -251,6 +253,7 @@ import json, os, sys
 provider = Path(__file__).stem
 folder = Path(__file__).parent
 thread = provider + "-kept"
+revision = "old"
 
 def emit(**fields):
     print(json.dumps(fields), flush=True)
@@ -353,6 +356,8 @@ for line in sys.stdin:
         emit(type="agent_settled")
     else:
         name = req["message"]["content"][0]["text"]
+        if name in ("claude13", "claude14", "claude15"):
+            assert revision == ("old" if name == "claude13" else "new")
         if name not in ("claude1", "claude2", "claude5"):
             assert sys.argv[sys.argv.index("--resume") + 1] == thread
         else:
@@ -431,6 +436,13 @@ class LifecycleHub(Handler):
                 print(json.dumps(dict(type="user", uuid="other", message=dict(content="outside"))), file=stream)
         if (op, aid) == ("complete", "claude10"):
             transcript.unlink()
+        if (op, aid) == ("complete", "claude13"):
+            script = hub.folder / "claude.py"
+            stamp = script.stat()
+            replacement = hub.folder / "updated.py"
+            replacement.write_text(CHILD.replace('revision = "old"', 'revision = "new"'))
+            os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            replacement.replace(script)
         if op == "started":
             hub.starts.append((aid, data))
         if op == "complete":
@@ -489,7 +501,8 @@ def run(root, binary, hub):
             assert row["outcome"] == ("failed" if failed else "completed"), "outcome " + case
             fresh = case in ("codex1", "claude1", "claude5", "pi1")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
-            warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8", "claude2", "claude7")
+            warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8",
+                            "claude2", "claude7", "claude13", "claude15")
             assert row["timings"]["warm"] == warm, "warm " + case
             if case == "pi3":
                 usage = row["usage"]
@@ -505,8 +518,8 @@ def run(root, binary, hub):
         assert not list((root / "state-park").glob("pi-agent-*"))
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
-            "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9",
-            "launch", "claude10", "launch", "claude11"]
+            "launch", "claude5", "launch", "claude6", "claude13", "launch", "claude14", "claude15",
+            "claude7", "launch", "claude8", "launch", "claude9", "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [
             "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
             "launch", "launch", "thread/resume", "codex7", "launch", "thread/resume", "codex8", "codex9",

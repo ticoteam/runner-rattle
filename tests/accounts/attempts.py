@@ -145,6 +145,7 @@ def exercise(root, hub, case):
             wait(lambda: bool(hub.done), "refused")
             assert hub.done["one"]["outcome"] == "failed" and not (root / "one").exists()
         assert hub.reads == (2 if positive else 1)
+        assert hub.offers and all(("attempt_credentials_v1" in caps) == (case != "disabled") for caps in hub.offers)
         assert not hub.live and not list(folder.glob("attempt-plan-*"))
     finally:
         worker.terminate()

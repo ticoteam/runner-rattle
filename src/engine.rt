@@ -325,7 +325,8 @@ impl Engine {
             !attempt.get("conversation").get("id").text().is_empty() {
             logical.as_str()
         } else { attempt.get("thread_id").text() };
-        let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+        let program = resume::program(&self.config, &attempt);
+        let keep = self.config.get("keep_warm").flag() && !thread.is_empty() && program.is_some()
             && !attempt.get("config").get("memory_pass").flag()
             && !attempt.get("_managed_plans").flag()
             && matches!(attempt.get("browser_exit"), Json::Null)
@@ -343,7 +344,7 @@ impl Engine {
         let mut launch = attempt.get("config").clone();
         if launch.get("runtime").text() == "pi" { launch.remove("reasoning_effort"); }
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
-            login,
+            login, program.unwrap_or(Json::Null),
             attempt.get("fixture_environment").clone(),
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),
@@ -775,6 +776,13 @@ impl Engine {
                 }
                 if !s.get("return_reason").text().is_empty() && !w.interrupted &&
                     !s.get("lost").flag() && !s.get("stopped").flag() {
+                    // At a drain deadline, cancel unanswered polls. Already
+                    // received messages and pending receipts still settle
+                    // through Inputs, including reads during interruption.
+                    if s.get("return_reason").text() == "capped" && w.reads.pending {
+                        self.requests.retain(|r| r.aid != w.aid || !matches!(r.purpose, "inputs" | "goal_step"));
+                        w.reads.settled(now, false);
+                    }
                     w.hand_back(now, !w.started)?;
                 }
                 if s.get("stopped").flag() || !s.get("return_reason").text().is_empty() ||
@@ -1103,6 +1111,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     let mut config = crate::cli::locked(path, id)?;
     faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
+    crate::accounts::slot::sweep(&directory);
     worktrees::sweep_personal(&config)?;
     worktrees::relationship::sweep(&directory);
     let _flight = crate::flight::begin(&directory);

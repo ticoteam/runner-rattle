@@ -58,6 +58,8 @@ pub fn capabilities(config: &Json, assignments: &Json) -> Json {
                 accounts && config.get("synthetic_plans").flag(),
             "antigravity_plan_v1" => accounts && config.get("synthetic_plans").flag() &&
                 config.get("synthetic_acp_plans").flag(),
+            "attempt_credentials_v1" => accounts && config.get("synthetic_plans").flag() &&
+                config.get("synthetic_attempt_plans").flag(),
             "computer_logins_v1" => crate::services::computer_logins(config, assignments),
             "compute_jobs_v1" => config.get("fake_docker").flag() &&
                 (!config.has("job_probe") || config.get("compute").get("docker").flag()),

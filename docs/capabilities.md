@@ -39,9 +39,9 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 10 turns_at_once_v1 | Default | Managed allocation and concurrent child barrier in integration.py and ci/overlap.py. |
 | 11 private_lanes_v1 | Default | Compatibility marker in the pin. No distinct runner-side behavior. |
 | 12 model_subscriptions_v1 | Synthetic accounts and plans from D37 | [Managed D34](https://github.com/ticoteam/runner-rattle/actions/runs/52321199522/job/161816117414) verified upfront label selection and rejected missing, stale and ambiguous candidates. |
-| 13 inbox_rewrites_v1 | Synthetic inbox | Managed service in services/cases.py, version-specific behavior needs separate evidence. |
-| 14 inbox_rewrites_v2 | Synthetic inbox | Same service, two independent protocol versions remain to be compared. |
-| 15 attempt_credentials_v1 | Off | No real credential delivery. Synthetic label isolation only. |
+| 13 inbox_rewrites_v1 | Synthetic inbox | [D48](https://github.com/ticoteam/runner-rattle/actions/runs/52329993715/job/161846303355) exercised a bounded synthetic Claude reply on the shared claim path. |
+| 14 inbox_rewrites_v2 | Synthetic inbox | D48 also passed interactive Codex and ACP handshakes, approvals refused, and held or invalid replies in services/inbox.py. The job failed in an unrelated diagnostic fixture. |
+| 15 attempt_credentials_v1 | Synthetic accounts, plans and attempt plans together from D52 | [D49](https://github.com/ticoteam/runner-rattle/actions/runs/52330442318/job/161847841861) checked payer and shell markers, missing labels, identity isolation and fallback suppression. D52 tests the offer on managed requests and its selective rollback. No real credential delivery. |
 | 16 model_subscription_activation_v1 | Synthetic accounts and plans from D37 | [Managed D34](https://github.com/ticoteam/runner-rattle/actions/runs/52321199522/job/161816117414) exercised a deferred switch from Codex to Claude and refused unconfirmed activation. Synthetic metadata only. |
 | 17 browser_exit_v1 | Off | Synthetic page commands do not implement an exit. |
 | 18 threads_v1 | Default | Managed provider continuity in providers/threads.py and state/run.py. |

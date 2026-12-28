@@ -97,10 +97,10 @@ def reference_tables(reference):
     return sorted(tables)
 
 
-def select(directory, sql):
+def select(directory, sql, params=()):
     with contextlib.closing(sqlite3.connect((directory / "runner.sqlite").as_uri() + "?mode=ro",
                                            uri=True)) as db:
-        return db.execute(sql).fetchall()
+        return db.execute(sql, params).fetchall()
 
 
 def phase(directory):
@@ -708,6 +708,96 @@ def queued_recovery(root, hub):
     assert not hub.launches and not (root / "starts").exists()
 
 
+def validate_recovery(root, hub):
+    """Invalid late pages and completions must not commit a partial repair."""
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    hub.claimed = True
+    rows = [dict(seq=i, kind="delta", payload=dict(text=f"row {i}")) for i in range(1, 258)]
+    result = dict(outcome="completed", text="saved before restart", last_seq=len(rows))
+
+    def record(op, data, ack=0):
+        return json.dumps(dict(op=op, data=data, ack=ack)).encode() + b"\n"
+
+    def update(sql, params=()):
+        with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+            db.execute(sql, params)
+            db.commit()
+
+    def seed(aid, events, phase, completion, ack):
+        with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+            db.execute("INSERT INTO attempts VALUES(?,?,?,?,?)", (aid, "{}", phase, completion, ack))
+            db.executemany("INSERT INTO events VALUES(?,?,?,?)",
+                           [(aid, e["seq"], e["kind"], json.dumps(e["payload"])) for e in events])
+            db.commit()
+
+    journal = state / "repair.outbox"
+    prefix = record("events", rows[:3])
+    journal.write_bytes(prefix)
+    seed("repair", rows, "uploading", json.dumps(result), 213)
+
+    def refused(expected=prefix):
+        before = select(state, "SELECT phase,ack,completion FROM attempts")
+        with running(root) as proc:
+            assert proc.wait(timeout=10) == 1
+        assert journal.read_bytes() == expected
+        assert before == select(state, "SELECT phase,ack,completion FROM attempts")
+        assert not hub.startup.is_set() and not hub.transfers and not hub.launches
+
+    update("INSERT INTO events VALUES('repair',0,'delta','{}')")
+    refused()
+    update("DELETE FROM events WHERE seq=0")
+    update("DELETE FROM events WHERE seq=201")
+    refused()
+    update("INSERT INTO events VALUES('repair',201,'delta','{')")
+    refused()
+    update("UPDATE events SET payload=? WHERE seq=201", (json.dumps(rows[200]["payload"]),))
+    update("UPDATE attempts SET ack=258")
+    refused()
+    update("UPDATE attempts SET ack=213")
+    reserved = prefix + record("sending", dict(last=1, through=3, cap=100, legacy=False))
+    journal.write_bytes(reserved)
+    refused(reserved)
+    journal.write_bytes(prefix)
+    for value in (None, "{", json.dumps(dict(result, last_seq=256)), json.dumps(dict(result, outcome="other"))):
+        update("UPDATE attempts SET completion=?", (value,))
+        refused()
+    update("UPDATE attempts SET completion=?", (json.dumps(result),))
+    orphan = state / "orphan.outbox"
+    committed = record("checkpoint", None, -1)
+    orphan.write_bytes(committed)
+    refused()
+    assert orphan.read_bytes() == committed
+    orphan.unlink()
+
+    # A trailing partial character is uncommitted. Once the SQL data is
+    # consistent, the original journal alone needs its last record trimmed.
+    journal.write_bytes(prefix + b'{"op":"events","data":"\xf0\x9f')
+    seed("mirror", rows[:3], "running", None, 1)
+    reverse = state / "mirror.outbox"
+    reverse.write_bytes(b"".join(record("events", rows[i:i + 20]) for i in range(0, len(rows), 20)) +
+                        record("completion", result, 220))
+    hub.resume.clear()
+    with running(root) as proc:
+        wait_for(hub.startup.is_set, proc)
+        assert select(state, "SELECT id,phase,ack FROM attempts ORDER BY id") == [
+            ("mirror", "uploading", 220), ("repair", "uploading", 213)]
+        assert select(state, "SELECT attempt_id,count(*) FROM events GROUP BY attempt_id ORDER BY attempt_id") == [
+            ("mirror", len(rows)), ("repair", len(rows))]
+        assert journal.read_bytes().startswith(prefix)
+        records = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        assert [r["ack"] for r in records if r["op"] == "checkpoint"] == [103, 203, 213]
+        assert [e for r in records if r["op"] == "events" for e in r["data"]] == rows
+        assert records[-1]["op"] == "completion" and records[-1]["data"] == result
+        hub.resume.set()
+        wait_for(lambda: select(state, "SELECT count(*) FROM attempts WHERE phase='synced'") == [(2,)], proc)
+    assert hub.rows == dict(repair=rows[213:], mirror=rows[220:])
+    assert hub.completed == dict(repair=[result], mirror=[result])
+    assert not hub.launches and not (root / "starts").exists()
+
+
 def storage_guards(root):
     sys.path.insert(0, str(TESTS.parent))
     import sqlite_bridge
@@ -740,6 +830,12 @@ def storage_guards(root):
         assert select(state, "SELECT count(*) FROM events") == [(0,)]
         assert write([event]) == {"rows": []}
         assert select(state, "SELECT count(*) FROM events") == [(1,)]
+        assert write([["append", ["attempt", 2, "delta", "{}"]]]) == {"rows": []}
+        first = write([["first-rows", ["attempt", 1]]])["rows"]
+        second = write([["rows", ["attempt", 1, 1]]])["rows"]
+        assert [r["seq"] for r in first + second] == [1, 2]
+        plan = select(state, "EXPLAIN QUERY PLAN " + sqlite_bridge.SQL["rows"], ("attempt", 1, 1))
+        assert any("seq>?" in query[-1].replace(" ", "") for query in plan)
         other = root / "state-new"
         other.mkdir()
         assert run(schema, "state-new") == {"rows": []}
@@ -782,6 +878,8 @@ def exercise(root, hub, case):
             session_changes(root, hub)
         elif case == "pressure":
             queued_recovery(root, hub)
+        elif case == "repair":
+            validate_recovery(root, hub)
         else:
             active(root, hub, case)
         wire_checks(hub)
@@ -803,7 +901,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tempora
     storage_guards(Path(temporary))
 
 for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash",
-                 "sessions", "aborted", "pressure", "slow-inputs", "drain-failure"):
+                 "sessions", "aborted", "pressure", "repair", "slow-inputs", "drain-failure"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

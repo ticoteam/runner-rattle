@@ -145,6 +145,8 @@ The supervisor receives synthetic placeholder variables in a minimal test enviro
 
 ## Memory passes
 
+[Hosted storage diagnostic 52329396163](https://github.com/ticoteam/runner-rattle/actions/runs/52329396163/job/161844223760) at f2a4ec4 passed the branch bot and shared private checkout, guidance, approved fallback, memory exit, discard, retained ownership and unchanged Git heads cases. Later ownership checks have their own test revision.
+
 In a private generated test root, a memory pass requires a registered session branch. It runs in a fresh independent clone at the session's committed HEAD with its origin removed. It cannot use an ordinary task fallback, a warm child, afterwatch or automatic file publication. After provider exit the runner checks both checkout and Git directory identities against a separate owner record. It drops the copy and records changed files or commits in the event stream before terminal settlement. A conflicting registration, changed directory, pending upload, preservation marker, nested checkout or Git lock instead leaves the copy for review.
 
 The [memory pass fixture](../tests/worktrees/memory.py) samples the directories and event log as the hub receives completion. It uses a real local commit and loose file on a failed and a successful synthetic Claude turn. A local bare comparison copy, main and the linked session must retain their original heads. Three controls exercise a preservation marker, path substitution and a disputed owner. This fixture does not publish, reapply uncommitted session edits or recover unfinished private clones after a crash. It preserves ambiguous remnants in the disposable root. Independent cloning costs extra storage and the generated process still runs under the test user's identity.

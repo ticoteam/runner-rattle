@@ -3,9 +3,7 @@
 //! prefix. Conflicts stop startup rather than making a new choice of result.
 use super::{Json, claim, mirror, query};
 use crate::delivery::{self, Outbox};
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::collections::VecDeque;
 
 const INVALID: &str = "inconsistent durable attempt state";
 
@@ -22,7 +20,7 @@ pub fn startup(directory: &str) -> Result<Vec<String>, String> {
     }
     // Older development fixtures used only journals. INSERT OR IGNORE leaves
     // an existing receipt, including its active phase, intact at all times.
-    for aid in delivery::pending(directory) {
+    for aid in delivery::checked_pending(directory)? {
         let mut receipt = Json::new();
         receipt.set("id", Json::string(&aid));
         claim(directory, &receipt)?;
@@ -56,31 +54,10 @@ pub fn refresh(directory: &str, aid: &str) -> Result<bool, String> {
 }
 
 struct Snapshot {
-    rows: Vec<Json>,
+    saved: u64,
     ack: u64,
     result: Json,
     closed: String,
-}
-
-fn snapshot(directory: &str, aid: &str) -> Result<Snapshot, String> {
-    // Outbox::open already validated the id and each record, repaired a torn
-    // tail and acquired the file lock. Include even already acknowledged rows.
-    let mut text = String::new();
-    OpenOptions::new().read(true).custom_flags(0x20000)
-        .open(format!("{directory}/{aid}.outbox"))
-        .and_then(|mut f| f.read_to_string(&mut text)).map_err(|_| INVALID.to_string())?;
-    let mut data = Snapshot { rows: Vec::new(), ack: 0, result: Json::Null, closed: String::new() };
-    for line in text.lines() {
-        let record = Json::parse(line).ok_or(INVALID.to_string())?;
-        data.ack = record.get("ack").number();
-        match record.get("op").text() {
-            "events" => data.rows.extend_from_slice(record.get("data").list()),
-            "completion" => data.result = record.get("data").clone(),
-            "synced" | "historical" | "returned" => data.closed = record.get("op").text().to_string(),
-            _ => {}
-        }
-    }
-    Ok(data)
 }
 
 fn count(value: &Json) -> Result<u64, String> {
@@ -90,59 +67,141 @@ fn count(value: &Json) -> Result<u64, String> {
     Err(INVALID.to_string())
 }
 
-fn extend_log(directory: &str, aid: &str, prior: &[Json], log: &mut Outbox) -> Result<u64, String> {
-    let mut seq = 0;
-    loop {
-        let rows = super::event_page(directory, aid, seq)?;
-        let mut extra = Vec::new();
-        for row in &rows {
-            seq += 1;
-            let kind = row.get("kind").text();
-            let payload = Json::parse(row.get("payload").text()).ok_or(INVALID.to_string())?;
-            if count(row.get("seq"))? != seq || kind.is_empty() { return Err(INVALID.to_string()); }
-            if let Some(event) = prior.get((seq-1) as usize) {
-                if event.get("kind").text() != kind || event.get("payload").stringify() != payload.stringify() {
-                    return Err(INVALID.to_string());
-                }
-            } else {
-                extra.push((kind.to_string(), payload));
-            }
+#[derive(Default)]
+struct Events {
+    after: u64,
+    page: VecDeque<Json>,
+    exhausted: bool,
+}
+
+impl Events {
+    fn next(&mut self, directory: &str, aid: &str) -> Result<Option<(String, Json)>, String> {
+        if self.page.is_empty() && !self.exhausted {
+            let page = super::event_page(directory, aid, self.after)?;
+            self.exhausted = page.len() < 100;
+            self.page = VecDeque::from(page);
         }
-        if !extra.is_empty() && !log.import_rows(&extra) { return Err(INVALID.to_string()); }
-        if rows.len() < 100 { return Ok(seq); }
+        let Some(row) = self.page.pop_front() else { return Ok(None) };
+        self.after += 1;
+        let kind = row.get("kind").text();
+        let payload = Json::parse(row.get("payload").text()).ok_or(INVALID.to_string())?;
+        if count(row.get("seq"))? != self.after || kind.is_empty() {
+            return Err(INVALID.to_string());
+        }
+        Ok(Some((kind.to_string(), payload)))
     }
 }
 
+fn valid_result(result: &Json, last: u64) -> Result<(), String> {
+    if !matches!(result.get("outcome").text(), "completed" | "failed" | "interrupted") ||
+        count(result.get("last_seq"))? != last {
+        return Err(INVALID.to_string());
+    }
+    Ok(())
+}
+
+// Compare every committed event, including acknowledged rows. A page
+// boundary must never turn a malformed suffix into a new local prefix.
+fn inspect(directory: &str, aid: &str, log: &mut Outbox) -> Result<Snapshot, String> {
+    let mut sql = Events::default();
+    let mut data = Snapshot { saved: 0, ack: 0, result: Json::Null, closed: String::new() };
+    log.inspect_records(|record| {
+        data.ack = count(record.get("ack"))?;
+        match record.get("op").text() {
+            "events" => {
+                for event in record.get("data").list() {
+                    if let Some((kind, payload)) = sql.next(directory, aid)? {
+                        if event.get("kind").text() != kind || event.get("payload").stringify() != payload.stringify() {
+                            return Err(INVALID.to_string());
+                        }
+                    }
+                }
+            }
+            "completion" => data.result = record.get("data").clone(),
+            "synced" | "historical" | "returned" => data.closed = record.get("op").text().to_string(),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    while sql.next(directory, aid)?.is_some() {}
+    data.saved = sql.after;
+    if data.saved > log.last_seq() && (log.closed() || !matches!(data.result, Json::Null)) {
+        return Err(INVALID.to_string());
+    }
+    if !matches!(data.result, Json::Null) { valid_result(&data.result, log.last_seq())?; }
+    Ok(data)
+}
+
+// The registration lock excludes other fixture writers during repair. Only
+// the shorter side is extended. Replay can resume at each durable page.
+fn extend_log(directory: &str, aid: &str, data: &Snapshot, ack: u64, log: &mut Outbox) -> Result<(), String> {
+    let mut applied = data.ack;
+    let mut sql = Events { after: log.last_seq(), ..Events::default() };
+    while sql.after < data.saved {
+        let mut rows = Vec::new();
+        while sql.after < data.saved && rows.len() < 100 {
+            rows.push(sql.next(directory, aid)?.ok_or(INVALID.to_string())?);
+        }
+        if !log.import_rows(&rows) { return Err(INVALID.to_string()); }
+        let upto = ack.min(sql.after);
+        if upto > applied {
+            if !log.restore_checkpoint(upto) { return Err(INVALID.to_string()); }
+            applied = upto;
+        }
+    }
+    if ack > applied && !log.restore_checkpoint(ack) { return Err(INVALID.to_string()); }
+    Ok(())
+}
+
+fn extend_sql(directory: &str, aid: &str, data: &Snapshot, log: &mut Outbox) -> Result<(), String> {
+    let target = log.last_seq();
+    let mut rows = Vec::new();
+    let mut end = data.saved;
+    log.inspect_records(|record| {
+        if record.get("op").text() != "events" { return Ok(()); }
+        for event in record.get("data").list() {
+            let seq = count(event.get("seq"))?;
+            if seq <= data.saved { continue; }
+            if seq != end + 1 { return Err(INVALID.to_string()); }
+            end = seq;
+            rows.push(event.clone());
+            if rows.len() == 100 || end == target {
+                let mut batch = Json::op("events");
+                batch.set("data", Json::List(std::mem::take(&mut rows)));
+                batch.set("ack", Json::uint(data.ack.min(end)));
+                mirror(directory, aid, &batch)?;
+            }
+        }
+        Ok(())
+    })?;
+    if end != target { return Err(INVALID.to_string()); }
+    Ok(())
+}
+
 fn reconcile(directory: &str, aid: &str, row: &Json, log: &mut Outbox) -> Result<(), String> {
-    let data = snapshot(directory, aid)?;
-    let saved = extend_log(directory, aid, &data.rows, log)?;
+    let mut data = inspect(directory, aid, log)?;
     let ack = count(row.get("ack"))?;
-    if ack > saved || (ack > data.ack && !log.restore_checkpoint(ack)) {
-        return Err(INVALID.to_string());
-    }
-    if let Json::Text(text) = row.get("completion") {
-        let result = Json::parse(text).ok_or(INVALID.to_string())?;
-        if count(result.get("last_seq"))? != log.last_seq() {
-            return Err(INVALID.to_string());
+    if ack > data.saved || !log.accepts_restore(ack) { return Err(INVALID.to_string()); }
+    let terminal = match row.get("completion") {
+        Json::Text(text) => {
+            let result = Json::parse(text).ok_or(INVALID.to_string())?;
+            valid_result(&result, log.last_seq().max(data.saved))?;
+            if matches!(data.result, Json::Null) {
+                if log.closed() { return Err(INVALID.to_string()); }
+                Some(result)
+            } else {
+                if data.result.stringify() != result.stringify() { return Err(INVALID.to_string()); }
+                None
+            }
         }
-        if matches!(data.result, Json::Null) {
-            if !log.finish(&result) { return Err(INVALID.to_string()); }
-        } else if data.result.stringify() != result.stringify() {
-            return Err(INVALID.to_string());
-        }
-    } else if row.get("phase").text() == "uploading" && matches!(data.result, Json::Null) {
-        return Err(INVALID.to_string());
-    }
-    // Repair an interruption after journal sync but before SQLite commit.
-    // Publish the terminal phase only after every missing row is durable.
-    let mut end = saved as usize;
-    while end < data.rows.len() {
-        let next = (end + 100).min(data.rows.len());
-        let mut record = Json::op("events");
-        record.set("data", Json::List(data.rows[end..next].to_vec()));
-        record.set("ack", Json::uint(data.ack.min(next as u64)));
-        mirror(directory, aid, &record)?;
-        end = next;
+        Json::Null if row.get("phase").text() != "uploading" || !matches!(data.result, Json::Null) => None,
+        _ => return Err(INVALID.to_string()),
+    };
+    if data.saved < log.last_seq() { extend_sql(directory, aid, &data, log)?; }
+    extend_log(directory, aid, &data, ack, log)?;
+    if let Some(result) = terminal {
+        if !log.finish(&result) { return Err(INVALID.to_string()); }
+        data.result = result;
     }
     let mut record = Json::op("checkpoint");
     record.set("ack", Json::uint(data.ack.max(ack)));

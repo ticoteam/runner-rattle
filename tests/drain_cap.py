@@ -126,7 +126,9 @@ def run(binary):
                     h.starts, h.inputs, h.blocked, h.drain, h.done, {k: len(v) for k, v in h.rows.items()})
                 time.sleep(.02)
             elapsed = time.monotonic() - h.drain
-            assert h.drain and 1 <= elapsed < 12, elapsed
+            # The HTTP timeout is ten seconds. Only the drain deadline
+            # should determine how long these five polls delay shutdown.
+            assert h.drain and 1 <= elapsed < 5, elapsed
             h.release.set()
             proc.terminate()
             assert proc.wait(timeout=10) == 0
@@ -146,6 +148,8 @@ def run(binary):
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as state:
             saved = dict(state.execute("SELECT bot,thread FROM sessions"))
             assert saved.get("beside") == "session-seed" and "stateless" not in saved, saved
+            for key in REQUEUE:
+                assert saved.get(key) == "session-" + key, saved
             for key in ACTIVE:
                 result = h.done[key]
                 assert result["outcome"] == "interrupted" and not result.get("retryable")

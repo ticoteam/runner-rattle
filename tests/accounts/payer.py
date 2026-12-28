@@ -38,12 +38,15 @@ def job(case):
         attempt["subscriptions"].append(dict(codex, source="agent"))
         if case != "optional-shell":
             attempt["attempt_credential"]["shell"] = dict(codex, revision=2 if case == "shell" else 1)
-    if case in ("shellonly", "badonly", "extraonly"):
+    if case in ("shellonly", "badonly", "extraonly", "apikeyonly"):
         attempt.pop("attempt_credential_required")
         attempt["subscriptions"] = [dict(codex, source="agent")]
         attempt["attempt_credential"] = dict(shell=dict(codex, revision=1 if case == "badonly" else 2))
         if case == "extraonly":
             attempt["attempt_credential"]["extra"] = True
+        if case == "apikeyonly":
+            attempt["attempt_credential"]["shell"]["kind"] = "openai_key"
+            attempt["subscriptions"][0]["kind"] = "openai_key"
     if case in ("acp", "badacp", "wrongformat"):
         attempt["attempt_credential"]["encoding"] = "invalid" if case == "badacp" else "unified"
     edits = dict(wrong=dict(id="other"), kind=dict(kind="claude_login"),
@@ -159,7 +162,8 @@ def exercise(root, hub, enabled):
     launch = ["ordinary", "shell", "held", "limited", "apiopen", "apianthropic", "login", "acp",
               "shellonly", "optional-shell"] if enabled else []
     refuse = ["missing", "null", "absent", "agent", "wrong", "kind", "runtime", "stale", "bad-shell", "extra",
-              "unmarked", "badacp", "noacp", "wrongformat", "badonly", "extraonly"] if enabled else ["disabled"]
+              "unmarked", "badacp", "noacp", "wrongformat", "badonly", "extraonly",
+              "apikeyonly"] if enabled else ["disabled"]
     hub.queue, hub.live, hub.fetch, hub.offers, hub.done = launch + refuse, [], 0, [], {}
     (root / "fake").mkdir()
     for kind in ("claude", "codex", "antigravity"):
@@ -178,6 +182,7 @@ def exercise(root, hub, enabled):
         worker.terminate()
         assert worker.wait(timeout=10) == 0
     assert hub.offers and not hub.live and not hub.fetch
+    assert all(("attempt_credentials_v1" in caps) == enabled for caps in hub.offers)
     for case in refuse:
         result = hub.done[case]
         assert result["outcome"] == "interrupted" and result["yielded"] is True, case
