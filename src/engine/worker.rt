@@ -1,0 +1,194 @@
+use crate::{process, providers, turn};
+use crate::delivery::{Load, Outbox};
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+use super::{event, id, safe, schedule, Pending};
+
+pub struct Worker {
+    pub aid: String,
+    pub bot: String,
+    pub lane: String,
+    pub attempt: Json,
+    pub host: providers::Host,
+    pub child: String,
+    pub cwd: String,
+    pub started: bool,
+    pub exited: bool,
+    pub sealed: bool,
+    pub stopping: u64,
+    pub next_start: u64,
+    pub next_input: u64,
+    pub outbox: Outbox,
+    pub upload: Option<Call>,
+    pub completion: Json,
+    pub directory: String,
+    pub interrupted: bool,
+    pub seen: Vec<String>,
+}
+
+impl Worker {
+    pub fn new(attempt: Json, directory: &str, cwd: String, recovering: bool) -> Result<Worker, String> {
+        let aid = attempt.get("id").text().to_string();
+        let mut outbox = Outbox::open(directory, &aid).ok_or("cannot acquire journal".to_string())?;
+        if outbox.closed() || (recovering && !outbox.recover(false)) {
+            return Err("attempt already closed or unavailable".to_string());
+        }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:").to_string();
+        let mut lane = attempt.get("lane").text().to_string();
+        if lane.is_empty() {
+            let task = attempt.get("task").get("id").text();
+            lane = if task.is_empty() { "main".to_string() } else { format!("task:{task}") };
+        }
+        let child = format!("turn-{aid}");
+        Ok(Worker {
+            aid, bot, lane, attempt, host: providers::Host::new(), child, cwd,
+            started: false, exited: true, sealed: recovering, stopping: 0,
+            next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
+            directory: directory.to_string(), interrupted: false, seen: Vec::new(),
+        })
+    }
+
+    pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {
+        if let Some(call) = &mut self.upload {
+            let Some(reply) = call.poll() else { return };
+            self.outbox.reply(now, load, reply.status, &reply.body);
+            self.upload = None;
+        }
+        if let Some(req) = self.outbox.next(now, load, self.sealed) {
+            self.upload = Some(hub.send(&req.path, &req.key, &req.body));
+        }
+    }
+
+    pub fn start(&mut self, now: u64) -> Result<(), String> {
+        self.started = true;
+        let mut open = self.attempt.get("config").clone();
+        if !matches!(open, Json::Object(_)) { open = Json::new(); }
+        let runtime = open.get("runtime").text().to_string();
+        let provider = match runtime.as_str() {
+            "claude-code" | "claude_code" => "claude", "agy" => "antigravity",
+            "" => "codex", other => other,
+        };
+        let session = turn::session(&self.attempt, &self.directory);
+        if !session.is_empty() { self.attempt.set("resumed", Json::Flag(true)); }
+        open.set("op", Json::string("open"));
+        open.set("provider", Json::string(provider));
+        open.set("session_id", Json::string(&session));
+        open.set("thread_id", Json::string(&id()?));
+        open.set("home", Json::string(&self.directory));
+        open.set("cwd", Json::string(&self.cwd));
+        open.set("effort", open.get("reasoning_effort").clone());
+        self.handle(&open, now)?;
+        let mut begin = Json::op("turn");
+        begin.set("prompt", Json::Text(turn::prompt(&self.attempt)));
+        begin.set("uuid", Json::string(&id()?));
+        self.handle(&begin, now)
+    }
+
+    pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
+        if req.get("op").text() == "exit" { self.exited = true; }
+        if self.sealed { return Ok(()); }
+        let mut rows = Vec::new();
+        for mut action in providers::dispatch(&mut self.host, req) {
+            match action.get("op").text() {
+                "event" => {
+                    let mut payload = action.get("frame").clone();
+                    let kind = payload.get("kind").text().to_string();
+                    payload.remove("kind");
+                    match kind.as_str() {
+                        "turn_completed" => {
+                            let status = if self.interrupted || payload.get("status").text() == "interrupted" {
+                                "interrupted"
+                            } else { "completed" };
+                            self.completion.set("outcome", Json::string(status));
+                        }
+                        "turn_failed" => {
+                            self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
+                            self.completion.set("error", payload.get("error").clone());
+                            self.completion.set("limited", payload.get("limit").clone());
+                        }
+                        "message" => self.completion.set("text", payload.get("text").clone()),
+                        "tokens" => {
+                            self.completion.set("tokens_in", payload.get("input").clone());
+                            self.completion.set("tokens_out", payload.get("output").clone());
+                            self.completion.set("usage", payload.get("usage").clone());
+                        }
+                        _ => {}
+                    }
+                    rows.push((kind, payload));
+                }
+                "error" => return Err(action.get("error").text().to_string()),
+                _ => {
+                    action.set("id", Json::string(&self.child));
+                    action.set("cwd", Json::string(&self.cwd));
+                    process::exchange(&action)?;
+                    if action.get("op").text() == "spawn" { self.exited = false; }
+                }
+            }
+        }
+        if !self.outbox.append_batch(&rows, now * 1000) { return Err("journal append failed".to_string()); }
+        let session = self.host.session_id();
+        if !session.is_empty() && self.completion.get("thread_id").text() != session {
+            if !turn::remember(&self.attempt, &self.directory, session) {
+                return Err("session state unavailable".to_string());
+            }
+            self.completion.set("thread_id", Json::string(session));
+        }
+        if self.exited && req.get("op").text() == "exit" && !self.completion.has("outcome") {
+            self.fail("child ended without a terminal event");
+        }
+        Ok(())
+    }
+
+    pub fn fail(&mut self, reason: &str) {
+        self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
+        self.completion.set("error", Json::string(reason));
+    }
+
+    pub fn interrupt(&mut self, now: u64) {
+        if self.interrupted || self.sealed { return; }
+        self.interrupted = true;
+        self.stopping = now + 5000;
+        if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
+            self.fail("interruption requested");
+        }
+    }
+
+    pub fn control(&mut self, body: &Json, now: u64, hub: &Hub, requests: &mut Vec<Pending>) {
+        if self.sealed || self.interrupted { return; }
+        for msg in body.get("messages").list() {
+            let mid = msg.get("id").text();
+            if !safe(mid) { continue; }
+            if !self.seen.iter().any(|s| s == mid) {
+                let mut steer = Json::op("steer");
+                steer.set("prompt", Json::Text(turn::input(msg, false)));
+                steer.set("uuid", Json::string(mid));
+                if self.handle(&steer, now).is_err() { continue; }
+                self.seen.push(mid.to_string());
+            }
+            let aid = &self.aid;
+            let call = hub.send(&format!("attempts/{aid}/inputs/{mid}/ack"), &format!("input-ack:{aid}:{mid}"), "{}");
+            schedule(requests, "ack", aid, call, now);
+        }
+    }
+
+    pub fn finish(&mut self, now: u64) -> Result<Json, String> {
+        let parent = turn::parent(&self.attempt);
+        if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
+        if !self.completion.has("text") { self.completion.set("text", Json::string("")); }
+        if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
+        self.sealed = true;
+        self.stopping = now + 2000;
+        for mut action in providers::dispatch(&mut self.host, &Json::op("close")) {
+            action.set("id", Json::string(&self.child));
+            let _ = process::exchange(&action);
+        }
+        Ok(event("exit", &self.aid, now))
+    }
+
+    pub fn kill(&self) {
+        let mut action = Json::op("signal");
+        action.set("id", Json::string(&self.child));
+        action.set("signal", Json::string("KILL"));
+        let _ = process::exchange(&action);
+    }
+}

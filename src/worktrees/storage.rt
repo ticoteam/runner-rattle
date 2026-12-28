@@ -1,0 +1,171 @@
+// State is separate from the linked checkout, so a checkout cannot replace its
+// own identity marker. One workspace lock covers even a first attachment.
+use super::{Answer, Json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const STATE: &str = ".rattle-worktrees";
+
+pub fn component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 180 || name == "." || name == ".." || name.starts_with('-') {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(STATE) {
+        return false;
+    }
+    !name.chars().any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+}
+
+pub fn relative(path: &str) -> Answer<()> {
+    if path.len() > 1000 || !path.split('/').all(|part| component(part)) {
+        return Err("Invalid workspace-relative path".to_string());
+    }
+    Ok(())
+}
+
+// Walk components with lstat, including the final one and dangling symlinks.
+// Fail closed on permission errors. The process host confines all paths again.
+pub fn exists(path: &str) -> Answer<bool> {
+    let mut prefix = String::new();
+    for part in path.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        match fs::symlink_metadata(prefix.as_str()) {
+            Ok(meta) => {
+                if meta.is_symlink() {
+                    return Err("Worktree path must not contain symlinks".to_string());
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                return Err("Cannot inspect workspace path".to_string());
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub fn workspace(config: &Json) -> Answer<String> {
+    let root = config.get("projects_dir").text();
+    let root = if root.is_empty() { "projects" } else { root };
+    relative(root)?;
+    if !exists(root)? {
+        fs::create_dir_all(root).map_err(|_| "Cannot create team workspace".to_string())?;
+    }
+    Ok(root.to_string())
+}
+
+pub fn place(root: &str, base: &str, rel: &str) -> Answer<String> {
+    relative(rel)?;
+    let top = rel.split('/').next().unwrap_or("");
+    let path = format!("{}/{}", root, rel);
+    if top.eq_ignore_ascii_case("repos") || path == base
+        || path.starts_with(&format!("{}/", base)) || base.starts_with(&format!("{}/", path)) {
+        return Err("Worktree must stay outside repos".to_string());
+    }
+    exists(&path)?;
+    Ok(path)
+}
+
+pub fn canonical(path: &str) -> Answer<String> {
+    let full = fs::canonicalize(path).map_err(|_| "Path does not exist".to_string())?;
+    match full.to_str() {
+        Some(value) => Ok(value.to_string()),
+        None => Err("Non-UTF-8 path".to_string()),
+    }
+}
+
+pub fn identity(base: &str) -> Answer<String> {
+    let git = format!("{}/.git", base);
+    if !exists(&git)? {
+        return Err("Expected a local base clone".to_string());
+    }
+    let info = fs::metadata(git.as_str()).map_err(|_| "Cannot inspect base clone".to_string())?;
+    if !info.is_dir() {
+        return Err("Expected a base clone with its own Git directory".to_string());
+    }
+    Ok(format!("{}-{}", info.dev(), info.ino()))
+}
+
+pub fn directory(root: &str) -> String {
+    format!("{}/{}", root, STATE)
+}
+
+pub fn lock(root: &str) -> Answer<File> {
+    let state = directory(root);
+    if !exists(&state)? {
+        fs::create_dir_all(state.as_str()).map_err(|_| "Cannot create worktree state".to_string())?;
+    }
+    let file = File::open(state.as_str()).map_err(|_| "Cannot open worktree state".to_string())?;
+    file.try_lock().map_err(|_| "Task worktree operation already active".to_string())?;
+    Ok(file)
+}
+
+pub fn marker(root: &str, task: &str, repo: &str) -> Answer<String> {
+    if !component(task) {
+        return Err("Invalid task identifier".to_string());
+    }
+    relative(repo)?;
+    let mut key = format!("{}-{}", task.len(), task);
+    for part in repo.split('/') {
+        key.push_str(&format!("-{}-{}", part.len(), part));
+    }
+    if key.len() > 230 {
+        return Err("Oversized task or repository name".to_string());
+    }
+    Ok(format!("{}/{}.json", directory(root), key))
+}
+
+pub fn read(path: &str) -> Answer<Option<Json>> {
+    if !exists(path)? {
+        return Ok(None);
+    }
+    let line = fs::read_to_string(path).map_err(|_| "Cannot read worktree marker".to_string())?;
+    let Some(data) = Json::parse(&line) else {
+        return Err("Cannot parse worktree marker".to_string());
+    };
+    Ok(Some(data))
+}
+
+pub fn exclusive(root: &str, marker_path: &str, path: &str) -> Answer<()> {
+    let state = directory(root);
+    let err = "Cannot inspect worktree ownership";
+    let entries = fs::read_dir(state.as_str()).map_err(|_| err.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| err.to_string())?;
+        let leaf = entry.file_name();
+        let name = leaf.to_str().ok_or_else(|| err.to_string())?;
+        let other = format!("{}/{}", state, name);
+        if !name.ends_with(".json") || other == marker_path {
+            continue;
+        }
+        if let Some(row) = read(&other)? {
+            let previous = row.get("path").text();
+            if previous == path || previous.starts_with(&format!("{}/", path))
+                || path.starts_with(&format!("{}/", previous)) {
+                return Err("Another task owns this worktree path".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn store(root: &str, path: &str, row: &Json) -> Answer<()> {
+    let state = directory(root);
+    let stage = format!("{}/pending", state);
+    let err = "Cannot commit worktree marker";
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(0x20000)
+        .open(stage.as_str()).map_err(|_| err.to_string())?;
+    file.write_all(row.stringify().as_bytes()).map_err(|_| err.to_string())?;
+    file.sync_all().map_err(|_| err.to_string())?;
+    fs::rename(stage.as_str(), path).map_err(|_| err.to_string())?;
+    File::open(state.as_str()).map_err(|_| err.to_string())?
+        .sync_all().map_err(|_| err.to_string())?;
+    Ok(())
+}

@@ -1,0 +1,165 @@
+"""Exercise only generated local repositories on a trusted hosted worker."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+BINARY = str(Path(sys.argv[1]).resolve())
+HOST = str(Path(__file__).resolve().parents[2] / "supervisor.py")
+
+
+def run(root):
+    projects = root / "projects"
+    repo = projects / "repos" / "app"
+    repo.mkdir(parents=True)
+    config = dict(projects_dir="projects", runner_id="synthetic", task="task1", bot="bot",
+                  repos={"bot": "projects/repos/app"}, worktrees={"bot": {}})
+    spec = config["worktrees"]["bot"]
+
+    def git(cwd, *args):
+        env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_ALLOW_PROTOCOL="file",
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.check_output(
+            ["git", *args], cwd=cwd, env=env, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+
+    def call(*args, ok=True):
+        (root / "runner.json").write_text(json.dumps(config))
+        child = subprocess.run(
+            [sys.executable, HOST, "--root", str(root), "--binary", BINARY, "worktree", *args],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert (child.returncode == 0) == ok, (args, child.returncode)
+        if ok:
+            return json.loads(child.stdout.splitlines()[-1])
+
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "tracked").write_text("before")
+    (repo / ".gitignore").write_text("cache-local\ntarget/\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "seed")
+    head = git(repo, "rev-parse", "HEAD")
+
+    # Reject untrusted paths, branches and ambiguous ownership without changing
+    # any existing checkout. The symlink target stays inside the synthetic root.
+    (projects / "other").mkdir()
+    (projects / "link").symlink_to(projects / "other", target_is_directory=True)
+    for bad in ["../out", "/abs", "repos/other", "link", "link/inner", ".git/tmp", "other"]:
+        spec["path"] = bad
+        call("add", "bot", ok=False)
+    del spec["path"]
+    for bad in ["-x", "refs/..", "@{-1}", "name with space"]:
+        spec["branch"] = bad
+        call("add", "bot", ok=False)
+    del spec["branch"]
+    config["free_bytes"] = 100
+    call("add", "bot", ok=False)
+    del config["free_bytes"]
+    call("add", "bot", "--task", "../gone", ok=False)
+
+    # Interrupted setup leaves an inspectable, resumable checkout.
+    spec["setup_command"] = "unavailable"
+    call("add", "bot", ok=False)
+    ready = call("inspect", "bot")
+    assert ready["checkout_state"] == "checkout_ready" and ready["setup_pending"]
+    tree = root / ready["workspace_path"]
+    assert (tree / ".git").is_file() and ready["head"] == head
+    (tree / "tracked").unlink()
+    spec["setup_command"] = "verify-index"
+    call("setup", "bot", ok=False)
+    (tree / "tracked").write_text("before")
+    setup = call("setup", "bot")
+    assert setup["checkout_state"] == "ready" and setup["state"] == "present"
+    assert call("add", "app")["link_id"] == setup["link_id"]
+    assert call("inspect", "bot")["unpushed"] == 0
+    call("attach", ready["path"], "--task", "another", ok=False)
+    lock = os.open(projects / ".rattle-worktrees", os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        call("inspect", "bot", ok=False)
+    finally:
+        os.close(lock)
+
+    # Reopened, busy, dirty, ignored and wrong-branch workspaces survive.
+    call("remove", "bot", ok=False)
+    config["task_closed"] = True
+    config["task_busy"] = True
+    call("remove", "bot", ok=False)
+    config["task_busy"] = False
+    (tree / "loose").write_text("keep")
+    call("remove", "bot", ok=False)
+    assert (tree / "loose").read_text() == "keep"
+    (tree / "loose").unlink()
+    (tree / "cache-local").write_text("keep too")
+    call("remove", "bot", ok=False)
+    (tree / "cache-local").unlink()
+    git(tree, "switch", "-qc", "different")
+    call("inspect", "bot", ok=False)
+    git(tree, "switch", "-q", setup["branch"])
+    (tree / "target").mkdir()
+    (tree / "target" / "artifact").write_text("derived")
+    assert call("remove", "bot")["state"] == "removed"
+    assert not tree.exists()
+    assert call("inspect", "bot")["state"] == "removed"
+    tree.mkdir()
+    (tree / "loose").write_text("do not overwrite")
+    call("restore", "bot", ok=False)
+    assert (tree / "loose").read_text() == "do not overwrite"
+    (tree / "loose").unlink()
+    tree.rmdir()
+    assert call("restore", "bot")["head"] == head
+
+    # A separate history stays available, including the original task's branch.
+    (tree / "tracked").write_text("after")
+    git(tree, "commit", "-qam", "local only")
+    assert call("inspect", "bot")["unpushed"] == 1
+    call("remove", "bot", ok=False)
+    assert (tree / "tracked").read_text() == "after"
+    assert (repo / "tracked").read_text() == "before"
+    other = projects / "manual"
+    git(repo, "worktree", "add", "-q", "-b", "external", str(other))
+    attached = call("attach", "manual", "--task", "task2")
+    assert attached["branch"] == "external" and attached["checkout_state"] == "ready"
+    assert call("inspect", "bot", "--task", "task2")["head"] == head
+    print("worktree registration, setup, cleanup and restore passed")
+
+    # Shared uncommitted data must stay out of the room. A local clone should
+    # have neither a remote nor hardlinked object files.
+    (repo / "private-synthetic").write_text("untracked")
+    (repo / "tracked").write_text("unstaged synthetic")
+    first = root / call("personal", "roomA", "a1")["workspace_path"]
+    second = root / call("personal", "roomB", "a2")["workspace_path"]
+    assert first != second and (first / "tracked").read_text() == "before"
+    assert not (first / "private-synthetic").exists() and not git(first, "remote")
+    def objects(place):
+        return {f.stat().st_ino for f in (place / ".git" / "objects").rglob("*") if f.is_file()}
+    assert objects(first) and objects(first).isdisjoint(objects(repo) | objects(second))
+    (first / "tracked").write_text("a1 only")
+    (first / "linked").symlink_to(repo, target_is_directory=True)
+    assert (second / "tracked").read_text() == "before"
+    call("personal", "roomA", "a3", ok=False)
+    call("discard", "roomA", "a3", ok=False)
+    call("personal", "../outside", "a3", ok=False)
+    call("discard", "roomA", "a1")
+    assert not first.exists() and (repo / "tracked").read_text() == "unstaged synthetic"
+    again = root / call("personal", "roomA", "a3")["workspace_path"]
+    assert again == first and (again / "tracked").read_text() == "before"
+    call("discard", "roomA", "a3")
+    moved = second.with_name("moved")
+    second.rename(moved)
+    second.mkdir()
+    call("discard", "roomB", "a2", ok=False)
+    assert second.is_dir() and moved.is_dir()
+    second.rmdir()
+    moved.rename(second)
+    call("discard", "roomB", "a2")
+    print("personal room isolation and safe disposal passed")
+
+
+with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+    run(Path(directory))

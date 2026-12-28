@@ -1,4 +1,4 @@
-name: Checked Rattle
+name: Rattle graph (proofs require compiler cache)
 on:
   push:
     branches: [mchusma/runner-rattle]
@@ -33,9 +33,14 @@ jobs:
           path: toolchain/rattle/build
           key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
           lookup-only: true
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: echo '::warning::Compiler unavailable. Graph only. All Rattle builds, tests and proofs skipped.'
+      - name: GRAPH ONLY — compilation, tests and proofs skipped
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          echo '::warning::Compiler unavailable. Graph only. All Rattle builds, tests and proofs skipped.'
+          echo '## GRAPH ONLY — no Rattle verdict' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Compiler bootstrap cache missing. Compilation, tests and proofs were skipped.' >> "$GITHUB_STEP_SUMMARY"
   checked:
+    name: Checked Rattle builds, proofs and functional tests
     needs: graph
     if: needs.graph.outputs.compiler == 'true'
     runs-on: ubuntu-24.04

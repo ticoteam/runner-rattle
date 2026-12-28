@@ -1,0 +1,11 @@
+Runner Rattle
+Independent development implementation of Tico runner protocols.
+
+Portions of the public prompt text and test contracts are adapted from
+ticoteam/tico at c4cf6bd11319fd042c6d2156ad8bdc991ba35327.
+Tico
+Copyright 2026 The Tico Authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Changes include implementation in Rattle, synthetic-only host interfaces,
+an independent delivery journal and an external test process supervisor.

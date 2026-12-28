@@ -1,0 +1,165 @@
+use crate::{json::Json, manifest};
+
+fn line(s: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        if !out.is_empty() { out.push(' '); }
+        if word.contains("://") && word.contains('@') {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+        }
+    }
+    out.chars().take(limit).collect()
+}
+
+fn list_or_text(value: &Json) -> Vec<String> {
+    if let Json::Text(s) = value { return vec![s.clone()]; }
+    value.list().iter().map(manifest::py_str).collect()
+}
+
+fn env_name(entry: &Json) -> String {
+    let env = entry.get("env").text().trim();
+    let db = entry.get("database").text().trim();
+    if env.is_empty() && !db.is_empty() && matches!(entry.get("service").text(),
+        "postgres" | "postgresql" | "sqlite" | "mysql" | "mariadb" | "mongodb") {
+        return format!("DB_{}_URL", db.to_uppercase().replace("-", "_"));
+    }
+    env.to_string()
+}
+
+fn scope(entry: &Json) -> Json {
+    let mut out = Json::new();
+    for (key, val) in entry.fields() {
+        if out.fields().len() == 20 { break; }
+        if !matches!(key.as_str(), "database" | "channels" | "channel" | "project" | "projects" |
+            "mailbox" | "mailboxes" | "sites" | "site" | "repos" | "repo" | "repositories" |
+            "org" | "organization" | "workspace" | "account" | "region" | "domain" | "domains" |
+            "calendars" | "folders" | "drive" | "drives" | "bucket" | "buckets" | "table" |
+            "tables" | "dataset" | "datasets" | "collections" | "read_only" | "org_read" |
+            "max_rows" | "timeout_seconds" | "read_preference" | "page") { continue; }
+        let clean = match val {
+            Json::Flag(flag) => Json::string(if *flag { "yes" } else { "no" }),
+            Json::List(values) => {
+                let mut names = Vec::new();
+                for field in values.iter().take(20) {
+                    if matches!(field, Json::Text(_) | Json::Num(_)) {
+                        names.push(Json::Text(line(&manifest::py_str(field), 100)));
+                    }
+                }
+                Json::List(names)
+            }
+            Json::Text(_) | Json::Num(_) => Json::Text(line(&manifest::py_str(val), 200)),
+            _ => continue,
+        };
+        out.set(key, clean);
+    }
+    out
+}
+
+// Validate placeholders without resolving them. No variable value is read.
+fn mcp(block: &Json, env: &str) -> Option<Json> {
+    for (field, _) in block.fields() {
+        if !matches!(field.as_str(), "url" | "transport" | "headers") { return None; }
+    }
+    let url = block.get("url").text().trim();
+    if url.len() > 500 || url.chars().any(|c| c.is_whitespace()) || url.contains('@') ||
+        url.contains('$') || url.contains('#') || url.contains('?') || url.contains('\\') {
+        return None;
+    }
+    let secure = url.starts_with("https://");
+    if !secure && !url.starts_with("http://") { return None; }
+    let origin = url[if secure { 8 } else { 7 }..].split('/').next()?;
+    let host = origin.split(':').next()?;
+    if host.is_empty() || (!secure && host != "127.0.0.1" && host != "localhost") { return None; }
+    let mode = block.get("transport").text().trim().to_lowercase();
+    let transport = if mode.is_empty() { "http" } else { mode.as_str() };
+    if !matches!(transport, "http" | "sse") { return None; }
+    let mut clean = Json::new();
+    clean.set("url", Json::string(url));
+    clean.set("transport", Json::string(transport));
+    let mut headers = Json::new();
+    if block.get("headers").fields().len() > 20 { return None; }
+    for (name, value) in block.get("headers").fields() {
+        if name.is_empty() || name.len() > 64 || name.starts_with('-') ||
+            !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
+        if matches!(name.to_lowercase().as_str(), "host" | "content-length" |
+            "connection" | "transfer-encoding" | "proxy-authorization" | "cookie") { return None; }
+        let marker = format!("${{{}}}", env);
+        let s = value.text();
+        if env.is_empty() || !(s == marker.as_str() || s == format!("Bearer {}", marker)) {
+            return None;
+        }
+        headers.set(name, value.clone());
+    }
+    if !headers.fields().is_empty() { clean.set("headers", headers); }
+    Some(clean)
+}
+
+fn supported(runtime: &str, mode: &str) -> bool {
+    runtime == "claude" || (mode == "http" && (runtime == "codex" || runtime == "pi"))
+}
+
+pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Json>) {
+    let mut targets = Vec::new();
+    for raw in list_or_text(doc.get("forward_to")) {
+        for addr in raw.replace(";", ",").split(',') {
+            let addr = line(addr, 320).trim().to_lowercase();
+            if targets.len() < 20 && !targets.contains(&addr) && addr.contains('@') && !addr.contains(' ') {
+                targets.push(addr);
+            }
+        }
+    }
+    if !targets.is_empty() || doc.get("outbound_send").flag() {
+        let mut mail = Json::new();
+        mail.set("outbound_send", Json::Flag(doc.get("outbound_send").flag()));
+        mail.set("forward_to", Json::List(targets.into_iter().map(Json::Text).collect()));
+        row.set("mail_request", mail);
+    }
+    let mut tools = Vec::new();
+    for entry in manifest::tools_of(doc).list() {
+        let service = entry.get("service").text().trim();
+        if service.is_empty() { continue; }
+        if tools.len() >= 30 { break; }
+        let env = env_name(entry);
+        let mut item = Json::new();
+        for (field, limit) in [("service", 100), ("identity", 300), ("note", 500)] {
+            item.set(field, Json::Text(line(entry.get(field).text(), limit)));
+        }
+        let mut verbs = Vec::new();
+        for value in list_or_text(entry.get("can")).iter().take(20) {
+            let cleaned = line(value, 40);
+            if !cleaned.is_empty() { verbs.push(Json::Text(cleaned)); }
+        }
+        item.set("can", Json::List(verbs));
+        item.set("scope", scope(entry));
+        item.set("env", Json::Text(line(&env, 100)));
+        let status = if entry.get("vault").text() == "hub" {
+            "hub-vault"
+        } else if env.is_empty() {
+            "not-declared"
+        } else if grants.list().iter().any(|v| v.text() == env.as_str()) {
+            item.set("held", Json::Flag(true));
+            "present"
+        } else {
+            "missing"
+        };
+        item.set("credential", Json::string(status));
+        if entry.has("mcp") {
+            if let Some(mut spec) = mcp(entry.get("mcp"), &env) {
+                if !supported(row.get("runtime").text(), spec.get("transport").text()) {
+                    warnings.push(Json::Text(format!("{}: unsupported MCP transport", service)));
+                }
+                spec.set("status", Json::string("unknown"));
+                item.set("mcp", spec);
+            } else {
+                item.set("problem", Json::string("The MCP block is not valid"));
+            }
+        }
+        if entry.get("identity").text().contains("{{") {
+            item.set("problem", Json::string("The identity is still the template placeholder"));
+        }
+        tools.push(item);
+    }
+    if !tools.is_empty() { row.set("tools", Json::List(tools)); }
+}

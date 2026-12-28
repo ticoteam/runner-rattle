@@ -43,6 +43,8 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn session_id(&self) -> &str { self.session.as_str() }
+
     pub fn new() -> Host {
         Host {
             provider: String::new(), config: Json::Null, session: String::new(),

@@ -1,0 +1,137 @@
+use crate::json::Json;
+use super::{access, files};
+
+fn runtime_valid(runtime: &str) -> bool {
+    matches!(runtime, "codex" | "claude" | "antigravity" | "pi")
+}
+
+fn aligned(doc: &Json, bot: &str, expected: &Json) -> bool {
+    if !matches!(doc, Json::Object(_)) { return false; }
+    let name = doc.get("name").text();
+    if !name.is_empty() && name != bot && name != expected.get("name").text()
+        && name != expected.get("shared_from").text() { return false; }
+    if expected.get("model_managed_by").text() == "cloud" { return true; }
+    let runtime = doc.get("runtime").text();
+    let model = doc.get("model").text();
+    let host = doc.get("harness").text();
+    let same = model.is_empty() || model == expected.get("model").text();
+    if (runtime.is_empty() || runtime == expected.get("runtime").text()) && same { return true; }
+    // A pre-migration checkout can still declare Antigravity on Gemini.
+    expected.get("runtime").text() == "antigravity" && (runtime == "gemini" || runtime.is_empty())
+        && (host == "antigravity" || (host.is_empty() && model == "gemini-4-neon"))
+        && (same || (model == "gemini-3.8-flash" && expected.get("model").text() == "gemini-4-hydrogen"))
+}
+
+fn report(config: &Json, assignment: &Json) -> Json {
+    let bot = assignment.get("bot").text();
+    let spec = assignment.get("config");
+    let runtime = spec.get("runtime").text();
+    let profile = assignment.get("profile").text();
+    let installed = config.get("runtimes").get(runtime);
+    let profiles = installed.get("profiles");
+    let status = if profiles.has(profile) { profiles.get(profile) } else { installed };
+    let mut auth = status.get("authenticated").text();
+    if auth.is_empty() { auth = "unknown"; }
+    let mut row = Json::new();
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    let repo = files::repo(config, bot);
+    let instructions = files::instructions(&repo);
+    let present = bot != "relationship-worker" && instructions.is_some();
+    if !present && bot != "relationship-worker" {
+        problems.push(Json::string("Missing bot repository or AGENTS.md"));
+    }
+    if let Some(rules) = instructions {
+        let count = rules.lines().count();
+        if count > 150 {
+            warnings.push(Json::Text(format!("AGENTS.md has {} lines. Keep the current rules under 150.", count)));
+        }
+    }
+    let grants = config.get("grants").get(bot);
+    if runtime.is_empty() {
+        problems.push(Json::string("No AI provider is chosen"));
+    } else if !runtime_valid(runtime) {
+        problems.push(Json::string("Unsupported runtime"));
+    } else if !installed.get("installed").flag() {
+        problems.push(Json::string("Runtime executable is not on PATH"));
+    } else if !assignment.get("subscriptions").get(runtime).text().is_empty() {
+        if auth == "missing" { auth = "ready"; }
+    } else if !profile.is_empty() && !profiles.has(profile) {
+        problems.push(Json::string("Subscription profile is missing"));
+    } else if !status.get("data_problem").text().is_empty() {
+        row.set("data_problem", status.get("data_problem").clone());
+        problems.push(status.get("data_problem").clone());
+    } else if auth == "rejected" || config.get("rejected").get(bot).flag() {
+        auth = "failed";
+        problems.push(Json::string("Sign-in rejected"));
+    } else if runtime == "pi" {
+        let env = spec.get("api_key_env").text();
+        let granted = grants.list().iter().any(|v| if env.is_empty() {
+            v.text().ends_with("_API_KEY")
+        } else { v.text() == env });
+        auth = if granted { "ready" } else { "missing" };
+        if !granted { problems.push(Json::string("No API key is granted to this bot")); }
+    } else if auth == "missing" || auth == "failed" {
+        problems.push(Json::string("Runtime sign-in is not ready"));
+    }
+    let host = spec.get("harness").text();
+    if !host.is_empty() && host != runtime {
+        problems.push(Json::Text(format!("This runner does not run the {} harness", host)));
+    }
+    row.set("runtime", Json::string(runtime));
+    let mut valid = runtime_valid(runtime);
+    if present {
+        if let Some(doc) = files::document(&repo) {
+            valid = aligned(&doc, bot, spec);
+            if !valid { problems.push(Json::string("Configuration differs from server")); }
+            access::decorate(&mut row, &doc, grants, &mut warnings);
+        }
+    }
+    row.set("model", Json::string(spec.get("model").text()));
+    row.set("profile", Json::string(profile));
+    row.set("ready", Json::Flag(problems.is_empty()));
+    row.set("sign_in", Json::string(if auth == "rejected" { "failed" } else { auth }));
+    row.set("repository", Json::Text(repo));
+    row.set("repository_present", Json::Flag(present));
+    row.set("configuration_valid", Json::Flag(valid));
+    row.set("repository_revision", Json::string(config.get("revisions").get(bot).text()));
+    if config.get("published").has(bot) {
+        row.set("published", Json::Flag(config.get("published").get(bot).flag()));
+    }
+    for key in ["commands", "goals"] {
+        if installed.has(key) { row.set(key, installed.get(key).clone()); }
+    }
+    row.set("warnings", Json::List(warnings));
+    row.set("problems", Json::List(problems));
+    row
+}
+
+pub fn readiness(config: &Json, assignments: &Json) -> Json {
+    let mut runtime_rows = Json::new();
+    for name in ["codex", "claude", "antigravity", "pi"] {
+        let probe = config.get("runtimes").get(name);
+        let mut runtime = Json::new();
+        runtime.set("installed", Json::Flag(probe.get("installed").flag()));
+        runtime.set("authenticated", Json::string(if probe.has("authenticated") {
+            probe.get("authenticated").text()
+        } else { "unknown" }));
+        for key in ["version", "detail", "models", "commands", "goals", "data_problem"] {
+            if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
+        }
+        runtime_rows.set(name, runtime);
+    }
+    let mut bots = Json::new();
+    for item in assignments.list() {
+        let bot = item.get("bot").text();
+        if !bot.is_empty() { bots.set(bot, report(config, item)); }
+    }
+    let mut doc = Json::new();
+    doc.set("schema_version", Json::uint(1));
+    doc.set("runtimes", runtime_rows);
+    doc.set("bots", bots);
+    doc.set("isolated", Json::Flag(false));
+    for key in ["worktrees", "worktree_waits", "worktree_recovery"] {
+        doc.set(key, Json::Flag(true));
+    }
+    doc
+}

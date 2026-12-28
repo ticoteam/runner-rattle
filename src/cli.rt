@@ -1,0 +1,211 @@
+//! Development command surface. Refuse to read an ambient registration.
+use crate::{engine, process, services, worktrees};
+use crate::engine::safe;
+use crate::hub::Hub;
+use crate::json::Json;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+type ResultDoc = Result<Json, String>;
+
+fn arg(args: &[String], i: usize) -> &str {
+    args.get(i).map(|s| s.as_str()).unwrap_or("")
+}
+
+fn flag<'a>(args: &'a [String], key: &str) -> &'a str {
+    for pair in args.windows(2) {
+        if pair[0] == key { return pair[1].as_str(); }
+    }
+    ""
+}
+
+fn read(name: &str) -> ResultDoc {
+    if !safe(name) || fs::symlink_metadata(name).map(|m| !m.is_file()).unwrap_or(true) {
+        return Err("expected a regular file in the test root".to_string());
+    }
+    let text = fs::read_to_string(name).map_err(|_| "unreadable input".to_string())?;
+    match Json::parse(&text) {
+        Some(value @ Json::Object(_)) => Ok(value),
+        _ => Err("expected JSON object".to_string()),
+    }
+}
+
+fn save(path: &str, data: &Json, create: bool) -> Result<(), String> {
+    let tmp = format!(".{path}.{}", std::process::id());
+    let name = if create { path } else { tmp.as_str() };
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(name).map_err(|_| "cannot create private configuration".to_string())?;
+    f.write_all(data.stringify().as_bytes()).and_then(|_| f.sync_all())
+        .map_err(|_| "configuration write failed".to_string())?;
+    if !create { fs::rename(&tmp, path).map_err(|_| "configuration replacement failed".to_string())?; }
+    Ok(())
+}
+
+fn simulate(path: &str, args: &[String]) -> ResultDoc {
+    if fs::symlink_metadata(path).is_ok() { return Err("already configured".to_string()); }
+    let code = read(flag(args, "--code-file"))?;
+    let projects = flag(args, "--projects");
+    let url = flag(args, "--url");
+    if code.get("code").text() != "synthetic" || !safe(projects) || flag(args, "--label").is_empty() {
+        return Err("expected synthetic fixture, label and projects directory".to_string());
+    }
+    let mut body = Json::new();
+    body.set("code", Json::string("synthetic"));
+    body.set("label", Json::string(flag(args, "--label")));
+    body.set("platform", Json::string("linux"));
+    let mut config = Hub::new(url)?.request("runners/enroll", &body.stringify())?;
+    if !safe(config.get("runner_id").text()) || config.get("token").text() != "synthetic" {
+        return Err("invalid synthetic registration".to_string());
+    }
+    config.set("url", Json::string(url));
+    config.set("projects_dir", Json::string(projects));
+    if !flag(args, "--environment").is_empty() {
+        config.set("environment", Json::string(flag(args, "--environment")));
+    }
+    save(path, &config, true)?;
+    let mut out = Json::new();
+    out.set("runner_id", config.get("runner_id").clone());
+    out.set("operator", config.get("operator").clone());
+    out.set("config", Json::string(path));
+    Ok(out)
+}
+
+fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
+    let name = arg(args, 2);
+    let mut entries = config.get("profiles").clone();
+    if !matches!(entries, Json::Object(_)) { entries = Json::new(); }
+    let mut out = Json::new();
+    match arg(args, 1) {
+        "add" if safe(name) && !entries.has(name) => {
+            let dir = format!("profiles/{name}");
+            fs::create_dir_all(&dir).map_err(|_| "cannot create profile".to_string())?;
+            out.set("dir", Json::string(&dir));
+            out.set("share_operator", Json::Flag(args.iter().any(|s| s == "--share-operator")));
+            entries.set(name, out.clone());
+            config.set("profiles", entries);
+            if !config.has("default_profile") { config.set("default_profile", Json::string(name)); }
+            save(path, config, false)?;
+            out.set("profile", Json::string(name));
+        }
+        "list" => out.set("profiles", entries),
+        "login" if name == config.get("default_profile").text() && entries.has(name) => {
+            let runtime = arg(args, 3);
+            if entries.get(name).get("share_operator").flag() ||
+                !matches!(runtime, "codex" | "claude" | "antigravity" | "pi") {
+                return Err("unsupported synthetic login".to_string());
+            }
+            let mut start = Json::op("spawn");
+            start.set("id", Json::string("login"));
+            start.set("provider", Json::string("login"));
+            start.set("args", Json::List(vec![Json::string(runtime)]));
+            start.set("cwd", entries.get(name).get("dir").clone());
+            process::exchange(&start)?;
+            for _ in 0..100 {
+                let reply = process::poll(100)?;
+                for e in reply.get("events").list() {
+                    if e.get("op").text() == "exit" {
+                        if e.get("code").stringify() != "0" { return Err("fixture sign-in failed".to_string()); }
+                        out.set("runtime", Json::string(runtime));
+                        return Ok(out);
+                    }
+                }
+            }
+            return Err("fixture sign-in timeout".to_string());
+        }
+        _ => return Err("invalid profile, name or action".to_string()),
+    }
+    out.set("default_profile", Json::string(config.get("default_profile").text()));
+    Ok(out)
+}
+
+fn adopt(hub: &Hub, config: &Json, args: &[String]) -> ResultDoc {
+    let team = flag(args, "--team");
+    let bots: Vec<&str> = args.windows(2).filter(|p| p[0] == "--bot").map(|p| p[1].as_str()).collect();
+    if team.is_empty() && bots.is_empty() { return Err("adopt requires --team or --bot".to_string()); }
+    let mut matched = false;
+    let mut rows = Vec::new();
+    for row in hub.request("runners/eligible", "")?.list() {
+        let bot = row.get("bot").text();
+        if !(bots.contains(&bot) || (!team.is_empty() && team == row.get("team").text())) { continue; }
+        matched = true;
+        if row.get("runner_id").text() == config.get("runner_id").text() { continue; }
+        let mut data = Json::new();
+        data.set("bot", Json::string(bot));
+        data.set("expected_generation", row.get("generation").clone());
+        hub.request("runners/adopt", &data.stringify())?;
+        rows.push(Json::string(bot));
+    }
+    if !matched { return Err("no eligible bots match".to_string()); }
+    Ok(Json::List(rows))
+}
+
+pub fn command(mut args: Vec<String>) -> ResultDoc {
+    let root = std::env::current_dir().map_err(|_| "test root unavailable".to_string())?;
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !root.to_string_lossy().starts_with("/tmp/runner-rattle-") {
+        return Err("run via supervisor.py in a disposable synthetic workspace".to_string());
+    }
+    let mut path = "runner.json".to_string();
+    if let Some(i) = args.iter().position(|s| s == "--config") {
+        if !safe(arg(&args, i + 1)) { return Err("invalid config name".to_string()); }
+        args.remove(i);
+        path = args.remove(i);
+    }
+    let cmd = arg(&args, 0);
+    if cmd == "enroll" { return simulate(&path, &args); }
+    let mut config = read(&path)?;
+    if !safe(config.get("runner_id").text()) ||
+        (config.has("token") && config.get("token").text() != "synthetic") {
+        return Err("expected a test registration".to_string());
+    }
+    match cmd {
+        "git-credential" => {
+            let mut query = String::new();
+            loop {
+                let mut line = String::new();
+                let n = std::io::stdin().read_line(&mut line).map_err(|_| "bad fixture query".to_string())?;
+                if n == 0 || line.trim().is_empty() { break; }
+                query.push_str(&line);
+            }
+            Ok(Json::Text(worktrees::fixture_credential(&config, &args[1..], &query)))
+        }
+        "profile" => profile(&path, &mut config, &args),
+        "worktree" => worktrees::command(&config, &args[1..]),
+        "screen" => {
+            let action = arg(&args, 1);
+            match action {
+                "on" | "off" => {
+                    config.set("screen", Json::Flag(action == "on"));
+                    save(&path, &config, false)?;
+                }
+                "status" => {}
+                _ => return Err("expected screen on, off or status".to_string()),
+            }
+            let mut out = Json::new();
+            out.set("screen", Json::string(if config.get("screen").flag() { "on" } else { "off" }));
+            out.set("set_by", Json::string(if config.has("screen") { "runner.json" } else { "default" }));
+            Ok(out)
+        }
+        "run" => engine::run(config),
+        "status" | "adopt" | "doctor" => {
+            let hub = Hub::new(config.get("url").text())?;
+            if cmd == "adopt" { return adopt(&hub, &config, &args); }
+            let mut out = Json::new();
+            out.set("runner_id", config.get("runner_id").clone());
+            let assignments = hub.request("runners/assignments", "")?;
+            if cmd == "status" {
+                out.set("assignments", assignments);
+                out.set("eligible", hub.request("runners/eligible", "")?);
+            } else {
+                let ready = services::readiness(&config, &assignments);
+                let rows = ready.get("bots").fields().iter().map(|(_, row)| row.clone()).collect();
+                out.set("checks", Json::List(rows));
+                out.set("readiness", ready);
+                out.set("repositories", hub.request("runners/me/repositories", "")?);
+            }
+            Ok(out)
+        }
+        _ => Err("unknown command".to_string()),
+    }
+}

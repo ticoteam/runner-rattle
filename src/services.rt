@@ -1,0 +1,183 @@
+// Background services use one owner. Every network operation is polled by
+// the runner alongside turns. Tests can supply the same replies explicitly.
+mod access;
+mod files;
+mod jobs;
+mod ready;
+mod side;
+mod watch;
+
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+use crate::process;
+pub use ready::readiness;
+
+fn tail(text: &str, limit: usize) -> String {
+    let skip = text.chars().count().saturating_sub(limit);
+    text.chars().skip(skip).collect()
+}
+
+fn signal(id: &str, name: &str) -> Json {
+    let mut msg = Json::op("signal");
+    msg.set("id", Json::string(id));
+    msg.set("signal", Json::string(name));
+    msg
+}
+
+fn spawn(id: &str, provider: &str, cwd: &str, args: Vec<Json>) -> Json {
+    let mut msg = Json::op("spawn");
+    msg.set("id", Json::string(id));
+    msg.set("provider", Json::string(provider));
+    msg.set("args", Json::List(args));
+    msg.set("cwd", Json::string(cwd));
+    msg
+}
+
+fn http(id: &str, tag: &str, path: &str, key: &str, body: Json) -> Json {
+    let mut msg = Json::op("http");
+    msg.set("id", Json::string(id));
+    msg.set("tag", Json::string(tag));
+    msg.set("path", Json::string(path));
+    msg.set("key", Json::string(key));
+    msg.set("body", body);
+    msg
+}
+
+struct Pending {
+    call: Call,
+    event: Json,
+}
+
+pub struct Services {
+    now: u64,
+    jobs: jobs::Jobs,
+    watchers: watch::Watchers,
+    side: side::Side,
+    pending: Vec<Pending>,
+}
+
+impl Services {
+    pub fn new() -> Self {
+        Self {
+            now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
+            side: side::Side::new(), pending: Vec::new(),
+        }
+    }
+
+    pub fn listed(&mut self, beat: &Json) {
+        if let Json::List(_) = beat.get("compute_jobs") { self.jobs.listed(beat.get("compute_jobs")); }
+        if beat.has("relay_hints_v1") { self.side.pushed = beat.get("relay_hints_v1").flag(); }
+        self.side.hinted |= beat.get("importers_hint").flag();
+    }
+
+    pub fn running(&self) -> Json { self.jobs.running() }
+    pub fn resident(&self) -> u64 { self.side.resident() }
+    pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() }
+
+    pub fn close(&mut self, closed: bool) -> bool {
+        self.jobs.closing = closed;
+        self.jobs.holds()
+    }
+
+    pub fn event(&mut self, e: &Json) {
+        let id = e.get("id").text();
+        if id.starts_with("svc-watch-") {
+            self.watchers.event(e);
+        } else if id.starts_with("svc-job-") {
+            self.jobs.event(e, self.now);
+        } else {
+            self.side.event(e, self.now);
+        }
+    }
+
+    fn plan(&mut self, config: &Json, assignments: &Json) -> Vec<Json> {
+        let mut actions = Vec::new();
+        self.jobs.tick(config, self.now, &mut actions);
+        self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
+        self.side.tick(config, self.now, &mut actions);
+        actions
+    }
+
+    pub fn tick(&mut self, config: &Json, assignments: &Json, hub: &Hub, now_ms: u64) {
+        self.now = now_ms;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if let Some(reply) = self.pending[index].call.poll() {
+                let mut event = self.pending.remove(index).event;
+                event.set("status", Json::uint(reply.status));
+                event.set("body", reply.body);
+                self.event(&event);
+            } else {
+                index += 1;
+            }
+        }
+        for action in self.plan(config, assignments) {
+            let op = action.get("op").text();
+            if op == "http" {
+                let body = match action.get("body") {
+                    Json::Null => String::new(),
+                    other => other.stringify(),
+                };
+                let call = hub.send(action.get("path").text(), action.get("key").text(), &body);
+                let mut event = Json::op("answer");
+                event.set("id", action.get("id").clone());
+                event.set("tag", action.get("tag").clone());
+                self.pending.push(Pending { call, event });
+            } else if process::exchange(&action).is_err() && op == "spawn" {
+                let mut event = Json::op("exit");
+                event.set("id", action.get("id").clone());
+                event.set("code", Json::uint(127));
+                self.event(&event);
+            }
+        }
+    }
+
+    fn stop(&mut self) -> Vec<Json> {
+        let mut actions = Vec::new();
+        self.jobs.shutdown(&mut actions);
+        self.watchers.shutdown(&mut actions);
+        self.side.shutdown(&mut actions);
+        *self = Self::new();
+        actions
+    }
+
+    pub fn shutdown(&mut self) {
+        for action in self.stop() { let _ = process::exchange(&action); }
+    }
+}
+
+// Deterministic replay of synthetic service replies and process events.
+// Real temporary files are used for receipts and watcher rollback.
+pub fn request(input: &Json) -> Json {
+    let Ok(root) = std::env::current_dir() else { return Json::op("no_fixture") };
+    if !root.to_string_lossy().starts_with("/tmp/runner-rattle-")
+        || std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return Json::op("no_fixture");
+    }
+    let mut state = Services::new();
+    let config = input.get("config");
+    let assignments = input.get("assignments");
+    let mut out = Json::new();
+    out.set("readiness", readiness(config, assignments));
+    let mut rows = Vec::new();
+    for e in input.get("events").list() {
+        state.now = state.now.max(e.get("at_ms").number());
+        let mut actions = Vec::new();
+        match e.get("op").text() {
+            "beat" => state.listed(e),
+            "tick" => actions = state.plan(config, assignments),
+            "close" => { state.close(e.get("closed").flag()); }
+            "shutdown" => actions = state.stop(),
+            _ => state.event(e),
+        }
+        let mut row = Json::new();
+        row.set("actions", Json::List(actions));
+        row.set("running", state.running());
+        row.set("busy", Json::Flag(state.busy()));
+        row.set("holds_restart", Json::Flag(state.jobs.holds()));
+        row.set("resident", Json::uint(state.resident()));
+        rows.push(row);
+    }
+    out.set("states", Json::List(rows));
+    out
+}

@@ -1,0 +1,143 @@
+use super::{http, signal, spawn};
+use crate::json::Json;
+
+struct Child {
+    name: &'static str,
+    id: String,
+    sources: Vec<String>,
+    began: u64,
+    retry: u64,
+    failures: u64,
+    stopping: Option<u64>,
+    crashed: Vec<String>,
+}
+
+impl Child {
+    fn new(name: &'static str) -> Self {
+        Self { name, id: String::new(), sources: Vec::new(), began: 0, retry: 0,
+            failures: 0, stopping: None, crashed: Vec::new() }
+    }
+
+    fn exited(&mut self, now: u64, failed: bool) {
+        self.id.clear();
+        if self.stopping.take().is_some() { return; }
+        let mut delay = 5_000u64;
+        if failed {
+            self.crashed = self.sources.clone();
+            self.failures = if now.saturating_sub(self.began) >= 120_000 {
+                0
+            } else { (self.failures + 1).min(6) };
+            delay = (10_000u64 << self.failures.saturating_sub(1)).min(300_000);
+        } else {
+            self.failures = 0;
+        }
+        self.retry = now.saturating_add(delay);
+    }
+
+    fn tick(&mut self, now: u64, serial: &mut u64, actions: &mut Vec<Json>) {
+        for source in &self.crashed {
+            let mut body = Json::new();
+            body.set("state", Json::string("error"));
+            body.set("error_code", Json::string("sync_error"));
+            if self.name == "importers" {
+                body.set("message", Json::string("The importers job stopped and will restart."));
+            }
+            let path = format!("imports/sources/{}/status", source);
+            actions.push(http("svc-status", "notice", &path, "", body));
+        }
+        self.crashed.clear();
+        if let Some(when) = self.stopping {
+            if now >= when {
+                actions.push(signal(&self.id, "KILL"));
+                self.stopping = Some(u64::MAX);
+            }
+        } else if self.sources.is_empty() {
+            if !self.id.is_empty() {
+                actions.push(signal(&self.id, "TERM"));
+                self.stopping = Some(now.saturating_add(30_000));
+            }
+        } else if self.id.is_empty() && now >= self.retry {
+            *serial += 1;
+            self.id = format!("svc-side-{}", *serial);
+            self.began = now;
+            actions.push(spawn(&self.id, "sidejob", ".", vec![Json::string(self.name)]));
+        }
+    }
+}
+
+pub struct Side {
+    importers: Child,
+    close_calls: Child,
+    serial: u64,
+    enabled: bool,
+    asking: bool,
+    next: u64,
+    pub hinted: bool,
+    pub pushed: bool,
+}
+
+impl Side {
+    pub fn new() -> Self {
+        Self {
+            importers: Child::new("importers"), close_calls: Child::new("close-calls"),
+            serial: 0, enabled: false, asking: false, next: 0, hinted: false, pushed: false,
+        }
+    }
+
+    pub fn resident(&self) -> u64 {
+        (!self.importers.id.is_empty()) as u64 + (!self.close_calls.id.is_empty()) as u64
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        let id = event.get("id").text();
+        if event.get("op").text() == "answer" && id == "svc-importers" && self.asking {
+            self.asking = false;
+            if !self.enabled { return; }
+            let status = event.get("status").number();
+            if status == 403 {
+                self.importers.sources.clear();
+            } else if (200..300).contains(&status) {
+                self.importers.sources.clear();
+                let body = event.get("body");
+                let rows = if body.has("importers") { body.get("importers") } else { body };
+                for row in rows.list() {
+                    let name = row.get("source").text();
+                    if matches!(name, "granola" | "google-meet" | "zoom") {
+                        self.importers.sources.push(name.to_string());
+                    }
+                }
+            } else {
+                self.next = now.saturating_add(60_000);
+            }
+        }
+        if !id.is_empty() && event.get("op").text() == "exit" {
+            let failed = event.get("code").stringify() != "0";
+            if id == self.importers.id { self.importers.exited(now, failed); }
+            if id == self.close_calls.id { self.close_calls.exited(now, failed); }
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64, actions: &mut Vec<Json>) {
+        self.enabled = config.get("side_jobs").flag();
+        if !self.enabled {
+            self.importers.sources.clear();
+        } else if !self.asking && (self.hinted || now >= self.next) {
+            self.asking = true;
+            self.hinted = false;
+            self.next = now.saturating_add(if self.pushed { 300_000 } else { 60_000 });
+            actions.push(http("svc-importers", "sources", "runners/importers", "", Json::Null));
+        }
+        self.close_calls.sources.clear();
+        if self.enabled && config.get("close_assigned").flag() {
+            self.close_calls.sources.push("close".to_string());
+        }
+        self.importers.tick(now, &mut self.serial, actions);
+        self.close_calls.tick(now, &mut self.serial, actions);
+    }
+
+    pub fn shutdown(&self, actions: &mut Vec<Json>) {
+        for child in [&self.close_calls, &self.importers] {
+            if !child.id.is_empty() { actions.push(signal(&child.id, "TERM")); }
+        }
+    }
+}

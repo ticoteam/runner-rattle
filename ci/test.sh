@@ -7,4 +7,7 @@ fail=0
 bash tests/delivery/test.sh "$bin" || fail=1
 bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
 python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
+python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
+python3 tests/worktrees/run.py "$bin" || fail=1
+python3 tests/integration.py "$bin" || fail=1
 exit "$fail"

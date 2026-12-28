@@ -35,6 +35,7 @@ else:
     row["elapsed_rows_per_second"] = row["rows"] * 1e6 / elapsed_us
     row["clock_rows_per_second"] = row["rows"] * 1e6 / row["clock_us"]
 row.update(
+    round=int(os.environ.get("DELIVERY_ROUND", "1")),
     elapsed_us=elapsed_us,
     user_cpu_s=cost.ru_utime,
     system_cpu_s=cost.ru_stime,

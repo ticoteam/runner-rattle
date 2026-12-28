@@ -1,0 +1,360 @@
+//! One scheduler owns the admission, lease and upload state. HTTP requests
+//! progress independently of the child stream and of other attempts.
+mod worker;
+use crate::{delivery, process, services, worktrees};
+use crate::hub::{Call, Hub, Reply};
+use crate::lifecycle::Lifecycle;
+use crate::json::Json;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::time::Instant;
+use worker::Worker;
+
+pub fn safe(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 200 && name != "." && name != ".." &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| "random identifier generation failed".to_string())?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let mut text = String::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) { text.push('-'); }
+        text.push_str(&format!("{:02x}", *b));
+    }
+    Ok(text)
+}
+
+fn event(op: &str, aid: &str, now: u64) -> Json {
+    let mut msg = Json::op(op);
+    msg.set("at_ms", Json::uint(now));
+    msg.set("aid", Json::string(aid));
+    msg
+}
+
+struct Pending {
+    purpose: &'static str,
+    aid: String,
+    call: Call,
+    sent: u64,
+}
+
+fn schedule(queue: &mut Vec<Pending>, purpose: &'static str, aid: &str, call: Call, sent: u64) {
+    queue.push(Pending { purpose, aid: aid.to_string(), call, sent });
+}
+
+struct Claim { key: String, body: String, since: u64 }
+
+struct Engine {
+    hub: Hub,
+    directory: String,
+    config: Json,
+    assignments: Json,
+    services: services::Services,
+    lifecycle: Lifecycle,
+    workers: Vec<Worker>,
+    requests: Vec<Pending>,
+    load: delivery::Load,
+    claim: Option<Claim>,
+    lanes: bool,
+    places: bool,
+    ready: bool,
+    beat: u64,
+    next_claim: u64,
+    wait: u64,
+    stopping: bool,
+    live: u64,
+    finished: u64,
+}
+
+impl Engine {
+    fn has(&self, purpose: &str, aid: &str) -> bool {
+        self.requests.iter().any(|r| r.purpose == purpose && r.aid == aid)
+    }
+
+    fn heartbeat(&mut self, now: u64) {
+        let mut body = Json::new();
+        body.set("version", Json::string("0.5.4"));
+        body.set("platform", Json::string("linux"));
+        body.set("capacity", self.config.get("capacity").clone());
+        body.set("capabilities", Json::List(Vec::new()));
+        body.set("readiness", services::readiness(&self.config, &self.assignments));
+        body.set("compute_running", self.services.running());
+        body.set("agent_instructions", Json::new());
+        body.set("mail_agent_instructions", Json::new());
+        let call = self.hub.send("runners/heartbeat", "", &body.stringify());
+        schedule(&mut self.requests, "heartbeat", "", call, now);
+        self.beat = now + 10_000;
+    }
+
+    fn claim_body(&self) -> String {
+        let mut body = Json::new();
+        body.set("next_run", Json::Flag(true));
+        let mut busy = Vec::new();
+        for w in &self.workers {
+            if w.exited && w.sealed { continue; }
+            busy.push(if self.lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
+        }
+        busy.sort();
+        busy.dedup();
+        let list = Json::List(busy.into_iter().map(Json::Text).collect());
+        if self.lanes {
+            body.set("busy_lanes", list);
+            body.set("busy_bots", Json::List(Vec::new()));
+            if self.places { body.set("start_places", Json::Flag(true)); }
+        } else { body.set("busy_bots", list); }
+        body.stringify()
+    }
+
+    fn claim(&mut self, now: u64, blocked: bool) -> Result<(), String> {
+        if !self.ready || now < self.next_claim || self.has("claim", "") { return Ok(()); }
+        if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
+        if self.claim.is_none() {
+            if blocked || self.stopping { return Ok(()); }
+            self.claim = Some(Claim { key: id()?, body: self.claim_body(), since: now });
+        }
+        if let Some(c) = &self.claim {
+            let call = self.hub.send("jobs/claim", &c.key, &c.body);
+            schedule(&mut self.requests, "claim", "", call, now);
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, mut attempt: Json, now: u64, replay: bool) -> Result<(), String> {
+        if replay { attempt.remove("start_reserved"); }
+        let aid = attempt.get("id").text();
+        if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
+            return Err("invalid or duplicate attempt".to_string());
+        }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        let task = attempt.get("task").get("id").text();
+        let workspace = if attempt.get("personal").flag() {
+            worktrees::personal(&self.config, bot, attempt.get("conversation").get("id").text(), aid)
+        } else {
+            worktrees::assigned(&self.config, bot, task)
+        };
+        let mut reg = event("claim", aid, now);
+        if attempt.has("lease_seconds") { reg.set("lease_seconds", attempt.get("lease_seconds").clone()); }
+        reg.set("thread", attempt.get("thread_id").clone());
+        reg.set("inputs", Json::Text(attempt.get("config").stringify()));
+        if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
+        let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        if let Err(reason) = workspace { w.fail(&reason); }
+        self.workers.push(w);
+        Ok(())
+    }
+
+    fn receive(&mut self, r: Pending, reply: Reply, now: u64) -> Result<(), String> {
+        let aid = &r.aid;
+        let body = &reply.body;
+        match r.purpose {
+            "heartbeat" if reply.ok() => {
+                let mut tick = body.clone();
+                tick.set("op", Json::string("heartbeat"));
+                tick.set("sent_ms", Json::uint(r.sent));
+                tick.set("at_ms", Json::uint(now));
+                let limit = body.get("turns_at_once").number();
+                tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.config.get("capacity").clone() });
+                self.places = body.get("start_places").flag();
+                self.lifecycle.apply(&tick);
+                self.services.listed(body);
+                self.ready = true;
+            }
+            "heartbeat" => { self.beat = now + 1000; }
+            "assignments" if reply.ok() => self.assignments = body.clone(),
+            "claim" => {
+                self.next_claim = now + self.wait;
+                if reply.retry() { return Ok(()); }
+                let replay = self.claim.take().is_some_and(|c| c.since != r.sent);
+                if reply.status == 422 {
+                    if self.places && body.stringify().contains("start_places") { self.places = false; }
+                    else { self.lanes = false; }
+                    self.next_claim = now;
+                } else if reply.ok() {
+                    let mut burst = event("burst", "", now);
+                    burst.set("burst_lease", body.get("burst_lease").clone());
+                    burst.set("sent_ms", Json::uint(r.sent));
+                    self.lifecycle.apply(&burst);
+                    if matches!(body.get("attempt"), Json::Object(_)) {
+                        self.admit(body.get("attempt").clone(), now, replay)?;
+                        self.wait = 250;
+                        self.next_claim = now;
+                    } else { self.wait = (self.wait * 2).min(2000); }
+                }
+            }
+            "renew" => {
+                let mut renewal = event("renew", aid, now);
+                renewal.set("sent_ms", Json::uint(r.sent));
+                renewal.set("status", Json::uint(reply.status));
+                for key in ["stop", "stop_reason", "lease_seconds"] {
+                    if body.has(key) { renewal.set(key, body.get(key).clone()); }
+                }
+                self.lifecycle.apply(&renewal);
+            }
+            _ => {
+                let Some(w) = self.workers.iter_mut().find(|w| w.aid == *aid && !w.sealed) else { return Ok(()) };
+                match r.purpose {
+                    "inputs" if reply.ok() => w.control(body, now, &self.hub, &mut self.requests),
+                    "place" if reply.ok() && body.get("reserved").flag() => {
+                        w.attempt.set("start_reserved", Json::Flag(true));
+                        w.next_start = now;
+                    }
+                    "place" if body.get("stop").flag() => w.interrupt(now),
+                    "started" if reply.ok() => {
+                        let state = self.lifecycle.apply(&event("acknowledged", aid, now));
+                        if !state.get("ok").flag() || state.get("stopped").flag() {
+                            w.interrupt(now);
+                        } else if let Err(reason) = w.start(now) { w.fail(&reason); }
+                    }
+                    "started" | "place" if !reply.retry() && !reply.ok() => w.fail("hub refused start"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, now: u64) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.requests.len() {
+            if let Some(reply) = self.requests[i].call.poll() {
+                let req = self.requests.remove(i);
+                self.receive(req, reply, now)?;
+            } else { i += 1; }
+        }
+        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") {
+            if !self.has("assignments", "") {
+                let call = self.hub.send("runners/assignments", "", "");
+                schedule(&mut self.requests, "assignments", "", call, now);
+            }
+            self.heartbeat(now);
+        }
+        if !self.stopping { self.services.tick(&self.config, &self.assignments, &self.hub, now); }
+        let mut check = event("check", "", now);
+        check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident())));
+        check.set("pending_claim", Json::Flag(self.claim.is_some()));
+        let state = self.lifecycle.apply(&check);
+        let holds = self.services.close(self.stopping || state.get("draining").flag());
+        if state.get("restart_ready").flag() && !self.stopping && !holds {
+            self.stopping = true;
+            self.services.shutdown();
+        }
+        for a in state.get("renew_due").list() {
+            let aid = a.text();
+            if !self.has("renew", aid) {
+                let call = self.hub.send(&format!("attempts/{aid}/renew"), "", "{}");
+                schedule(&mut self.requests, "renew", aid, call, now);
+            }
+        }
+        self.load.turns = self.workers.iter().filter(|w| w.outbox.active(now * 1000)).count() as u64;
+        for w in &mut self.workers {
+            if !w.sealed {
+                let s = self.lifecycle.apply(&event("observe", &w.aid, now));
+                if s.get("stopped").flag() || !s.get("return_reason").text().is_empty() ||
+                    (self.stopping && !w.started) {
+                    w.interrupt(now);
+                }
+                if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
+                if w.completion.has("outcome") {
+                    let finished = w.finish(now)?;
+                    self.lifecycle.apply(&finished);
+                    self.next_claim = now;
+                } else {
+                    drive(w, &self.hub, &mut self.requests, now);
+                }
+            }
+            if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
+            w.upload(&self.hub, &mut self.load, now * 1000);
+            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
+                worktrees::clear_personal(&self.config, &w.bot,
+                    w.attempt.get("conversation").get("id").text(), &w.aid)?;
+            }
+        }
+        let before = self.workers.len();
+        self.workers.retain(|w| !w.exited || !w.outbox.closed());
+        self.finished += (before - self.workers.len()) as u64;
+        self.claim(now, state.get("blocked").flag())?;
+        Ok(())
+    }
+
+    fn poll(&mut self, now: u64) -> Result<(), String> {
+        let ms = if self.requests.is_empty() && self.workers.is_empty() { 100 } else { 3 };
+        let poll = process::poll(ms)?;
+        self.live = poll.get("live").number();
+        if poll.get("stopping").flag() && !self.stopping {
+            self.stopping = true;
+            self.lifecycle.apply(&event("shutdown", "", now));
+            self.services.shutdown();
+        }
+        for row in poll.get("events").list() {
+            let key = row.get("id").text();
+            if key.starts_with("svc-") { self.services.event(row); continue; }
+            if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
+                let mut req = row.clone();
+                if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
+                if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+    let aid = w.aid.as_str();
+    if !w.started && now >= w.next_start &&
+        !queue.iter().any(|r| r.aid == aid && matches!(r.purpose, "place" | "started")) {
+        w.next_start = now + 1000;
+        if w.attempt.has("start_reservation_seconds") && !w.attempt.get("start_reserved").flag() {
+            let call = hub.send(&format!("attempts/{aid}/start-place"), "", "{}");
+            schedule(queue, "place", aid, call, now);
+        } else {
+            let mut body = Json::new();
+            body.set("thread_id", w.attempt.get("thread_id").clone());
+            let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
+            schedule(queue, "started", aid, call, now);
+        }
+    } else if w.started && !w.interrupted && now >= w.next_input &&
+        !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {
+        let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
+        schedule(queue, "inputs", aid, call, now);
+        w.next_input = now + 1000;
+    }
+}
+
+pub fn run(mut config: Json) -> Result<Json, String> {
+    let directory = format!("state-{}", config.get("runner_id").text());
+    fs::create_dir_all(&directory).map_err(|_| "cannot create state directory".to_string())?;
+    let lock = OpenOptions::new().write(true).create(true).open(format!("{directory}/lock"))
+        .map_err(|_| "cannot open runner lock".to_string())?;
+    lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    worktrees::sweep_personal(&config)?;
+    if config.get("capacity").number() == 0 { config.set("capacity", Json::uint(1)); }
+    let hub = Hub::new(config.get("url").text())?;
+    let assignments = hub.request("runners/assignments", "")?;
+    let mut workers = Vec::new();
+    for aid in delivery::pending(&directory) {
+        let mut job = Json::new();
+        job.set("id", Json::string(&aid));
+        workers.push(Worker::new(job, &directory, String::new(), true)?);
+    }
+    let mut runner = Engine {
+        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
+        services: services::Services::new(), workers, requests: Vec::new(),
+        load: delivery::Load::new(), claim: None, lanes: true, places: false,
+        ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
+    };
+    let origin = Instant::now();
+    loop {
+        let now = origin.elapsed().as_millis() as u64;
+        runner.advance(now)?;
+        if runner.stopping && runner.workers.is_empty() && runner.claim.is_none() && !runner.services.busy() { break; }
+        runner.poll(now)?;
+    }
+    let mut summary = Json::new();
+    summary.set("finished", Json::uint(runner.finished));
+    Ok(summary)
+}

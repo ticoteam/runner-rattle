@@ -71,11 +71,21 @@ class Processes:
             return dict(events=batch, stopping=self.stopping, live=len(self.live))
         if op == "git":
             args = req["args"]
-            if not args or args[0] not in GIT:
+            cwd = below(self.root, req["cwd"])
+            if len(args) == 6 and args[:5] == ["clone", "-q", "--no-local", "--", "."]:
+                dest = below(self.root, cwd / args[5])
+                if ".rattle-personal" not in dest.relative_to(self.root).parts:
+                    raise ValueError("invalid personal checkout")
+            elif args in (["remote"], ["remote", "remove", "origin"]):
+                if ".rattle-personal" not in cwd.relative_to(self.root).parts:
+                    raise ValueError("not a personal checkout")
+            elif not args or args[0] not in GIT:
                 raise ValueError("unknown git operation")
+            if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
+                below(self.root, cwd / args[args.index("--") + 1])
             result = subprocess.run(
                 ["/usr/bin/git", *args],
-                cwd=below(self.root, req["cwd"]), env=self.env,
+                cwd=cwd, env=self.env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, timeout=30)
             if result.returncode:
@@ -126,6 +136,13 @@ def main():
                             cwd=root, env=children.env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, start_new_session=True)
     try:
+        if "git-credential" in command:
+            for line in sys.stdin:
+                if not line.strip():
+                    break
+                proc.stdin.write(line)
+            proc.stdin.write("\n")
+            proc.stdin.flush()
         for line in proc.stdout:
             if not line.startswith("@"):
                 print(line, end="", flush=True)

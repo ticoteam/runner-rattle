@@ -1,0 +1,146 @@
+// All service files belong to the synthetic workspace. Refuse symlinks and
+// traversal before reading manifests or state left by a fake child.
+use crate::{json::Json, manifest};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+pub fn relative(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.contains('\\') &&
+        path.split('/').all(|part| !part.is_empty() && part != ".." && !part.contains('\0'))
+}
+
+fn safe(path: &str, mkdir: bool) -> bool {
+    if !relative(path) { return false; }
+    let mut head = String::new();
+    for part in path.split('/') {
+        if !head.is_empty() { head.push('/'); }
+        head.push_str(part);
+        match fs::symlink_metadata(head.as_str()) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(_) if mkdir && fs::create_dir(head.as_str()).is_ok() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn file(path: &str) -> bool {
+    if !relative(path) { return false; }
+    if let Some(i) = path.rfind('/') {
+        if !safe(&path[..i], false) { return false; }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+pub fn repo(config: &Json, bot: &str) -> String {
+    let path = config.get("repos").get(bot).text();
+    if !path.is_empty() {
+        return if relative(path) { path.to_string() } else { String::new() };
+    }
+    let projects = config.get("projects_dir").text();
+    let base = if projects.is_empty() { "." } else { projects };
+    if bot.contains('/') || !relative(base) || !relative(bot) { return String::new(); }
+    let preferred = format!("{}/bot-{}", base, bot);
+    let old = format!("{}/emp-{}", base, bot);
+    if !safe(&preferred, false) && safe(&old, false) { old } else { preferred }
+}
+
+pub fn instructions(folder: &str) -> Option<String> {
+    for name in ["AGENTS.md", "AGENT.md"] {
+        let path = format!("{}/{}", folder, name);
+        if file(&path) { return fs::read_to_string(path.as_str()).ok(); }
+    }
+    None
+}
+
+pub fn document(folder: &str) -> Option<Json> {
+    for name in ["bot.yaml", "employee.yaml"] {
+        let path = format!("{}/{}", folder, name);
+        if file(&path) {
+            let text = fs::read_to_string(path.as_str()).ok()?;
+            return Some(manifest::parse(&text).unwrap_or(Json::Null));
+        }
+    }
+    None
+}
+
+pub fn job_dir(id: &str) -> Option<String> {
+    let folder = format!("jobs/{}", id);
+    if safe(&folder, true) { Some(folder) } else { None }
+}
+
+pub fn forget_dir(id: &str) {
+    let folder = format!("jobs/{}", id);
+    if safe(&folder, false) {
+        let _ = fs::remove_dir_all(folder.as_str());
+    }
+}
+
+pub fn record(id: &str) -> Option<Json> {
+    let path = format!("job-records/{}.json", id);
+    if !file(&path) { return None; }
+    // A corrupt receipt may describe a started process. Keep it fenced.
+    let saved = fs::read_to_string(path.as_str()).ok().and_then(|s| Json::parse(&s));
+    Some(saved.unwrap_or(Json::Null))
+}
+
+pub fn save(id: &str, value: &Json) -> bool {
+    if !safe("job-records", true) { return false; }
+    let path = format!("job-records/{}.json", id);
+    let tmp = format!("{}.tmp", path);
+    let Ok(mut out) = OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(0x20000).open(tmp.as_str()) else { return false };
+    out.write_all(value.stringify().as_bytes()).is_ok() && out.sync_all().is_ok()
+        && fs::rename(tmp.as_str(), path.as_str()).is_ok()
+        && File::open("job-records").and_then(|dir| dir.sync_all()).is_ok()
+}
+
+pub fn forget(id: &str) {
+    let path = format!("job-records/{}.json", id);
+    if file(&path) { let _ = fs::remove_file(path.as_str()); }
+}
+
+pub struct Snapshot {
+    root: String,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl Snapshot {
+    pub fn read(folder: &str, name: &str) -> Option<Self> {
+        let root = format!("{}/.state/{}", folder, name);
+        if !safe(&root, true) { return None; }
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for item in fs::read_dir(root.as_str()).ok()? {
+            let entry = item.ok()?;
+            let path = format!("{}/{}", root, entry.file_name().to_str()?);
+            if !file(&path) { return None; }
+            bytes = bytes.saturating_add(entry.metadata().ok()?.len());
+            if bytes > 1_048_576 { return None; }
+            files.push((path.clone(), fs::read(path.as_str()).ok()?));
+        }
+        Some(Self { root, files })
+    }
+
+    pub fn restore(&self) {
+        if !safe(&self.root, false) { return; }
+        if let Ok(items) = fs::read_dir(self.root.as_str()) {
+            for item in items {
+                let Ok(entry) = item else { continue };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let path = format!("{}/{}", self.root, name);
+                if file(&path) { let _ = fs::remove_file(path.as_str()); }
+            }
+        }
+        for (path, data) in &self.files {
+            if let Ok(mut f) = OpenOptions::new().create_new(true).write(true).mode(0o600).open(path.as_str()) {
+                let _ = f.write_all(data);
+            }
+        }
+    }
+}

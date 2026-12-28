@@ -1,0 +1,128 @@
+"""Temporary, synthetic turn requests. Never print prompt text or sessions."""
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+
+
+def check(value, label):
+    if not value:
+        raise AssertionError(label)
+
+
+def snapshots(call, reference):
+    ana = "human:ana@acme.test"
+    history = [
+        dict(id="m1", from_actor=ana, body="Earlier", refs={}),
+        dict(id="m2", from_actor="bot:assistant", body="Mine",
+             refs=dict(run=dict(job_id="j1", attempt_id="a0"))),
+        dict(id="m3", from_actor="human:bo@acme.test", body="Since",
+             refs=dict(live=dict(kind="batch"), answer=dict(choice="é"), attachments=[dict(id="f1")])),
+        dict(id="m4", from_actor=ana, body="Now", refs={}),
+    ]
+    # Derived from the input examples in ticoteam/tico c4cf6bd113,
+    # runner-rs/src/prompt.rs, Apache-2.0. No snapshots are stored here.
+    cases = [
+        dict(bot="assistant", conversation=dict(id="c1", kind="chat", scope="personal", owner_actor=ana),
+             message=dict(id="m4", from_actor=ana, body="Now",
+                          refs=dict(assistant=True, voice=True, attachments=[dict(id="f2")])),
+             history=history, notes=[dict(body="fyi", at="2026-10-14")], next_run=[dict(id="t9")],
+             deferred="Deferred since your last turn: 1 message, 1 task", after="m1", resumed=True),
+        dict(bot="botops", conversation=dict(id="c2", kind="task", scope="shared"),
+             message=dict(id="m9", from_actor="bot:assistant", body="Do it", refs={}),
+             task=dict(id="t1", title="Fix", requester=ana, checkpoint="half done",
+                       checkpoint_at=None, goal=dict(objective="Green CI")),
+             history=history, routine=dict(id="r1")),
+        dict(bot="designer", onboarding="needs_setup", conversation=dict(id="c3", kind="chat"),
+             message=dict(id="m4", from_actor=ana, body="Hi", refs={}), history=history, after="gone"),
+        dict(bot="ops", conversation=dict(id="c4", kind="chat"),
+             message=dict(id="m5", body="/compact", refs=dict(command="compact")), history=[]),
+    ]
+    for i, data in enumerate(cases, 1):
+        expected = (reference / f"prompt-a{i}.txt").read_text()
+        got = call("prompt", dict(data, id=f"a{i}", names=dict(company_name="Acme")))
+        if got != expected:
+            offset = next((j for j, (a, b) in enumerate(zip(expected, got)) if a != b),
+                          min(len(expected), len(got)))
+            raise AssertionError(f"a{i} prompt differs at character {offset}")
+        print(f"PASS prompt a{i}")
+
+
+def continuity(call):
+    claim = dict(bot="acme", conversation=dict(id="c", root_id="r"), config=dict(runtime="codex", session="bot"))
+    check(call("key", claim) == "public", "public bot root")
+    check(call("remember", claim, session_id="s0"), "initial save")
+    check(call("session", claim) == "s0", "resumed after process restart")
+    check(call("session", dict(claim, fresh_session=True)) == "", "one-off")
+    check(call("remember", dict(claim, fresh_session=True), session_id="one"), "fresh ignored")
+    check(call("session", claim) == "s0", "one-off overwrote original")
+    check(call("session", dict(claim, profile="other")) == "", "profile isolation")
+    check(call("session", dict(claim, config=dict(claim["config"], runtime="pi"))) == "", "runtime isolation")
+    private = dict(claim, conversation=dict(claim["conversation"], audience_class="private"))
+    check(call("key", private) == "root:r:private" and not call("session", private), "private root")
+    check(call("key", dict(private, task=dict(id="job"))) == "task:job", "private task")
+    check(call("key", dict(claim, task=dict(id="job", private=1))) == "task:job", "private flag")
+    cleared = dict(claim, bot_session_epoch=1)
+    check(not call("session", cleared), "clear epoch")
+    check(call("remember", cleared, session_id="s1"), "new epoch save")
+    check(not call("remember", claim, session_id="stale"), "stale save")
+    check(call("session", cleared) == "s1", "stale writer isolation")
+    check(not call("session", dict(cleared, session_fence=2)), "computer move")
+    for one in [dict(claim, lane="entity:customer"),
+                dict(claim, config=dict(stateless=True)), dict(claim, make_page=dict(task={}))]:
+        check(call("remember", one, session_id="no") and not call("session", one), "disposable")
+    task = dict(claim, task=dict(id="job"), config=dict(runtime="pi", model="first", task_model_fallback=True))
+    check(call("remember", task, session_id="side"), "task-model save")
+    check(not call("session", dict(task, config=dict(task["config"], model="second"))), "model isolation")
+    print("PASS session continuity")
+
+
+def fallback(call):
+    fail = dict(limit=True)
+    history = [dict(id="m0", body="private-marker", audience_limited=True),
+               dict(id="m1", from_actor="bot:ops", body="one\ntwo"),
+               dict(id="m2", body="current"), dict(id="m3", body="future-marker")]
+    claim = dict(bot="ops", config=dict(runtime="codex", model="one",
+                 fallback=dict(harness="claude", model="two", effort="high", compact_at=120000)),
+                 history=history, message=dict(id="m2", body="current", parent_message_id="parent"))
+    side = call("fallback", claim, failure=fail)
+    check(side["config"]["runtime"] == "claude" and side["config"]["compact_at"] == 120000,
+          "configured fallback")
+    check(call("fallback", side, failure=fail) is None, "named fallback repeated")
+    check(call("fallback", claim, failure=dict(fail, tools_ran=True)) is None, "replayed tool")
+    check(call("fallback", claim, failure=dict(fail, uncertain_start=True)) is None, "uncertain start")
+    replay = call("prompt", side)
+    check("  one\n  two" in replay and "private-marker" not in replay and "future-marker" not in replay,
+          "fallback history boundaries")
+    private = dict(side, bot="assistant", conversation=dict(scope="personal"))
+    check("  one" not in call("prompt", private), "private assistant replay")
+    check(call("parent", claim) == "parent", "reply parent")
+    check("follow-up" in call("input", claim, late=True), "late follow-up")
+    company = dict(claim, config=dict(runtime="codex"), fallback_models=[
+        dict(runtime="claude", model="two", ready=False), dict(runtime="pi", model="three", ready=True),
+        dict(runtime="codex", model="one", ready=True)])
+    chosen = call("fallback", company, failure=fail)
+    check(chosen["config"]["runtime"] == "pi", "ready default")
+    check(call("fallback", chosen, failure=fail) is None, "default cycle")
+    company["config"]["fallback"] = dict(off=True)
+    check(call("fallback", company, failure=fail) is None, "fallback off")
+    print("PASS fallback and prompt privacy")
+
+
+def main(binary, testdata):
+    exe = str(Path(binary).resolve())
+    with tempfile.TemporaryDirectory() as root:
+        def call(op, attempt, **fields):
+            line = json.dumps(dict(op=op, attempt=attempt, directory=root, **fields), ensure_ascii=False)
+            proc = subprocess.run([exe, "--turn"], input=line + "\n", text=True, cwd=root,
+                                  capture_output=True, timeout=10, env={"HOME": root})
+            check(proc.returncode == 0, "turn process")
+            return json.loads(proc.stdout)
+        snapshots(call, Path(testdata))
+        continuity(call)
+        fallback(call)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

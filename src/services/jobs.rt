@@ -1,0 +1,345 @@
+use crate::json::Json;
+use super::{files, http, signal, spawn, tail};
+
+fn uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
+}
+
+fn units(value: &Json, factor: f64) -> u64 {
+    if let Json::Num(s) = value {
+        if let Ok(n) = s.parse::<f64>() { return (n * factor) as u64; }
+    }
+    0
+}
+
+struct Job {
+    id: String,
+    child: String,
+    at: String,
+    stage: &'static str,
+    next: u64,
+    started: u64,
+    heard: u64,
+    spec: Json,
+    receipt: Json,
+    log: String,
+    stopped: bool,
+    docker: bool,
+    holds: bool,
+}
+
+impl Job {
+    fn new(id: &str, child: String) -> Self {
+        Self {
+            id: id.to_string(), child, at: String::new(), stage: "fetch", next: 0,
+            started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, log: String::new(),
+            stopped: false, docker: false, holds: false,
+        }
+    }
+
+    fn body(&self, state: &str) -> Json {
+        let mut message = Json::new();
+        message.set("state", Json::string(state));
+        if !self.at.is_empty() { message.set("assigned_at", Json::string(&self.at)); }
+        message
+    }
+
+    fn persist(&self) -> bool {
+        if self.at.is_empty() { return true; }
+        let mut record = Json::new();
+        record.set("assigned_at", Json::string(&self.at));
+        record.set("end", self.receipt.clone());
+        files::save(&self.id, &record)
+    }
+
+    fn finish(&mut self, state: &str, code: Json, reason: &str, kind: &str) {
+        let mut message = self.body(state);
+        message.set("exit_code", code);
+        message.set("reason", Json::string(reason));
+        message.set("log", Json::string(self.log.trim()));
+        message.set("output_base64", Json::string(""));
+        if !kind.is_empty() && !self.at.is_empty() {
+            message.set("failure_kind", Json::string(kind));
+        }
+        self.receipt = message;
+        self.stage = "save";
+        self.next = 0;
+    }
+
+    fn fetch(&mut self, body: &Json) {
+        if body.get("id").text() != self.id {
+            self.stage = "done";
+            return;
+        }
+        self.spec = body.clone();
+        self.at = body.get("assigned_at").text().to_string();
+        self.docker = body.get("docker").flag();
+        if !self.at.is_empty() {
+            if let Some(record) = files::record(&self.id) {
+                if record.get("assigned_at").text().is_empty() {
+                    self.finish("failed", Json::Null, "Invalid assignment record", "runner_restart");
+                    return;
+                }
+                if record.get("assigned_at").text() == self.at {
+                    if matches!(record.get("end"), Json::Object(_)) {
+                        self.receipt = record.get("end").clone();
+                        self.stage = "end";
+                    } else {
+                        self.finish("failed", Json::Null, "Runner restarted during job", "runner_restart");
+                    }
+                    return;
+                }
+            }
+        }
+        self.stage = "ready";
+    }
+
+    fn answer(&mut self, tag: &str, status: u64, body: &Json, now: u64) {
+        if self.stage != "pending" { return; }
+        let ok = (200..300).contains(&status);
+        let retry = status == 0 || status == 429 || status >= 500;
+        self.next = now;
+        match tag {
+            "fetch" if ok => self.fetch(body),
+            "fetch" if status == 404 => {
+                files::forget_dir(&self.id);
+                files::forget(&self.id);
+                self.stage = "done";
+            }
+            "fetch" => self.stage = "done",
+            "end" if ok || !retry => {
+                if self.receipt.get("failure_kind").text() != "runner_restart"
+                    || !self.spec.get("restartable").flag() {
+                    files::forget_dir(&self.id);
+                }
+                files::forget(&self.id);
+                self.stage = "done";
+            }
+            "end" => {
+                self.stage = "end";
+                self.next = now.saturating_add(60_000);
+            }
+            "start" if ok && !body.get("stop").flag() && !self.stopped => self.stage = "spawn",
+            "start" if !ok && status != 404 => {
+                self.stage = "ready";
+                self.next = now.saturating_add(60_000);
+                self.holds = false;
+            }
+            "start" => self.finish("stopped", Json::Null, "Stopped", ""),
+            _ => {}
+        }
+    }
+
+    fn send(&mut self, tag: &str, body: Json, actions: &mut Vec<Json>) {
+        let path = format!("runners/compute/{}", self.id);
+        let key = if self.at.is_empty() || tag == "progress" {
+            String::new()
+        } else {
+            // Deterministic per assignment, even across simulated crashes.
+            format!("{}-{}-{}", tag, self.id, self.at.replace(" ", "_"))
+        };
+        actions.push(http(&self.child, tag, &path, &key, body));
+        if tag != "progress" { self.stage = "pending"; }
+    }
+
+    fn monitor(&mut self, config: &Json, now: u64, disk: &str, actions: &mut Vec<Json>) {
+        let elapsed = now.saturating_sub(self.started);
+        let used = config.get("job_usage").get(&self.id).get("memory").number();
+        if self.stopped {
+            self.finish("stopped", Json::Null, "Stopped", "");
+        } else if now.saturating_sub(self.heard) >= 1_500_000 {
+            self.finish("failed", Json::Null, "The hub did not answer", "runner_restart");
+        } else if elapsed >= units(self.spec.get("hours"), 3_600_000.0) {
+            self.finish("failed", Json::Null, "Time limit reached", "");
+        } else if used > units(self.spec.get("memory_gb"), 1_073_741_824.0) {
+            self.finish("failed", Json::Null, "Memory limit exceeded", "");
+        } else if !disk.is_empty() {
+            self.finish("failed", Json::Null, "Its computer ran short of disk space", disk);
+        } else if now >= self.next {
+            let mut progress = self.body("running");
+            progress.set("log", Json::string(self.log.trim()));
+            self.send("progress", progress, actions);
+            self.next = now.saturating_add(60_000);
+        }
+        if self.stage == "save" {
+            self.stage = "stopping";
+            actions.push(signal(&self.child, "KILL"));
+        }
+    }
+
+    fn advance(&mut self, config: &Json, now: u64, allowed: bool, actions: &mut Vec<Json>) {
+        if now < self.next { return; }
+        if self.stage == "fetch" { self.send("fetch", Json::Null, actions); }
+        if self.stage == "ready" && self.stopped {
+            self.finish("stopped", Json::Null, "Stopped", "");
+        }
+        if self.stage == "ready" && allowed {
+            self.holds = !self.at.is_empty() && !self.spec.get("restartable").flag();
+            let mut message = self.body("running");
+            message.set("starting", Json::Flag(true));
+            self.send("start", message, actions);
+        }
+        if self.stage == "spawn" {
+            if self.stopped {
+                self.finish("stopped", Json::Null, "Stopped", "");
+            } else if !self.spec.get("files_base64").text().is_empty() || !self.spec.get("repo").text().is_empty() {
+                self.finish("failed", Json::Null, "Synthetic job input archive or checkout unavailable", "");
+            } else if self.docker && !config.get("fake_docker").flag() {
+                self.finish("failed", Json::Null, "Container simulation disabled", "");
+            } else if !self.persist() {
+                self.finish("failed", Json::Null, "Cannot record job start", "");
+            } else if let Some(cwd) = files::job_dir(&self.id) {
+                // The fake job receives the command as one opaque argument. Never use a shell.
+                actions.push(spawn(&self.child, "job", &cwd, vec![self.spec.get("command").clone()]));
+                self.started = now;
+                self.heard = now;
+                self.next = now.saturating_add(60_000);
+                self.stage = "running";
+            } else {
+                self.finish("failed", Json::Null, "Cannot create job directory", "");
+            }
+        }
+        if self.stage == "save" && self.persist() {
+            self.stage = "end";
+            self.holds = false;
+        }
+        if self.stage == "end" {
+            self.send("end", self.receipt.clone(), actions);
+        }
+    }
+
+    fn event(&mut self, e: &Json, now: u64) {
+        match e.get("op").text() {
+            "answer" => {
+                let status = e.get("status").number();
+                let body = e.get("body");
+                let tag = e.get("tag").text();
+                if tag == "progress" {
+                    if (200..300).contains(&status) { self.heard = now; }
+                    self.stopped |= status == 404 || body.get("stop").flag();
+                } else {
+                    self.answer(tag, status, body, now);
+                }
+            }
+            "in" => {
+                self.log.push_str(e.get("line").text());
+                self.log.push('\n');
+                self.log = tail(&self.log, 16_000);
+            }
+            "exit" if self.stage == "stopping" => self.stage = "save",
+            "exit" if self.stage == "running" => {
+                let code = e.get("code");
+                if code.stringify() == "0" {
+                    self.finish("done", code.clone(), "", "");
+                } else {
+                    self.finish("failed", code.clone(), "Job exited unsuccessfully", "");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Jobs {
+    rows: Vec<Job>,
+    serial: u64,
+    pub closing: bool,
+}
+
+impl Jobs {
+    pub fn listed(&mut self, listed: &Json) {
+        for job in &mut self.rows {
+            job.stopped |= !listed.list().iter().any(|entry| {
+                let stamp = entry.get("assigned_at").text();
+                entry.get("id").text() == job.id && !entry.get("stop").flag()
+                    && (stamp.is_empty() || job.at.is_empty() || job.at == stamp)
+            });
+        }
+        for entry in listed.list() {
+            let id = entry.get("id").text();
+            if !uuid(id) || self.rows.iter().any(|j| j.id == id) { continue; }
+            self.serial += 1;
+            let mut job = Job::new(id, format!("svc-job-{}", self.serial));
+            job.stopped = entry.get("stop").flag();
+            self.rows.push(job);
+        }
+    }
+
+    pub fn holds(&self) -> bool { self.rows.iter().any(|job| job.holds) }
+    pub fn busy(&self) -> bool { self.rows.iter().any(|job| job.stage != "done" && job.stage != "ready") }
+
+    pub fn running(&self) -> Json {
+        let mut ids = Vec::new();
+        for job in &self.rows {
+            if job.stage != "done" && !job.at.is_empty() { ids.push((job.id.clone(), job.at.clone())); }
+        }
+        ids.sort();
+        let mut out = Vec::new();
+        for (id, stamp) in ids.into_iter().take(64) {
+            let mut row = Json::new();
+            row.set("id", Json::Text(id));
+            row.set("assigned_at", Json::Text(stamp));
+            out.push(row);
+        }
+        Json::List(out)
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        for job in &mut self.rows {
+            if event.get("id").text() == job.child { job.event(event, now); }
+        }
+    }
+
+    // Under disk pressure stop only one job. Prefer largest quota excess,
+    // then a Docker user and finally the largest folder.
+    fn offender(&self, config: &Json) -> (String, &'static str) {
+        let disk = config.get("disk");
+        let free = disk.get("free_bytes").number();
+        if !disk.has("free_bytes") || (free >= 8_589_934_592 &&
+            free >= disk.get("total_bytes").number() / 100 * 8) ||
+            self.rows.iter().any(|j| j.stage == "stopping") {
+            return (String::new(), "");
+        }
+        let mut winner = String::new();
+        let mut best = (0u64, false, 0u64);
+        for job in &self.rows {
+            if job.stage != "running" { continue; }
+            let bytes = config.get("job_usage").get(&job.id).get("disk").number();
+            let excess = if job.spec.has("disk_gb") {
+                bytes.saturating_sub(units(job.spec.get("disk_gb"), 1_073_741_824.0))
+            } else { 0 };
+            let rank = (excess, job.docker, bytes);
+            if winner.is_empty() || rank > best {
+                best = rank;
+                winner = job.id.clone();
+            }
+        }
+        (winner, if best.0 > 0 { "disk_quota" } else { "host_disk_pressure" })
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64, actions: &mut Vec<Json>) {
+        self.rows.retain(|j| j.stage != "done");
+        let (offender, kind) = self.offender(config);
+        let mut docker = self.rows.iter().any(|j| j.docker && j.stage != "ready");
+        for job in &mut self.rows {
+            if job.stage == "running" {
+                let reason = if job.id == offender { kind } else { "" };
+                job.monitor(config, now, reason, actions);
+            } else {
+                let allowed = !self.closing && !(job.docker && docker);
+                job.advance(config, now, allowed, actions);
+                docker |= job.docker && job.stage != "ready";
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        self.closing = true;
+        for job in &mut self.rows {
+            if job.stage == "running" { actions.push(signal(&job.child, "KILL")); }
+        }
+    }
+}
