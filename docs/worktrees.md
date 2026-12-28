@@ -275,3 +275,12 @@ Two or more unpublished commits, non-text content or a conflicting receiver
 require review. This does not exercise a live voice session, rebase, external
 push or remote authentication. The file checks assume a cooperating fixture
 writer and cannot prove safety against concurrent changes.
+
+### Carried backup on a fresh disk
+
+D104 adopts the carried backup as the expected previous head only when the
+restored tip contains that backup. A separate history must remain untouched.
+The fixture clones and fetches locally to represent separate generated disks.
+It checks a later backup, removal after landing, restore, and an unrelated
+snapshot. A loose edit blocks removal until explicitly committed in this test.
+Saving it automatically and moving a task branch remain gaps.

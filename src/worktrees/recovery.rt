@@ -107,8 +107,12 @@ pub(super) fn select(config: &Json, base: &str, row: &mut Json) -> Answer<String
     authorize(config, base, row)?;
     row.set("recovery_branch_missing", Json::Flag(missing));
     row.remove("snapshot_skipped");
-    if skipped {
-        if let Some(snapshot) = saved { row.set("snapshot_skipped", Json::Text(snapshot)); }
+    // This disk never wrote the carried copy. Adopt it as the prior value for
+    // later backups only when the new checkout contains all of it. Otherwise
+    // the next conditional backup must refuse and leave that copy in place.
+    row.remove("backup_head");
+    if let Some(snapshot) = saved {
+        row.set(if skipped { "snapshot_skipped" } else { "backup_head" }, Json::Text(snapshot));
     }
     Ok(tip)
 }

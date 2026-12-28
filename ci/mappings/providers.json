@@ -1,4 +1,8 @@
 {
+  "src/browser/cdp.rs:248": ["tests/integrations/cdp.py","synthetic waiter matching"],
+  "src/browser/cdp.rs:279": ["tests/integrations/cdp.py","fragmented and combined messages"],
+  "src/browser/cdp.rs:305": ["tests/integrations/cdp.py","reader shutdown"],
+  "src/browser/cdp.rs:336": ["tests/integrations/cdp.py","send failure drops waiter"],
   "src/hosts/antigravity.rs:4753": ["tests/providers/agy_scratch.py","turn and shell keep separate TMPDIR from checks"],
   "src/hosts/antigravity.rs:4793": ["tests/providers/agy_scratch.py","startup cleanup with issued receipts only"],
   "src/hosts/antigravity.rs:4812": ["tests/providers/agy_scratch.py","live lock held during startup"],

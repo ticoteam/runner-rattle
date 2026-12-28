@@ -1,7 +1,9 @@
 //! An in-memory synthetic page model. No browser processes, live pages,
 //! clipboard, filesystem transfers or login values are used. With launch
 //! settings, opening a profile also prepares its generated fixture folder.
+//! With a `cdp` script, commands reach the model as numbered messages.
 use super::*;
+mod cdp;
 mod launch;
 use launch::Launch;
 
@@ -160,6 +162,7 @@ pub fn run(req: &Json) -> Json {
     let pages = req.get("pages").list();
     let mut browser = Browser::default();
     if !browser.configure(req.get("launch")) { return error("invalid_launch"); }
+    if !matches!(req.get("cdp"), Json::Null) { return cdp::run(browser, req); }
     let mut replies = Vec::new();
     let mut now = 0;
     for cmd in req.get("commands").list() {

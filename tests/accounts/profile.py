@@ -140,6 +140,8 @@ print(json.dumps(dict(synthetic=True, verified=True)))
 
     managed(lambda: change(unrelated=True), "signed_in")
     managed(replace_marker, "failed")
+    managed(lambda: change(url="http://127.0.0.1:9"), "failed")
+    change(url=settings["url"])
     managed(lambda: change(operator="different"), "failed")
     # A result has reached the runner but the child has not exited.
     # A switch before that exit invalidates the report and requests a

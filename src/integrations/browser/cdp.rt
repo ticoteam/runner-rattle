@@ -1,0 +1,496 @@
+//! Numbered calls over a split byte stream of NUL-ended JSON messages, as used
+//! on a browser's inherited pipe. Both ends live in this process: the far end
+//! is a scripted fixture that runs each command on the synthetic page model.
+//! Nothing here starts a browser, opens a socket or reads a real pipe.
+use super::{Browser, Json, error, s, status, text};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread::Builder;
+use std::time::{Duration, Instant};
+
+/// An unfinished message larger than this ends the connection.
+const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
+const NOT_RUNNING: &str = "the browser is not running";
+const STOPPED: &str = "the browser stopped";
+const PREFIX: &str = "Fixture.";
+
+/// Splits reads into messages. Each byte is examined once, however many reads
+/// a message takes. Text that is not JSON is skipped.
+struct Frames {
+    partial: Vec<u8>,
+    limit: usize,
+}
+
+impl Frames {
+    fn new(limit: usize) -> Frames { Frames { partial: Vec::new(), limit } }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<Json> {
+        let mut rows = Vec::new();
+        for (i, part) in bytes.split(|b| *b == 0).enumerate() {
+            if i > 0 {
+                // Taking the buffer also releases the space of a large message.
+                let message = std::mem::take(&mut self.partial);
+                if let Some(row) = std::str::from_utf8(&message).ok().and_then(Json::parse) {
+                    rows.push(row);
+                }
+            }
+            self.partial.extend_from_slice(part);
+        }
+        rows
+    }
+
+    fn oversized(&self) -> bool { self.partial.len() > self.limit }
+}
+
+fn frame(row: &Json) -> Vec<u8> {
+    let mut bytes = row.stringify().as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+struct Waiter {
+    id: u64,
+    reply: Option<Json>,
+}
+
+/// Calls by wire id. A reply stays with its waiter until the caller takes it.
+#[derive(Default)]
+struct Mux {
+    waiting: Vec<Waiter>,
+    closed: bool,
+}
+
+impl Mux {
+    /// False for an event, an unknown id, a repeated reply or an abandoned call.
+    fn deliver(&mut self, row: Json) -> bool {
+        // Ids start at 1, and number() is 0 for anything but a whole number.
+        let id = row.get("id").number();
+        for waiter in self.waiting.iter_mut() {
+            if waiter.id == id && waiter.reply.is_none() {
+                waiter.reply = Some(row);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn take(&mut self, id: u64) -> Option<Json> {
+        let at = self.waiting.iter().position(|w| w.id == id && w.reply.is_some())?;
+        self.waiting.remove(at).reply
+    }
+
+    fn forget(&mut self, id: u64) { self.waiting.retain(|w| w.id != id); }
+
+    /// Unanswered calls fail from here on. Replies already delivered remain.
+    fn close(&mut self) {
+        self.closed = true;
+        self.waiting.retain(|w| w.reply.is_some());
+    }
+
+    fn pending(&self) -> usize { self.waiting.iter().filter(|w| w.reply.is_none()).count() }
+}
+
+struct Ticket {
+    id: u64,
+    method: String,
+    started: Instant,
+    wait: Duration,
+}
+
+/// The runner's end. Whichever caller is waiting reads for all of them.
+struct Link {
+    out: Sender<Vec<u8>>,
+    input: Receiver<Vec<u8>>,
+    frames: Frames,
+    mux: Mux,
+    calls: u64,
+    reads: u64,
+    delivered: u64,
+    dropped: u64,
+}
+
+impl Link {
+    fn new(out: Sender<Vec<u8>>, input: Receiver<Vec<u8>>, limit: usize) -> Link {
+        Link {
+            out, input, frames: Frames::new(limit), mux: Mux::default(),
+            calls: 0, reads: 0, delivered: 0, dropped: 0,
+        }
+    }
+
+    fn accept(&mut self, bytes: &[u8]) {
+        self.reads += 1;
+        for row in self.frames.push(bytes) {
+            if self.mux.deliver(row) { self.delivered += 1; } else { self.dropped += 1; }
+        }
+        if self.frames.oversized() { self.mux.close(); }
+    }
+
+    fn drain(&mut self) {
+        while !self.mux.closed {
+            match self.input.try_recv() {
+                Ok(bytes) => self.accept(&bytes),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.mux.close(),
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Json, session: Option<&str>, wait: Duration) -> Result<Ticket, String> {
+        self.drain();
+        if self.mux.closed { return Err(NOT_RUNNING.to_string()); }
+        self.calls += 1;
+        let id = self.calls;
+        let mut row = Json::new();
+        row.set("id", Json::uint(id));
+        row.set("method", s(method));
+        row.set("params", params);
+        if let Some(name) = session { row.set("sessionId", s(name)); }
+        self.mux.waiting.push(Waiter { id, reply: None });
+        // The far end can stop reading while its replies are still open.
+        if self.out.send(frame(&row)).is_err() {
+            self.mux.forget(id);
+            return Err(NOT_RUNNING.to_string());
+        }
+        Ok(Ticket { id, method: method.to_string(), started: Instant::now(), wait })
+    }
+
+    fn finish(&mut self, ticket: Ticket) -> Result<Json, String> {
+        loop {
+            if let Some(reply) = self.mux.take(ticket.id) { return outcome(&reply); }
+            if self.mux.closed { return Err(STOPPED.to_string()); }
+            let left = ticket.wait.saturating_sub(ticket.started.elapsed());
+            if left.is_zero() {
+                self.mux.forget(ticket.id);
+                return Err(format!("{} did not answer", ticket.method));
+            }
+            match self.input.recv_timeout(left) {
+                Ok(bytes) => self.accept(&bytes),
+                Err(RecvTimeoutError::Disconnected) => self.mux.close(),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Read until the far end closes, or for this long.
+    fn settle(&mut self, wait: Duration) {
+        let started = Instant::now();
+        while !self.mux.closed {
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() { return; }
+            match self.input.recv_timeout(left) {
+                Ok(bytes) => self.accept(&bytes),
+                Err(RecvTimeoutError::Disconnected) => self.mux.close(),
+                Err(RecvTimeoutError::Timeout) => return,
+            }
+        }
+    }
+
+    fn report(&self) -> Json {
+        let mut row = Json::new();
+        row.set("calls", Json::uint(self.calls));
+        row.set("reads", Json::uint(self.reads));
+        row.set("delivered", Json::uint(self.delivered));
+        row.set("dropped", Json::uint(self.dropped));
+        row.set("pending", Json::uint(self.mux.pending() as u64));
+        row.set("closed", Json::Flag(self.mux.closed));
+        row
+    }
+}
+
+// An error carries the browser's own words only, never a parameter.
+fn outcome(reply: &Json) -> Result<Json, String> {
+    if !reply.has("error") { return Ok(reply.get("result").clone()); }
+    Err(match reply.get("error").get("message") {
+        Json::Text(message) => message.chars().take(200).collect(),
+        _ => "CDP error".to_string(),
+    })
+}
+
+/// How the far end behaves. Wire ids count calls from 1.
+struct Script {
+    /// Calls outstanding together. Their replies go out in one flush.
+    window: usize,
+    /// Bytes in each read of a flush. Zero sends it whole.
+    chunk: usize,
+    reverse: bool,
+    /// Messages sent ahead of each flush. Text is sent as is.
+    noise: Vec<Vec<u8>>,
+    /// Ids answered only at the start of the next flush.
+    late: Vec<u64>,
+    /// Errors to answer with instead of running the command, by id.
+    errors: Json,
+    /// Extra reply text to generate, by id.
+    pad: Json,
+    /// Exit after this many replies, cutting the next one short.
+    stop_after: Option<u64>,
+    /// Stop reading after this many calls, but keep the reply side open.
+    refuse_after: Option<u64>,
+}
+
+impl Script {
+    fn parse(row: &Json) -> Option<Script> {
+        if !matches!(row, Json::Object(_)) { return None; }
+        let count = |key: &str| if row.has(key) { Some(row.get(key).number()) } else { None };
+        let mut noise = Vec::new();
+        for item in row.get("noise").list() {
+            let mut bytes = match item {
+                Json::Text(raw) => raw.as_bytes().to_vec(),
+                _ => item.stringify().as_bytes().to_vec(),
+            };
+            bytes.push(0);
+            noise.push(bytes);
+        }
+        Some(Script {
+            window: row.get("window").number().clamp(1, 64) as usize,
+            chunk: row.get("chunk").number().min(1 << 20) as usize,
+            reverse: row.get("reverse").flag(),
+            noise,
+            late: row.get("late").list().iter().map(|id| id.number()).collect(),
+            errors: row.get("errors").clone(),
+            pad: row.get("pad").clone(),
+            stop_after: count("stop_after"),
+            refuse_after: count("refuse_after"),
+        })
+    }
+}
+
+struct Peer {
+    browser: Browser,
+    pages: Vec<Json>,
+    script: Script,
+    total: u64,
+    now: u64,
+}
+
+impl Peer {
+    fn answer(&mut self, call: &Json) -> Vec<u8> {
+        let mut reply = Json::new();
+        reply.set("id", call.get("id").clone());
+        let key = call.get("id").stringify();
+        if self.script.errors.has(&key) {
+            reply.set("error", self.script.errors.get(&key).clone());
+            return frame(&reply);
+        }
+        let Some(verb) = text(call, "method").strip_prefix(PREFIX) else {
+            let mut failure = Json::new();
+            failure.set("message", s("unknown method"));
+            reply.set("error", failure);
+            return frame(&reply);
+        };
+        let mut cmd = call.get("params").clone();
+        cmd.set("verb", s(verb));
+        cmd.set("profile", s(text(call, "sessionId")));
+        self.now = self.now.max(cmd.get("at_ms").number());
+        let mut result = self.browser.apply(&cmd, &self.pages, self.now);
+        if self.script.pad.has(&key) {
+            let size = self.script.pad.get(&key).number().min(8 << 20) as usize;
+            result.set("data", Json::Text("x".repeat(size)));
+        }
+        reply.set("result", result);
+        frame(&reply)
+    }
+
+    fn send(&self, out: &Sender<Vec<u8>>, wire: &[u8]) {
+        let size = if self.script.chunk == 0 { wire.len().max(1) } else { self.script.chunk };
+        for piece in wire.chunks(size) {
+            if out.send(piece.to_vec()).is_err() { return; }
+        }
+    }
+
+    /// Serve until the runner's end closes or the script stops. The page model
+    /// comes back with its clock so the caller can count what stayed open.
+    fn serve(mut self, input: Receiver<Vec<u8>>, out: Sender<Vec<u8>>, done: Receiver<()>) -> (Browser, u64) {
+        let mut frames = Frames::new(MESSAGE_LIMIT);
+        let mut held: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut late: Vec<u8> = Vec::new();
+        let mut received = 0u64;
+        let mut answered = 0u64;
+        loop {
+            let Ok(bytes) = input.recv() else { break };
+            for call in frames.push(&bytes) {
+                received += 1;
+                let reply = self.answer(&call);
+                held.push((call.get("id").number(), reply));
+            }
+            if held.len() < self.script.window && received < self.total { continue; }
+
+            let mut wire = std::mem::take(&mut late);
+            for row in &self.script.noise { wire.extend_from_slice(row); }
+            if self.script.reverse { held.reverse(); }
+            let limit = self.script.stop_after.unwrap_or(u64::MAX);
+            for (id, reply) in std::mem::take(&mut held) {
+                if self.script.late.contains(&id) {
+                    late.extend_from_slice(&reply);
+                } else if answered >= limit {
+                    wire.extend_from_slice(&reply[..reply.len() / 2]);
+                    break;
+                } else {
+                    wire.extend_from_slice(&reply);
+                    answered += 1;
+                }
+            }
+            if self.script.refuse_after.is_some_and(|n| received >= n) {
+                // Close before replying, so a caller that has its reply always
+                // finds the next send refused.
+                drop(input);
+                self.send(&out, &wire);
+                if answered < limit { let _ = done.recv(); }
+                return (self.browser, self.now);
+            }
+            self.send(&out, &wire);
+            if answered >= limit { break; }
+        }
+        (self.browser, self.now)
+    }
+}
+
+fn dispatch(link: &mut Link, cmd: &Json, wait: Duration) -> Result<Ticket, String> {
+    let method = format!("{PREFIX}{}", text(cmd, "verb"));
+    let profile = text(cmd, "profile");
+    let mut params = cmd.clone();
+    params.remove("verb");
+    params.remove("profile");
+    link.call(&method, params, if profile.is_empty() { None } else { Some(profile) }, wait)
+}
+
+fn result_row(outcome: Result<Json, String>) -> Json {
+    match outcome {
+        Ok(mut row) => {
+            if row.has("data") {
+                let size = text(&row, "data").len() as u64;
+                row.remove("data");
+                row.set("data_bytes", Json::uint(size));
+            }
+            row
+        }
+        Err(message) => {
+            let mut row = error("browser_call_failed");
+            row.set("message", Json::Text(message));
+            row
+        }
+    }
+}
+
+/// Run the request's commands through the message transport. Results keep the
+/// order of the commands, whatever order the replies arrive in.
+pub(super) fn run(browser: Browser, req: &Json) -> Json {
+    if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+        return error("cdp_unavailable");
+    }
+    let settings = req.get("cdp");
+    let Some(script) = Script::parse(settings) else { return error("invalid_cdp") };
+    let wait = Duration::from_millis(if settings.has("timeout_ms") {
+        settings.get("timeout_ms").number().clamp(10, 10_000)
+    } else { 10_000 });
+    let limit = if settings.has("limit") {
+        (settings.get("limit").number() as usize).min(MESSAGE_LIMIT)
+    } else { MESSAGE_LIMIT };
+    let window = script.window;
+    let stop_after = script.stop_after;
+    let commands = req.get("commands").list();
+    let peer = Peer {
+        browser, pages: req.get("pages").list().to_vec(), script,
+        total: commands.len() as u64, now: 0,
+    };
+
+    let (out, requests) = channel();
+    let (replies, input) = channel();
+    let (finished, done) = channel();
+    let Ok(worker) = Builder::new().spawn(move || peer.serve(requests, replies, done)) else {
+        return error("cdp_unavailable");
+    };
+    let mut link = Link::new(out, input, limit);
+    let mut results = Vec::new();
+    for group in commands.chunks(window) {
+        let mut calls = Vec::new();
+        for cmd in group { calls.push(dispatch(&mut link, cmd, wait)); }
+        for call in calls {
+            results.push(result_row(match call {
+                Ok(ticket) => link.finish(ticket),
+                Err(message) => Err(message),
+            }));
+        }
+        // The scripted exit follows its last reply. See it before calling again.
+        if stop_after.is_some_and(|n| link.delivered >= n) { link.settle(Duration::from_secs(2)); }
+    }
+    let report = link.report();
+    let closed = link.mux.closed;
+    drop(link);
+    drop(finished);
+    let Ok((mut browser, now)) = worker.join() else { return error("cdp_unavailable") };
+    let mut answer = status(true, "results", Json::List(results));
+    // Pages do not outlive their browser connection.
+    answer.set("open", Json::uint(if closed { 0 } else { browser.count(now) }));
+    answer.set("cdp", report);
+    answer
+}
+
+#[cfg(test)]
+fn ends() -> (Link, Receiver<Vec<u8>>, Sender<Vec<u8>>) {
+    let (out, requests) = channel();
+    let (replies, input) = channel();
+    (Link::new(out, input, MESSAGE_LIMIT), requests, replies)
+}
+
+#[test]
+fn a_reply_finds_its_waiter_and_other_messages_find_none() {
+    let (mut link, requests, replies) = ends();
+    let mut params = Json::new();
+    params.set("url", s("http://127.0.0.1:8181/"));
+    let ticket = link.call("Page.navigate", params, Some("S1"), Duration::from_secs(5)).ok().unwrap();
+    let sent = Frames::new(MESSAGE_LIMIT).push(&requests.recv().unwrap());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].get("id").number(), 1);
+    assert_eq!(text(&sent[0], "sessionId"), "S1");
+    assert_eq!(text(sent[0].get("params"), "url"), "http://127.0.0.1:8181/");
+    for data in [r#"{"method":"Page.loadEventFired","sessionId":"S1"}"#, r#"{"id":99,"result":{}}"#,
+                 r#"{"id":"1","result":{}}"#] {
+        assert!(!link.mux.deliver(Json::parse(data).unwrap()));
+    }
+    assert_eq!(link.mux.pending(), 1);
+    let reply = Json::parse(r#"{"id":1,"result":{"frameId":"F"}}"#).unwrap();
+    assert!(replies.send(frame(&reply)).is_ok());
+    assert_eq!(text(&link.finish(ticket).unwrap(), "frameId"), "F");
+    assert!(link.mux.waiting.is_empty());
+    assert!(!link.mux.deliver(reply));
+}
+
+#[test]
+fn a_reply_in_many_reads_and_the_next_in_the_same_read_both_arrive() {
+    let (mut link, _requests, replies) = ends();
+    let wait = Duration::from_secs(10);
+    let first = link.call("Page.captureScreenshot", Json::new(), None, wait).ok().unwrap();
+    let second = link.call("Browser.getVersion", Json::new(), None, wait).ok().unwrap();
+    let size = 3 << 20;
+    let mut wire = format!(r#"{{"id":1,"result":{{"data":"{}"}}}}"#, "x".repeat(size)).as_bytes().to_vec();
+    wire.push(0);
+    wire.extend_from_slice(br#"{"id":2,"result":{"ok":true}}"#);
+    wire.push(0);
+    let writer = std::thread::spawn(move || {
+        for piece in wire.chunks(40_000) { assert!(replies.send(piece.to_vec()).is_ok()); }
+        replies
+    });
+    assert_eq!(text(&link.finish(first).unwrap(), "data").len(), size);
+    assert!(link.finish(second).unwrap().get("ok").flag());
+    assert!(link.frames.partial.is_empty());
+    assert!(writer.join().is_ok());
+}
+
+#[test]
+fn a_call_after_the_reader_ends_fails_at_once() {
+    let (mut link, _requests, replies) = ends();
+    drop(replies);
+    let started = Instant::now();
+    let failure = link.call("Browser.getVersion", Json::new(), None, Duration::from_secs(30)).err();
+    assert_eq!(failure.as_deref(), Some(NOT_RUNNING));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(link.mux.closed && link.mux.waiting.is_empty());
+}
+
+#[test]
+fn a_refused_send_forgets_its_waiter_while_the_reader_is_open() {
+    let (mut link, requests, _replies) = ends();
+    drop(requests);
+    let failure = link.call("Browser.getVersion", Json::new(), None, Duration::from_secs(30)).err();
+    assert_eq!(failure.as_deref(), Some(NOT_RUNNING));
+    assert!(!link.mux.closed && link.mux.waiting.is_empty());
+}

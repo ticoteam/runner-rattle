@@ -1,4 +1,8 @@
 {
+  "src/gittests.rs:4960": ["tests/worktrees/run.py","recovery.rebuilt checks saved ref after removal"],
+  "src/gittests.rs:4989": ["tests/worktrees/run.py","recovery.rebuilt checks carried tip on fresh disk"],
+  "src/gittests.rs:5685": ["tests/worktrees/run.py","recovery.rebuilt checks loose edit retained until manual fixture commit"],
+  "src/gittests.rs:5772": ["tests/worktrees/run.py","recovery.rebuilt checks local clone with prior fixture commit"],
   "src/gittests.rs:4001": ["tests/worktrees/standing_migration.py","Coexisting singular and plural instructions"],
   "src/gittests.rs:4063": ["tests/worktrees/standing_migration.py","One local migration commit without push"],
   "src/gittests.rs:4124": ["tests/worktrees/standing_migration.py","Template state retirement while leaving unrelated words"],

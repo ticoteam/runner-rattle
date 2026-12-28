@@ -35,3 +35,12 @@ pipe and loopback proxy arguments and parses generated version text.
 Profiles and paths remain local to a generated test directory. No browser
 starts or connects. Automation suppression, disabling the sandbox, desktop
 profile discovery and orphan recovery are outside this fixture.
+
+### Browser transport fixture
+
+An optional `cdp` object in a synthetic browser request exercises numbered
+NUL-terminated JSON requests on split in-memory channels. The caller handles
+reads while waiting. Test cases cover message boundaries at 3 MiB, lookup by
+ID, unexpected replies and events, failed sends, timeouts and reader shutdown.
+The page model executes fixture methods. There is no external browser,
+DevTools attach, detach, OS pipe or background reader in this path.

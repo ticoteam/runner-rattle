@@ -185,7 +185,9 @@ def exercise(root, hub):
             # Restore by a local bot choice. Its conversation can resume, but
             # neither the old process nor the old account may return.
             (fake / "account").write_text("second@example.test")
-            restored = dict(edited, profiles=saved["profiles"], bot_profiles=dict(demo=PROFILE))
+            # A profile read requires the running registration's original
+            # hub identity. Keep the unrelated capacity edit in place.
+            restored = dict(edited, url=url, profiles=saved["profiles"], bot_profiles=dict(demo=PROFILE))
             write(json.dumps(restored))
             completed("again")
             rows = report()
