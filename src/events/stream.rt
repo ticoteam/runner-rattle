@@ -19,6 +19,7 @@ impl Frame {
 #[derive(Default)]
 struct Decoder {
     bytes: Vec<u8>,
+    answered: bool,
     header: bool,
     chunked: bool,
     remaining: usize,
@@ -59,6 +60,7 @@ impl Decoder {
             let headers = std::str::from_utf8(&self.bytes[..end]).map_err(|_| ())?;
             let mut lines = headers.lines();
             let code = lines.next().and_then(|s| s.split_whitespace().nth(1));
+            self.answered = code.is_some();
             if code != Some("200") { return Err(()); }
             for field in lines {
                 if let Some((name, value)) = field.split_once(':') {
@@ -105,6 +107,9 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn answered(&self) -> bool { self.decoder.answered }
+    pub fn ended(&self) -> bool { self.decoder.eof }
+
     pub fn new(port: u16, docker: bool, after: Option<u64>, now: u64) -> Option<Self> {
         if port < 1024 { return None; }
         let address = format!("127.0.0.1:{}", port);
@@ -134,7 +139,10 @@ impl Stream {
         let mut chunk = [0u8; 8192];
         for _ in 0..16 {
             match self.socket.read(&mut chunk) {
-                Ok(0) => return false,
+                Ok(0) => {
+                    self.decoder.eof = self.decoder.header && !self.decoder.chunked;
+                    return false;
+                }
                 Ok(n) => {
                     self.last = now;
                     if self.decoder.feed(&chunk[..n], frames).is_err() || self.decoder.eof {

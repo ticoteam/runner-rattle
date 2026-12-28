@@ -23,6 +23,10 @@ for line in sys.stdin:
     with (root / "paths").open("a") as f:
         f.write(str(pathlib.Path.cwd().relative_to(root)) + "\\n")
     if "fixture-rule-marker" in p["message"]:
+        # A successful assistant message alone does not confirm a PI
+        # session. Only an accepted turn can persist prompt fingerprints.
+        session = sys.argv[sys.argv.index("--session-id") + 1]
+        print(json.dumps(dict(type="session", id=session)), flush=True)
         (root / "received-rules").write_text(p["message"])
     suffix = "-second" if pathlib.Path.cwd().name == "delayed" else ""
     if not (root / ("active" + suffix)).exists():
@@ -37,6 +41,15 @@ for line in sys.stdin:
 def attempt(aid, bot, settings=None, **fields):
     return dict(id=aid, bot=bot, config=dict(runtime="pi", **(settings or {})),
                 prompt=aid, lease_seconds=90, **fields)
+
+
+def git(root, leaf, *args):
+    return subprocess.check_output(["/usr/bin/git", *args], cwd=root / "projects" / leaf,
+        timeout=5, text=True, stderr=subprocess.DEVNULL,
+        env=dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_CONFIG_GLOBAL="/dev/null",
+                 GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file",
+                 GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="local@example.invalid",
+                 GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="local@example.invalid"))
 
 
 def sequence():
@@ -62,6 +75,10 @@ def sequence():
         attempt("session-link", "owner", task=dict(id="blocked")),
         attempt("bad-lane", "owner", lane="task:../invalid"),
         attempt("no-task", "owner", dict(memory_pass=True)),
+        attempt("cold-conflict", "cold", task=dict(id="retry")),
+        attempt("cold-occupied", "cold", task=dict(id="retry")),
+        attempt("cold-moved", "cold", task=dict(id="retry")),
+        attempt("cold-resume", "cold", task=dict(id="retry")),
         attempt("second", "delay"),
         attempt("replaced", "waiting", **wait),
     ]
@@ -105,6 +122,29 @@ class Lanes(Endpoint):
         if self.path.endswith("/events"):
             return self.answer(dict(ack_seq=data["events"][-1]["seq"]))
         if self.path.endswith("/complete"):
+            if aid.startswith("cold-") and aid not in hub.done:
+                root = hub.root
+                directory = root / "projects/sessions/bot-cold/retry"
+                marker = root / "projects/.rattle-worktrees/5-retry-4-cold.json"
+                phase = json.loads(marker.read_text())["checkout_state"]
+                assert phase == ("ready" if aid == "cold-resume" else "initializing")
+                if aid == "cold-conflict":
+                    assert not directory.exists()
+                    assert git(root, "cold", "worktree", "list", "--porcelain").count("worktree ") == 1
+                    git(root, "cold", "branch", "-m", "rattle-session/cold", "previous-fixture")
+                    directory.mkdir(parents=True)
+                    (directory / "preserve").write_text("unrelated checkout")
+                if aid == "cold-occupied":
+                    assert (directory / "preserve").read_text() == "unrelated checkout"
+                    directory.rename(directory.with_name("preserved"))
+                    git(root, "cold", "switch", "-qc", "advanced")
+                    git(root, "cold", "commit", "--allow-empty", "-qm", "temporary base")
+                if aid == "cold-moved":
+                    assert not directory.exists()
+                    git(root, "cold", "switch", "-q", "main")
+                if aid == "cold-resume":
+                    assert (directory / ".git").is_file()
+                    assert git(root, "cold", "worktree", "list", "--porcelain").count("worktree ") == 2
             hub.done[aid] = data["outcome"]
             self.answer({})
             if len(hub.done) == len(hub.jobs):
@@ -118,15 +158,13 @@ def exercise(binary, supervisor):
             ThreadingHTTPServer(("127.0.0.1", 0), Lanes)) as hub:
         root = hub.root = Path(tmp)
         projects = root / "projects"
-        for leaf in ["common", "bot-first", "delayed"]:
+        for leaf in ["common", "bot-first", "delayed", "cold"]:
             folder = projects / leaf
             folder.mkdir(parents=True)
-            for args in [["init", "-q", "-b", "main"], ["commit", "--allow-empty", "-qm", "seed"]]:
-                subprocess.run(["/usr/bin/git", *args], cwd=folder, check=True, timeout=5,
-                    env=dict(PATH="/usr/bin:/bin", HOME=tmp, GIT_CONFIG_GLOBAL="/dev/null",
-                             GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file",
-                             GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="local@example.invalid",
-                             GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="local@example.invalid"))
+            git(root, leaf, "init", "-q", "-b", "main")
+            git(root, leaf, "commit", "--allow-empty", "-qm", "seed")
+        # A real Git namespace conflict, confined to this generated clone.
+        git(root, "cold", "branch", "rattle-session/cold")
         protected = root / "repository-fixture/protected"
         protected.mkdir(parents=True)
         (protected / "note").write_text("preserve")
@@ -147,6 +185,7 @@ def exercise(binary, supervisor):
         (root / "fake/pi.py").write_text(PI)
         repos = dict.fromkeys(["owner", "reader", "timer", "cancel"], "projects/common")
         repos["guard"] = "projects/alias/subfolder"
+        repos["cold"] = "projects/cold"
         repos["delay"] = repos["waiting"] = "projects/delayed"
         config = dict(projects_dir="projects", repos=repos, token="synthetic", runner_id="lanes",
                       synthetic_session_checkouts=True, capacity=6, url=f"http://127.0.0.1:{hub.server_port}")
@@ -162,12 +201,13 @@ def exercise(binary, supervisor):
             assert hub.starts == ["holding"] and all(v == "pre-start requirements" for _, v in hub.waits)
             (root / "release").touch()
             assert hub.finished.wait(30), (proc.poll(), hub.index, hub.starts, hub.done)
-            assert hub.starts == ["holding", "person", "routine", "named", "shared", "child", "reuse", "second"]
+            assert hub.starts == ["holding", "person", "routine", "named", "shared", "child", "reuse",
+                                  "cold-resume", "second"]
             assert hub.replaced and (projects / "delayed/note").read_text() == "new checkout"
             assert all((result == "completed") == (aid in hub.starts) for aid, result in hub.done.items())
             assert (root / "paths").read_text().splitlines() == (
                 ["projects/common"] * 3 + ["projects/bot-first"] * 2 +
-                ["projects/sessions/bot-owner/parent"] * 2 + ["projects/delayed"])
+                ["projects/sessions/bot-owner/parent"] * 2 + ["projects/sessions/bot-cold/retry", "projects/delayed"])
             assert (sessions / "parent/.git").is_file() and not (sessions / "child").exists()
             assert (protected / "note").read_text() == "preserve" and len(list(protected.iterdir())) == 1
             received = (root / "received-rules").read_text()

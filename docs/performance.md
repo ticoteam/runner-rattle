@@ -80,3 +80,19 @@ At 30 simultaneous providers, runner plus supervisor and reapers fell from 147,6
 | Idle | 0 | — | — | — | — | 0.094 / 0.151 / 0.087 | 0.349 | 21,016 |
 
 At 30 turns the adapter used 8.75 CPU seconds in the 21.60-second measurement. It is a substantial implementation cost. The two latency origins measure different intervals and the percentiles cannot be subtracted to derive a storage percentile. The 60.08-second idle run saw six heartbeats and 31 claims.
+
+## D21 diagnostic resource checkpoint
+
+[cf5c45d on GitHub-hosted Ubuntu 24.04 x86-64](https://github.com/ticoteam/runner-rattle/actions/runs/52313159524) used four independent four-core workers. [All recorded phases](results/d21-checks.jsonl) include the exit-7 measurement control on each worker. This is one rustc diagnostic observation with erased proof clauses. The core worker compiled units before compiling the program. Its file cache differs from the admission and storage workers.
+
+| Phase | Wall s | User s | System s | Mean cores | Max process KiB | Block I/O in / out | Switches voluntary / involuntary |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Core program compile | 3.729 | 5.084 | 0.365 | 1.461 | 473316 | 2200 / 49376 | 348 / 189 |
+| Core tests | 130.943 | 10.917 | 3.768 | 0.112 | 113336 | 126184 / 145272 | 69131 / 491 |
+| EveryState within core | 14.023 | 1.466 | 0.785 | 0.161 | 113336 | 125616 / 64712 | 9908 / 162 |
+| Admission tests | 129.916 | 5.353 | 1.290 | 0.051 | 25832 | 560 / 18456 | 114766 / 245 |
+| Storage tests | 156.417 | 14.135 | 7.262 | 0.137 | 40216 | 2128 / 143016 | 100520 / 877 |
+| Wire tests | 34.409 | 2.153 | 0.362 | 0.073 | 30176 | 488 / 3632 | 35586 / 30 |
+| 30-child barrier | 1.202 | 0.952 | 0.241 | 0.992 | 26632 | 0 / 16800 | 6841 / 1169 |
+
+Linux wait4 reports cumulative CPU for the measured process and reaped descendants, including the synthetic hub and adapters where used. RSS is the highest single process peak. See the separate simultaneous memory samples above for full process groups. Nested phases overlap their parent and cannot be summed with it.

@@ -1,6 +1,7 @@
 {
   "src/runner.rs:2093": ["tests/negotiation.py", "real 413 halves instruction page, next heartbeat sends the other half once"],
   "src/runner.rs:2145": ["tests/negotiation.py", "remove refused readiness.isolated on the next POST and do not claim until acceptance"],
+  "src/runner.rs:2245": ["tests/outage.py", "first request reports sanitized surviving faults before the assignments read, even when both endpoints fail"],
   "src/runner.rs:2322": ["tests/negotiation.py", "capacity rejection recognized separately from nested readiness names, including a mixed refusal"],
   "src/runner.rs:2333": ["src/engine/negotiation.rt", "older_hub_rejects_only_model_week checks readiness and profile usage after a scoped rollback"],
   "src/runner.rs:2529": ["tests/negotiation.py", "mixed checks start_places rejection, retry on the legacy protocol then a lane-aware claim without the flag"],

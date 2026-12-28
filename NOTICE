@@ -9,3 +9,8 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Changes include implementation in Rattle, synthetic-only host interfaces,
 an independent delivery journal and an external test process supervisor.
+
+Provider failure classification, usage limits and Claude model version
+metadata follow the Tico host contracts, which credit T3 Code
+(github.com/pingdotgg/t3code, commit b3b67b31860d).
+Copyright (c) 2026 T3 Tools Inc. MIT License, see licenses/MIT-T3-Code.txt.

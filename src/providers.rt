@@ -8,6 +8,7 @@ mod acp_limit;
 mod claude;
 mod codex;
 mod context;
+mod echo;
 pub mod failure;
 mod goal_log;
 mod guards;
@@ -50,6 +51,7 @@ pub struct Host {
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
     progress: progress::Progress,
+    echo: echo::Echo,
     parking: park::Parking,
     command: bool,
     task_declined: bool,
@@ -188,6 +190,7 @@ impl Host {
             goal_log: goal_log::Reader::default(),
             claude_held: None,
             progress: progress::Progress::default(),
+            echo: echo::Echo::default(),
             parking: park::Parking::default(),
             codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
@@ -489,9 +492,7 @@ fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     if !h.running { return; }
     let frame = req.get("frame");
-    let sid = frame.get("session_id").text();
-    if h.provider == "claude" && h.turns > 1 && !sid.is_empty() && !h.session.is_empty() &&
-        sid != h.session.as_str() { return; }
+    if h.provider == "claude" && h.active && !echo::accepts(h, out, frame) { return; }
     match h.provider.as_str() {
         "codex" => codex::receive(h, out, frame),
         "claude" if h.active => claude::receive(h, out, frame),
@@ -559,6 +560,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
             }
             if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
+            if h.active && h.provider == "claude" { echo::tick(h, &mut out); }
             if h.active && h.provider == "antigravity" { acp::tick(h, &mut out); }
             if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
         }
@@ -586,7 +588,7 @@ pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
-        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity")) { return Vec::new(); }
+        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting())) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

@@ -39,6 +39,11 @@ fn pause(h: &mut Host, out: &mut Vec<Json>, thread: &str, turn: &str) {
 }
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>) {
+    if h.provider == "claude" && !h.active {
+        if h.parkable() { h.echo.park(); }
+        else { h.stop(out, true); }
+        return;
+    }
     if h.provider != "codex" || !h.running || h.closing || h.parking.active { return; }
     h.parking.active = true;
     h.goal_check = None;

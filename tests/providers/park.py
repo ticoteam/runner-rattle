@@ -101,6 +101,63 @@ def release(binary, case):
         compare(len(host.args), 1, "kept process")
 
 
+def echo(binary, case):
+    with fake(binary, "claude", keep=True, session_id="saved") as host:
+        host.send("turn", uuid="first", prompt="main")
+        host.incoming(dict(type="system", subtype="init", session_id="saved"))
+        stub = dict(type="result", subtype="success", num_turns=0, result="")
+        if case == "zero-error":
+            host.incoming(dict(stub, is_error=True, result="Synthetic request refused"))
+            host.send("exit", code=1)
+            compare([e["error"] for e in host.events if e["kind"] == "turn_failed"],
+                    ["Synthetic request refused"], "zero-turn failure")
+            return
+        compare(host.incoming(stub), [], "empty prior result")
+        host.incoming(dict(type="user", isReplay=True, uuid="first"))
+        host.incoming(stub)
+        assert any(e["kind"] == "turn_completed" for e in host.events)
+        compare(host.send("park"), [], "valid handoff")
+        host.events.clear()
+        host.send("turn", uuid="second", prompt="next")
+        assert host.events[0]["warm"]
+        host.send("tick", elapsed_ms=100)
+        frame = dict(type="user", isReplay=True, uuid="second", session_id="saved")
+        if case == "wrong-init":
+            host.incoming(dict(type="system", subtype="init", session_id="other"))
+        elif case == "wrong-echo":
+            host.incoming(dict(frame, session_id="other"))
+        elif case == "mute":
+            host.incoming(dict(frame, parent_tool_use_id="agent"))
+            host.incoming(dict(frame, uuid="first"))
+            host.incoming(dict(type="result", result="stale"))
+            compare(host.send("tick", elapsed_ms=120099), [], "early timeout")
+            host.send("tick", elapsed_ms=120100)
+        else:
+            host.incoming(dict(type="system", subtype="init", session_id="saved"))
+            host.incoming(dict(type="command_lifecycle"))
+            host.incoming(dict(type="system", subtype="status"))
+            host.incoming(dict(type="rate_limit_event", rate_limit_info=dict(rateLimitType="five_hour",
+                                                                              utilization=.12)))
+            assert any(e["kind"] == "rate_limits" for e in host.events)
+            if case == "stale":
+                host.incoming(dict(type="assistant", message=dict(content=[dict(type="text", text="stale")])))
+                host.incoming(dict(type="result", result="stale"))
+            elif case == "compaction":
+                host.incoming(dict(type="system", subtype="compact_boundary"))
+            host.incoming(frame)
+            host.incoming(dict(type="result", result="answer"))
+            compare([e["text"] for e in host.events if e["kind"] == "message"], ["answer"], "own reply")
+            host.send("park")
+            compare(host.closed, int(case != "state"), "can park")
+            return
+        host.incoming(frame)
+        host.incoming(dict(type="result", result="stale"))
+        assert not any(e["kind"] in ("turn_completed", "message") for e in host.events)
+        failure, = [e for e in host.events if e["kind"] == "turn_failed"]
+        assert ("did not take the message" if case == "mute" else "another session") in failure["error"]
+        compare(host.signals, ["TERM"], "close stale host once")
+
+
 class ParkHub(Handler):
     def do_POST(self):
         row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -133,7 +190,7 @@ class ParkHub(Handler):
 
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
-         "codex2", "codex3", "codex4", "codex5")
+         "claude7", "claude8", "claude9", "codex2", "codex3", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
 import json, sys
@@ -186,12 +243,19 @@ for line in sys.stdin:
         emit(type="agent_settled")
     else:
         name = req["message"]["content"][0]["text"]
-        if name in ("claude3", "claude4", "claude6"):
+        if name not in ("claude1", "claude2", "claude5"):
             assert sys.argv[sys.argv.index("--resume") + 1] == thread
         else:
             assert sys.argv[sys.argv.index("--session-id") + 1] == thread
         log(name)
         emit(type="system", subtype="init", session_id="standalone" if name == "claude5" else thread)
+        if name == "claude7":
+            emit(type="user", isReplay=True, uuid="previous")
+            emit(type="result", result="late")
+        if name == "claude8":
+            emit(type="user", isReplay=True)
+        else:
+            emit(type="user", isReplay=True, uuid=req["uuid"])
         emit(type="result", result=name)
 '''
 
@@ -267,14 +331,15 @@ def run(root, binary, hub):
             assert row["outcome"] == ("failed" if case == "codex5" else "completed"), "outcome " + case
             fresh = case.endswith("1") or case == "claude5"
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
-            assert row["timings"]["warm"] == (case in ("codex3", "codex5", "pi2", "pi3", "claude2")), "warm " + case
+            warm = case in ("codex3", "codex5", "pi2", "pi3", "claude2", "claude7")
+            assert row["timings"]["warm"] == warm, "warm " + case
             assert "rotated" not in row and "fallback" not in row
             if not case.startswith("codex"):
                 assert row["text"] == case
         assert (hub.folder / "pi.log").read_text().splitlines() == ["launch", "pi1", "pi2", "pi3"]
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
-            "launch", "claude5", "launch", "claude6"]
+            "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [
             "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
             "launch", "thread/resume", "codex4", "codex5"]
@@ -292,6 +357,9 @@ if __name__ == "__main__":
     for case in ("before", "after", "timeout", "refusal", "paused"):
         release(binary, case)
         print("PASS parked Codex", case)
+    for case in ("zero-error", "mute", "wrong-init", "wrong-echo", "stale", "compaction", "state"):
+        echo(binary, case)
+        print("PASS parked Claude", case)
     for handler in (ParkHub, LifecycleHub):
         with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
             hub.done, hub.count, hub.end, hub.starts = {}, 0, Event(), []

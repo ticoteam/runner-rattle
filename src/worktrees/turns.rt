@@ -1,6 +1,6 @@
 //! Resolve local placement for a turn. Only private generated repositories
 //! configured by the fixture may supply a new task checkout.
-use super::{Answer, Json, assigned, command, storage};
+use super::{Answer, Json, assigned, command, git, storage};
 
 fn plain(name: &str) -> bool {
     storage::component(name) && name.bytes().all(|b|
@@ -29,6 +29,23 @@ fn leaf<'a>(settings: &'a Json, shared: bool) -> &'a str {
     }
     let name = settings.get("folder").text();
     if plain(name) { name } else { "" }
+}
+
+fn retry_empty(root: &str, base: &str, owner: &str, task: &str, spec: &Json) -> Answer<bool> {
+    let _lock = storage::lock(root)?;
+    let Some(previous) = storage::read(&storage::marker(root, task, owner)?)? else { return Ok(false) };
+    if previous.get("checkout_state").text() != "initializing" ||
+        previous.get("path").text() != spec.get("path").text() ||
+        previous.get("branch").text() != spec.get("branch").text() ||
+        previous.get("link_id").text() != spec.get("link_id").text() ||
+        previous.get("checkout_target").text() != previous.get("expected_head").text() {
+        return Ok(false);
+    }
+    let path = storage::place(root, base, spec.get("path").text())?;
+    if storage::exists(&path)? { return Ok(false); }
+    let _gate = crate::repositories::guard(base)?;
+    super::verify(&previous, task, owner, base)?;
+    Ok(git::head(base, "HEAD")? == previous.get("expected_head").text())
 }
 
 pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
@@ -69,16 +86,25 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
         repos.set(owner, Json::string(&base));
         local.set("repos", repos);
     }
-    let checkout = assigned(&local, owner, task)?;
-    if !enabled || task.is_empty() || checkout != base {
-        if checkout == base && settings.get("memory_pass").flag() {
-            return Err("A memory pass needs a separate task checkout".to_string());
-        }
-        return Ok(checkout);
-    }
     let mut spec = Json::new();
     spec.set("path", Json::Text(format!("sessions/bot-{bot}/{task}")));
     spec.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    spec.set("link_id", Json::Text(format!("session-{bot}-{task}")));
+    match assigned(&local, owner, task) {
+        Ok(checkout) => {
+            if !enabled || task.is_empty() || checkout != base {
+                if checkout == base && settings.get("memory_pass").flag() {
+                    return Err("A memory pass needs a separate task checkout".to_string());
+                }
+                return Ok(checkout);
+            }
+        }
+        Err(reason) => {
+            if !enabled || task.is_empty() || !retry_empty(&root, &base, owner, task, &spec)? {
+                return Err(reason);
+            }
+        }
+    }
     let mut worktrees = Json::new();
     worktrees.set(owner, spec);
     local.set("worktrees", worktrees);
@@ -86,7 +112,9 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
     local.set("bot", Json::string(bot));
     // Never run in the main checkout when creation or verification failed.
     command(&local, &["add".to_string(), owner.to_string()])?;
-    assigned(&local, owner, task)
+    let path = assigned(&local, owner, task)?;
+    if path == base { return Err("Task checkout unavailable after setup".to_string()); }
+    Ok(path)
 }
 
 #[test]

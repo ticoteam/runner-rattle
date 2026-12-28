@@ -151,10 +151,6 @@ impl Engine {
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         self.negotiation.begin(body, now);
         self.post_heartbeat(now);
-        if let Some(payload) = self.faults.drain(&self.directory, now) {
-            let call = self.hub.send("runners/errors", "", &payload);
-            schedule(&mut self.requests, "faults", "", call, now);
-        }
         self.beat = now + if self.events.live() { 60_000 } else { 10_000 };
     }
 
@@ -541,9 +537,17 @@ impl Engine {
             if self.events.take("importers") { self.services.hint(); }
             self.services.relays(self.events.relays());
         }
-        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") && !self.has("assignments", "") {
-            let call = self.hub.send("runners/assignments", "", "");
-            schedule(&mut self.requests, "assignments", "", call, now);
+        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") &&
+            !self.has("assignments", "") && !self.has("faults", "") {
+            // Report surviving locations before another maintenance pass can
+            // encounter the same error. Keep active leases moving during I/O.
+            if let Some(payload) = self.faults.drain(&self.directory, now) {
+                let call = self.hub.send("runners/errors", "", &payload);
+                schedule(&mut self.requests, "faults", "", call, now);
+            } else {
+                let call = self.hub.send("runners/assignments", "", "");
+                schedule(&mut self.requests, "assignments", "", call, now);
+            }
         }
         if !self.stopping && matches!(self.assignments, Json::List(_)) {
             self.services.tick(&self.config, &self.assignments, &self.hub, now);
@@ -682,7 +686,7 @@ impl Engine {
                     }
                     crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
                         permitted && !w.interrupted, &mut w.completion);
-                    let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
+                    let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
@@ -861,8 +865,11 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     // Do not seal an interrupted attempt before the first maintenance read
     // settles. The updater observes claimed/running throughout reconciliation.
     // A failed read still permits replay. Admission waits for a valid list.
-    let initial = hub.blocking("runners/assignments", "");
     let mut faults = faults::HealthLog::default();
+    if let Some(payload) = faults.drain(&directory, 0) {
+        let _ = hub.blocking("runners/errors", &payload);
+    }
+    let initial = hub.blocking("runners/assignments", "");
     let assignments = if initial.ok() && matches!(initial.body, Json::List(_)) {
         initial.body
     } else {

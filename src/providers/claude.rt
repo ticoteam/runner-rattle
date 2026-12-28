@@ -62,6 +62,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
         h.start(out, argv);
     }
     let uuid = id(h, req);
+    h.echo.begin(&uuid);
     match h.goal.get("action").text() {
         "" | "continue" => send_user(out, &uuid, &h.prompt, false),
         "pause" | "clear" => send_user(out, &uuid, "/goal clear", false),

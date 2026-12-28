@@ -1,0 +1,91 @@
+//! Attribute Claude output after a parked child changes hands. Replay
+//! from a subagent, another prompt or a bare UUID cannot open this gate.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Echo {
+    id: String,
+    parked: bool,
+    waiting: bool,
+    read: bool,
+    matched: bool,
+    stale: bool,
+    since: Option<u64>,
+}
+
+impl Host {
+    pub fn parkable(&self) -> bool {
+        self.provider != "claude" ||
+            (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted)
+    }
+}
+
+impl Echo {
+    pub(super) fn park(&mut self) {
+        self.parked = true;
+    }
+
+    pub(super) fn begin(&mut self, id: &str) {
+        let kept = self.parked;
+        *self = Echo::default();
+        self.waiting = kept;
+        self.id = id.to_string();
+    }
+
+    pub(super) fn waiting(&self) -> bool { self.waiting }
+}
+
+fn fail(h: &mut Host, out: &mut Vec<Json>, why: &str) {
+    h.echo.waiting = false;
+    h.stop(out, true);
+    if h.interrupted { complete(h, out); }
+    else { finish(h, out, failure(why)); }
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.echo.waiting || h.interrupted { return; }
+    if let Some(started) = h.echo.since {
+        if h.elapsed_ms.saturating_sub(started) >= 120000 {
+            fail(h, out, "Claude's kept process did not take the message within 120 s and was stopped");
+        }
+    } else {
+        h.echo.since = Some(h.elapsed_ms);
+    }
+}
+
+pub(super) fn accepts(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
+    let kind = frame.get("type").text();
+    let subtype = frame.get("subtype").text();
+    let init = kind == "system" && subtype == "init";
+    let sid = frame.get("session_id").text();
+    let replay = kind == "user" && frame.get("isReplay").flag() && frame.get("parent_tool_use_id").text().is_empty();
+    let own = replay && !h.echo.id.is_empty() && frame.get("uuid").text() == h.echo.id.as_str();
+    let session = if h.session.is_empty() { h.thread.as_str() } else { h.session.as_str() };
+    if h.echo.waiting {
+        if (own || init) && matches!(frame.get("session_id"), Json::Text(_)) && sid != session {
+            fail(h, out, "Claude's kept process went on in another session and was stopped");
+            return false;
+        }
+        if !own {
+            if init || kind == "rate_limit_event" { return true; }
+            if !(kind == "command_lifecycle" || (kind == "system" &&
+                !matches!(subtype, "compact_boundary" | "background_tasks_changed"))) {
+                h.echo.stale = true;
+            }
+            return false;
+        }
+        h.echo.waiting = false;
+    }
+    if h.turns > 1 && !sid.is_empty() && !h.session.is_empty() && sid != h.session.as_str() { return false; }
+    if replay {
+        h.echo.matched |= own;
+        h.echo.read = true;
+        h.accepted_turn = true;
+        return false;
+    }
+    // A restored shell can report its own empty success before Claude reads
+    // the first prompt. An error in the same position is still actionable.
+    !(kind == "result" && subtype == "success" && !frame.get("is_error").flag() &&
+        matches!(frame.get("num_turns"), Json::Num(value) if value == "0") &&
+        frame.get("result").text().is_empty() && !h.echo.read)
+}
