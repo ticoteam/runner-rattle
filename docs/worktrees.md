@@ -45,6 +45,23 @@ The 2026-12-28 pass around 13:53–13:58 UTC added Linux directory-only nonblock
 
 [The conflict fixture](../tests/worktrees/conflicts.py) creates an actual Git merge in a generated linked checkout. It compares the checkout bytes, modes, index stages, HEAD and MERGE_HEAD before and after each removal attempt. It includes partial and complete resolutions, selections from each side, changes to line endings, invalid UTF-8 bytes, conflicting operation markers, a bracketed name with a sibling, and additions and deletions. These are cumulative changes within one merge. The implementation conservatively retains any merge in progress. It does not reconstruct an untouched merge, compare against AUTO_MERGE or move unresolved work aside. Unrelated edits and unknown file names can therefore leave a checkout in place longer than the reference.
 
+[The managed retention case](../tests/worktrees/merge_retained.py) isolates the
+input at pinned worktrees.rs 5630. Two untouched conflicts remain open, main
+adds `mainonly` and a user edits the task's `other` after the merge stops.
+The hub requests removal of this checkout and a clean control together. Only
+the control should disappear. A failed removal reports the open operation
+while inspection still sees it. The fixture compares both sets of index
+stages, stage-zero entries, file bytes and modes, task tip, branch, linked
+directory and registration, and the fixture peer's refs. It checks the
+logical index entries, allowing Git to refresh its internal stat cache.
+
+The edited bytes survive **only in the original checkout**. The peer still
+has the old `other`. The pin saves the edit alongside the task versions of
+both conflicts, excludes `mainonly` and removes the checkout. Rattle makes
+no such WIP copy and cannot recover this edit on another machine. The
+merge-tree result parser at 5886 remains a gap. Removal never invokes
+merge-tree or treats an unsupported command as evidence of a safe merge.
+
 [Hosted storage job 161777668512](https://github.com/ticoteam/runner-rattle/actions/runs/52309923019/job/161777668512) at `96e2dc5` passed the CLI FIFO and merge cases on the shared-syntax diagnostic path. The live-turn and expanded error precedence cases came later.
 
 [Hosted storage job 161783351816](https://github.com/ticoteam/runner-rattle/actions/runs/52311609610/job/161783351816) passed the expanded maintenance and live-turn cases on the diagnostic path.

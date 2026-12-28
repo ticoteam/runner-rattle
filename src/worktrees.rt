@@ -232,6 +232,8 @@ fn removal_allowed(config: &Json, current: &Json, row: &Json) -> bool {
         link.stringify() == config.get("synthetic_worktree_links").get(id).stringify()
 }
 
+const OPEN_OPERATION: &str = "Kept worktree with a Git operation in progress";
+
 fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
     let task = row.get("task_id").text();
     if !removal_allowed(config, config, row) {
@@ -245,8 +247,11 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
     }
     let branch = row.get("branch").text();
     let details = git::inspect(base, path, branch)?;
-    if details.get("operation_in_progress").flag() || details.get("dirty").flag() {
-        return Err("Kept worktree with local changes or an in-progress operation".to_string());
+    if details.get("operation_in_progress").flag() {
+        return Err(OPEN_OPERATION.to_string());
+    }
+    if details.get("dirty").flag() {
+        return Err("Kept worktree with local changes".to_string());
     }
     if details.get("kept_ignored").flag() {
         return Err("Kept worktree with ignored files".to_string());

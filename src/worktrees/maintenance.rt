@@ -172,6 +172,9 @@ impl Maintenance {
                     if op == "restore" && reason == "Expected a linked Git worktree" {
                         fail.set("occupied", Json::Flag(true));
                     }
+                    if op == "remove" && reason == super::OPEN_OPERATION {
+                        fail.set("operation", Json::Flag(true));
+                    }
                     self.attempts.set(id, fail);
                 } else {
                     self.attempts.remove(id);
@@ -187,6 +190,9 @@ impl Maintenance {
         }
         let inspection = invoke("inspect");
         if let Ok(row) = &inspection {
+            if self.attempts.get(id).get("operation").flag() && row.get("operation_in_progress").flag() {
+                result.set("error", Json::string(super::OPEN_OPERATION));
+            }
             for key in ["state", "branch", "dirty_files"] {
                 if row.has(key) { result.set(key, row.get(key).clone()); }
             }

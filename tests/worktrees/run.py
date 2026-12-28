@@ -312,7 +312,7 @@ cases = ("primary", "maintenance", "session_sizes", "lanes", "remote", "review",
          "review_race", "departures", "local_departures", "space", "archives", "archive_restart",
          "release", "rebased", "branches", "guidance", "fallback", "memory", "personal", "checkout_wait",
          "checkout_locks", "copy_owners", "notes", "call_memory", "push_credits", "moved",
-         "capacity", "movement", "initialization")
+         "capacity", "movement", "initialization", "merge_retained")
 failed = []
 for case in cases:
     try:

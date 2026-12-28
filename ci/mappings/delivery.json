@@ -243,6 +243,7 @@
   "src/worktrees.rs:5561": ["tests/worktrees/recovery.py", "missing generated publication and snapshot use a fresh fallback from main while preserving the old task branch"],
   "src/worktrees.rs:5584": ["tests/worktrees/recovery.py", "publication fixture missing the recorded head creates neither checkout nor new branch"],
   "src/worktrees.rs:5609": ["tests/worktrees/recovery.py", "older generated publication cannot satisfy two recorded heads including a later commit"],
+  "src/worktrees.rs:5630": ["tests/worktrees/merge_retained.py", "different outcome, managed removal keeps both untouched conflicts and unrelated edit in place without WIP or removal"],
   "src/worktrees.rs:5662": ["tests/worktrees/conflicts.py", "manual resolution without staging preserves MERGE_HEAD and file bytes"],
   "src/worktrees.rs:5690": ["tests/worktrees/conflicts.py", "staged resolution beside unresolved siblings is unchanged"],
   "src/worktrees.rs:5717": ["tests/worktrees/conflicts.py", "modify/delete conflict lacks textual markers and keeps its index stages"],
