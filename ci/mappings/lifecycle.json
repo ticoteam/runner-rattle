@@ -1,4 +1,9 @@
 {
+  "src/follow.rs:2149": ["tests/lifecycle/launch.py","projected launch arguments checked against pinned parser declarations"],
+  "src/follow.rs:2265": ["tests/lifecycle/launch.py","separate unit names and explicit bus settings"],
+  "src/follow.rs:2318": ["tests/lifecycle/launch.py","custom bus and runtime directory"],
+  "src/follow.rs:2350": ["tests/lifecycle/launch.py","bounded diagnostic and no duplicate launch"],
+  "src/follow.rs:2365": ["tests/lifecycle/launch.py","fallback conditioned on KillMode after a bus refusal"],
   "src/follow.rs:2444": ["tests/lifecycle/loopback.py","asynchronous synthetic checkout status during claims, heartbeat and upgrade"],
   "src/follow.rs:2594": ["tests/lifecycle/cases.py","recovery explanations from current generated marks"],
   "src/follow.rs:3004": ["tests/lifecycle/loopback.py","feature-gated entry reporting uses generated boot records"],

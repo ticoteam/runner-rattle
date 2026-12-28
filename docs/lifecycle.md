@@ -27,7 +27,7 @@ Every response gives `blocked`, `active`, `renew_due`, `draining`, `restart_read
 
 ## Supervised loopback endpoints
 
-The integrated runner can opt into update polling with `synthetic_updates: true`. The `updater_url` must be an HTTP loopback address on an unprivileged port. The hub supplies `version` and `features` on `GET /api/v2/runners/desired?kind=docker` or `kind=linux`. The fixture updater answers `GET /status` and accepts a single `version` field on `POST /update`. Docker HTTP 409 means a change is already in progress. The checkout variant uses the same fixture instead of executing an installer. No live updater is supported.
+The integrated runner can opt into update polling with `synthetic_updates: true`. The `updater_url` must be an HTTP loopback address on an unprivileged port. The hub supplies `version` and `features` on `GET /api/v2/runners/desired?kind=docker` or `kind=linux`. The fixture updater answers `GET /status` and accepts `version` on `POST /update`. An opted-in checkout also sends an inert `launch` description. Docker HTTP 409 means a change is already in progress. The checkout variant uses the same fixture instead of executing an installer. No live updater is supported.
 
 The first completed poll opens the claim gate if no update requires it to stay closed. The default interval is ten seconds. A fixture may request `update_poll_ms` down to 100 ms. Sidecar and hub requests are polled alongside other work. Heartbeats include `kind`, `release` and `update` after receiving a desired release response. A per-runner state directory stores `docker-update-hold.json` and checkout deferral records in `update-status.json`. The runner ignores further update launches after shutdown starts.
 
@@ -63,7 +63,7 @@ The reference paths below are relative to the pinned Tico `runner-rs/src`. The c
 | keeper.rs, follow.rs, drain.rs | `boundaries` covers an overlapping stale Docker poll, update wait during a main-branch check, repeated shutdown and update timers and both turn types at a custom deadline. Later `sessions` checks oldest-first disposal and the four-hour background limit. | [Hosted diagnostic passed](https://github.com/ticoteam/runner-rattle/actions/runs/52294826736), checked build pending |
 | lifecycle/guards.rt | Contracts specify generation equality, the exact later of two burst deadlines and permission to control only a live, unstopped turn outside shutdown and drain. The boolean guard test checks all 16 input combinations. These checks do not establish end-to-end concurrency safety. | Pending proof check |
 
-The two TLA+ models have finite bounds. The observations cover the above schedules, with explicit interleavings at call boundaries. They do not prove real-time liveness, process-group cleanup, thread scheduling or behavior under an OS crash. Keeper handles, launch fingerprints, background probes and token clearing are simulated. Native launcher diagnostics, failed-checkout repair, service managers and actual update installation are outside these tests. No installation or real update is attempted.
+The two TLA+ models have finite bounds. The observations cover the above schedules, with explicit interleavings at call boundaries. They do not prove real-time liveness, process-group cleanup, thread scheduling or behavior under an OS crash. Keeper handles, launch fingerprints, background probes and token clearing are simulated. Native launcher execution, failed-checkout repair, service managers and actual update installation are outside these tests. No installation or real update is attempted.
 
 The event transport supports HTTP/1.1 on the synthetic IPv4 loopback address. It accepts numeric cursors. A clean resume re-asks recently consumed hints. A gap asks for work and a heartbeat immediately and schedules the other channels across five to thirty seconds. Jitter is deterministic per registration. A normal four-minute rollover reconnects immediately. A lost connection instead activates a five-to-fifteen-second grace period and bounded exponential retries. The transport does not provide TLS, proxy behavior or an outage backoff shared across services. Hint routing alone does not implement a provider voice session, Git push refresh, screen control or login service. Those features need separate behavioral evidence.
 
@@ -166,3 +166,18 @@ desired requests, exercises both transitions with and without transient
 errors, and withholds completion acceptance until a retry. The HTTP
 comparison is byte-for-byte. The SQLite assertion removes only the two
 internal fields suppressed on the wire.
+
+### Simulated checkout launcher
+
+D99 adds `tests/lifecycle/launch.py` for follow.rs lines 2149, 2265, 2318,
+2350 and 2365. The checkout option `update_launcher` supplies fixture values
+for `root`, `python`, `started`, `owned_roots`, `uid` and `env`. A loopback
+sidecar receives argument and environment descriptions and returns invented
+command results. The tests read literal parser declarations from the pinned
+updater's syntax tree and check manager selection, per-attempt unit names,
+an explicit bus, fallback only after a safe KillMode response, and bounded
+diagnostics in a disposable update log. Pending hosted verification.
+
+Neither the updater nor a service manager runs. The tests do not exercise the
+process lock probe, parser selection between checkouts, detached process
+survival or real repair.

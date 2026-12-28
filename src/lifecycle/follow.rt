@@ -1,5 +1,6 @@
 // Simulate /status and /update independently. A poll can remain in flight
 // across a launch, and the reply may describe the pre-launch endpoint.
+mod launch;
 mod remote;
 pub use remote::Remote;
 

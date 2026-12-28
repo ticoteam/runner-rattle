@@ -4,6 +4,7 @@
 use crate::hub::{Call, Hub, Reply};
 use crate::json::Json;
 use super::{Follower, number_or, refusal};
+use super::launch::{Launcher, Step};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -97,6 +98,7 @@ pub struct Remote {
     desired: Option<Call>,
     status: Option<Call>,
     launch: Option<Call>,
+    launcher: Option<Launcher>,
     version: String,
     status_epoch: u64,
     saved_retry: u64,
@@ -117,9 +119,10 @@ impl Remote {
         let runner = config.get("runner_id").text();
         let enabled = config.get("synthetic_updates").flag() && !runner.is_empty() &&
             runner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let directory = format!("state-{}", runner);
         Self {
-            enabled, sidecar: Hub::new(config.get("updater_url").text()).ok(),
-            directory: format!("state-{}", runner), loaded: false, initial: true,
+            enabled, launcher: Launcher::new(config, &directory), sidecar: Hub::new(config.get("updater_url").text()).ok(),
+            directory, loaded: false, initial: true,
             publish: false, every: number_or(config, "update_poll_ms", 10_000).max(100),
             next: 0, desired: None, status: None, launch: None, version: String::new(),
             status_epoch: 0, saved_retry: 0, answered: false, main: None,
@@ -233,21 +236,60 @@ impl Remote {
         self.initial = false;
     }
 
+    fn post(&mut self, command: Option<Json>) {
+        let Some(api) = &self.sidecar else { return };
+        let mut body = Json::new();
+        body.set("version", Json::string(&self.version));
+        if let Some(command) = command { body.set("launch", command); }
+        self.launch = Some(api.sidecar("/update", &body.stringify()));
+    }
+
+    // The epoch moves only when the whole start settles. Until then the next
+    // request is in flight, so no poll can adopt another release or status.
+    fn step(&mut self, f: &mut Follower, step: Step, now: u64) {
+        let why = match step {
+            Step::Send(command) => return self.post(Some(command)),
+            Step::Started => {
+                f.epoch += 1;
+                f.endpoint.launches += 1;
+                self.started(f);
+                self.next = now.saturating_add(self.every);
+                return;
+            }
+            Step::Refused(why) => why,
+        };
+        f.epoch += 1;
+        // The reason itself is the cause, so a different failure starts a
+        // new count of repeats.
+        let cause: String = why.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(250).collect();
+        self.refused(f, &cause, &why, now);
+        if let Some(launcher) = &self.launcher { launcher.log(&f.error); }
+        self.next = now.saturating_add(self.every);
+    }
+
+    fn started(&self, f: &mut Follower) {
+        f.state = "updating";
+        f.error.clear();
+        f.endpoint.alive = true;
+    }
+
+    fn refused(&self, f: &mut Follower, cause: &str, why: &str, now: u64) {
+        f.retry.defer(&self.version, now, cause, why);
+        f.error = f.retry.note.clone();
+        f.state = if f.retry.blocked { "blocked" } else { "deferred" };
+    }
+
     fn result(&mut self, f: &mut Follower, reply: Reply, now: u64) {
         f.epoch += 1;
         if reply.ok() || (f.docker && reply.status == 409) {
             if reply.status != 409 { f.endpoint.launches += 1; }
-            f.state = "updating";
-            f.error.clear();
-            f.endpoint.alive = true;
+            self.started(f);
         } else if f.docker {
             f.state = "failed";
             f.error = format!("could not start the update: {}", refusal(reply.status));
             f.endpoint.alive = false;
         } else {
-            f.retry.defer(&self.version, now, "launcher", &refusal(reply.status));
-            f.error = f.retry.note.clone();
-            f.state = if f.retry.blocked { "blocked" } else { "deferred" };
+            self.refused(f, "launcher", &refusal(reply.status), now);
         }
         self.next = now.saturating_add(self.every);
     }
@@ -257,7 +299,13 @@ impl Remote {
         if !self.enabled { return false; }
         let mut looked = false;
         if !self.loaded { self.initialize(f, now); }
-        if let Some(reply) = receive(&mut self.launch) { self.result(f, reply, now); }
+        if let Some(reply) = receive(&mut self.launch) {
+            let step = self.launcher.as_mut().map(|launcher| launcher.advance(&reply));
+            match step {
+                Some(step) => self.step(f, step, now),
+                None => self.result(f, reply, now),
+            }
+        }
         if let Some(reply) = receive(&mut self.status) { self.status_answer(f, reply, now); }
         if let Some(reply) = receive(&mut self.main) {
             self.checkout = if reply.ok() { standing(reply.body.get("checkout")) } else { None };
@@ -301,11 +349,13 @@ impl Remote {
             }
         }
         if let Some(target) = f.queued.take() {
-            if let Some(api) = &self.sidecar {
+            if self.sidecar.is_some() {
+                let step = self.launcher.as_mut().map(|launcher| launcher.begin(&target));
                 self.version = target;
-                let mut body = Json::new();
-                body.set("version", Json::string(&self.version));
-                self.launch = Some(api.sidecar("/update", &body.stringify()));
+                match step {
+                    Some(step) => self.step(f, step, now),
+                    None => self.post(None),
+                }
             }
         }
         if self.launch.is_none() && self.status.is_none() && self.desired.is_none() && now >= self.next {

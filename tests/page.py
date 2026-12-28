@@ -17,7 +17,12 @@ root = Path(os.environ["HOME"])
 cwd = Path.cwd()
 assert cwd == Path(os.environ["HUB_WORKSPACE"]) == Path(os.environ["TICO_PROJECTS_DIR"])
 assert "TICO_LEASE_FILE" not in os.environ
-assert {p.name for p in cwd.iterdir()} == {".tico-make-page-attempt"}
+sessions = Path(sys.argv[sys.argv.index("--session-dir") + 1]).resolve(strict=True)
+assert sessions == cwd / "runtime/pi-sessions/assistant"
+assert {str(p.relative_to(cwd)) for p in cwd.rglob("*")} == {
+    ".tico-make-page-attempt", "runtime", "runtime/pi-sessions", "runtime/pi-sessions/assistant"}
+assert not any(p.is_symlink() for p in cwd.rglob("*"))
+(sessions / "page.jsonl").write_text("synthetic page session")
 aid = (cwd / ".tico-make-page-attempt").read_text()
 session = sys.argv[sys.argv.index("--session-id") + 1]
 for line in sys.stdin:
