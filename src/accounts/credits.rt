@@ -1,5 +1,6 @@
 //! Synthetic Claude usage windows and reset options. Grant identifiers
 //! remain local. All comparisons use UTC seconds on the 1970–2099 clock.
+//! The pinned Tico claude_login.rs credits T3 Code (MIT) for the reset rules.
 use super::{Json, report::{ordinary, stamp}};
 
 #[test]
@@ -78,14 +79,16 @@ fn expiry(seconds: u64) -> Json {
 fn credits(block: &Json, now: u64) -> Json {
     if !block.get("eligible").flag() { return Json::Null; }
     let mut rows: Vec<(usize, u64, u64)> = Vec::new();
-    let mut next = None;
+    let mut next: Option<u64> = None;
     let mut total = 0;
     for grant in block.get("grants").list().iter().take(100) {
         let id = grant.get("id").text();
-        let count = grant.get("resets_left").number().min(1000);
+        let Json::Num(left) = grant.get("resets_left") else { continue };
+        let Ok(left) = left.parse::<u64>() else { continue };
+        let count = left.min(1000);
         if id.is_empty() || id.len() > 40 || !id.bytes().all(|c| c.is_ascii_lowercase() ||
             c.is_ascii_digit() || c == b'-' || c == b'_') || !grant.get("usable_now").flag() ||
-            grant.get("paused").flag() || count == 0 { continue; }
+            grant.get("paused").flag() { continue; }
         let at = match grant.get("ends_at") {
             Json::Null => u64::MAX,
             Json::Text(value) => {
@@ -95,13 +98,14 @@ fn credits(block: &Json, now: u64) -> Json {
             }
             _ => continue,
         };
-        if id == block.get("next_grant_id").text() { next = Some(at); }
+        if next.is_none() && id == block.get("next_grant_id").text() { next = Some(at); }
+        if count == 0 { continue; }
         let index = kind(grant);
         total += count;
         if let Some(row) = rows.iter_mut().find(|r| r.0 == index && r.1 == at) { row.2 += count; }
         else { rows.push((index, at, count)); }
     }
-    let Some(next) = next else { return Json::Null };
+    let Some(next) = next.filter(|_| total > 0) else { return Json::Null };
     rows.sort();
     let mut options = Vec::new();
     for (index, end, count) in rows {
@@ -119,7 +123,8 @@ fn credits(block: &Json, now: u64) -> Json {
 }
 
 fn window(value: &Json) -> Option<Json> {
-    let raw = if value.has("utilization") { value.get("utilization") } else { value.get("percent") };
+    let raw = [value.get("utilization"), value.get("percent")].into_iter()
+        .find(|v| matches!(v, Json::Num(_)))?;
     let Json::Num(text) = raw else { return None };
     let amount = text.parse::<f64>().ok()?;
     if !amount.is_finite() { return None; }

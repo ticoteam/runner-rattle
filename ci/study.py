@@ -17,7 +17,7 @@ assert cache in ("cold", "warm", "runtime") and round_id in range(1, 6)
 dest = Path("measurements")
 dest.mkdir(exist_ok=True)
 parts = ("debug", "unit", "tests", "edit", "proof", "optimized", "validation")
-part = sys.argv[1] if len(sys.argv) == 2 else None
+part = sys.argv[1] if __name__ == "__main__" and len(sys.argv) == 2 else None
 assert part is None or (part in parts and cache in ("cold", "warm"))
 resume = part is not None and part != "debug"
 store = Path(os.environ["RUNNER_TEMP"]) / "study-cache"

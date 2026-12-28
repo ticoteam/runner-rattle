@@ -111,7 +111,9 @@ def dependency_checks():
                 order.clear()
                 study.failures.clear()
                 study.binaries.clear()
-                study.profile()
+                study.summary = {}
+                for step in study.parts:
+                    study.profile(step)
                 assert included <= set(order) and excluded.isdisjoint(order)
                 assert {f["phase"] for f in study.failures} == refusals
             refusals = {"runtime-suite", "overlap-1", "http-10-fixed"}

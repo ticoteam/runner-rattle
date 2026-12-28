@@ -310,6 +310,13 @@ impl Worker {
             }
             let turn = state.get("turn");
             let question = turn.get("id").text();
+            // A Call is created before it writes the request. Start the
+            // idle backstop on receipt of an empty ready answer, so neither
+            // scheduling nor transport time consumes the quiet interval.
+            // A matching hint during the call has already set next to zero.
+            if self.voice.phase == "ready" && question.is_empty() && self.voice.next != 0 {
+                self.voice.next = now.saturating_add(interval);
+            }
             if !self.voice.question.is_empty() {
                 if self.voice.question.as_str() != question {
                     self.voice.cancel_at = Some(now);

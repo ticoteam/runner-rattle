@@ -134,3 +134,5 @@ folders missing their receipt, changed identities, unfamiliar owners, different
 devices and oversized trees stay for review. State directories are per runner.
 Descriptor and inode checks assume a cooperating writer, no adversarial mounts
 and supervisor cleanup of orphans. The test uses fake processes only.
+
+The [Claude reset fixtures](../tests/accounts/credits.py) supplement the usage cases at claude_login.rs 1077–1221. An unusable utilization falls back to numeric percent. The first matching usable grant determines the next expiry, even if spent. Only positive counts enter the grouped options and total. Zero total hides the block. Readings are synthetic and bounded to the existing date range. The heartbeat exposes the accepted time windows and omits individual grant IDs. The separate usage HTTP contract at line 1232 needs its own transport evidence.

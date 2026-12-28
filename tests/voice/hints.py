@@ -68,8 +68,10 @@ class VoiceHub(Handler):
                 elif count == 2:
                     state["turn"] = dict(id="spoken", text="first", notes="agenda")
                 elif count == 3:
-                    # No second push. The 3 s backstop must still make progress.
-                    pass
+                    # Force the local call creation and empty answer to be
+                    # separated. No second push. Keep the 3 s idle backstop.
+                    time.sleep(.35)
+                    h.answered = time.monotonic()
                 else:
                     state["closed"] = True
             elif op == "inputs?voice=busy" and len(h.ready) == 2:
@@ -118,6 +120,7 @@ with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         delay = hub.ready[1] - hub.target
         backup = hub.ready[3] - hub.ready[2]
         assert 0 <= delay < 1.5 and backup >= 2.9, (delay, backup)
+        assert hub.ready[3] - hub.answered >= 2.9, (backup, hub.ready[3] - hub.answered)
         assert len(hub.rows) == hub.result["last_seq"]
         messages = [r["payload"] for r in hub.rows.values() if r["kind"] == "message"]
         assert len(messages) == 1 and messages[0]["voice_turn"] == "spoken"
