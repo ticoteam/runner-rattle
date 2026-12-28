@@ -10,7 +10,7 @@ pub use manager::Manager;
 use crate::json::Json;
 use crate::process;
 use std::fs;
-pub use safety::guard;
+pub use safety::{guard, Gate};
 
 type R<T> = Result<T, String>;
 

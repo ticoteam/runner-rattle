@@ -5,6 +5,7 @@ use super::{archive, files};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+mod intake;
 
 const MAX: u64 = 25 * 1024 * 1024;
 
@@ -140,7 +141,7 @@ fn git(root: &str, args: &[&str]) -> Option<String> {
 // The commit date applies only to unchanged tracked files. A missing or
 // uninspectable Git checkout always falls back to filesystem times.
 struct History {
-    _guard: File,
+    _guard: crate::repositories::Gate,
     tracked: String,
     changed: String,
 }

@@ -104,4 +104,6 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D8 13:20–13:21 | [5ff6103](https://github.com/ticoteam/runner-rattle/actions/runs/52303532959/job/161756066751) | Barrier and contract checks passed. The C helper reduced combined runner and adapter PSS by 83.6% at 30 providers in one diagnostic observation. Wall time rose by 0.086 seconds. See [performance](performance.md). Full core outcome still pending. |
 | D9 13:23 | Integration | Compare routine instructions against playbook copies using Unicode matches with popular-character suppression. Add subprocess Git drain and cancellation cases, managed repository settings, assignment-driven harness checks, simulated MCP availability and rejection feedback. |
 
+| D9 13:23–13:24 | [b44480a](https://github.com/ticoteam/runner-rattle/actions/runs/52304142131) | Compilation failed. The Git gate now releases its lock explicitly on drop. The artifact scanner still stored a plain File. Export the ownership guard and retain it for the scan. No behavior result from this revision. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.
