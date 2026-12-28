@@ -48,7 +48,7 @@
   "src/disk_clean.rs:3614": ["tests/disk/run.py", "task_locks changes the active parent lane or adds another bot reviewing a task in a live recheck snapshot"],
   "src/disk_clean.rs:3642": ["tests/disk/run.py", "task_locks takes the generated CLI registry flock, checks skipped deletion, then succeeds once released with repeated link names"],
   "src/disk_clean.rs:3694": ["tests/disk/urgent.py", "low-space retry exercises generated Git checkouts with requested done and declined links, queued, reopened, changed and unpushed controls"],
-  "src/disk_clean.rs:3750": ["tests/disk/traffic.py", "two generated open session checkouts, idle release stops at synthetic target, already sufficient and changed snapshot controls plus disk heartbeat"],
+  "src/disk_clean.rs:3750": ["tests/disk/traffic.py", "idle release stops at synthetic target, changed snapshot, real linked removals beside staged and unstaged drafts and an unpublished commit, then recreation"],
   "src/disk_clean.rs:5309": ["tests/disk/traffic.py", "actual heartbeat uses distinct synthetic names and device IDs, omits interrupted observations and validates compact projection"],
   "src/repositories.rs:3441": ["tests/repositories/mirrors.py", "opt-in generated bare mirror with missing refs and a single published packed main is retained before cloning, with repeat refusal"],
   "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],

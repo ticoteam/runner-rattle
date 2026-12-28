@@ -177,8 +177,79 @@ def sessions():
     print("disk heartbeat stopped at first sufficient sample and retained checkouts on revised evidence")
 
 
+def mixed_reclamation():
+    """Keep real drafts on disk while unlinking two eligible Git worktrees."""
+    from capacity import PI, run as start
+    from lanes import git
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+        root = Path(directory)
+        repo = root / "projects/bot-cap"
+        repo.mkdir(parents=True)
+        git(root, repo.name, "init", "-q", "-b", "main")
+        data = b"regular fixture\n" * 4096
+        (repo / "tracked").write_bytes(data)
+        git(root, repo.name, "add", "--", "tracked")
+        git(root, repo.name, "commit", "-qm", "base")
+        seed = git(root, repo.name, "rev-parse", "HEAD").strip()
+        (root / "fake").mkdir()
+        (root / "fake/pi.py").write_text(PI)
+        keys = ("draft", "history", "unused-a", "unused-b")
+        config = dict(synthetic_session_checkouts=True, repos=dict(cap="projects/bot-cap"),
+                      closed_tasks=dict.fromkeys(keys, False))
+        create = dict(config, runner_id="create", projects_dir="projects", token="synthetic", free_bytes=5*GB)
+        start(BINARY, "supervisor.py", root, create, [("initial-" + k, k, True) for k in keys])
+        parent = root / "projects/sessions/bot-cap"
+        draft, history = parent / "draft", parent / "history"
+        (draft / "tracked").write_text("staged notes\n")
+        git(root, "sessions/bot-cap/draft", "add", "tracked")
+        (draft / "tracked").write_bytes(b"later draft\x00\n")
+        (draft / "loose").write_bytes(b"loose notes\n")
+        (history / "tracked").write_text("unpublished\n")
+        git(root, "sessions/bot-cap/history", "commit", "-qam", "local only")
+        unpublished = git(root, "sessions/bot-cap/history", "rev-parse", "HEAD").strip()
+        assert unpublished != seed
+        admins, blocks = {}, 0
+        for name in keys:
+            path = parent / name
+            admins[name] = Path((path / ".git").read_text().strip().removeprefix("gitdir: "))
+            for entry in (path, admins[name] / "index", admins[name] / "logs/HEAD"):
+                os.utime(entry, (1000, 1000))
+            if name.startswith("unused"):
+                info = (path / "tracked").stat()
+                assert info.st_nlink == 1 and info.st_size == len(data)
+                blocks += info.st_blocks
+        config["synthetic_session_review"] = dict(low_disk=True, apply=True, now_s=1_800_000_000,
+            disk_budget=True, held=[], open_heads={"cap/" + key: seed for key in keys})
+        target = 20*GB
+        request = dict(op="apply", total_bytes=100*GB, free_bytes=GB, now=int(time.time()),
+                       held=[], mounts=[], keep=[], assigned=[], worktrees=[],
+                       volume_samples=[dict(sample("workspace", 1), free_after_bytes=target-8192)],
+                       idle_free_samples=[target-4096, target])
+        result = run(root, request, config, session="low")
+        assert result["freed_bytes"] == 2*len(data), result
+        assert result["classes"] == [dict(kind="idle_session_worktree", bytes=2*len(data),
+                                          count=2, reclaimed_bytes=8192)], result
+        for name in keys:
+            branch = "refs/heads/rattle-session/cap/" + name
+            expected = unpublished if name == "history" else seed
+            assert git(root, repo.name, "rev-parse", branch).strip() == expected
+            present = name in ("draft", "history")
+            assert (parent / name).exists() == present and admins[name].exists() == present
+        assert git(root, "sessions/bot-cap/draft", "show", ":tracked") == "staged notes\n"
+        assert (draft / "tracked").read_bytes() == b"later draft\x00\n"
+        assert (draft / "loose").read_bytes() == b"loose notes\n"
+        assert (history / "tracked").read_text() == "unpublished\n"
+        assert git(root, repo.name, "show", unpublished + ":tracked") == "unpublished\n"
+        print("two linked directories and registrations removed, retained drafts and local commit",
+              dict(logical_bytes=2*len(data), allocated_before=512*blocks, simulated_free_delta=8192))
+        start(BINARY, "supervisor.py", root, create, [("restored", "unused-a", True)])
+        assert (parent / "unused-a/tracked").read_bytes() == data
+        assert not (parent / "unused-b").exists()
+
+
 if __name__ == "__main__":
     exercise()
     sessions()
+    mixed_reclamation()
     import urgent
     urgent.exercise(BINARY, REQUEST, HEARTBEAT)
