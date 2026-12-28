@@ -69,12 +69,32 @@ pub(super) fn save(config: &Json, bot: &str, task: &str, path: &str, marker: &st
         return None;
     }
     let reference = format!("refs/rattle/session-wip/{runner}/{bot}/{task}");
-    if git::optional(base, &reference).ok()?.is_some() { return None; }
+    let receipt = format!("state-{runner}/session-archive-{}-{bot}-{task}.json", bot.len());
+    let previous = storage::read(&receipt).ok()?;
+    let existing = git::optional(base, &reference).ok()?;
+    if existing.is_some() && previous.is_none() { return None; }
     let before = files(path, marker)?;
-    let saved = call(path, &["stash", "create"])?;
+    let location = fs::symlink_metadata(path).ok()?;
+    let mut record = Json::new();
+    record.set("reference", Json::string(&reference));
+    record.set("admin", permit.get("admin").clone());
+    record.set("directory", Json::Text(format!("{}-{}", location.dev(), location.ino())));
+    record.set("head", Json::string(head));
+    record.set("files", Json::uint(before.len() as u64));
+    let saved = if let Some(item) = &previous {
+        if item.get("phase").text() != "pending" { return None; }
+        item.get("object").text().to_string()
+    } else {
+        call(path, &["stash", "create"])?
+    };
     let sha = saved.trim();
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        existing.as_deref().is_some_and(|old| old != sha) ||
         git::head(path, &format!("{sha}^1")).ok()? != head { return None; }
+    record.set("object", Json::string(sha));
+    record.set("phase", Json::string("pending"));
+    let pending = record.stringify();
+    if previous.as_ref().is_some_and(|item| item.stringify() != pending) { return None; }
     for (name, staged, working) in &before {
         let index = call(path, &["rev-parse", "--verify", &format!("{sha}^2:{name}")])?;
         let data = call(path, &["rev-parse", "--verify", &format!("{sha}:{name}")])?;
@@ -82,7 +102,19 @@ pub(super) fn save(config: &Json, bot: &str, task: &str, path: &str, marker: &st
     }
     if before != files(path, marker)? || git::head(path, "HEAD").ok()? != head ||
         git::named(path).ok()? != format!("rattle-session/{bot}/{task}") { return None; }
-    call(path, &["update-ref", &reference, sha, &"0".repeat(40)])?;
-    if git::head(base, &reference).ok()? != sha { return None; }
+    // Persist the verified object and ownership before changing any ref.
+    // A lost Git reply can be confirmed without creating a second object.
+    if previous.is_none() {
+        regular::write(&receipt, pending.as_bytes(), 4096, true).ok()?;
+    }
+    if regular::text(&receipt, 4096).ok()? != pending { return None; }
+    if existing.is_none() {
+        call(path, &["update-ref", &reference, sha, &"0".repeat(40)])?;
+    }
+    if git::head(base, &reference).ok()? != sha || regular::text(&receipt, 4096).ok()? != pending {
+        return None;
+    }
+    record.set("phase", Json::string("confirmed"));
+    regular::write(&receipt, record.stringify().as_bytes(), 4096, false).ok()?;
     Some(())
 }

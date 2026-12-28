@@ -1,4 +1,10 @@
 {
+  "src/instructions.rs:334": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes replaces an old section and preserves surrounding content"],
+  "src/instructions.rs:362": ["src/bot_files/standing.rt", "template_spans_preserve_unrelated_lines tests wrapped steps, CRLF numbering, notes and archived addresses"],
+  "src/instructions.rs:430": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes checks both memory variants and selected standing lines"],
+  "src/instructions.rs:452": ["src/bot_files/standing.rt", "both generated variants retain comment questions and versioned approval syntax"],
+  "src/instructions.rs:463": ["src/bot_files/standing.rt", "both variants retain the actor marker for a comment on a task"],
+  "src/instructions.rs:485": ["src/bot_files/standing.rt", "both variants replace an old word limit and retain the original heading and tail"],
   "src/warm.rs:186": ["src/turn/environment.rt", "dropped_fixture_labels_are_revoked_without_recreating_a_removed_home returns revoke error for directory collision. Worker::revoke_material kills without grace"],
   "src/warm.rs:195": ["src/turn/environment.rt", "drop blanks the ordinary label"],
   "src/warm.rs:208": ["src/turn/environment.rt", "drop unlinks an unblankable label, using pending file collision instead of privileged ownership"],

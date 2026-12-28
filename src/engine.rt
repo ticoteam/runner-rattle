@@ -1188,7 +1188,7 @@ impl Engine {
             }
             if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
                 let mut req = row.clone();
-                if row.get("op").text() == "eof" { req.set("elapsed_ms", Json::uint(now)); }
+                if matches!(row.get("op").text(), "in" | "eof") { req.set("elapsed_ms", Json::uint(now)); }
                 if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
                 if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
                     req.get("frame").get("type").text() == "fixture_background_kept" {

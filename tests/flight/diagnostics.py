@@ -210,6 +210,7 @@ for turn in ("earlier", "current"):
     emit(method="turn/started", params=dict(threadId="shared", turn=dict(id=turn)))
     if turn == "earlier":
         item(turn, "started", type="commandExecution", id="stale", command="demo")
+        item(turn, "started", type="commandExecution", id="gone", processId="lost", command="demo")
     else:
         item("earlier", "completed", type="commandExecution", id="stale", status="failed",
              command="demo", aggregatedOutput="stale-result", exitCode=2)
@@ -226,6 +227,8 @@ for turn in ("earlier", "current"):
         item(turn, "completed", type="mcpToolCall", id="mcp", server="sample", tool="demo", status="failed",
              arguments=dict(path="opaque-input"), result=dict(content=[dict(text="server-result")]))
     emit(method="turn/completed", params=dict(threadId="shared", turn=dict(id=turn, status="completed")))
+    if turn == "earlier":
+        emit(id=receive("thread/backgroundTerminals/list"), result=dict(data=[dict(processId="retained")]))
 sys.stdin.read()
 '''
 
@@ -239,13 +242,19 @@ class Captured(Handler):
         if any(x.encode() in raw for x in [OLD, NEW, "stale-result", "second-copy", "unused-result", "opaque-input"]):
             hub.leaked = True
         if action == "claim" and len(hub.done) == hub.started and hub.started < 2:
+            if hub.started and not hub.kept:
+                return self.reply({})
             aid, mask = [("earlier", OLD), ("current", NEW)][hub.started]
             hub.started += 1
             return self.reply(dict(attempt=dict(id=aid, bot="demo", prompt=aid, thread_id="shared", lease_seconds=60,
                              config=dict(runtime="codex"), redact_values=[mask])))
         if action == "heartbeat":
+            if row.get("kept_sessions") == ["earlier"]:
+                hub.kept = True
             return self.reply(dict(turns_at_once=1, run_diagnostics=True))
         if action == "events":
+            hub.interrupted.extend((aid, e["payload"]["item_id"]) for e in row["events"]
+                                   if e["kind"] == "tool" and e["payload"].get("status") == "interrupted")
             if any(x in raw for x in (b"output_tail", b"command", b"-result", b"oldline")):
                 hub.leaked = True
             return self.reply(dict(ack_seq=row["events"][-1]["seq"]))
@@ -262,6 +271,7 @@ class Captured(Handler):
 
 
 def calls(root, binary, hub):
+    hub.kept, hub.interrupted = False, []
     (root / "fake").mkdir()
     (root / "fake/codex.py").write_text(CALLS)
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="calls", keep_warm=True,
@@ -272,6 +282,7 @@ def calls(root, binary, hub):
     try:
         check(hub.finished.wait(30), f"missing calls jobs={len(hub.done)} calls={len(hub.tools)}")
         check(all(row["outcome"] == "completed" for row in hub.done.values()), "warm continuation")
+        check(hub.kept and hub.interrupted == [("earlier", "gone")], "terminal owner and lost command")
         check(not hub.leaked, "stale, repeated or private result")
         rows = {item["item_id"]: item for item in hub.tools}
         check(len(hub.tools) == 3 and set(rows) == {"ui", "node", "mcp"}, "accepted failures only")

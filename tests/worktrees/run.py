@@ -320,6 +320,8 @@ import space
 space.exercise(BINARY, HOST)
 import archives
 archives.exercise(BINARY, HOST)
+import archive_restart
+archive_restart.exercise(BINARY, HOST)
 import release
 release.exercise(BINARY, HOST)
 import rebased

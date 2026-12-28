@@ -729,6 +729,79 @@ def skill_root(program, provider):
             compare(args[args.index(key) + 1], path, "skill path")
 
 
+def codex_terminals(program, case):
+    with fake(program, "codex") as host:
+        host.send("turn", prompt="one")
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="t"))
+        host.ack("turn/start", turn=dict(id="a"))
+        def item(key, pid="", ended=False):
+            spec = dict(type="commandExecution", id=key, command="demo synthetic-marker")
+            if pid:
+                spec["processId"] = pid
+            action = "item/completed" if ended else "item/started"
+            host.incoming(dict(method=action, params=dict(threadId="t", turnId="a", item=spec)))
+        item("one")
+        item("one", "known")
+        item("two")
+        compare([e["item_id"] for e in host.events if e["kind"] == "tool"], ["one", "two"], "one start per item")
+        if case == "settled":
+            item("one", ended=True)
+            item("two", ended=True)
+        pos = len(host.events)
+        if case == "failed":
+            host.incoming(dict(method="error", params=dict(threadId="t", turnId="a", error=dict(message="declined"))))
+        else:
+            host.incoming(dict(method="turn/completed", params=dict(threadId="t", turn=dict(id="a", status="completed"))))
+        expected = "turn_failed" if case == "failed" else "turn_completed"
+        if case == "settled":
+            compare(host.frames[-1]["method"], "turn/start", "no extra RPC")
+            compare(host.events[-1]["kind"], expected, "already settled")
+            return
+        request = host.frames[-1]
+        method = "thread/backgroundTerminals/list"
+        compare(request["method"], method, "terminal list")
+        compare(request["params"], dict(threadId="t"), "owner thread")
+        compare(host.events[pos:], [], "hold terminal event")
+        host.send("turn", prompt="blocked", expect_refusal=True)
+        closed = []
+        if case == "timeout":
+            compare(host.send("tick", elapsed_ms=9999), [], "full wait")
+            host.send("tick", elapsed_ms=10000)
+        elif case == "exit":
+            host.send("exit", code=7)
+        elif case == "refused":
+            host.incoming(dict(id=request["id"], error=dict(message="not supported")))
+        elif case == "malformed":
+            host.ack(method, data=[{}])
+        elif case in ("paged", "loop"):
+            host.ack(method, data=[], nextCursor="second")
+            compare(host.frames[-1]["params"], dict(threadId="t", cursor="second"), "next page")
+            compare(host.events[pos:], [], "no partial settlement")
+            compare(host.incoming(dict(id=request["id"], result=dict(data=[]))), [], "ignore prior page")
+            if case == "loop":
+                host.ack(method, data=[], nextCursor="second")
+            else:
+                host.ack(method, data=[dict(processId="known")], nextCursor=None)
+                closed = [("two", "interrupted")]
+        elif case == "unclaimed":
+            host.ack(method, data=[dict(processId="other")])
+            closed = [("one", "interrupted")]
+        else:
+            if case == "raced":
+                item("one", ended=True)
+            host.ack(method, data=[])
+            closed = [("one", "completed" if case == "raced" else "interrupted"), ("two", "interrupted")]
+        rows = host.events[pos:]
+        compare(len(rows), len(closed) + 1, "exact tool endings")
+        compare([(r["item_id"], r["status"]) for r in rows[:-1]], closed, "command dispositions")
+        compare(rows[-1]["kind"], expected, "terminal ordered last")
+        for row in rows:
+            compare((row["thread_id"], row["turn_id"]), ("t", "a"), "held turn")
+            check("synthetic-marker" not in json.dumps(row), "private command in terminal event")
+        compare(host.incoming(dict(id=request["id"], result=dict(data=[]))), [], "late terminal response")
+
+
 def codex_compact(program, case):
     with fake(program, "codex", supervised=True) as host:
         host.send("turn", prompt="/compact")
@@ -2458,6 +2531,8 @@ def main(program, fixtures=None):
     cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
     cases += [("codex/compact/" + k, codex_compact, k) for k in
               ("early", "item", "interrupted", "timeout", "exit")]
+    cases += [("codex/terminals/" + k, codex_terminals, k) for k in
+              ("empty", "settled", "paged", "loop", "unclaimed", "failed", "raced", "timeout", "exit", "refused", "malformed")]
     cases += [("codex/context/" + (k or "unknown"), codex_context, k) for k in
               ("", "0.170.2", "0.171.0", "1.0.0")]
     cases += [("codex/options/" + k, codex_options, k) for k in

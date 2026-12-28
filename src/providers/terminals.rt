@@ -1,0 +1,143 @@
+//! A turn can end before Codex accounts for all command items. Keep its
+//! terminal event with the same owner until the terminal list is complete.
+//! The original command line never enters this table.
+use super::{Host, Json, emit, rpc, s, send, tag};
+
+const PAGE_LIMIT: usize = 32;
+const ITEM_LIMIT: usize = 1024;
+const DEADLINE_MS: u64 = 10000;
+
+struct Command {
+    thread: String,
+    turn: String,
+    id: String,
+    process: String,
+    interrupted: Json,
+}
+
+struct Pending {
+    call: u64,
+    started: u64,
+    thread: String,
+    turn: String,
+    event: Json,
+    live: Vec<String>,
+    cursors: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Commands {
+    open: Vec<Command>,
+    pending: Option<Pending>,
+    overflow: bool,
+}
+
+impl Commands {
+    pub(super) fn busy(&self) -> bool { self.overflow || !self.open.is_empty() }
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub(super) fn complete(&mut self, params: &Json) {
+        let item = params.get("item");
+        if item.get("type").text() != "commandExecution" { return; }
+        self.open.retain(|c| c.thread != params.get("threadId").text() ||
+            c.turn != params.get("turnId").text() || c.id != item.get("id").text());
+    }
+
+    pub(super) fn start(&mut self, params: &Json, event: &Json) {
+        let item = params.get("item");
+        let thread = params.get("threadId").text();
+        let turn = params.get("turnId").text();
+        let id = item.get("id").text();
+        if thread.is_empty() || turn.is_empty() || id.is_empty() { return; }
+        let process = item.get("processId").text();
+        if let Some(c) = self.open.iter_mut().find(|c| c.thread == thread && c.turn == turn && c.id == id) {
+            if !process.is_empty() { c.process = process.to_string(); }
+            return;
+        }
+        if self.open.len() >= ITEM_LIMIT { self.overflow = true; return; }
+        let mut interrupted = event.clone();
+        interrupted.remove("summary");
+        interrupted.set("status", s("interrupted"));
+        interrupted.set("thread_id", s(thread));
+        interrupted.set("turn_id", s(turn));
+        self.open.push(Command { thread: thread.to_string(), turn: turn.to_string(),
+            id: id.to_string(), process: process.to_string(), interrupted });
+    }
+}
+
+fn query(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(page) = &mut h.commands.pending else { return };
+    let mut args = tag("threadId", &page.thread);
+    if let Some(cursor) = page.cursors.last() { args.set("cursor", s(cursor)); }
+    h.next_control += 1;
+    page.call = h.next_control;
+    send(out, rpc("thread/backgroundTerminals/list", args, page.call));
+}
+
+pub(super) fn hold(h: &mut Host, out: &mut Vec<Json>, thread: &str, turn: &str, end: &Json) -> bool {
+    if !h.active || h.waiting == "initialize" || thread != h.thread.as_str() || turn != h.turn.as_str() ||
+        !h.commands.open.iter().any(|c| c.thread == thread && c.turn == turn) { return false; }
+    let mut event = end.clone();
+    event.set("thread_id", s(thread));
+    event.set("turn_id", s(turn));
+    h.commands.pending = Some(Pending { call: 0, started: h.elapsed_ms, thread: thread.to_string(),
+        turn: turn.to_string(), event, live: Vec::new(), cursors: Vec::new() });
+    h.retry_since = None;
+    query(h, out);
+    true
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>, listed: bool) {
+    let Some(page) = h.commands.pending.take() else { return };
+    if listed && !h.commands.overflow {
+        // Any unclaimed process could belong to a command with no process ID.
+        let unknown = page.live.iter().any(|pid| !h.commands.open.iter().any(|c| c.process == *pid));
+        h.commands.open.retain(|c| {
+            if c.thread != page.thread || c.turn != page.turn { return true; }
+            if c.process.is_empty() && unknown || page.live.contains(&c.process) { return true; }
+            emit(out, c.interrupted.clone());
+            false
+        });
+    }
+    h.active = false;
+    emit(out, page.event);
+}
+
+pub(super) fn poll(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    let Some(page) = &h.commands.pending else { return false };
+    if !h.running || h.elapsed_ms.saturating_sub(page.started) >= DEADLINE_MS {
+        release(h, out, false);
+    }
+    true
+}
+
+pub(super) fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
+    let Some(page) = &mut h.commands.pending else { return false };
+    if page.call != frame.get("id").number() { return false; }
+    let result = frame.get("result");
+    let data = result.get("data");
+    if frame.has("error") || !matches!(data, Json::List(_)) ||
+        page.live.len().saturating_add(data.list().len()) > ITEM_LIMIT ||
+        h.elapsed_ms.saturating_sub(page.started) >= DEADLINE_MS {
+        release(h, out, false);
+        return true;
+    }
+    for entry in data.list() {
+        let id = entry.get("processId").text();
+        if id.is_empty() || id.len() > 256 {
+            release(h, out, false);
+            return true;
+        }
+        page.live.push(id.to_string());
+    }
+    match result.get("nextCursor") {
+        Json::Null => release(h, out, true),
+        Json::Text(cursor) if cursor.len() <= 1024 && page.cursors.len() + 1 < PAGE_LIMIT &&
+            !page.cursors.contains(cursor) => {
+                page.cursors.push(cursor.clone());
+                query(h, out);
+            }
+        _ => release(h, out, false),
+    }
+    true
+}

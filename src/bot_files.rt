@@ -1,5 +1,6 @@
 //! Bot checkout files in an owned, single-user test fixture.
 pub mod regular;
+pub(crate) mod standing;
 use crate::json::Json;
 use std::fs;
 use std::io::ErrorKind;

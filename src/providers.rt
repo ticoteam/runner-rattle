@@ -28,6 +28,7 @@ mod pi_relay;
 mod permissions;
 mod progress;
 mod shell;
+mod terminals;
 use shell::{labels as shell_labels, program};
 mod transcript;
 mod usage;
@@ -78,6 +79,7 @@ pub struct Host {
     command: bool,
     task_declined: bool,
     codex_totals: Json,
+    commands: terminals::Commands,
     codex_windows: codex_windows::Windows,
     keeps_context: bool,
     instructions: String,
@@ -172,7 +174,7 @@ impl Host {
         if !self.active || self.closing || self.interrupted || self.prompt == "/compact" { return false; }
         if self.config.has("steer") && !self.config.get("steer").flag() { return false; }
         match self.provider.as_str() {
-            "codex" => self.accepted_turn,
+            "codex" => self.accepted_turn && !self.commands.pending(),
             "antigravity" => acp::steerable(self),
             "claude" => self.claude_limit_at.is_none() && version::allows(&self.config, 296) &&
                 (!self.config.has("echo") || self.config.get("echo").flag()),
@@ -215,6 +217,7 @@ impl Host {
             emitted: Vec::new(),
             parking: park::Parking::default(),
             codex_totals: Json::new(),
+            commands: terminals::Commands::default(),
             codex_windows: codex_windows::Windows::default(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
@@ -512,6 +515,10 @@ fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         return;
     }
     let op = req.get("op").text();
+    if op == "steer" && h.commands.pending() {
+        reject(out, "turn has ended");
+        return;
+    }
     if op == "background" && h.provider != "claude" {
         reject(out, "background control requires Claude");
         return;
@@ -546,6 +553,7 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     h.pi_agent = None;
     h.running = false;
     h.closing = false;
+    if h.provider == "codex" && terminals::poll(h, out) { return; }
     h.prepared = false;
     h.setup_since = None;
     if lost {
@@ -647,7 +655,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if !h.prestart && !h.pausing() && h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+    if !h.prestart && !h.pausing() && !h.commands.pending() && h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
             h.claude_limit_at.is_some())) { return Vec::new(); }

@@ -1,0 +1,146 @@
+//! Inspect generated checkouts without process startup or a network fetch
+//! on the heartbeat path. Unsupported Git storage reports no observation.
+use super::{Json, files};
+use crate::bot_files::regular;
+use std::fs;
+
+fn available(path: &str) -> bool {
+    if !files::relative(path) { return false; }
+    let mut prefix = String::new();
+    for part in path.split('/') {
+        if part == "." { continue; }
+        if !prefix.is_empty() { prefix.push('/'); }
+        prefix.push_str(part);
+        if prefix == "repository-fixture/protected" { return false; }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    !prefix.is_empty()
+}
+
+pub(super) fn path(config: &Json, row: &Json) -> Option<String> {
+    let spec = row.get("config");
+    let bot = row.get("bot").text();
+    let shared = spec.get("shared_from").text().trim_start_matches("bot:");
+    let owner = if shared.is_empty() { bot } else { shared };
+    let explicit = config.get("repos").get(owner).text();
+    if !explicit.is_empty() {
+        return if available(explicit) { Some(explicit.to_string()) } else { None };
+    }
+    let repo = spec.get("repo").text().trim().trim_end_matches('/');
+    let folder = if shared.is_empty() {
+        spec.get("folder").text()
+    } else {
+        let leaf = repo.rsplit('/').next().unwrap_or("");
+        leaf.strip_suffix(".git").unwrap_or(leaf)
+    };
+    let mut target = files::repo(config, owner);
+    if !folder.is_empty() {
+        if !crate::engine::safe(folder) { return None; }
+        let projects = config.get("projects_dir").text();
+        let root = if projects.is_empty() { "." } else { projects };
+        target = format!("{root}/{folder}");
+        if !available(&target) { return None; }
+        if !shared.is_empty() && !repo.contains('/') && !repo.contains(':') &&
+            spec.get("repo_url").text().is_empty() && !files::safe(&target, false) {
+            let sibling = files::repo(config, folder.trim_start_matches("bot-").trim_start_matches("emp-"));
+            if available(&sibling) && files::instructions(&sibling).is_some() { target = sibling; }
+        }
+    }
+    if available(&target) { Some(target) } else { None }
+}
+
+fn commit(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()) &&
+        text.bytes().any(|b| b != b'0')
+}
+
+fn valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 512 && !name.contains("..") &&
+        name.split('/').all(|part| crate::engine::safe(part) && !part.starts_with('.') &&
+            !part.ends_with('.') && !part.ends_with(".lock"))
+}
+
+fn resolve(root: &str, name: &str) -> Option<String> {
+    if !valid(name) || !name.starts_with("refs/") { return None; }
+    let path = format!("{root}/{name}");
+    if files::file(&path) {
+        let value = regular::text(&path, regular::SMALL).ok()?;
+        return if commit(value.trim()) { Some(value.trim().to_string()) } else { None };
+    }
+    // Do not let an indirect or malformed loose ref reveal an older
+    // packed value. All ancestors must be ordinary directories if present.
+    if !available(&path) { return None; }
+    let table = format!("{root}/packed-refs");
+    let text = regular::text(&table, 262144).ok()?;
+    for line in text.lines() {
+        if let Some((oid, key)) = line.split_once(' ') {
+            if key == name && commit(oid) { return Some(oid.to_string()); }
+        }
+    }
+    None
+}
+
+fn tracking(root: &str, branch: &str, config: &str) -> bool {
+    let section = format!("[branch \"{branch}\"]");
+    let mut remote = "";
+    let mut merge = "";
+    let mut matching = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') { matching = line == section; }
+        else if matching {
+            if let Some((key, value)) = line.split_once('=') {
+                match key.trim() {
+                    "remote" => remote = value.trim(),
+                    "merge" => merge = value.trim(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some(name) = merge.strip_prefix("refs/heads/") else { return false };
+    if !valid(name) { return false; }
+    if remote == "." { return resolve(root, merge).is_some(); }
+    if !crate::engine::safe(remote) { return false; }
+    let section = format!("[remote \"{remote}\"]");
+    let standard = format!("refs/heads/*:refs/remotes/{remote}/*");
+    let target = format!("refs/remotes/{remote}/{name}");
+    let direct = format!("{merge}:{target}");
+    let mut source = false;
+    let mut fetch = false;
+    matching = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') { matching = line == section; }
+        else if matching {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                if key.trim() == "url" && !value.is_empty() { source = true; }
+                let rule = value.strip_prefix('+').unwrap_or(value);
+                if key.trim() == "fetch" && (rule == standard || rule == direct) { fetch = true; }
+            }
+        }
+    }
+    source && fetch && resolve(root, &target).is_some()
+}
+
+pub(super) fn status(folder: &str) -> Option<(String, bool)> {
+    let root = format!("{folder}/.git");
+    if !files::safe(&root, false) { return None; }
+    let config = regular::text(&format!("{root}/config"), 65536).ok()?;
+    if config.lines().any(|line| line.trim().to_ascii_lowercase().starts_with("refstorage") ||
+        line.trim().to_ascii_lowercase().starts_with("[include")) { return None; }
+    let path = format!("{root}/HEAD");
+    let head = regular::text(&path, regular::SMALL).ok()?;
+    let value = head.trim();
+    if commit(value) { return Some((value.to_string(), false)); }
+    let name = value.strip_prefix("ref: ")?;
+    let branch = name.strip_prefix("refs/heads/")?;
+    if !valid(branch) { return None; }
+    let revision = resolve(&root, name).unwrap_or_default();
+    let published = !revision.is_empty() && tracking(&root, branch, &config);
+    if regular::text(&path, regular::SMALL).ok()? != head { return None; }
+    Some((revision, published))
+}

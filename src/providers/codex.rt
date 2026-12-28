@@ -397,6 +397,7 @@ fn expired(details: &Json) -> Json {
 }
 
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if terminals::poll(h, out) { return; }
     if h.goal_check.is_some_and(|(_, start)| h.elapsed_ms.saturating_sub(start) >= 120000) {
         goal_failed(h, out);
         return;
@@ -516,10 +517,9 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
     let agent = kind == "subAgentActivity";
     let id = if agent { format!("agent:{}", child) } else { info.get("id").text().to_string() };
     let state = if agent { info.get("kind").text() }
-        else if !ended { "started" } else if matches!(info.get("status").text(), "failed" | "declined") {
+        else if !ended { "started" } else if matches!(info.get("status").text(), "failed" | "declined" | "interrupted") {
             info.get("status").text()
         } else { "completed" };
-    if !h.first(format!("tool:{}:{}:{}", thread, id, state)) { return; }
     let (name, summary) = tool(info);
     let parent = if h.children.has(thread) { s(thread) } else { Json::Null };
     let mut event = obj(vec![("kind", s("tool")), ("item_id", s(&id)), ("status", s(state)),
@@ -531,7 +531,11 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
         event.set("subagent", obj(vec![("id", s(child)), ("type", info.get("agentPath").clone()),
             ("parent_id", parent), ("model", info.get("model").clone()), ("status", s(state))]));
     } else if !ended { event.set("summary", s(&summary)); }
-    if kind == "commandExecution" { shell_labels(&mut event, info.get("command").text()); }
+    if kind == "commandExecution" {
+        shell_labels(&mut event, info.get("command").text());
+        if !ended && h.waiting != "initialize" { h.commands.start(p, &event); }
+    }
+    if !h.first(format!("tool:{}:{}:{}", thread, id, state)) { return; }
     if h.children.has(thread) { publish(out, &h.thread, h.children.get(thread).text(), event); }
     else { publish(out, thread, turn, event); }
 }
@@ -581,6 +585,7 @@ fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
         else if state == "failed" && null(turn.get("error")) { failure("the turn failed") }
         else if state == "failed" { error(turn.get("error"), false) }
         else { obj(vec![("kind", s("turn_completed")), ("status", s(state))]) };
+    if !retry && terminals::hold(h, out, thread, id, &event) { return; }
     publish(out, thread, id, event);
     if !retry && id == h.turn.as_str() { h.active = false; h.retry_since = None; }
 }
@@ -620,10 +625,17 @@ fn goal_status(h: &mut Host, out: &mut Vec<Json>, goal: &Json) -> bool {
 
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let method = frame.get("method").text();
-    if method.is_empty() { response(h, out, frame); return; }
+    if method.is_empty() {
+        if !terminals::response(h, out, frame) { response(h, out, frame); }
+        return;
+    }
     if !null(frame.get("id")) { respond(h, out, frame); return; }
     if h.prestart { return; }
     let p = frame.get("params");
+    // A late result can retire its own old command but cannot be
+    // published as a tool of the next attempt.
+    if method == "item/completed" { h.commands.complete(p); }
+    if h.commands.pending() && method != "item/completed" { return; }
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
     if h.active && thread == h.thread.as_str() &&

@@ -1,5 +1,6 @@
 use crate::json::Json;
 use super::{access, files};
+mod repository;
 mod sizes;
 pub(super) use sizes::Sizes;
 
@@ -244,11 +245,13 @@ fn report(config: &Json, assignment: &Json) -> Json {
     if config.get("sync_problems").has(bot) {
         warnings.push(config.get("sync_problems").get(bot).clone());
     }
-    let repo = files::repo(config, bot);
-    let instructions = files::instructions(&repo);
+    let repo = repository::path(config, assignment).unwrap_or_default();
+    let instructions = if repo.is_empty() { None } else { files::instructions(&repo) };
     let present = bot != "relationship-worker" && instructions.is_some();
     if !present && bot != "relationship-worker" {
-        if config.get("_catalog_problems").has(bot) {
+        if repo.is_empty() {
+            problems.push(Json::string("Unsafe or protected checkout path"));
+        } else if config.get("_catalog_problems").has(bot) {
             problems.push(config.get("_catalog_problems").get(bot).clone());
         } else if config.get("fetch_problems").has(bot) {
             problems.push(config.get("fetch_problems").get(bot).clone());
@@ -322,9 +325,17 @@ fn report(config: &Json, assignment: &Json) -> Json {
             row.set("burst_preparation", Json::string(ticket));
         }
     }
-    row.set("repository_revision", bounded(config.get("revisions").get(bot).text(), 100));
-    if config.get("published").has(bot) {
-        row.set("published", Json::Flag(config.get("published").get(bot).flag()));
+    let observed = if present { repository::status(&repo) } else { None };
+    if let Some((revision, published)) = observed {
+        row.set("repository_revision", Json::Text(revision));
+        row.set("published", Json::Flag(published));
+    } else if present && std::fs::symlink_metadata(format!("{repo}/.git")).is_err() {
+        row.set("repository_revision", bounded(config.get("revisions").get(bot).text(), 100));
+        if config.get("published").has(bot) {
+            row.set("published", Json::Flag(config.get("published").get(bot).flag()));
+        }
+    } else {
+        row.set("repository_revision", Json::string(""));
     }
     controls(installed, &mut row);
     warnings.retain(|v| matches!(v, Json::Text(_)));
@@ -455,7 +466,8 @@ pub fn instructions(config: &Json, assignments: &Json, published: &Json) -> Json
             continue;
         }
         let bot = row.get("bot").text();
-        let raw = files::instructions(&files::repo(config, bot)).unwrap_or_default();
+        let Some(folder) = repository::path(config, row) else { continue };
+        let raw = files::instructions(&folder).unwrap_or_default();
         if raw.len() > 100_000 { continue; }
         let value = Json::Text(raw);
         let size = Json::string(bot).stringify().len() + value.stringify().len() + 2;
@@ -469,7 +481,8 @@ pub fn instructions(config: &Json, assignments: &Json, published: &Json) -> Json
     for row in assignments.list() {
         if me.is_empty() || row.get("runner_id").text() != me { continue; }
         let bot = row.get("bot").text();
-        let raw = files::instructions(&files::repo(config, bot)).unwrap_or_default();
+        let Some(folder) = repository::path(config, row) else { continue };
+        let raw = files::instructions(&folder).unwrap_or_default();
         if raw.len() > 100_000 || (published.has(bot) && published.get(bot).text() == raw) { continue; }
         let value = Json::Text(raw);
         let size = Json::string(bot).stringify().len() + value.stringify().len() + 2;

@@ -188,6 +188,7 @@ pub fn expired(h: &mut Host) -> bool {
 
 impl Host {
     pub fn background(&mut self, now: u64) -> bool {
+        if self.provider == "codex" { return self.parked() && self.commands.busy(); }
         if self.provider != "antigravity" || !self.parked() { return false; }
         if now >= self.acp_history.work.poll && self.config.get("synthetic_acp_children").flag() {
             let active = children(self, true);
