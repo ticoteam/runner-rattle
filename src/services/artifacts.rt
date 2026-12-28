@@ -104,18 +104,25 @@ fn read(root: &str, path: &str) -> Result<(Vec<u8>, u64), &'static str> {
         path.rfind('/').is_some_and(|i| !files::safe(&format!("{root}/{}", &path[..i]), false)) {
         return Err("unsafe parent directory");
     }
-    let kind = fs::symlink_metadata(&file).map_err(|_| "unavailable file")?.file_type();
+    let before = fs::symlink_metadata(&file).map_err(|_| "unavailable file")?;
+    let kind = before.file_type();
     if kind.is_symlink() { return Err("symbolic link"); }
     if !kind.is_file() { return Err("not a regular file"); }
     let handle = OpenOptions::new().read(true).custom_flags(0x20000 | 0x800).open(&file).map_err(|_| "unreadable file")?;
     let meta = handle.metadata().map_err(|_| "unavailable metadata")?;
     if !meta.is_file() { return Err("not a regular file"); }
+    if before.dev() != meta.dev() || before.ino() != meta.ino() { return Err("changed before read"); }
     if meta.nlink() != 1 { return Err("multiple hard links"); }
     if meta.len() == 0 { return Err("empty file"); }
     if meta.len() > MAX { return Err("larger than 25 MiB"); }
     let mut data = Vec::new();
     handle.take(MAX + 1).read_to_end(&mut data).map_err(|_| "read failed")?;
     if data.len() as u64 != meta.len() { return Err("size changed"); }
+    let after = fs::symlink_metadata(&file).map_err(|_| "missing after read")?;
+    if !after.is_file() || after.nlink() != 1 || after.dev() != meta.dev() || after.ino() != meta.ino() ||
+        after.ctime() != meta.ctime() || after.ctime_nsec() != meta.ctime_nsec() {
+        return Err("changed while reading");
+    }
     let name = path.rsplit('/').next().unwrap_or("").trim_end_matches('.');
     if data.starts_with(b"#!") && !name.trim_start_matches('.').contains('.') { return Err("script"); }
     if data.starts_with(b"\x7fELF") { return Err("executable signature"); }
@@ -184,33 +191,55 @@ struct History {
     _guard: crate::repositories::Gate,
     tracked: String,
     changed: String,
+    linked: Option<(String, String)>,
+}
+
+fn head(root: &str) -> Option<String> {
+    let result = git(root, &["rev-parse", "HEAD"])?;
+    let sha = result.trim();
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    Some(sha.to_string())
 }
 
 impl History {
     fn open(root: &str) -> Option<Self> {
-        if !files::safe(&format!("{root}/.git"), false) { return None; }
+        let dot = fs::symlink_metadata(format!("{root}/.git")).ok()?;
+        if !dot.is_dir() && !(dot.is_file() && dot.nlink() == 1 && dot.len() <= 4096) { return None; }
+        // A linked checkout must point to a generated common directory and
+        // its registration must point back here. No Git calls precede guard.
         let guard = crate::repositories::guard(root).ok()?;
+        let linked = if dot.is_file() {
+            Some((crate::repositories::turn_stamp(root).ok()?, head(root)?))
+        } else { None };
         let tracked = git(root, &["ls-files", "-z"])?;
         let changed = git(root, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no"])?;
-        Some(Self { _guard: guard, tracked, changed })
+        Some(Self { _guard: guard, tracked, changed, linked })
+    }
+
+    fn revision(&self, root: &str) -> Option<&str> {
+        if let Some((stamp, sha)) = &self.linked {
+            if &crate::repositories::turn_stamp(root).ok()? != stamp || &head(root)? != sha { return None; }
+            return Some(sha.as_str());
+        }
+        Some("HEAD")
     }
 
     fn date(&self, root: &str, path: &str) -> Option<u64> {
         if !self.tracked.split('\0').any(|s| s == path) ||
             self.changed.split('\0').any(|s| s.get(3..) == Some(path)) { return None; }
         let literal = format!(":(literal){path}");
-        let info = git(root, &["rev-list", "-1", "--timestamp", "HEAD", "--", &literal])?;
+        let info = git(root, &["rev-list", "-1", "--timestamp", self.revision(root)?, "--", &literal])?;
         info.split_whitespace().next()?.parse::<u64>().ok()
     }
 
     // The fixture hint only permits a local history check. Require a
     // configured upstream that actually contains HEAD.
     fn pushed(&self, root: &str) -> Option<String> {
+        self.revision(root)?;
         if git(root, &["rev-list", "--count", "@{u}..HEAD"])?.trim() != "0" { return None; }
-        let sha = git(root, &["rev-parse", "HEAD"])?;
-        let sha = sha.trim();
-        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        Some(sha.to_string())
+        let sha = head(root)?;
+        if self.linked.as_ref().is_some_and(|(_, expected)| expected != &sha) { return None; }
+        Some(sha)
     }
 }
 

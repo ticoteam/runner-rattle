@@ -72,6 +72,7 @@ struct Engine {
     assignments: Json,
     assignment_wait: u64,
     published: Json,
+    restart_since: Json,
     negotiation: negotiation::Negotiation,
     diagnostics: diagnostics::Queue,
     faults: faults::HealthLog,
@@ -127,7 +128,9 @@ impl Engine {
         if device.text().len() == 64 && device.text().bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
             body.set("device_id", device.clone());
         }
-        if let Json::Text(since) = report.get("restart").get("since") {
+        let since = if self.restart_since.text().is_empty() { report.get("restart").get("since") }
+            else { &self.restart_since };
+        if let Json::Text(since) = since {
             let mut status = Json::new();
             status.set("since", Json::Text(since.chars().take(40).collect()));
             body.set("restart", status);
@@ -429,6 +432,18 @@ impl Engine {
                 crate::flight::record(&self.directory, "", "heartbeat", now - r.sent);
                 let mut tick = body.clone();
                 tick.set("op", Json::string("heartbeat"));
+                // Restart is a one-way request. Only a fixture with a
+                // replacement process owner may accept it. A later false
+                // response cannot cancel the original request.
+                tick.remove("restart");
+                if body.get("restart").flag() && self.config.get("synthetic_restart").flag() &&
+                    self.restart_since.text().is_empty() {
+                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| "restart timestamp unavailable".to_string())?;
+                    self.restart_since = crate::providers::utc_date(&Json::uint(epoch.as_secs()));
+                    tick.set("restart", Json::Flag(true));
+                    self.beat = now;
+                }
                 tick.set("sent_ms", Json::uint(r.sent));
                 tick.set("job_hold", Json::Flag(self.services.holds_restart()));
                 tick.set("at_ms", Json::uint(now));
@@ -1127,7 +1142,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         disk_maintenance: crate::disk::Maintenance::new(),
         users: users::Pool::new(&config),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000,
-        page: Json::new(), published: Json::new(),
+        page: Json::new(), published: Json::new(), restart_since: Json::Null,
         negotiation: negotiation::Negotiation::new(),
         diagnostics: diagnostics::Queue::new(),
         faults,
@@ -1156,6 +1171,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     let mut summary = Json::new();
     if !runner.workers.is_empty() { summary.set("pending_uploads", Json::uint(runner.workers.len() as u64)); }
     if runner.slept { summary.set("slept", Json::Flag(true)); }
+    if !runner.restart_since.text().is_empty() { summary.set("restart_since", runner.restart_since); }
     summary.set("finished", Json::uint(runner.finished));
     Ok(summary)
 }

@@ -14,7 +14,8 @@ pub(super) fn requests(directory: &str) -> Option<Vec<Json>> {
         Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.len() < LIMIT => {}
         _ => return None,
     }
-    let Json::List(entries) = Json::parse(&fs::read_to_string(path).ok()?)? else { return None };
+    let body = crate::bot_files::regular::text(&path, LIMIT - 1).ok()?;
+    let Json::List(entries) = Json::parse(&body)? else { return None };
     for entry in &entries {
         let root = entry.get("root").text();
         if !safe(entry.get("id").text()) || !safe(entry.get("bot").text()) ||

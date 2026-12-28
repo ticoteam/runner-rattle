@@ -53,6 +53,8 @@ class Hub(BaseHTTPRequestHandler):
             if path == report:
                 assert query["modified"] == "1757000000.000"
                 assert query["commit"] == hub.head
+            elif path == "linked/published.md":
+                assert query["modified"] == "1757000000.000" and query["commit"] == hub.linked_head
             else:
                 assert "commit" not in query
             hub.uploads.append((path, key, incoming, query.get("sync")))
@@ -230,6 +232,38 @@ for line in sys.stdin:
             "release/omitted.md": "excluded by turn", "formats/tool.exe.": "program or unsupported type",
             "formats/run": "script", "formats/fat": "executable signature",
             "formats/api_keys.csv": "credential-like name", "formats/large.pdf": "larger than 25 MiB"}
+
+    # The linked checkout's .git is a file. Only a valid two-way registration
+    # in the generated fixture is eligible to supply commit metadata.
+    (repo / "linked").mkdir()
+    (repo / "renewed").mkdir()
+    for name in ("linked/published.md", "linked/edited.md", "renewed/unregistered.md"):
+        (repo / name).write_text("committed")
+    for args in [["add", "--", "linked", "renewed"],
+                 ["-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                  "commit", "-q", "-m", "linked files"],
+                 ["worktree", "add", "--quiet", "-b", "linked", "--", "../bot-linked", "HEAD"],
+                 ["branch", "--quiet", "--set-upstream-to=main", "linked"]]:
+        subprocess.run(["git", *args], cwd=repo, env=git_env, check=True)
+    work = repo.parent / "bot-linked"
+    hub.linked_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, env=git_env, text=True).strip()
+    (work / "linked/edited.md").write_text("altered contents")
+    for name in ("linked/published.md", "linked/edited.md", "renewed/unregistered.md"):
+        os.utime(work / name, (1762000000, 1762000000))
+    def publish(folder, names):
+        journal.write_text(json.dumps([dict(root="bots/bot-linked", bot="test", id=folder, synthetic_pushed=True,
+                                            config=dict(files=dict(publish=[folder])))]))
+        expected.update({name: "done" for name in names})
+        run(root, hub, None, expected)
+        assert set(hub.dates[-1]) == set(names)
+    publish("linked", ("linked/published.md", "linked/edited.md"))
+    assert hub.modified["linked/published.md"] == 1757000000
+    assert hub.modified["linked/edited.md"] == 1762000000
+    backlink = repo / ".git/worktrees/bot-linked/gitdir"
+    assert Path(backlink.read_text().strip()) == work / ".git"
+    backlink.write_text(str(repo / ".git") + "\n")
+    publish("renewed", ("renewed/unregistered.md",))
+    assert hub.modified["renewed/unregistered.md"] == 1762000000
 
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-publication-", dir="/tmp") as scratch:

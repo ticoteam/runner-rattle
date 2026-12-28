@@ -46,7 +46,7 @@ fn contains(values: &Json, key: &str) -> bool {
 
 // A company fallback needs an explicit assertion of readiness. A named
 // fallback is already configured, unless the synthetic hub reports rejection.
-fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
+fn choose(a: &Json, row: &Json, named: bool, limited: bool) -> Option<Json> {
     let c = a.get("config");
     let runtime = present(text(row, "runtime"), text(row, "harness")).trim();
     let mut model = text(row, "model").trim();
@@ -89,6 +89,11 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     next.set("fallback_tried", Json::List(tried));
     next.set("fallback_side", Json::Flag(true));
     next.set("fallback_named", Json::Flag(named));
+    let primary_label = present(text(c, "harness"), present(text(c, "runtime"), "codex"));
+    if !a.get("fallback_side").flag() || !a.has("_fallback_primary") {
+        next.set("_fallback_primary", Json::string(primary_label));
+        next.set("_fallback_limit", Json::Flag(limited));
+    }
     next.set("config", config);
     next.set("provider", Json::string(runtime));
     next.remove("session_id");
@@ -154,13 +159,13 @@ fn select_fallback(attempt: &Json, failure: &Json, observed: bool, absent: bool)
     if yes(named.get("off")) { return None; }
     if !text(named, "harness").is_empty() {
         if text(named, "harness") != text(c, "runtime") || !limited || text(c, "runtime") == "pi" {
-            return choose(attempt, named, true);
+            return choose(attempt, named, true, limited);
         }
     }
     if !limited && !absent { return None; }
     let choices = if attempt.has("fallback_models") { attempt.get("fallback_models") } else { c.get("fallback_models") };
     for row in choices.list() {
-        if let Some(next) = choose(attempt, row, false) { return Some(next); }
+        if let Some(next) = choose(attempt, row, false, limited) { return Some(next); }
     }
     None
 }

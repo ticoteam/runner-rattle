@@ -48,6 +48,7 @@
   "src/execute/tests.rs:3342": ["tests/providers/acp.py","move and again"],
   "src/execute/tests.rs:3380": ["tests/providers/side.py","run"],
   "src/execute/tests.rs:3618": ["tests/providers/side.py","run"],
+  "src/execute/tests.rs:3650": ["tests/providers/side.py","hops missing Claude thread, cleared epoch, profile change, disposable chat, retained task"],
   "src/execute/tests.rs:3739": ["tests/providers/park.py","claude1 and claude2"],
   "src/execute/tests.rs:3756": ["tests/providers/restart.py","run claude"],
   "src/execute/tests.rs:3858": ["tests/providers/prompts.py","run"],

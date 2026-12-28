@@ -231,7 +231,10 @@ impl Lifecycle {
         out.set("return_due", Json::List(returns));
         out.set("turns_running", Json::uint(running));
         out.set("handed_back", Json::uint(self.drain.handed_back));
-        out.set("draining", Json::Flag(self.drain.active(self.now) || self.follower.draining()));
+        // A legacy restart still admits work in the first twenty minutes.
+        // Only the modern protocol can return pre-start claims immediately.
+        let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);
+        out.set("draining", Json::Flag(self.drain.active(self.now) || update));
         out.set("restart_ready", Json::Flag(restarting && !self.busy() && !self.job_hold));
         self.follower.observe(out);
         self.keeper.observe(out);

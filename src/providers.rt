@@ -31,6 +31,7 @@ mod shell;
 use shell::{labels as shell_labels, program};
 mod transcript;
 mod usage;
+pub(crate) use usage::date as utc_date;
 mod version;
 
 pub(crate) fn supported_claude_models(version: &str) -> Vec<Json> {

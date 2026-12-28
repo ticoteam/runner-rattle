@@ -316,12 +316,117 @@ def run(root, binary, hub):
         assert kept == {"original", saved["other"], saved["current"]}
 
 
+PAIRS = ("gone", "clear", "profile", "chat", "kept")
+HOPS = [case + n for case in PAIRS for n in ("1", "2")]
+CLAUDE = r'''
+from pathlib import Path
+import json, os, sys
+
+def emit(**event):
+    print(json.dumps(event), flush=True)
+
+case = os.environ["TICO_FIXTURE_CASE"]
+resumed = "--resume" in sys.argv
+option = "--resume" if resumed else "--session-id"
+session = sys.argv[sys.argv.index(option) + 1]
+prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
+with Path(__file__).with_name(case + ".jsonl").open("a") as trace:
+    print(json.dumps([session, resumed, "side session is resumed" in prompt,
+                      "model fixture-side because pi hit its usage limit" in prompt, "Where this task stood" in prompt,
+                      prompt.endswith("run-" + case), "message-" + case in prompt]), file=trace)
+if case == "gone2" and resumed:
+    emit(type="result", is_error=True, errors=["No conversation found with session ID: " + session])
+    sys.exit(1)
+emit(type="system", subtype="init", session_id=session)
+emit(type="result", result="ok")
+sys.stdin.read()
+'''
+
+
+class Hops(Handler):
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hub = self.server
+        aid, action = self.path.split("/")[-2:]
+        if action == "claim" and len(hub.done) == hub.index and hub.index < len(HOPS):
+            name = HOPS[hub.index]
+            hub.index += 1
+            case = name[:-1]
+            config = dict(runtime="pi", harness="pi", model="primary", primary_held="2099-01-01T00:00:00Z",
+                          fallback=dict(harness="claude", model="fixture-side"))
+            job = dict(id=name, bot=case, run_session=True, lease_seconds=90, config=config,
+                       message=dict(id=name, body="message-" + name, from_actor="human:fixture"),
+                       conversation=dict(id="room", kind="chat"), run_header="run-" + name,
+                       fixture_environment=dict(TICO_FIXTURE_CASE=name))
+            if case != "chat":
+                config.update(session="task")
+                job.update(task=dict(id="work", title="Synthetic task", checkpoint="check"),
+                           conversation=dict(id="room", kind="task"), session_epoch=int(name == "clear2"))
+            if name == "profile2":
+                job.update(profile="lab")
+            return self.reply(dict(attempt=job))
+        if action == "events":
+            hub.batches.append(data)
+            return self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        if action == "heartbeat":
+            return self.reply(dict(turns_at_once=1))
+        if action == "started":
+            hub.starts.append((aid, data))
+        if action == "complete":
+            hub.done[aid] = data
+        self.reply({})
+        if len(hub.done) == len(HOPS):
+            hub.end.set()
+
+
+def hops(root, binary, hub):
+    folder = root / "fake"
+    folder.mkdir()
+    (folder / "claude.py").write_text(CLAUDE)
+    config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="held", keep_warm=False, capacity=1,
+                  synthetic_accounts=True, profiles=dict(lab=dict(dir="profiles/lab")))
+    (root / "runner.json").write_text(json.dumps(config))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert hub.end.wait(40), f"held attempt blocked at {hub.index}"
+    finally:
+        child.terminate()
+        assert child.wait(timeout=10) == 0
+    assert [aid for aid, _ in hub.starts] == HOPS
+    for _, row in hub.starts:
+        validate_start(row)
+    for batch in hub.batches:
+        validate_events(batch)
+    first = {}
+    for name in HOPS:
+        row = hub.done[name]
+        validate_completion(row)
+        assert row["outcome"] == "completed" and row["fallback"] == "claude", "held outcome " + name
+        resumed = name == "kept2"
+        case = name[:-1]
+        expected = dict(kind="resumed" if resumed else "new", why=None if resumed else "fallback_side", detail=None)
+        assert row["session"] == expected, "held report " + name
+        calls = [json.loads(line) for line in (folder / (name + ".jsonl")).read_text().splitlines()]
+        assert len(calls) == (2 if name == "gone2" else 1), "held restart " + name
+        if name.endswith("1"):
+            first[case] = calls[0][0]
+        elif name in ("gone2", "kept2"):
+            assert calls[0][:3] == [first[case], True, True], "attempted resume " + name
+        else:
+            assert calls[0][0] != first[case], "new session " + name
+        assert calls[-1][1:] == [resumed, resumed, True, case != "chat", True, True], "held prompt " + name
+        if name.endswith("2"):
+            print("PASS Claude held fallback", case)
+
+
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
-        hub.index, hub.done, hub.end = 0, {}, Event()
-        hub.starts, hub.batches = [], []
-        Thread(target=hub.serve_forever, daemon=True).start()
-        try:
-            run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
-        finally:
-            hub.shutdown()
+    for handler, test in ((Handler, run), (Hops, hops)):
+        with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), handler) as hub:
+            hub.index, hub.done, hub.end = 0, {}, Event()
+            hub.starts, hub.batches = [], []
+            Thread(target=hub.serve_forever, daemon=True).start()
+            try:
+                test(Path(tmp), Path(sys.argv[1]).resolve(), hub)
+            finally:
+                hub.shutdown()

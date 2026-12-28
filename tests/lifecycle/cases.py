@@ -144,6 +144,13 @@ def release_cases():
 
 
 def updates():
+    for modern in [False, True]:
+        old = run([op("check", processes=1), op("heartbeat", restart=True, at_ms=1000),
+                   op("check", processes=1, at_ms=1_200_999),
+                   op("check", processes=1, at_ms=1_201_000), op("check")],
+                  runner_drain=modern, capacity=3)
+        assert [s["blocked"] for s in old[:4]] == [False, modern, modern, True], old
+        assert old[2]["draining"] == modern and old[-1]["restart_ready"]
     for have, want, behind in [
         ("dev", "1.2.3", True), ("1.2.3", "v1.2.3", False), ("2.0.0", "1.9.9", False),
         ("1.2.3-alpha.9", "1.2.3-alpha.10", True), ("1.0.0-rc.1", "1.0.0", True),

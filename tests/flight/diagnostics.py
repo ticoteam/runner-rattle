@@ -183,7 +183,8 @@ def emit(**row):
 def receive(method):
     row = json.loads(sys.stdin.readline())
     assert row["method"] == method
-    return row["id"]
+    # initialized is a notification. Only the requests have an ID.
+    return row.get("id")
 
 
 def item(turn, event, **call):
@@ -244,7 +245,8 @@ class Captured(Handler):
         if action == "complete":
             hub.done[aid] = row
         self.reply({})
-        if len(hub.done) == 2 and len(hub.tools) >= 3:
+        if any(item["outcome"] != "completed" for item in hub.done.values()) or (
+                len(hub.done) == 2 and len(hub.tools) >= 3):
             hub.finished.set()
 
 

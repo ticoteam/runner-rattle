@@ -108,3 +108,7 @@ At [the reference renewal incident](https://github.com/ticoteam/tico/blob/c4cf6b
 | Expired drain | During interrupt | 1 / 1 / 1 / 1 | 1 | acked | Absent |
 
 All four results were interrupted. The combined phase used 5.747 s wall, 0.514 s user and 0.182 s system CPU, averaging 0.121 cores. Maximum single-process RSS was 22,284 KiB. The fixture and waited children are included. Filesystem block counts were 0 in and 5,408 out with 4,689 voluntary and 14 involuntary context switches. The signal bridge, synthetic provider, hub and SQLite bridge are outside proof coverage. The separate lease-loss case still forbids an acknowledgement after ownership ends.
+
+### Synthetic restart requests
+
+The supervisor normally owns one run and will not launch another. In [the restart fixture](../tests/restart_request.py), the test process takes responsibility for the replacement and sets `synthetic_restart` on its first run. The scheduler keeps the first accepted request and sends its real UTC timestamp with the next heartbeat. The fixture refuses that field, requires the retry to preserve everything else and responds with restart false. The original request still stands. A replacement without an owner ignores a further restart request. Neither process changes an installed service. The lifecycle test uses modeled time for the old twenty-minute claim window and immediate modern drain. These cases do not test an actual system service manager.

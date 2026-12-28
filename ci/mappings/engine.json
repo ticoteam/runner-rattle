@@ -1,4 +1,6 @@
 {
+  "src/runner.rs:2279": ["tests/lifecycle/cases.py", "old restart remains open at 1199999 ms and blocks at 1200000 ms, modern blocks immediately"],
+  "src/runner.rs:2297": ["tests/restart_request.py", "UTC since in a new heartbeat, exact field rollback and fresh supervised process state"],
   "src/execute/tests.rs:7460": ["tests/drain_cap.py", "held primary switches to Claude and acts before a simulated updater caps its open inputs call"],
   "src/execute/tests.rs:7475": ["tests/drain_cap.py", "stateless chat stops without a continuation and reports held for review"],
   "src/execute/tests.rs:7482": ["tests/drain_cap.py", "fresh run alongside a saved session leaves the old thread intact, unlike a first release"],

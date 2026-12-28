@@ -12,7 +12,27 @@ pub fn revision(a: &Json, dir: &str, session: &str) -> Json {
     else { Json::Null }
 }
 
+fn fallback_notice(a: &Json) -> String {
+    if !a.get("fallback_side").flag() || !a.has("message") { return String::new(); }
+    let primary = text(a, "_fallback_primary");
+    let cfg = a.get("config");
+    let model = text(cfg, "model");
+    let provider = text(cfg, "runtime");
+    for label in [primary, model, provider] {
+        if label.is_empty() || label.len() > 160 || !label.bytes().all(|b|
+            b.is_ascii_alphanumeric() || b"_+-.:/".contains(&b)) { return String::new(); }
+    }
+    let reason = if a.get("_fallback_limit").flag() { "hit its usage limit" } else { "was unavailable" };
+    format!("This turn runs on the fallback {provider} with model {model} because {primary} {reason}. Use {model} when recording which model did this work.")
+}
+
 pub fn notice(a: &Json, dir: &str, session: &str) -> String {
+    let first = fallback_notice(a);
+    let next = continuity_notice(a, dir, session);
+    if first.is_empty() { next } else if next.is_empty() { first } else { format!("{first}\n\n{next}") }
+}
+
+fn continuity_notice(a: &Json, dir: &str, session: &str) -> String {
     let saved = sessions::record(a, dir);
     if session.is_empty() {
         return if text(&saved, "refused") == "resume_failed" {
@@ -78,4 +98,17 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     if outcome == "completed" && !cursor.is_empty() { changes.set("cursor", Json::string(cursor)); }
     if changes.fields().is_empty() && !sessions::record(a, dir).get("interrupted").flag() { return true; }
     sessions::update(a, dir, id, &changes)
+}
+
+#[test]
+fn fallback_handoff_distinguishes_availability_from_quota() {
+    let claim = Json::parse(r#"{"config":{"runtime":"codex","fallback":{"harness":"claude","model":"demo"}},
+        "message":{"body":"test"}}"#).unwrap();
+    let absent = super::unallocated(&claim, false).unwrap();
+    assert!(fallback_notice(&absent).contains("model demo because codex was unavailable"));
+    let failed = Json::parse(r#"{"limit":true}"#).unwrap();
+    let mut limited = super::fallback(&claim, &failed).unwrap();
+    assert!(fallback_notice(&limited).contains("model demo because codex hit its usage limit"));
+    limited.set("_fallback_primary", Json::string("invalid\nsecond line"));
+    assert!(fallback_notice(&limited).is_empty());
 }

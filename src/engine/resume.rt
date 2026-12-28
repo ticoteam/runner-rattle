@@ -104,6 +104,11 @@ impl Worker {
 
     pub fn replacement_notice(&mut self, now: u64) -> Result<(), String> {
         if self.recovery.replacement.is_empty() { return Ok(()); }
+        // A missing side thread starts with the full fallback handoff.
+        // Its replacement never changes the task's primary session.
+        if self.attempt.get("fallback_side").flag() && self.recovery.replacement == "not_found" {
+            return Ok(());
+        }
         let why = &self.recovery.replacement;
         let detail = &self.recovery.detail;
         if self.completion.has("session") {
