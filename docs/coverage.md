@@ -148,6 +148,9 @@ has 1,427 partial links, 125 individual gaps, six unmapped cases and three
 exclusions. It still covers 1,561 attributes with no extraction gaps.
 The [storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52395124205/job/162069260910)
 confirmed execution of the shared instruction conflict, adjacent draft,
-clone replacement and initial history groups. The [managed Pi data](performance.md)
-cover a different revision, 28ceb1f, with real process overlap and long
-streams. Neither result certifies the other source.
+clone replacement and initial history groups. The [complete b5e61e9 native check](https://github.com/ticoteam/runner-rattle/actions/runs/52395124224/job/162069638412)
+passed all six phases with source ID `b2106b7bf08ad60f`. In each mode
+1,217 links reached passing fixtures and 210 had no direct record. Both
+model suites and their controls reproduced the earlier outcomes. This
+is a single development result. The [managed Pi data](performance.md)
+and the paired build study still use 28ceb1f.

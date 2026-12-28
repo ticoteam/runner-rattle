@@ -384,6 +384,7 @@ The following are distinct revisions, with the checked standard library action c
 | [b80695e](https://github.com/ticoteam/runner-rattle/actions/runs/52369631487) | 290.172 | 318.727 | 1085.062 | 351.773 | 607.218 | 1071.782 | 13,628,908 |
 | [f058aed](https://github.com/ticoteam/runner-rattle/actions/runs/52372383243) | 278.636 | 295.046 | 1090.236 | 319.376 | 592.137 | 1072.426 | 13,567,152 |
 | [0c862b5](https://github.com/ticoteam/runner-rattle/actions/runs/52372851981) | 269.221 | 275.054 | 1089.716 | 314.445 | 581.818 | 1087.518 | 13,484,260 |
+| [b5e61e9](https://github.com/ticoteam/runner-rattle/actions/runs/52395124224) | 280.985 | 323.799 | 1166.326 | 364.716 | 603.831 | 1153.572 | 14,021,552 |
 
 ### Matched application and test inputs at 28ceb1f
 
@@ -439,6 +440,36 @@ couples the thread change from 12 to 4 with an increase in the theorem
 memory reservation from 3,520 to 10,000 MB. The reservation controls
 scheduling. It does not cap RSS. A single matched pair can flag a
 promising setting but cannot estimate a disconnection rate.
+
+### Isolated proof and unit diagnostic
+
+[Run 52403180317](https://github.com/ticoteam/runner-rattle/actions/runs/52403180317)
+used driver b5d2993 and two disposable four-core x86-64 GitHub-hosted
+workers reporting AMD EPYC 9V74. Default had 16,367,500 KiB RAM and large
+had 16,367,508 KiB. Both started from 28ceb1f with the same fixed-point
+compiler, restored standard library cache and three Bazel jobs. Only
+the large worker added `large = True` to the runner declaration in its
+disposable checkout. This changed the source ID from `a9d4b85e197c50db`
+to `80eb1d4832787fa3`. The action graph confirmed 12 threads and 3,520 MB
+on default and 4 threads and 10,000 MB on large for both
+`runner.tests.theorem` and `runner.tests.linked-theorem`.
+
+| Worker | Phase | Wall s | CPU s | Peak process RSS KiB | Samples | Peak host swap used KiB | Full memory stalls s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [Default](https://github.com/ticoteam/runner-rattle/actions/runs/52403180317/job/162096547658) | Proofs | 304.909 | 1,005.720 | 14,046,608 | 21 | 454,044 | 3.229 |
+| [Large](https://github.com/ticoteam/runner-rattle/actions/runs/52403180317/job/162096547889) | Proofs | 281.031 | 941.765 | 11,577,704 | 19 | 84 | 0.923 |
+| Default | Unit | 370.020 | 1,171.774 | 14,013,460 | 25 | 113,676 | 0.660 |
+| Large | Unit | 364.063 | 1,114.764 | 11,252,820 | 25 | 938,660 | 4.085 |
+
+All four commands exited zero. Each unit job explicitly executed one
+test target with result caching disabled. Its harness took 1.5 s on
+default and 1.3 s on large. Peak process RSS from wait4 fell 17.6% for
+proofs and 19.7% for units. The separate 15-second samples saw at most
+one compiler and no increase in host OOM kills. During units the large
+worker recorded more host swap use and full memory stalls. These host
+counters cover only the sampled interval. Neither disconnect prevention
+nor the effect of threads alone can be inferred. This diagnostic stays
+outside the five numbered pairs and the ordinary checks.
 
 ### Managed Pi pilot
 
