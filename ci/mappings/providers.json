@@ -1,4 +1,5 @@
 {
+  "src/hosts/codex.rs:5573": ["tests/accounts/kept_codex.py","inert plan marker held across a failed retirement wait and released on exit receipt"],
   "src/hosts/codex.rs:5426": ["tests/accounts/kept_codex.py","partial, attempt-scoped marker remains across two matching leased turns"],
   "src/hosts/codex.rs:5663": ["tests/accounts/kept_codex.py","revision changes the kept process even with identical synthetic marker contents"],
   "src/hosts/codex.rs:3259": ["tests/lifecycle/reap_wait.py","six-second cleanup diagnostic, held receipt and successor renewal"],

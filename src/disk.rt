@@ -65,6 +65,17 @@ fn occupied(snapshot: &Json, owner: &str, task: &str) -> bool {
     false
 }
 
+#[test]
+fn open_task_move_is_destination_specific() {
+    let mut snapshot = Json::parse(r#"{"runner_id":"r1","worktrees":[{"path":"tasks/mine/app","owner":"bot:pi","task_id":"mine","task_status":"open","full_name":"org/product","detail_json":"{\"left_behind\":\"r2\"}"}]}"#).unwrap();
+    assert_eq!(folder_state(&snapshot, "mine"), "closed");
+    snapshot.set("runner_id", Json::string("r2"));
+    assert_eq!(folder_state(&snapshot, "mine"), "open");
+    snapshot.set("runner_id", Json::string("r1"));
+    snapshot.set("busy_tasks", Json::List(vec![Json::string("mine")]));
+    assert_eq!(folder_state(&snapshot, "mine"), "running");
+}
+
 // Group every task link by the first directory below tasks. The most
 // restrictive owner wins. A missing listing never counts as a finished task.
 fn folder_state(snapshot: &Json, folder: &str) -> &'static str {
@@ -82,7 +93,8 @@ fn folder_state(snapshot: &Json, folder: &str) -> &'static str {
         };
         let finished = matches!(link.get("task_status").text(), "done" | "closed" | "declined")
             || link.get("bot_state").text() == "archived"
-            || details.get("delete_requested").flag() || details.get("left_behind").flag();
+            || details.get("delete_requested").flag() || details.get("left_behind").flag()
+            || crate::worktrees::moved_to(&details, snapshot.get("runner_id").text()).is_some();
         let priority = if bot.is_empty() || task.is_empty() {
             3
         } else if occupied(snapshot, bot, task) || link.get("busy").flag() || listed(snapshot.get("busy_bots"), bot)

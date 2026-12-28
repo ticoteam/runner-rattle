@@ -306,3 +306,10 @@ The study coordinator reported all nine Rattle cases passing in the [single-work
 | Lost receipts | 14.790891 | 3.959009 | 1.246492 | 29,069 |
 
 The tree includes the Python provider peers and excludes the driver. Peer reporting stops before the last messages. Subtracting peer CPU therefore still includes some peer work. There is no separate runner, supervisor or reaper CPU figure for this pilot. The PSS measurement covers 32 processes and excludes the peers. Differences from the A1 direct HTTP measurement include the provider transport, turn scheduling, coalescing and process management.
+
+The A1 managed overlap experiment did sample CPU by role, up to the barrier
+only. At 30 turns the median user and system seconds were 0.02 and 0.03
+for the runner, 0.10 and 0.04 for the supervisor, 0.37 and 0.00 for the
+providers, and 0.09 and 0.05 for the hub. Both reaper columns were 0.00 at
+the process clock's resolution. These five-round medians describe startup
+and overlap. They cannot apportion the later common pilot's streaming cost.

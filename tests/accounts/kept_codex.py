@@ -13,6 +13,60 @@ from fixture_http import Fixture, ReplyHandler
 PLANS = [("first", 1), ("second", 1), ("third", 2), ("fourth", 2)]
 
 
+def hold_retirement():
+    """Separate physical process exit from the runner's receipt of it."""
+    sys.path.insert(0, str(TESTS.parent))
+    import supervisor
+    assert Path(supervisor.__file__).resolve() == TESTS.parent / "supervisor.py"
+
+    class Receipt(supervisor.Processes):
+        child = held = home = None
+        polls = 0
+
+        def check_marker(self):
+            marker = self.home / "fixture-format"
+            assert marker.stat().st_ino == self.inode and marker.read_text() == "attempt"
+
+        def action(self, req):
+            if req["op"] == "spawn" and req["provider"] == "codex":
+                if self.child is None:
+                    self.child = req["id"]
+                else:
+                    assert self.held is None and self.polls == 5
+                    assert not self.home.exists(), "old plan home outlived the confirmed exit"
+            answer = super().action(req)
+            if req["op"] != "poll":
+                return answer
+            events = answer["events"]
+            for row in events.copy():
+                if row["op"] == "exit" and row["id"] == self.child:
+                    trace = (self.root / "fake/trace").read_text().splitlines()
+                    slots = [r for r in map(json.loads, trace) if r[1] == "slot"]
+                    assert [r[3] for r in slots] == ["first", "second"]
+                    self.home = self.root / "state-kept" / slots[0][4]
+                    self.inode = slots[0][5]
+                    self.held = row
+                    events.remove(row)
+                    events.append(dict(op="reap_failed", id=self.child))
+            if self.held is not None:
+                self.check_marker()
+                self.polls += 1
+                if self.polls == 5:
+                    events.append(self.held)
+                    self.held = None
+                    (self.root / "released").touch()
+                else:
+                    answer["live"] += 1
+            return answer
+
+    supervisor.Processes = Receipt
+    return supervisor.main()
+
+
+if sys.argv[1] == "--root":
+    raise SystemExit(hold_retirement())
+
+
 def claim(name, revision):
     row = dict(id="fixture-kept", kind="codex_login", runtime="codex", synthetic=True, revision=revision)
     return dict(id=name, bot="kept", thread_id="kept-thread", prompt=name, lease_seconds=60,
@@ -70,11 +124,12 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp, \
                   projects_dir="projects", keep_warm=True, synthetic_accounts=True,
                   synthetic_plans=True, synthetic_attempt_plans=True)
     (root / "runner.json").write_text(json.dumps(config))
-    args = [sys.executable, TESTS.parent / "supervisor.py", "--root", root,
+    args = [sys.executable, Path(__file__).resolve(), "--root", root,
             "--binary", Path(sys.argv[1]).resolve(), "run"]
     with hub.run(args, "managed codex"):
         assert hub.finished.wait(35), (hub.index, hub.done)
     assert hub.done == dict(first=False, second=True, third=False, fourth=False), hub.done
+    assert (root / "released").exists(), "missing held retirement receipt"
     rows = [json.loads(line) for line in (folder / "trace").read_text().splitlines()]
     slots = [row[2:] for row in rows if row[1] == "slot"]
     assert [row[1] for row in slots] == [name for name, _ in PLANS]

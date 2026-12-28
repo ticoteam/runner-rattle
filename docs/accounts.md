@@ -144,3 +144,10 @@ With synthetic accounts enabled, set `synthetic_usage_port` to an unprivileged l
 ### Managed Codex keeper
 
 Only one matched, pre-delivered synthetic Codex login with a positive revision and rotating fixture lease can enter this keeper. The child host owns the original private format marker during parking and retirement. The keeper compares the full label in its identity and rechecks marker integrity before reuse. The managed fixture observes the process, marker inode and per-turn lease, changes only the revision, then replaces a marker at the same path. It requires a cold start on each change and leaves the replacement alone. Shared slots, command labels, pending activation and routed plans remain excluded. This test never creates or rotates actual provider login files.
+
+The additional 5573 control in `tests/accounts/kept_codex.py` holds the first
+retired worker's real exit receipt, injects an unsuccessful wait and checks
+the private marker and its inode across five supervisor polls. It requires
+the original home to be gone before the next process launches. This models
+the unconfirmed stop during revision replacement. It does not exercise the
+reference's idle-prune timer or any account file. Hosted verification is pending.

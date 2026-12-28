@@ -55,6 +55,15 @@ pub(crate) fn cleanup_detail(row: &Json) -> Option<Json> {
     if matches!(value, Json::Object(_)) { Some(value) } else { None }
 }
 
+// The hub records the destination runner ID, not merely a boolean. A
+// destination equal to this machine cannot authorize closing an open task.
+pub(crate) fn moved_to<'a>(detail: &'a Json, here: &str) -> Option<&'a str> {
+    let target = detail.get("left_behind").text();
+    if storage::component(here) && storage::component(target) && target != here {
+        Some(target)
+    } else { None }
+}
+
 type Answer<T> = Result<T, String>;
 
 pub fn room(attempt: &Json) -> &str {
@@ -205,9 +214,24 @@ fn removing(config: &Json, task: &str) -> bool {
         && !config.get("task_busy").flag()
 }
 
+fn removal_allowed(config: &Json, current: &Json, row: &Json) -> bool {
+    let task = row.get("task_id").text();
+    let target = config.get("_move_target").text();
+    if target.is_empty() { return removing(current, task); }
+    let id = row.get("link_id").text();
+    let link = current.get("synthetic_worktree_links").get(id);
+    let here = current.get("runner_id").text();
+    !current.get("task_busy").flag() && here == config.get("runner_id").text() &&
+        moved_to(link, here) == Some(target) && link.get("bot").text() == config.get("bot").text() &&
+        link.get("task_id").text() == task && link.get("repo").text() == row.get("repo").text() &&
+        link.get("path").text() == row.get("path").text() &&
+        link.get("branch").text() == row.get("branch").text() &&
+        link.stringify() == config.get("synthetic_worktree_links").get(id).stringify()
+}
+
 fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
     let task = row.get("task_id").text();
-    if !removing(config, task) {
+    if !removal_allowed(config, config, row) {
         return Err("Task reopened or bot is running".to_string());
     }
     if !storage::exists(path)? {
@@ -232,7 +256,7 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
     let fresh = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
         .map_err(|_| "Missing task state".to_string())?;
     let current = Json::parse(&fresh).ok_or_else(|| "Invalid task state".to_string())?;
-    if !removing(&current, task) || current.get("repos").get(row.get("repo").text()).text() != base
+    if !removal_allowed(config, &current, row) || current.get("repos").get(row.get("repo").text()).text() != base
         || current.get("projects_dir").text() != config.get("projects_dir").text() {
         return Err("Task changed during cleanup".to_string());
     }

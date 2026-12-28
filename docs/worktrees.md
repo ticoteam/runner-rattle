@@ -334,3 +334,24 @@ The supervisor supplies capped object reads, Git object writes via temporary inp
 For gittests.rs 2934 the managed worker records its claim time and requires a provider allocation. At completion the last successful desired answer controls `run_pushes`. For fixtures without update polling, the runner uses the configured or heartbeat features. When enabled it combines claim links with a fresh listing scoped to the bot and task. The listing wait is asynchronous and capped at three seconds. A failed listing still permits claimed paths. A ready registration, linked checkout and matching current branch are required. Only exact push records on the origin branch or a same-name upstream count. The runner omits empty results and journals the completion before delivery.
 
 The pending tests/worktrees/push_credits.py cases use real fixture pushes to a disposable bare peer, a separate clone, a sibling worktree, changed desired answers, duplicate paths and a lost completion receipt. A unit test covers the inclusive start and a future cutoff. Counts are capped at 1,000 per path with up to 128 distinct paths. This implementation reads Git's files backend with a 1 MiB limit per reflog. Other backends, older logs beyond that limit and unregistered checkouts are unsupported. Like the reference, the second-resolution branch log cannot identify a different writer pushing the same branch during the same second.
+
+### Open task after a move
+
+In the pinned gittests.rs helper at 5671, the listing still says open.
+The destination is a string inside the serialized detail_json object.
+Managed maintenance now decodes that object and distinguishes the named
+destination from this runner. A fresh listing, explicit remove request,
+matching synthetic_worktree_links entry including the destination, and
+a second read of that approval are required before removing a clean
+moved checkout. Pressure retries still require their separate closed-task
+authorization. Disk classification accepts the string when the snapshot
+identifies the current runner. Legacy boolean disk fixtures remain supported.
+
+The pending managed test in tests/worktrees/moved.py uses generated Git
+worktrees and a loopback hub. It checks clean removal, refusal without local
+approval, an ordinary open task, a move naming the same runner, committed
+WIP storage and a conflicting backup. A closed local task has only an
+ignored file. The runner never pushes these branches to an external
+repository. The WIP ref holds committed history only. Local drafts, including
+ignored content, prevent removal even after a successful backup. This
+preserves the original checkout in cases where the pin saves and removes it.

@@ -127,9 +127,15 @@ impl Maintenance {
         local.set("worktrees", worktrees);
         let expedite = snapshot.is_some();
         local.set("_pressure_retry", Json::string(snapshot.unwrap_or("")));
-        let details = listed.get("detail");
+        let details = super::cleanup_detail(listed)?;
+        let moved = super::moved_to(&details, config.get("runner_id").text());
+        local.remove("_move_target");
+        if let Some(target) = moved {
+            local.set("_move_target", Json::string(target));
+        }
         let closed = matches!(listed.get("task_status").text(), "closed" | "done" | "declined")
-            || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag();
+            || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag()
+            || moved.is_some();
         let mut urgent_action = Json::new();
         urgent_action.set("action", Json::string("remove"));
         let pending = self.actions.iter().find(|a| a.get("link_id").text() == id)
@@ -204,7 +210,7 @@ impl Maintenance {
                     id, root: if root.is_empty() { "projects" } else { root },
                     base: config.get("repos").get(repo).text(),
                 };
-                let allowed = idle && !release_requested && (!closed || open_review);
+                let allowed = idle && !release_requested && (!closed || open_review || moved.is_some());
                 self.copies.pass(&place, row, allowed, now, &mut result);
             }
         }
