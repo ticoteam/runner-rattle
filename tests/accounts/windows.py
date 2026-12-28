@@ -49,6 +49,17 @@ def replay():
     assert complete["claude"]["weekly"]["attempt_id"] == "hold"
     assert "account" not in last["codex"] and "five_hour" not in last["codex"]
 
+    # An old provider can still be running after a new login has taken over.
+    previous = dict(own, _login_generation=dict(codex=dict(profile=0)))
+    current = dict(own, _login_generation=dict(codex=dict(profile=1)))
+    update = dict(op="window", attempt=previous, window_minutes=300, used_percent=90)
+    events = [dict(op="replace", runtime="codex"), dict(update, attempt=current, used_percent=1),
+              update, dict(op="readiness")]
+    result = subprocess.run([binary, "--accounts"], text=True, capture_output=True, check=True, timeout=10,
+                            input=json.dumps(dict(config=config, events=events)) + "\n")
+    codex = json.loads(result.stdout)["states"][-1]["readiness"]["runtimes"]["codex"]
+    assert codex["five_hour"]["used_percent"] == 1
+
 
 def limited():
     first = "2025-10-09T09:53:20+00:00"

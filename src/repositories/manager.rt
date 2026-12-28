@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Remote reports supply names only. The local test config explicitly maps
 // names to source fixture leaves and optionally selects a base for a bot.
 pub struct Manager {
+    backlog_read: bool,
     call: Option<Call>,
     next: u64,
     rows: Json,
@@ -13,7 +14,13 @@ pub struct Manager {
 
 impl Manager {
     pub fn new() -> Manager {
-        Manager { call: None, next: 0, rows: Json::Null, bound: Json::new() }
+        Manager { call: None, next: 0, rows: Json::Null, bound: Json::new(), backlog_read: false }
+    }
+
+    pub fn backlog(&mut self, config: &Json, assignments: &Json) {
+        if self.backlog_read || !matches!(assignments, Json::List(_)) { return; }
+        self.backlog_read = true;
+        super::backlog::publish(config, assignments.list());
     }
 
     pub fn loading(&self) -> bool {

@@ -17,8 +17,10 @@ BINARY = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
 from restart import Endpoint, PI
 import burst
+import backlog
 import files
 import gitrun
+import instructions
 
 
 def boundaries(root, work):
@@ -27,6 +29,14 @@ def boundaries(root, work):
 
 def placement(root, work):
     burst.exercise(root, work, BINARY, git)
+
+
+def catch_up(root, work):
+    backlog.exercise(root, work, BINARY, git)
+
+
+def instruction_links(root, work):
+    instructions.exercise(root, work, create, git, fixture)
 
 
 def policy(**row):
@@ -400,7 +410,8 @@ def managed_runner(root, work):
 
 names()
 groups()
-for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities, boundaries, placement):
+for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities,
+             boundaries, placement, catch_up, instruction_links):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

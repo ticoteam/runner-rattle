@@ -24,6 +24,12 @@ PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
 CLONE_DIRS = {".rattle-personal", ".rattle-fetch"}
 GIT = {"status", "rev-parse", "worktree", "check-ref-format",
        "symbolic-ref", "ls-files", "rev-list"}
+INSTRUCTION_READS = (
+    ["ls-files", "--stage", "-z", "--", "AGENTS.md", "CLAUDE.md"],
+    ["cat-file", "blob", "HEAD:AGENTS.md"],
+    ["cat-file", "blob", "HEAD:CLAUDE.md"],
+    ["diff", "--cached", "--quiet", "--", "AGENTS.md", "CLAUDE.md"],
+)
 
 
 def below(root, name):
@@ -90,6 +96,8 @@ def fixture_git(root, cwd, args):
     _, role, name = parts
     if role not in ("sources", "mirrors", "bases") or not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
         return False
+    if args in INSTRUCTION_READS:
+        return role == "bases"
     if args == ["remote", "get-url", "origin"]:
         return role in ("sources", "mirrors", "bases")
     if args == ["for-each-ref", "--format=%(refname)"]:
@@ -327,6 +335,8 @@ class Processes:
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
             if fixture_git(self.root, cwd, args):
                 pass
+            elif args in INSTRUCTION_READS:
+                raise ValueError("expected generated base for instruction probe")
             elif len(args) == 4 and args[0] == "update-ref":
                 location = cwd.relative_to(self.root).parts
                 if not ((location == ("worktree-source",) or
@@ -375,7 +385,7 @@ class Processes:
                 cwd=cwd, env=self.env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True)
-            code, data, _ = git_capture(proc, cancelled)
+            code, data, _ = git_capture(proc, cancelled, cap=4096 if args in INSTRUCTION_READS else 256 << 20)
             if code:
                 return dict(error=f"git {args[0]} failed ({code})")
             return dict(text=data.decode("utf-8"))

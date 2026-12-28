@@ -4,6 +4,7 @@ use crate::json::Json;
 
 mod browser;
 mod display;
+mod machine;
 pub(crate) use display::occupied;
 pub(crate) use browser::Browser;
 mod searches;
@@ -43,7 +44,7 @@ pub(crate) fn screen(config: &Json, session: &Json) -> Json {
     let env = config.get("screen_override");
     let (enabled, source) = if !env.text().trim().is_empty() { (on(env), "TICO_SCREEN") }
         else if config.has("screen") { (on(config.get("screen")), "runner config") }
-        else if config.get("cloud_machine").flag() { (true, "cloud machine") }
+        else if machine::detected(config) { (true, "cloud machine") }
         else { (false, "runner config") };
     let mut reply = status(true, "screen", Json::Flag(enabled));
     reply.set("source", s(source));
@@ -102,7 +103,7 @@ pub fn prepare(config: &Json, attempt: &Json) -> Json {
     }
     if requested.get("gateway").flag() {
         let url = text(fake, "gateway");
-        if local_url(url) && fake.get("isolated").flag() {
+        if local_url(url) && (fake.get("isolated").flag() || machine::detected(config)) {
             env.set("TICOAI_GATEWAY_URL", s(url));
             env.set("TICOAI_GATEWAY_KEY", s("synthetic-turn-only"));
         } else { problems.push(s("gateway_unavailable")); }

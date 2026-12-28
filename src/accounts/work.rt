@@ -173,7 +173,7 @@ impl Accounts {
         let generation = self.rows[owner].generation;
         let denied = (kind == "refresh" && sub.is_empty() && (name.is_empty() || !present)) ||
             (kind == "remove" && (name.is_empty() || self.primary == name || !present));
-        if !present { self.rows[owner].removed = true; }
+        if !present && !name.is_empty() { self.rows[owner].removed = true; }
         self.jobs.push(Work {
             id: format!("svc-auth-{}", self.serial), request: request.to_string(), kind: kind.to_string(),
             profile: name.to_string(), runtime: rt.to_string(), subscription: sub.to_string(),
@@ -288,6 +288,8 @@ impl Accounts {
             if !continued { self.due[i] = now.saturating_add(every); }
         }
         let mut available = 4usize.saturating_sub(self.jobs.iter().filter(|j| j.live()).count());
+        let mut uploads = 4usize.saturating_sub(self.jobs.iter()
+            .filter(|j| j.kind == "recheck" && j.stage == "sending").count());
         for job in &mut self.jobs {
             if job.finished() || now < job.retry { continue; }
             if job.stage == "ack" {
@@ -381,6 +383,10 @@ impl Accounts {
                     }
                 }
                 job.committed = true;
+                if job.kind == "recheck" {
+                    if uploads == 0 { continue; }
+                    uploads -= 1;
+                }
                 actions.push(job.message(false));
                 job.stage = "sending";
             }

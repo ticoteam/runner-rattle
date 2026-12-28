@@ -259,6 +259,34 @@ def plans():
     assert not states[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
 
 
+def warm_identity():
+    profile = dict(dir="profiles/other", share_operator=False)
+    settings = dict(config, profiles=dict(other=profile))
+    plan = dict(synthetic=True, kind="claude_login", runtime="claude", id="alpha", revision=4)
+    turn = dict(config=dict(runtime="claude"), profile="other", synthetic_subscription=plan)
+    host = dict(op="host", attempt=turn)
+    change = dict(op="replace", runtime="claude", profile="other")
+    beta = dict(host, attempt=dict(turn, synthetic_subscription=dict(plan, id="beta")))
+    rows = run(host, dict(change, profile=""), host, change, host, beta, settings=settings)
+    first, same, replaced, moved = [rows[i]["actions"][0] for i in (0, 2, 4, 5)]
+    assert first == same and first != replaced and replaced != moved
+    shared = dict(settings, profiles=dict(other=dict(profile, share_operator=True)))
+    rows = run(host, dict(change, profile=""), host, settings=shared)
+    mixed, changed = [rows[i]["actions"][0] for i in (0, 2)]
+    assert mixed != first and mixed != changed
+
+    events = []
+    for i, identity in enumerate([first, same, replaced, moved, mixed, changed]):
+        aid = f"turn-{i}"
+        events.extend([dict(op="claim", aid=aid, thread="room", inputs=json.dumps(identity)),
+                       dict(op="start", aid=aid), dict(op="finish", aid=aid)])
+    result = subprocess.run([binary, "--lifecycle"], input=json.dumps(dict(events=events)) + "\n",
+                            check=True, text=True, timeout=10, capture_output=True)
+    states = json.loads(result.stdout)["states"]
+    assert all(s["ok"] for s in states)
+    assert [s["handle"] for s in states[1::3]] == [1, 1, 2, 3, 4, 5]
+
+
 def stale_reads():
     # A usage read sees the old account. The new sign-in must invalidate it.
     start = [tick, answer("refresh", dict(refreshes=[login])), tick,
@@ -546,6 +574,7 @@ usage_catalog()
 session()
 plan_pages()
 acknowledgments()
+warm_identity()
 plans()
 selections()
 stale_reads()

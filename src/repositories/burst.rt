@@ -15,6 +15,13 @@ fn check(config: &Json, bot: &str, repo: &str, path: &str, publish: bool) -> R<(
         std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
         return Err(MISSING.to_string());
     }
+    paired(path, source, publish && spec.get("publish").flag(), true)
+}
+
+pub(super) fn paired(path: &str, source: &str, publish: bool, require_clean: bool) -> R<()> {
+    if !names::component(source) || path != format!("repository-fixture/sources/{source}") {
+        return Err(MISSING.to_string());
+    }
     let bare = format!("repository-fixture/mirrors/{source}");
     let _main = safety::guard(path)?;
     let _copy = safety::guard(&bare)?;
@@ -26,12 +33,12 @@ fn check(config: &Json, bot: &str, repo: &str, path: &str, publish: bool) -> R<(
         git(path, &["symbolic-ref", "HEAD"])?.trim() != "refs/heads/main" ||
         git(path, &["symbolic-ref", "refs/remotes/origin/HEAD"])?.trim() != "refs/remotes/origin/main" ||
         git(path, &["rev-parse", "--symbolic-full-name", "@{u}"])?.trim() != "refs/remotes/origin/main" ||
-        !git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty() {
+        (require_clean && !git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty()) {
         return Err(MISSING.to_string());
     }
     let head = git(path, &["rev-parse", "--verify", "HEAD"])?;
     if git(&bare, &["rev-parse", "--verify", "HEAD"])? != head {
-        if !publish || !spec.get("publish").flag() { return Err(MISSING.to_string()); }
+        if !publish { return Err(MISSING.to_string()); }
         // A local, fast-forward-only fetch into the generated bare copy.
         // This never uses a URL from the hub or publishes during recovery.
         git(&bare, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",

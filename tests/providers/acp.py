@@ -56,7 +56,9 @@ if case != "missing":
 if renew:
     create = read("session/new")
     if case == "race":
-        home = Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+        # The child works inside its project. The runner's state directory
+        # is relative to the disposable supervisor root.
+        home = folder.parent / "state-acp"
         name = (folder / "race-id").read_text()
         target = home / "acp-threads" / (name + ".json")
         target.write_text(json.dumps(dict(conversation_id="winner")))
@@ -174,7 +176,8 @@ def run(root, binary, hub):
         calls = (fake / case).read_text().splitlines()
         assert calls.count("launch") == 1, "repeated launch " + case
         expected_calls = int(case not in ("strict", "network"))
-        assert calls.count("session/prompt") == calls.count("checked") == expected_calls, "prompt " + case
+        assert calls.count("session/prompt") == calls.count("checked") == expected_calls, (
+            f"prompt {case}, received {calls.count('session/prompt')}, checked {calls.count('checked')}")
         assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race")), "replacement " + case
         start, = hub.starts[case]
         validate_start(start)

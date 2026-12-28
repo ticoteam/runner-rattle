@@ -1,0 +1,41 @@
+//! Once per initial assignment snapshot, catch up a paired local bare
+//! repository with committed changes. A refused fast-forward is final here.
+//! No helper is evaluated, no URL is taken from an assignment.
+use super::{Json, burst, names};
+
+fn denied(value: &str) -> bool {
+    value.starts_with("!f() { echo ") && value.ends_with(" >&2; echo quit=true; }; f")
+}
+
+pub(super) fn publish(config: &Json, rows: &[Json]) {
+    let pairs = config.get("synthetic_backlog");
+    if pairs.fields().is_empty() || std::env::args().nth(1).as_deref() != Some("run") ||
+        std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") { return; }
+    let repos = config.get("repos");
+    let mut done = Vec::new();
+    for row in rows {
+        let bot = row.get("bot").text().trim_start_matches("bot:");
+        let spec = pairs.get(bot);
+        let source = spec.get("source").text();
+        let path = repos.get(bot).text();
+        if row.get("burst_guest").flag() || !names::component(bot) || !names::component(source) ||
+            !spec.get("publish").flag() || denied(spec.get("simulated_failure").text()) ||
+            path != format!("repository-fixture/sources/{source}") || done.contains(&path) { continue; }
+        // Bind the exclusion to the checkout too. A second alias must not
+        // publish a guest's unreviewed commits during recovery.
+        if rows.iter().any(|other| other.get("burst_guest").flag() &&
+            repos.get(other.get("bot").text().trim_start_matches("bot:")).text() == path) ||
+            config.get("synthetic_burst_checkouts").fields().iter().any(|(_, value)|
+                value.get("source").text() == source) { continue; }
+        if burst::paired(path, source, true, false).is_ok() { done.push(path); }
+    }
+}
+
+#[test]
+fn synthetic_denial_with_and_without_detail() {
+    for text in ["unavailable", "'fixture refused'"] {
+        assert!(denied(&format!("!f() {{ echo {text} >&2; echo quit=true; }}; f")));
+    }
+    assert!(!denied("available"));
+    assert!(!denied("!f() { echo not-a-refusal; }; f"));
+}

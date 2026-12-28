@@ -107,6 +107,7 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64) {
+        self.repositories.backlog(&self.config, &self.assignments);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         self.services.prepare(&mut self.config, &self.assignments, now);
         let mut body = Json::new();
@@ -234,6 +235,7 @@ impl Engine {
             self.beat = now;
         }
         self.services.display(&self.config, &mut attempt);
+        let login = self.services.host_identity(&self.config, &mut attempt);
         if !matches!(attempt.get("routine"), Json::Null) {
             let bot = attempt.get("bot").text().trim_start_matches("bot:");
             let repo = services::files::repo(&self.config, bot);
@@ -272,6 +274,7 @@ impl Engine {
             && !attempt.get("config").get("stateless").flag();
         if keep { reg.set("thread", Json::string(thread)); }
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
+            login,
             attempt.get("fixture_environment").clone(),
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),

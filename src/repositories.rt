@@ -3,7 +3,9 @@
 mod names;
 mod markers;
 pub mod burst;
+mod backlog;
 mod groups;
+mod instructions;
 mod safety;
 mod sync;
 mod manager;

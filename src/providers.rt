@@ -4,6 +4,7 @@ use crate::json::Json;
 
 mod acp;
 mod acp_store;
+mod acp_limit;
 mod claude;
 mod codex;
 mod context;
@@ -217,6 +218,8 @@ impl Host {
         self.acp_history.replaced = false;
         self.acp_history.since = None;
         self.acp_history.busy.clear();
+        self.acp_history.boundary = false;
+        self.acp_history.notice.clear();
         self.acp_history.prompt = req.get("acp_replacement").text().to_string();
         self.acp_history.required = req.get("require_existing").flag();
         self.acp_answer = Json::Null;

@@ -1,0 +1,128 @@
+//! Restore a flattened instruction link only in a generated, managed base.
+//! The caller holds its common Git gate. Files kept under .git stay attached
+//! to the original inode, including writes from a descriptor already open.
+use super::{Json, R, fs, git, process, safety};
+use crate::bot_files::regular;
+use std::os::unix::fs::{MetadataExt, symlink};
+
+const LIMIT: u64 = 262_144;
+const ERROR: &str = "cannot verify generated instruction files";
+
+fn digest(content: &str) -> R<String> {
+    let mut request = Json::op("sha256");
+    request.set("text", Json::string(content));
+    let reply = process::exchange(&request)?;
+    let value = reply.get("hex").text();
+    if value.len() != 64 || !value.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(ERROR.to_string());
+    }
+    Ok(value.to_string())
+}
+
+fn saved_files(folder: &str) -> R<Vec<String>> {
+    let mut legacy = Vec::new();
+    if !safety::exists(folder)? { return Ok(legacy); }
+    for (index, entry) in fs::read_dir(folder).map_err(|_| ERROR.to_string())?.enumerate() {
+        if index >= 32 { return Err(ERROR.to_string()); }
+        let leaf = entry.map_err(|_| ERROR.to_string())?.file_name()
+            .into_string().map_err(|_| ERROR.to_string())?;
+        let (name, suffix) = leaf.split_once(".tico-backup-").ok_or(ERROR.to_string())?;
+        let (number, hash) = suffix.split_once("-sha256-").unwrap_or((suffix, ""));
+        if !matches!(name, "AGENTS.md" | "CLAUDE.md") || number.is_empty() || number.len() > 20 ||
+            !number.bytes().all(|ch| ch.is_ascii_digit()) {
+            return Err(ERROR.to_string());
+        }
+        if suffix == number {
+            legacy.push(leaf);
+        } else {
+            if hash.len() != 64 || !hash.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+                return Err(ERROR.to_string());
+            }
+            let data = regular::text(&format!("{folder}/{leaf}"), LIMIT)?;
+            if digest(&data)? != hash { return Err(format!("Instruction edit to review in {leaf}")); }
+        }
+    }
+    Ok(legacy)
+}
+
+fn role(index: &str, name: &str) -> R<&'static str> {
+    for record in index.split('\0') {
+        if record.is_empty() { continue; }
+        let (fields, file) = record.split_once('\t').ok_or(ERROR.to_string())?;
+        if name != file { continue; }
+        if !fields.ends_with(" 0") { return Err(ERROR.to_string()); }
+        if fields.starts_with("120000 ") { return Ok("link"); }
+        if fields.starts_with("100644 ") || fields.starts_with("100755 ") { return Ok("file"); }
+        return Err(ERROR.to_string());
+    }
+    Ok("missing")
+}
+
+fn restore(base: &str, folder: &str, name: &str, target: &str, old: &[String]) -> R<()> {
+    let tracked = if name == "AGENTS.md" {
+        git(base, &["cat-file", "blob", "HEAD:AGENTS.md"])?
+    } else {
+        git(base, &["cat-file", "blob", "HEAD:CLAUDE.md"])?
+    };
+    if tracked != target { return Err(ERROR.to_string()); }
+    let path = format!("{base}/{name}");
+    let info = fs::symlink_metadata(&path).map_err(|_| ERROR.to_string())?;
+    if info.is_symlink() &&
+        fs::read_link(&path).map_err(|_| ERROR.to_string())? != std::path::Path::new(target) {
+        return Err(format!("Changed instruction link {name}"));
+    }
+    if info.is_symlink() && old.is_empty() { return Ok(()); }
+    let expected = regular::text(&format!("{base}/{target}"), LIMIT)?;
+    let hash = digest(&expected)?;
+    for leaf in old {
+        let legacy = format!("{folder}/{leaf}");
+        let accepted = format!("{legacy}-sha256-{hash}");
+        if !leaf.starts_with(&format!("{name}.tico-backup-")) ||
+            regular::text(&legacy, LIMIT)? != expected || safety::exists(&accepted)? {
+            return Err(format!("Instruction edit to review in {leaf}"));
+        }
+        fs::rename(&legacy, &accepted).map_err(|_| ERROR.to_string())?;
+    }
+    if info.is_symlink() { return Ok(()); }
+    let bytes = regular::text(&path, LIMIT)?;
+    if bytes != expected && bytes != target {
+        return Err(format!("Local instruction edit kept in {name}"));
+    }
+    if !safety::exists(folder)? { fs::create_dir(folder).map_err(|_| ERROR.to_string())?; }
+    let backup = format!("{name}.tico-backup-{}-sha256-{hash}", info.ino());
+    let saved = format!("{folder}/{backup}");
+    let temporary = format!("{base}/.rattle-instruction-{}", std::process::id());
+    // Linking cannot replace an existing backup. Only swap the checkout
+    // name after another reference to the same inode is safely in place.
+    if safety::exists(&temporary)? { return Err(ERROR.to_string()); }
+    fs::hard_link(&path, &saved).map_err(|_| ERROR.to_string())?;
+    let linked = fs::symlink_metadata(&saved).map_err(|_| ERROR.to_string())?;
+    if !linked.is_file() || linked.dev() != info.dev() || linked.ino() != info.ino() || linked.nlink() != 2 {
+        return Err(ERROR.to_string());
+    }
+    fs::File::open(folder).and_then(|dir| dir.sync_all()).map_err(|_| ERROR.to_string())?;
+    symlink(target, &temporary).map_err(|_| ERROR.to_string())?;
+    fs::rename(&temporary, &path).map_err(|_| ERROR.to_string())?;
+    fs::File::open(base).and_then(|dir| dir.sync_all()).map_err(|_| ERROR.to_string())?;
+    if regular::text(&saved, LIMIT)? != expected {
+        return Err(format!("Instruction edit to review in {backup}"));
+    }
+    Ok(())
+}
+
+pub(super) fn repair(base: &str) -> R<()> {
+    if git(base, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
+        return Err("checkout is off main".to_string());
+    }
+    let folder = format!("{base}/.git/tico-instruction-backups");
+    let old = saved_files(&folder)?;
+    git(base, &["diff", "--cached", "--quiet", "--", "AGENTS.md", "CLAUDE.md"])
+        .map_err(|_| "Staged or unverifiable edits to AGENTS.md or CLAUDE.md kept".to_string())?;
+    let index = git(base, &["ls-files", "--stage", "-z", "--", "AGENTS.md", "CLAUDE.md"])?;
+    match (role(&index, "AGENTS.md")?, role(&index, "CLAUDE.md")?) {
+        ("link", "file") => restore(base, &folder, "AGENTS.md", "CLAUDE.md", &old),
+        ("file", "link") => restore(base, &folder, "CLAUDE.md", "AGENTS.md", &old),
+        _ if !old.is_empty() => Err("Unverified instruction backups kept".to_string()),
+        _ => Ok(()),
+    }
+}

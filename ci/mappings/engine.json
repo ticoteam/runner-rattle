@@ -1,4 +1,7 @@
 {
+  "src/backlog.rs:91": ["tests/repositories/backlog.py", "fixture rejection and alias isolation, one local fast-forward per startup. Unit synthetic_denial_with_and_without_detail covers shape"],
+  "src/cloud_machine.rs:100": ["tests/integrations/check.py", "machine marker name, expected fixture owner UID, default user and mismatching identity. Synthetic screen and loopback gateway only"],
+  "src/cloud_machine.rs:117": ["tests/integrations/check.py", "reject missing, writable, linked and malformed simulated machine markers"],
   "src/execute/tests.rs:98": ["tests/cold.py", "a matching synthetic plan can start while another lazy Claude is renewing the shared sign-in"],
   "src/execute/tests.rs:617": ["tests/cold.py", "shared cold start returns the pre-start place. Synthetic memory samples hold allocation after the owner has exited"],
   "src/execute/tests.rs:701": ["tests/handback.py", "shutdown while started awaits acceptance, start_wait, and disconnect followed by replay with stable bytes"],

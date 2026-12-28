@@ -121,6 +121,9 @@ impl Services {
         self.accounts.hint(key);
     }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
+    pub fn host_identity(&self, config: &Json, attempt: &mut Json) -> Json {
+        self.accounts.host(config, attempt)
+    }
     pub fn usage(&mut self, windows: &mut Vec<crate::accounts::Window>, now: u64) {
         for reading in windows.drain(..) { self.accounts.remember(reading, now); }
     }
@@ -182,7 +185,9 @@ impl Services {
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
         if id.starts_with("svc-runtime-") {
-            self.runtime.event(e, self.now);
+            if let Some((kind, generation, read)) = self.runtime.event(e, self.now) {
+                self.accounts.read(&kind, generation, &read, self.now);
+            }
         } else if id.starts_with("svc-mcp-") {
             self.reach.event(e, self.now);
         } else if id == "svc-harness" {

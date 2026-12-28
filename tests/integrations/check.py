@@ -1,5 +1,6 @@
 """Synthetic integration checks. Network traffic is limited to the loopback fixture."""
 import json
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
@@ -70,6 +71,59 @@ def screen():
     check(result["endpoint"] == "control" and result["width"] == 1440, "control display")
     check(not integration("screen", config=cfg, session=dict(display=":900"))["ok"], "display range")
     print("PASS synthetic screen policy")
+
+
+def machine():
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as root:
+        folder = Path(root) / "cloud-fixture"
+        folder.mkdir(mode=0o755)
+        path = folder / "cloud-machine.json"
+        uid = folder.stat().st_uid
+
+        def expect(enabled, user="user", owner=uid):
+            cfg = dict(synthetic_machine=dict(user=user, owner=owner),
+                       synthetic_integrations=dict(gateway="http://127.0.0.1:8124"))
+            requests = [dict(op="screen", config=cfg), dict(op="screen", config=dict(cfg, screen=False)),
+                        dict(op="prepare", config=cfg, attempt=dict(integrations=dict(gateway=True)))]
+            output = subprocess.run([binary, "--integrations"], cwd=root, capture_output=True, text=True,
+                                    env=dict(HOME=root, TICO_SYNTHETIC="1"), timeout=5, check=True,
+                                    input="".join(json.dumps(req) + "\n" for req in requests))
+            default, explicit, prepared = map(json.loads, output.stdout.splitlines())
+            check(default["screen"] == enabled and not explicit["screen"], "screen marker precedence")
+            check(("gateway_unavailable" not in prepared["problems"]) == enabled, "fixture trust group")
+
+        expect(False)
+        path.write_text('{"user":"fixture"}')
+        path.chmod(0o644)
+        expect(True, "fixture")
+        expect(False)
+        expect(False, "")
+        expect(False, "fixture", uid + 1)
+        for raw in ["{}", '{"user":""}']:
+            path.write_text(raw)
+            expect(True)
+        for raw in ['["user"]', 'garbled', " " * 4097 + "{}"]:
+            path.write_text(raw)
+            expect(False)
+        path.write_text("{}")
+        path.chmod(0o666)
+        expect(False)
+        path.chmod(0o644)
+        folder.chmod(0o777)
+        expect(False)
+        folder.chmod(0o755)
+        path.rename(folder / "saved")
+        path.symlink_to("saved")
+        expect(False)
+        path.unlink()
+        os.mkfifo(path)
+        expect(False)
+        path.unlink()
+        (folder / "saved").rename(path)
+        folder.rename(Path(root) / "other")
+        folder.symlink_to("other", target_is_directory=True)
+        expect(False)
+    print("PASS synthetic machine marker, screen override and gateway preparation")
 
 
 def search():
@@ -199,6 +253,7 @@ if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     browser()
     screen()
+    machine()
     search()
     relays()
     relay_handoff()

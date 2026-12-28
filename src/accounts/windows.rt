@@ -15,6 +15,7 @@ pub struct Window {
     section: &'static str,
     reading: Json,
     plan: String,
+    generation: Json,
 }
 
 pub fn subscribed(attempt: &Json, kind: &str) -> bool {
@@ -61,7 +62,7 @@ pub fn window(attempt: &Json, event: &Json) -> Option<Window> {
         reading.set("subscription_id", source.get("id").clone());
         let aid = attempt.get("id").text();
         if crate::engine::safe(aid) { reading.set("attempt_id", Json::string(aid)); }
-    } else if !attempt.has("synthetic_subscription") &&
+    } else if source.get("runtime").text() != kind &&
         attempt.get("subscriptions").get(kind).text().is_empty() {
         reading.set("origin", Json::string("login"));
     }
@@ -69,6 +70,7 @@ pub fn window(attempt: &Json, event: &Json) -> Option<Window> {
     let usable = !subscription && !plan.is_empty() && plan.len() <= 40 && plan.as_bytes()[0].is_ascii_alphanumeric()
         && plan.bytes().all(|b| b.is_ascii_alphanumeric() || b" _.+-".contains(&b)) && report::ordinary(plan);
     Some(Window { runtime: kind.to_string(), profile: profile.to_string(), section, reading,
+        generation: if subscription { Json::Null } else { attempt.get("_login_generation").get(kind).clone() },
         plan: if usable { plan.to_string() } else { String::new() } })
 }
 
@@ -87,8 +89,11 @@ impl Accounts {
     pub fn remember(&mut self, window: Window, now: u64) {
         if !self.enabled { return; }
         let Some(time) = stamp(self.epoch.saturating_add(now / 1000)) else { return };
+        if window.generation.has("operator") &&
+            window.generation.get("operator").number() != self.generation(&window.runtime, "") { return; }
         let index = self.ensure(&window.runtime, &window.profile);
         let owner = &mut self.rows[index];
+        if window.generation.has("profile") && window.generation.get("profile").number() != owner.generation { return; }
         if owner.removed || (!owner.signed && window.reading.get("origin").text() != "subscription") { return; }
         let mut value = window.reading;
         value.set("reported_at", Json::Text(time));

@@ -194,6 +194,39 @@ impl Accounts {
     }
 
     pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+
+    fn generation(&self, kind: &str, name: &str) -> u64 {
+        self.rows.iter().find(|r| r.runtime == kind && r.profile == name)
+            .map(|r| r.generation).unwrap_or(0)
+    }
+
+    // Conversation bindings may be shared between plans. A live child
+    // additionally depends on which synthetic login launched it.
+    pub fn host(&self, config: &Json, attempt: &mut Json) -> Json {
+        attempt.remove("_login_generation");
+        let name = attempt.get("profile").text();
+        let shared = !name.is_empty() && config.get("profiles").get(name).get("share_operator").flag();
+        let mut generations = Json::new();
+        if self.enabled {
+            for kind in ["claude", "codex", "pi", "antigravity"] {
+                let mut entry = Json::new();
+                entry.set("profile", Json::uint(self.generation(kind, name)));
+                if shared { entry.set("operator", Json::uint(self.generation(kind, ""))); }
+                generations.set(kind, entry);
+            }
+        }
+        let mut identity = Json::new();
+        let kind = attempt.get("config").get("runtime").text();
+        identity.set("shared", Json::Flag(shared));
+        identity.set("generation", generations.get(kind).clone());
+        if !binding(attempt).is_empty() {
+            let subscription = attempt.get("synthetic_subscription");
+            identity.set("plan", subscription.get("id").clone());
+            identity.set("kind", subscription.get("kind").clone());
+        }
+        if self.enabled { attempt.set("_login_generation", generations); }
+        identity
+    }
     fn refusal(&mut self, event: &Json) -> Json {
         let kind = event.get("runtime").text();
         let profile = event.get("profile").text();
@@ -386,6 +419,7 @@ pub fn request(input: &Json) -> Json {
             "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
             "account" => actions.push(report::account(event.get("runtime").text(), event)),
             "beat" => accounts.gates(event),
+            "host" => actions.push(accounts.host(&config, &mut event.get("attempt").clone())),
             "window" => {
                 if let Some(value) = window(event.get("attempt"), event) { accounts.remember(value, now); }
             }

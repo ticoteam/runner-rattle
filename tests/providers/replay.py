@@ -1069,6 +1069,145 @@ def preparation(program, case):
                     [offered], "provider confirmed thread")
 
 
+def acp_events(program, case):
+    now = 1800000000
+    with fake(program, "antigravity", now=now) as host:
+        host.send("turn", prompt="test")
+        host.ack("initialize")
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="Upper-ID")
+
+        def update(kind, **fields):
+            host.incoming(dict(method="session/update", params=dict(
+                sessionId="Upper-ID", update=dict(sessionUpdate=kind, **fields))))
+
+        def chunk(body):
+            update("agent_message_chunk", content=dict(type="text", text=body))
+
+        claimed = "⚠ Individual quota reached. Resets in 30h0m0s."
+        warning = "⚠ Weekly quota reached. Resets in 4m42s."
+        plain = {
+            "quoted": ["Provider said: ", claimed, " But here is my answer."],
+            "ordinary": ["⚠ The quota on this project looks low."],
+            "long": [claimed + "x" * 2048],
+            "noicon": ["Individual quota reached. Resets in 30h0m0s."],
+        }
+        if case in plain:
+            for text in plain[case]:
+                chunk(text)
+        elif case in ("notice", "warning"):
+            chunk(warning if case == "warning" else claimed)
+            chunk("\n")
+        elif case in ("tool", "update"):
+            chunk("checking")
+            for _ in range(2):
+                update("tool_call_update", toolCallId="only", status="completed")
+            tools = [e for e in host.events if e["kind"] == "tool"]
+            compare(tools, [dict(kind="tool", tool="tool", item_id="only", status="started")], "tool once")
+            if case == "tool":
+                chunk("all ")
+                chunk("done")
+        else:
+            chunk("partial")
+        frame = host.frames[-1]
+        failures = {
+            "structured": 'RESOURCE_EXHAUSTED (code 429): {"quotaResetDelay":"0s", "retryDelay":"4001ms"}',
+            "outside": "Error 429 quotaResetDelay:198h",
+            "suffix": "Error 429 quotaResetDelay:1h23x",
+            "auth": "UNAUTHENTICATED (code 401)",
+            "capacity": "Error 429 model at capacity",
+        }
+        if case in failures:
+            host.incoming(dict(id=frame["id"], error=dict(message=failures[case])))
+        elif case == "empty":
+            host.incoming(dict(id=frame["id"], result=None))
+        else:
+            reason = {"update": "refusal", "length": "max_tokens", "requests": "max_turn_requests"}
+            host.ack("session/prompt", stopReason=reason.get(case, "end_turn"))
+        replies = [e["text"] for e in host.events if e["kind"] == "message"]
+        if case in plain or case == "tool":
+            compare(replies, ["all done" if case == "tool" else "".join(plain[case])], "final message")
+            return
+        compare(replies, [], "no answer on failure")
+        failure, = [e for e in host.events if e["kind"] == "turn_failed"]
+        if case in ("empty", "length", "requests"):
+            check(not failure["limit"], "truncation not quota")
+            return
+        expected = {"auth": "api_error_401", "capacity": "api_error_529"}.get(case, "api_error_429")
+        compare(failure["code"], expected, "failure code")
+        compare(failure["limit"], case != "auth", "failure quota")
+        offsets = {"notice": 30 * 3600, "warning": 282, "structured": 5}
+        if case in offsets:
+            compare(datetime.fromisoformat(failure["resets_at"]).timestamp(), now + offsets[case], "reset delay")
+        else:
+            check("resets_at" not in failure, "invalid reset delay")
+        if case in ("notice", "warning"):
+            check("quota reached" not in json.dumps(host.events), "notice leaked")
+
+
+def acp_timeout(program, case):
+    thread = str(uuid4())
+    with fake(program, "antigravity", supervised=True, thread_id=thread, session_id=thread) as host:
+        folder = host.folder / "acp-threads"
+        folder.mkdir(mode=0o700)
+        receipt = folder / (thread + ".json")
+        saved = dict(conversation_id="remote")
+        receipt.write_text(json.dumps(saved))
+        receipt.chmod(0o600)
+        host.send("turn", prompt="short", require_existing=case == "strict",
+                  acp_replacement="" if case == "nohistory" else "everything")
+        host.send("tick", elapsed_ms=10)
+        if case == "initialize":
+            compare(host.send("tick", elapsed_ms=120009), [], "early startup timeout")
+            host.send("tick", elapsed_ms=120010)
+        else:
+            host.ack("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+            host.ack("authenticate")
+            previous = host.frames[-1]
+            compare(previous["method"], "session/resume", "active setup")
+            compare(host.send("tick", elapsed_ms=90009), [], "early resume timeout")
+            if case in ("silence", "tool"):
+                host.ack("session/resume", sessionId="remote")
+                def update(kind, **values):
+                    host.incoming(dict(method="session/update", params=dict(
+                        sessionId="remote", update=dict(sessionUpdate=kind, **values))))
+                if case == "tool":
+                    update("tool_call", toolCallId="one", status="in_progress")
+                    compare(host.send("tick", elapsed_ms=2200000), [], "running tool held")
+                    update("tool_call_update", toolCallId="one", status="completed")
+                    end = 3100000
+                else:
+                    end = 990009
+                compare(host.send("tick", elapsed_ms=end - 1), [], "early prompt timeout")
+                update("session_info_update")
+                host.send("tick", elapsed_ms=end)
+            else:
+                host.send("tick", elapsed_ms=90010)
+                if case != "strict":
+                    compare(host.frames[-1]["method"], "session/new", "recovery")
+                    compare(host.incoming(dict(id=previous["id"], result=dict(sessionId="remote"))),
+                            [], "late resume")
+                    host.ack("session/new", sessionId="other")
+                    sent = host.frames[-1]
+                    compare(sent["method"], "session/prompt", "one prompt")
+                    compare(sent["params"]["prompt"][0]["text"],
+                            "short" if case == "nohistory" else "everything", "history prompt")
+                    if case == "denied":
+                        host.incoming(dict(id=sent["id"], error=dict(message="declined")))
+                    else:
+                        host.ack("session/prompt", stopReason="end_turn")
+                        expected = dict(conversation_id="other")
+                        if case == "nohistory":
+                            expected["needs_history"] = True
+                        compare(json.loads(receipt.read_text()), expected, "history receipt")
+                        return
+        check(any(e["kind"] == "turn_failed" for e in host.events), "timeout failure")
+        if case == "strict":
+            check(not any(f["method"] in ("session/new", "session/prompt") for f in host.frames),
+                  "strict session replaced")
+        compare(json.loads(receipt.read_text()), saved, "failed turn moved conversation")
+
+
 def acp_records(program, case):
     thread = str(uuid4())
     resume = case in ("missing", "malformed", "symlink", "resumed", "mismatch", "denied")
@@ -1156,6 +1295,11 @@ def main(program, fixtures=None):
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
+    cases += [("acp/timeout/" + k, acp_timeout, k) for k in
+              ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool")]
+    cases += [("acp/events/" + k, acp_events, k) for k in
+              ("empty", "length", "requests", "tool", "update", "quoted", "noicon", "long", "ordinary", "notice",
+               "warning", "structured", "outside", "suffix", "auth", "capacity")]
     cases += [("codex/child/" + k, child_retry, k) for k in ("deadline", "recovered", "completed")]
     cases += [("pi/protocol/" + k, pi_protocol, k) for k in
               ("extension", "handled", "refused", "rate_limited", "cap_reached", "out_of_credit",

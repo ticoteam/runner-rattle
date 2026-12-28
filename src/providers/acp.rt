@@ -6,6 +6,10 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
         failed(h, out, &reason);
         return;
     }
+    if h.acp_history.detached && h.acp_history.required {
+        failed(h, out, "ACP session not found");
+        return;
+    }
     if h.running {
         if changed { h.acp_step = 1; }
         configure(h, out);
@@ -238,34 +242,53 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
         "tool_call" | "tool_call_update" | "tool_call_content_chunk" | "terminal_output_chunk" |
         "terminal_update" | "plan" | "plan_update" | "plan_removed" | "compaction_update" |
         "compaction_summary_chunk") {
-        h.acp_history.since = Some(h.elapsed_ms);
+        h.acp_history.since = if h.elapsed_ms == 0 { None } else { Some(h.elapsed_ms) };
     }
     if matches!(kind, "tool_call" | "tool_call_update") {
         let id = u.get("toolCallId").text();
         let busy = &mut h.acp_history.busy;
         if matches!(u.get("status").text(), "completed" | "failed" | "cancelled") {
             busy.retain(|value| value.as_str() != id);
-        } else if !id.is_empty() && !busy.iter().any(|value| value.as_str() == id) {
+        } else if (kind == "tool_call" || matches!(u.get("status").text(), "pending" | "in_progress")) &&
+            !id.is_empty() && !busy.iter().any(|value| value.as_str() == id) {
             busy.push(id.to_string());
         }
     }
     match kind {
-        "agent_thought_chunk" if !text.is_empty() => delta(out, "thought", text),
+        "agent_thought_chunk" | "plan" => {
+            if !confirm(h, out) { return; }
+            if kind == "agent_thought_chunk" && !text.is_empty() { delta(out, "thought", text); }
+        }
         "agent_message_chunk" if !text.is_empty() => {
+            if acp_limit::notice(text) {
+                h.acp_history.notice = text.to_string();
+                return;
+            }
+            if !h.acp_history.notice.is_empty() && text.trim().is_empty() {
+                if h.acp_history.notice.len() + text.len() <= 4096 { h.acp_history.notice.push_str(text); }
+                return;
+            }
             if !confirm(h, out) { return; }
             let id = u.get("messageId").text();
             let split = !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
             if split { h.answer.clear(); }
             if !id.is_empty() { h.message_id = id.to_string(); }
-            h.answer.push_str(text);
-            if split { delta(out, "text", &format!("\n\n{}", text)); }
-            else { delta(out, "text", text); }
+            let mut chunk = std::mem::take(&mut h.acp_history.notice);
+            chunk.push_str(text);
+            h.answer.push_str(&chunk);
+            if split || h.acp_history.boundary { delta(out, "text", &format!("\n\n{}", chunk)); }
+            else { delta(out, "text", &chunk); }
+            h.acp_history.boundary = false;
         }
-        "tool_call" => {
+        "tool_call" | "tool_call_update" => {
             if !confirm(h, out) { return; }
             let id = u.get("toolCallId").text();
-            if h.first(id.to_string()) {
-                emit(out, obj(vec![("kind", s("tool")), ("tool", u.get("kind").clone()),
+            if id.is_empty() || h.first(id.to_string()) {
+                if !h.answer.is_empty() { h.acp_history.boundary = true; }
+                h.answer.clear();
+                let tool = u.get("kind").text();
+                let tool = if tool.is_empty() { "tool" } else { tool };
+                emit(out, obj(vec![("kind", s("tool")), ("tool", s(tool)),
                     ("status", s("started")), ("item_id", s(id))]));
             }
         }
@@ -274,6 +297,7 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
 }
 
 fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
+    if !matches!(result, Json::Object(_)) { failed(h, out, "Missing ACP prompt result"); return; }
     let u = result.get("usage");
     let cached = usage::count(u, &["cachedReadTokens"]);
     let written = usage::count(u, &["cachedWriteTokens"]);
@@ -295,6 +319,10 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
         "refusal" => "Quota exhausted",
         _ => "",
     };
+    if !h.interrupted && !h.acp_history.notice.is_empty() {
+        failed(h, out, "Quota exhausted");
+        return;
+    }
     if !error.is_empty() { failed(h, out, error); return; }
     if !h.interrupted && !confirm(h, out) { return; }
     if !h.interrupted { acp_store::told(h); }
@@ -306,21 +334,39 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
     complete(h, out);
 }
 
+fn broken_transcript(text: &str) -> bool {
+    for part in text.split("messages.").skip(1) {
+        let Some((message, rest)) = part.split_once(".content.") else { continue };
+        if message.is_empty() || !message.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let index = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if index == 0 { continue; }
+        let detail = &rest[index..];
+        if detail.starts_with(".thinking.signature: Field required") ||
+            detail.starts_with(": Invalid `signature` in `thinking` block") { return true; }
+    }
+    false
+}
+
 fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
+    if h.waiting == "session/prompt" && broken_transcript(text) {
+        let reason = if acp_store::forget(h) {
+            "Antigravity cannot use this conversation. The next turn starts a new one with the thread history."
+        } else { "ACP conversation receipt unavailable" };
+        finish(h, out, failure(reason));
+        h.stop(out, true);
+        return;
+    }
     let mut event = failure(text);
-    if limit(text) {
+    if limit(text) || text.contains("RESOURCE_EXHAUSTED") {
+        event.set("limit", Json::Flag(true));
+        let capacity = text.to_lowercase().contains("capacity");
         event.set("class", s("usage_limit"));
-        event.set("code", s("api_error_429"));
-        event.set("capacity", Json::Flag(text.to_lowercase().contains("capacity")));
+        event.set("code", s(if capacity { "api_error_529" } else { "api_error_429" }));
+        event.set("capacity", Json::Flag(capacity));
         event.set("retryable", Json::Flag(true));
         let now = h.config.get("now").number();
-        if now > 0 && text.contains("quotaResetDelay:") {
-            let tail = text.split("quotaResetDelay:").nth(1).unwrap_or("");
-            let delay = tail.split('s').next().unwrap_or("").parse::<u64>().unwrap_or(0);
-            if delay > 0 {
-                event.set("resets_at", usage::date(&n(now.saturating_add(delay))));
-            }
-        }
+        let raw = if h.acp_history.notice.is_empty() { text } else { h.acp_history.notice.as_str() };
+        if let Some(reset) = acp_limit::reset(raw, now) { event.set("resets_at", reset); }
     } else if text.contains("401") || text.contains("UNAUTHENTICATED") {
         event.set("class", s("permission_error"));
         event.set("code", s("api_error_401"));
