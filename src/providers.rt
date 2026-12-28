@@ -540,7 +540,7 @@ fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let lost = h.prestart && h.allocated();
-    h.claude_eof = None;
+    let eof = h.claude_eof.take();
     h.pi_agent = None;
     h.running = false;
     h.closing = false;
@@ -555,8 +555,12 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     if !h.active { return; }
     if h.provider == "claude" {
         // The supervisor uses negative exit codes for terminating signals.
-        let nonzero = matches!(req.get("code"), Json::Num(code) if code != "0");
-        claude::exited(h, out, nonzero);
+        let code = req.get("code");
+        let nonzero = matches!(code, Json::Num(value) if value != "0");
+        let stopped = matches!(eof, Some(claude::Closed::Terminating(_) | claude::Closed::Killed)) &&
+            matches!(code, Json::Num(value) if matches!(value.as_str(), "-15" | "-9")) &&
+            h.pending.last().is_some_and(|row| !row.get("is_error").flag());
+        claude::exited(h, out, nonzero && !stopped);
     }
     if h.provider == "antigravity" && h.acp_history.work.holding { acp::spent(h, out); }
     if !h.active { return; }

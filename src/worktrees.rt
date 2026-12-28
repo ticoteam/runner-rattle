@@ -3,6 +3,7 @@
 // the Git association independently of the saved state.
 mod storage;
 mod capacity;
+mod movement;
 mod kept;
 mod recovery;
 mod release;

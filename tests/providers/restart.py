@@ -27,6 +27,7 @@ CASES = {
     "restore": ("claude", 1, "not_found"),
     "eofdone": ("claude", 1, None),
     "eofmissing": ("claude", 1, "not_found"),
+    "eofcrash": ("claude", 1, None),
     "required": ("claude", 1, None),
     "transcript": ("codex", 1, None),
     "replacement": ("codex", 0, "resume_failed"),
@@ -75,7 +76,7 @@ if case == "pi":
     record("prompt")
     emit(type="message_end", message=dict(role="assistant", content="done"))
     emit(type="agent_settled")
-elif case in ("restore", "required", "eofdone", "eofmissing"):
+elif case in ("restore", "required", "eofdone", "eofmissing", "eofcrash"):
     resumed = "--resume" in sys.argv
     option = "--resume" if resumed else "--session-id"
     assert sys.argv[sys.argv.index(option)+1] == "original"
@@ -94,7 +95,7 @@ elif case in ("restore", "required", "eofdone", "eofmissing"):
             if not resumed:
                 emit(type="user", isReplay=True, uuid=steer["uuid"])
             record(name)
-    if resumed and case != "eofdone":
+    if resumed and case not in ("eofdone", "eofcrash"):
         emit(type="result", is_error=True, errors=["No conversation found with session ID: original"])
         if case == "eofmissing":
             linger()
@@ -103,6 +104,8 @@ elif case in ("restore", "required", "eofdone", "eofmissing"):
     emit(type="result", result="done")
     if case == "eofdone":
         linger()
+    if case == "eofcrash":
+        sys.exit(7)
 elif case == "claude":
     assert sys.argv[sys.argv.index("--resume")+1] == "original"
     record("resume")
@@ -272,9 +275,15 @@ def run(root, binary, server):
             expected = ["resume", "prompt", "new", "prompt"]
         if case in ("eofmissing", "eofdone"):
             check(row["text"] == "done", "successful output after pipe close")
+        if case == "eofcrash":
+            events = server.events[case]
+            check(not any(event["kind"] == "message" and event["payload"].get("final") for event in events),
+                  "failure published a final answer")
+            check(any(event["kind"] == "error" and "exit code 7" in event["payload"].get("error", "")
+                      for event in events), "missing child exit status")
         trace = root / "fake" / (case + ".actions")
         check(trace.exists() and trace.read_text().splitlines() == expected, "session actions " + case)
-        status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted",
+        status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted", "eofcrash": "failed",
                   "requirements": "failed", "required": "interrupted", "transcript": "failed"}.get(case, "completed")
         check(row["outcome"] == status, "session outcome " + case)
         check(row["session"]["why"] == why, "session reason " + case)

@@ -1,6 +1,7 @@
 //! One active profile status child per synthetic runner. A response is
 //! useful only for the home and login generation that started the read.
 use super::{child, kill, label, profile::Profile, report, Entry, Json};
+mod reads;
 
 const BUDGET: u64 = 10_000;
 const CHILD: u64 = 3_000;
@@ -19,6 +20,7 @@ struct Check {
 
 #[derive(Default)]
 pub(super) struct Reports {
+    reads: reads::Reads,
     active: Option<Check>,
     inputs: String,
     todo: Vec<usize>,
@@ -38,6 +40,7 @@ fn answer(kind: &str, frame: &Json) -> Option<(bool, Json)> {
             frame.get("requiresOpenaiAuth").flag() { return Some((false, Json::Null)); }
         let account = report::account(kind, frame);
         if !matches!(account, Json::Null) { return Some((true, account)); }
+        if let Json::Flag(status) = frame.get("signed_in") { return Some((*status, Json::Null)); }
     }
     None
 }
@@ -50,12 +53,17 @@ fn update(row: &mut Entry, response: Option<(bool, Json)>, seconds: u64) -> bool
     };
     if signed && !matches!(account, Json::Null) {
         if let Some(at) = report::stamp(seconds) { account.set("checked_at", Json::Text(at)); }
+    } else if signed && row.runtime == "codex" && row.signed {
+        // The one-minute status probe is not an account read.
+        account = row.account.clone();
     }
     let changed = row.unknown || row.signed != signed || row.account.stringify() != account.stringify();
-    if row.signed != signed || row.account.get("email").text() != account.get("email").text() ||
-        row.account.get("kind").text() != account.get("kind").text() {
+    let switched = !row.account.get("checked_at").text().is_empty() &&
+        (row.account.get("email").text() != account.get("email").text() ||
+         row.account.get("kind").text() != account.get("kind").text());
+    if row.signed != signed || switched {
         row.generation += 1;
-        row.usage = Json::Null;
+        if !signed || switched { row.usage = Json::Null; }
     }
     row.signed = signed;
     row.signed_out = !signed;
@@ -66,6 +74,10 @@ fn update(row: &mut Entry, response: Option<(bool, Json)>, seconds: u64) -> bool
 
 impl Reports {
     pub(super) fn event(&mut self, e: &Json, now: u64) {
+        if e.get("id").text().starts_with("svc-auth-profile-read-") {
+            self.reads.event(e, now);
+            return;
+        }
         let Some(read) = &mut self.active else { return };
         if e.get("id").text() != read.id { return; }
         match e.get("op").text() {
@@ -82,6 +94,7 @@ impl Reports {
     }
 
     pub(super) fn shutdown(&mut self, out: &mut Vec<Json>) {
+        self.reads.shutdown(out);
         if let Some(read) = &mut self.active {
             if !read.killed && read.exit.is_none() {
                 out.push(kill(&read.id));
@@ -109,11 +122,14 @@ impl Reports {
             self.inputs.clear();
             self.shutdown(out);
         }
-        let mut changed = false;
+        let mut changed = self.reads.tick(config, rows, epoch, now, out);
         if let Some(read) = &self.active {
             if read.exit.is_none() {
-                if now >= read.deadline { self.shutdown(out); }
-                return false;
+                if now >= read.deadline && !read.killed {
+                    out.push(kill(&read.id));
+                    if let Some(active) = &mut self.active { active.killed = true; }
+                }
+                return changed;
             }
             if !invalid {
                 let row = &mut rows[read.index];
@@ -121,7 +137,9 @@ impl Reports {
                     let value = if read.exit == Some(true) {
                         answer(&row.runtime, read.frame.as_ref().unwrap_or(&Json::Null))
                     } else { None };
+                    let metadata = row.runtime == "codex" && matches!(&value, Some((true, Json::Null)));
                     changed |= update(row, value, epoch.saturating_add(now / 1000));
+                    if metadata { self.reads.launch(config, row, read.index, now, out); }
                 } else if now >= row.rejected_until {
                     changed |= update(row, None, 0);
                 }
@@ -193,4 +211,25 @@ fn profile_status_and_account_loss() {
     assert!(answer("codex", &codex).is_none());
     codex.set("requiresOpenaiAuth", Json::Flag(true));
     assert!(!answer("codex", &codex).unwrap().0);
+}
+
+#[test]
+fn named_first_account_read_preserves_a_turn_window() {
+    let mut accounts = super::Accounts::default();
+    let i = accounts.ensure("codex", "work");
+    let row = &mut accounts.rows[i];
+    row.signed = true;
+    row.account = Json::parse(r#"{"plan":"Initial","checked_at":null}"#).unwrap();
+    row.usage = Json::parse(r#"{"weekly":{"used_percent":20}}"#).unwrap();
+    let mut account = Json::parse(r#"{"kind":"subscription","email":"first@example.test"}"#).unwrap();
+    assert!(update(row, Some((true, account.clone())), 10));
+    assert!(row.usage.has("weekly"));
+    assert!(!update(row, Some((true, Json::Null)), 11));
+    assert_eq!(row.account.get("checked_at").text(), "1970-01-01T00:00:10+00:00");
+    account.set("plan", Json::string("Different"));
+    assert!(update(row, Some((true, account.clone())), 12));
+    assert!(row.usage.has("weekly"));
+    account.set("email", Json::string("second@example.test"));
+    assert!(update(row, Some((true, account)), 13));
+    assert!(!row.usage.has("weekly"));
 }

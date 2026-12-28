@@ -471,7 +471,7 @@ pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
     h.goal_log.poll(h.elapsed_ms, true, out);
     usage::settle(h, out);
     if h.interrupted { complete(h, out); return; }
-    if h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
+    if !nonzero && h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
         h.error = "Claude exited before reading a follow-up message. It was not applied".to_string();
     }
     if !h.error.is_empty() {
@@ -482,6 +482,10 @@ pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
             event.set("missing_session", Json::Flag(true));
         }
         finish(h, out, event);
+    } else if nonzero {
+        // The caller reports a sanitized process failure. A success
+        // frame alone does not establish a clean non-kept exit.
+        return;
     } else if let Some(last) = h.pending.last() {
         h.steer_ids = Json::new();
         if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }

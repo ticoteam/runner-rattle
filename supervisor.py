@@ -176,16 +176,19 @@ def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
             proc.wait()
 
 
-def note_git(root, cwd, args):
-    """Allow only a marked synthetic repository and two literal directory names."""
-    if args[:3] == ["add", "-N", "--"]:
+def marked_git(root, cwd, args):
+    """Bind write arguments to one opted-in generated repository and its registration."""
+    catchup = args[:1] in (["diff-tree"], ["diff-index"], ["restore"]) or args[:2] == ["cat-file", "-s"]
+    if catchup:
+        scope = []
+    elif args[:3] == ["add", "-N", "--"]:
         scope = args[3:]
     elif (args[:4] == ["commit", "-q", "--only", "-m"] and len(args) >= 7 and args[5] == "--" and
           re.fullmatch(r"Memory from run ([a-z][a-z0-9_-]{0,49})\n\nTico-Run: \1", args[4])):
         scope = args[6:]
     else:
         return False
-    if scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
+    if not catchup and scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
         return False
     location = re.fullmatch(r"projects/(sessions/)?bot-([a-z][a-z0-9_-]{0,49})(?:/([a-z][a-z0-9_-]{0,49}))?",
                             cwd.relative_to(root).as_posix())
@@ -203,19 +206,21 @@ def note_git(root, cwd, args):
 
     config = json.loads(text(root / "runner.json"))
     runner = config.get("runner_id", "")
-    if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner) or config.get("synthetic_note_commits") is not True or
+    option = "synthetic_branch_catchup" if catchup else "synthetic_note_commits"
+    if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner) or config.get(option) is not True or
             config.get("synthetic_session_checkouts") is not True or config.get("projects_dir") != "projects" or
             config.get("repos", {}).get(bot) != base.relative_to(root).as_posix() or
             below(root, common) != common or not common.is_dir()):
         return False
     inode = f"{common.stat().st_dev}-{common.stat().st_ino}"
-    if json.loads(text(common / "rattle-notes")) != dict(runner=runner, bot=bot, admin=inode):
+    if not catchup and json.loads(text(common / "rattle-notes")) != dict(runner=runner, bot=bot, admin=inode):
         return False
     # The generated fixture starts with just the four Git init defaults.
     lines = [s.strip().lower() for s in text(common / "config").splitlines()]
     if lines != ["[core]", "repositoryformatversion = 0", "filemode = true", "bare = false", "logallrefupdates = true"]:
         return False
-    if any(item.is_symlink() or not item.name.endswith(".sample") for item in (common / "hooks").iterdir()):
+    if below(root, common / "hooks") != common / "hooks" or any(
+            item.is_symlink() or not item.name.endswith(".sample") for item in (common / "hooks").iterdir()):
         return False
     admin = common
     if task:
@@ -236,6 +241,31 @@ def note_git(root, cwd, args):
                admin / "REVERT_HEAD", admin / "rebase-merge", admin / "rebase-apply"]
     if any(p.exists() or p.is_symlink() for p in refused):
         return False
+    if catchup:
+        if not task or row.get("branch") != branch or row.get("link_id") != f"session-{bot}-{task}":
+            return False
+        permit = json.loads(text(common / "rattle-catchup"))
+        old, tip = permit.get("before"), permit.get("after")
+        subtree = permit.get("subtree")
+        if (not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{40}", h) for h in (old, tip)) or
+                not isinstance(subtree, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,49}", subtree) or
+                permit != dict(runner=runner, bot=bot, admin=inode, before=old, after=tip, subtree=subtree) or
+                row.get("expected_head") != old or old == tip or
+                text(common / "refs/heads" / branch).strip() != tip or
+                os.path.lexists(cwd / subtree) or os.path.lexists(admin / "index.lock") or
+                below(root, admin / "index") != admin / "index" or not (admin / "index").is_file() or
+                (admin / "index").stat().st_nlink != 1):
+            return False
+        if args in (
+            ["diff-tree", "-r", "--no-renames", "--raw", "--no-abbrev", "-z", old, tip, "--"],
+            ["diff-index", "--cached", "--quiet", old, "--"],
+        ):
+            return True
+        file = args[-1].removeprefix(tip + ":")
+        if not re.fullmatch(subtree + "/[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", file):
+            return False
+        return args in (["cat-file", "-s", tip + ":" + file],
+                        ["restore", "--source=" + tip, "--staged", "--worktree", "--", file])
     return all((cwd / name).is_dir() and below(root, cwd / name) == cwd / name for name in scope)
 
 
@@ -512,7 +542,7 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if fixture_git(self.root, cwd, args) or note_git(self.root, cwd, args):
+            if fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args):
                 pass
             elif args in INSTRUCTION_READS:
                 raise ValueError("expected generated base for instruction probe")
@@ -601,6 +631,12 @@ class Processes:
                     home = cwd / "claude"
                     if below(self.root, home) != home or not home.is_dir():
                         raise ValueError("invalid synthetic profile home")
+                if (relative.startswith("profiles/") and argv[:1] in (["read"], ["status"])
+                        and argv[1:] == ["codex", cwd.name]):
+                    profile = cwd / "codex"
+                    if below(self.root, profile) != profile or not profile.is_dir():
+                        raise ValueError("invalid synthetic status directory")
+                    env["CODEX_HOME"] = str(profile)
                 env["HOME"] = str(home)
             if req["provider"] in ("pi", "codex", "claude", "antigravity"):
                 for name, value in req.get("env", {}).items():

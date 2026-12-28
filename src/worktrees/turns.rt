@@ -147,6 +147,12 @@ pub fn for_attempt(config: &Json, attempt: &Json, idle: bool) -> Answer<String> 
                 if checkout == base && settings.get("memory_pass").flag() {
                     return Err("A memory pass needs a separate task checkout".to_string());
                 }
+                if idle && enabled && checkout != base && !task.is_empty() && source.is_empty() &&
+                    !settings.get("memory_pass").flag() && !attempt.get("personal").flag() &&
+                    !attempt.has("burst_repository") && !attempt.has("make_page") &&
+                    attempt.get("worktrees").list().is_empty() && config.get("synthetic_branch_catchup").flag() {
+                    super::movement::apply(config, bot, task, &base, &checkout)?;
+                }
                 return Ok(checkout);
             }
         }

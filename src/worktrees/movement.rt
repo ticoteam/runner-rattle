@@ -1,0 +1,102 @@
+//! A registered session may observe a ref update from a different checkout.
+//! Only the single-writer fixture's one new file can be materialized here.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+
+fn request(path: &str, args: &[&str]) -> Answer<String> {
+    let mut argv = Vec::new();
+    for arg in args { argv.push((*arg).to_string()); }
+    crate::process::git(path, argv)
+}
+
+fn sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn addition<'a>(raw: &'a str, subtree: &str) -> Option<&'a str> {
+    let (record, file) = raw.strip_suffix('\0')?.split_once('\0')?;
+    let (empty, blob) = record.strip_prefix(":000000 100644 ")?.strip_suffix(" A")?.split_once(' ')?;
+    let (folder, leaf) = file.split_once('/')?;
+    if empty != "0".repeat(40) || !sha(blob) || empty == blob || folder != subtree ||
+        leaf.is_empty() || leaf.len() > 80 || !leaf.as_bytes()[0].is_ascii_alphanumeric() ||
+        !leaf.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return None;
+    }
+    Some(file)
+}
+
+fn check(config: &Json, bot: &str, task: &str, base: &str, path: &str, marker: &str) -> Answer<Option<(String, String)>> {
+    let Some(record) = storage::read(marker)? else { return Ok(None) };
+    super::verify(&record, task, bot, base)?;
+    let branch = format!("rattle-session/{bot}/{task}");
+    if record.get("branch").text() != branch || record.get("path").text() != format!("sessions/bot-{bot}/{task}") ||
+        record.get("link_id").text() != format!("session-{bot}-{task}") ||
+        record.get("checkout_state").text() != "ready" || record.get("setup_pending").flag() { return Ok(None); }
+    let Some(permit) = storage::read(&format!("{base}/.git/rattle-catchup"))? else { return Ok(None) };
+    let old = permit.get("before").text();
+    let tip = permit.get("after").text();
+    let subtree = permit.get("subtree").text();
+    if subtree.is_empty() || subtree.len() > 50 || !subtree.as_bytes()[0].is_ascii_lowercase() ||
+        !subtree.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') ||
+        storage::exists(&format!("{path}/{subtree}"))? { return Ok(None); }
+    if !sha(old) || !sha(tip) || old == tip || old != record.get("expected_head").text() ||
+        permit.get("admin").text() != storage::identity(base)? || permit.get("bot").text() != bot ||
+        permit.get("runner").text() != config.get("runner_id").text() { return Ok(None); }
+    let admin = git::metadata(base, path)?;
+    if git::named(path)? != branch || git::head(path, "HEAD")? != tip { return Ok(None); }
+    // The checkout still remembers the earlier commit, and this branch's
+    // own last change took it from that exact commit to the permitted tip.
+    let own = regular::text(&format!("{admin}/logs/HEAD"), 262144)?;
+    let shared = regular::text(&format!("{base}/.git/logs/refs/heads/{branch}"), 262144)?;
+    if !own.ends_with('\n') || !shared.ends_with('\n') ||
+        own.lines().last().and_then(|line| line.split(' ').nth(1)) != Some(old) ||
+        !shared.lines().last().unwrap_or("").starts_with(&format!("{old} {tip} ")) {
+        return Ok(None);
+    }
+    let changes = request(path, &["diff-tree", "-r", "--no-renames", "--raw", "--no-abbrev", "-z", old, tip, "--"])?;
+    let Some(file) = addition(&changes, subtree) else { return Ok(None) };
+    let size = request(path, &["cat-file", "-s", &format!("{tip}:{file}")])?;
+    if size.trim().parse::<u64>().unwrap_or(u64::MAX) > 1048576 { return Ok(None); }
+    request(path, &["diff-index", "--cached", "--quiet", old, "--"])?;
+    let status = request(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    if status != format!("D  {file}\0") || git::inspect(base, path, &branch)?.get("operation_in_progress").flag() {
+        return Ok(None);
+    }
+    for item in request(path, &["ls-files", "-v", "-z"])?.split('\0') {
+        if !item.is_empty() && !item.starts_with("H ") { return Ok(None); }
+    }
+    git::verify_files(path, marker)?;
+    if storage::exists(&format!("{path}/{subtree}"))? || git::head(path, "HEAD")? != tip { return Ok(None); }
+    Ok(Some((tip.to_string(), file.to_string())))
+}
+
+pub(super) fn apply(config: &Json, bot: &str, task: &str, base: &str, path: &str) -> Answer<()> {
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        config.get("projects_dir").text() != "projects" || base != format!("projects/bot-{bot}") ||
+        config.get("repos").get(bot).text() != base || path != format!("projects/sessions/bot-{bot}/{task}") {
+        return Ok(());
+    }
+    let _held = storage::lock("projects")?;
+    let _gate = crate::repositories::guard(base)?;
+    let marker = storage::marker("projects", task, bot)?;
+    // Uncertain provenance before mutation leaves the existing checkout alone.
+    // A write failure must prevent this turn from starting on a partial result.
+    let Ok(Some((tip, file))) = check(config, bot, task, base, path, &marker) else { return Ok(()) };
+    request(path, &["restore", &format!("--source={tip}"), "--staged", "--worktree", "--", &file])?;
+    if git::head(path, "HEAD")? != tip || !request(path, &["status", "--porcelain=v1", "-z"])?.is_empty() {
+        return Err("Could not confirm the new session file".to_string());
+    }
+    git::verify_files(path, &marker)
+}
+
+#[test]
+fn single_regular_addition_under_permitted_directory() {
+    let fields = format!(":000000 100644 {} {} A\0", "0".repeat(40), "a".repeat(40));
+    let change = format!("{fields}reports/Overview-1.txt\0");
+    assert_eq!(addition(&change, "reports"), Some("reports/Overview-1.txt"));
+    assert!(addition(&change, "other").is_none());
+    assert!(addition(&format!("{change}{change}"), "reports").is_none());
+    for other in ["../other", "reports/folder/name", "reports/.gitattributes", "reports/a?b"] {
+        assert!(addition(&format!("{fields}{other}\0"), "reports").is_none());
+    }
+}

@@ -123,3 +123,13 @@ The 30-turn control p95 from emission increased from 19.381 to 31.712 ms while f
 | 30 overlapping Pi fixtures | 2.931 | 1.189 | 0.447 | 0.558 | 27,036 | 0 / 16,808 | 9,478 / 700 |
 
 The drain phase includes preparing the saved session and waiting for two input polls per active child. From the first update request until the last result, [D50](https://github.com/ticoteam/runner-rattle/actions/runs/52330966752/job/161849649091) took 9.994 s and [D52](https://github.com/ticoteam/runner-rattle/actions/runs/52332063722/job/161853408890) took 1.071 s. The same five attempts reached the hold and renewed in each run. This single regression comparison isolates an unanswered poll at a one-second drain deadline. It does not estimate normal service latency.
+
+## Compiler bootstrap at 2a9ab58
+
+[First compiler job](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220/job/161690779109) on standard GitHub-hosted ubuntu-24.04 x64 began at 11:19:01 UTC on 2026-12-28 and ended at 16:23:06. Stage 0 began at 11:19:26 and stage 1 at 11:35:22. The reference implementation processed 509 syntax batches and 2,679 MIR batches. The command finished before its checkpoint. The [next job](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220/job/161866858014) restored the completed cache of 19,747,179 bytes.
+
+| Wall s | User s | System s | Average cores | Peak process RSS KiB | Exit |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 18,227.29 | 42,604.32 | 5,838.76 | 2.658 | 7,650,432 | 0 |
+
+The first job predates the extended resource recorder. Its GNU time output omits I/O and context switches. Peak RSS is the largest process observation across the command tree. The compiler uses the pinned bootstrap's own trust assumptions. It provides no checked result for the runner.

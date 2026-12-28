@@ -215,5 +215,8 @@
   "src/state.rs:698": ["tests/state/run.py", "session_changes clears stale runtime and side mappings while keeping unrelated bot, room, profile and task rows"],
   "src/state.rs:809": ["tests/state/run.py", "session_changes observes a first nonzero epoch before start, then the replacement session resumes at the same epoch"],
   "src/state.rs:1100": ["tests/state/run.py", "sqlite_release reports actual host and pinned image SQLite versions, mismatches remain an explicit gap"],
-  "src/state.rs:895": ["tests/state/run.py", "retention_and_refresh checks two capped removals, input and event cleanup and majority-free startup vacuum"]
+  "src/state.rs:895": ["tests/state/run.py", "retention_and_refresh checks two capped removals, input and event cleanup and majority-free startup vacuum"],
+  "src/gittests.rs:3848": ["tests/worktrees/movement.py", "a permitted single new file becomes visible before the next generated session starts after an external ref update"],
+  "src/gittests.rs:3871": ["tests/worktrees/movement.py", "same-size edit, staged change, occupied destination, alias and extra deleted file all prevent catch-up"],
+  "src/gittests.rs:3889": ["tests/worktrees/movement.py", "own staged deletion after fast-forward stays staged despite identical porcelain to external ref movement"]
 }

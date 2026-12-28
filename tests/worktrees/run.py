@@ -334,3 +334,5 @@ import notes
 notes.exercise(BINARY, HOST)
 import capacity
 capacity.exercise(BINARY, HOST)
+import movement
+movement.exercise(BINARY, HOST)

@@ -1652,6 +1652,37 @@ def claude_stream(program, case):
         check(all("_partial" not in event for event in host.events), "private field")
 
 
+def claude_exit(program, case):
+    code = {"clean": 0, "crash": 7, "term": -15, "kill": -9, "forced": -15,
+            "escalated": -9, "forced_error": 7, "missing": -15}[case]
+    with fake(program, "claude", session_id="saved") as host:
+        host.send("turn", prompt="question")
+        if case == "missing":
+            host.incoming(dict(type="result", is_error=True, errors=["No conversation found with session ID: saved"]))
+        else:
+            host.incoming(dict(type="result", result="answer"))
+        host.send("eof", elapsed_ms=100)
+        host.send("tick", elapsed_ms=5099)
+        compare(host.signals, [], "exit grace")
+        if case in ("forced", "escalated", "forced_error", "missing"):
+            host.send("tick", elapsed_ms=5100)
+            compare(host.signals, ["TERM"], "requested stop")
+        if case == "escalated":
+            host.send("tick", elapsed_ms=15100)
+            compare(host.signals, ["TERM", "KILL"], "requested force")
+        host.send("exit", code=code, stderr="fixture-withheld")
+        ok = case in ("clean", "forced", "escalated")
+        terminal, = [e for e in host.events if e["kind"] in ("turn_failed", "turn_completed")]
+        compare(terminal["kind"], "turn_completed" if ok else "turn_failed", "exit outcome")
+        compare([e["text"] for e in host.events if e.get("final")], ["answer"] if ok else [], "released answer")
+        check("fixture-withheld" not in json.dumps(host.events), "raw exit detail")
+        if case == "missing":
+            check(terminal.get("missing_session"), "missing session lost on stop")
+        elif not ok:
+            compare(terminal["exit_code"], code, "signed exit code")
+        compare(host.send("tick", elapsed_ms=40000), [], "late kill after exit")
+
+
 def claude_failure(program, case):
     with fake(program, "claude", now=1798761600) as host:
         host.send("turn", prompt="synthetic")
@@ -2389,6 +2420,8 @@ def main(program, fixtures=None):
     cases += [("claude/windows/" + k, claude_windows, k) for k in
               ("dual", "odd", "week", "warning", "both", "fill", "zero", "unknown", "older",
                "negative", "large", "string", "null")]
+    cases += [("claude/exit/" + k, claude_exit, k) for k in
+              ("clean", "crash", "term", "kill", "forced", "escalated", "forced_error", "missing")]
     cases += [("claude/receipt/" + k, claude_receipts, k) for k in
               ("stop", "timeout", "exit", "repeat", "pair", "bare", "goal", "single")]
     cases += [("native_controls/" + k, native_controls, k) for k in
