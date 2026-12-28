@@ -14,6 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from restart import Endpoint
 
 GOAL = dict(id="g1", status="active", objective="Keep the fixture receipt", updated_at="r1")
+ALLOWED = {"retry-after": "60", "x-should-retry": "true", "request-id": "req-fixture",
+           "anthropic-ratelimit-unified-status": "rejected", "x-codex-primary-used-percent": "100",
+           "x-codex-turn-state": "turn-state", "x-request-id": "req-secondary",
+           "openai-request-id": "req-primary", "x-openai-request-id": "req-final"}
+REFUSED = {"anthropic-ratelimit-requests-limit": "100", "openai-organization": "example",
+           "set-cookie": "unused", "content-length": "121", "transfer-encoding": "chunked"}
 CHILD = r'''
 import http.client, json, os, sys
 from pathlib import Path
@@ -33,13 +39,20 @@ for path, headers, status in [
         ("/v1/messages", {"Host": "elsewhere.invalid"}, 400),
         ("/v1/messages", {"Authorization": "Bearer other"}, 401),
         ("/v1/messages", {}, 503),
-        ("/v1/messages/count_tokens?beta=true", {}, 200)]:
+        ("/v1/messages/count_tokens?beta=true", {}, 200),
+        ("/v1/messages/count_tokens?beta=true", {}, 429),
+        ("/v1/messages/count_tokens?beta=true", {}, 503)]:
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     headers.setdefault("Authorization", "Bearer " + label)
     c.request("POST", path, b"{}", headers)
     result = c.getresponse()
     assert result.status == status, (path, result.status)
-    data = json.loads(result.read())
+    raw = result.read()
+    data = json.loads(raw)
+    fields = {k.lower(): v for k, v in result.getheaders()}
+    assert len(fields) == len(result.getheaders()) and fields.pop("content-length") == str(len(raw))
+    assert fields.pop("content-type") == "application/json" and fields.pop("connection") == "close"
+    assert fields == (allowed if status == 429 else {}), fields
     if status == 503:
         assert data["error"]["code"] == "model_exit_offline"
     c.close()
@@ -75,8 +88,13 @@ class Exit(Endpoint):
             hub.starts += 1
         if op == "fixture-relay":
             hub.calls.append((hub.starts, data))
-            return self.answer(dict(synthetic=True, generation=3, sequence=data["sequence"],
-                                    result="offline" if data["sequence"] == 1 else "complete"))
+            seq = data["sequence"]
+            reply = dict(synthetic=True, generation=3, sequence=seq,
+                         result={1: "offline", 2: "complete", 3: "refused", 4: "complete"}[seq])
+            if seq >= 3:
+                reply.update(provider_status=429, response_headers={**ALLOWED, **REFUSED},
+                             open_frames=["ping", "pong", dict(ok=seq == 3), "payload"])
+            return self.answer(reply)
         if op == "events":
             hub.events.extend(data["events"])
             return self.answer(dict(ack_seq=hub.events[-1]["seq"]))
@@ -95,7 +113,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-exit-", dir="/tmp") as tm
         runner_id="route", capacity=1, synthetic_accounts=True, synthetic_plans=True, synthetic_model_http=True,
         synthetic_model_exits=dict(claude=[dict(request=op, bytes=2) for op in ("messages", "count_tokens_beta")]))))
     (root / "fake").mkdir()
-    (root / "fake/claude.py").write_text(CHILD)
+    (root / "fake/claude.py").write_text(f"allowed = {ALLOWED!r}\n" + CHILD)
     Thread(target=hub.serve_forever, daemon=True).start()
     proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[2] / "supervisor.py",
         "--root", root, "--binary", Path(sys.argv[1]).resolve(), "run"], stdout=subprocess.DEVNULL)
@@ -105,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-exit-", dir="/tmp") as tm
             hub.starts, hub.goal_reads, hub.calls, hub.done)
         assert hub.calls == [(1, dict(kind="model_exit", runtime="claude", operation=op, bytes=2,
                                      sequence=i, generation=3))
-                             for i, op in enumerate(("messages", "count_tokens_beta"), 1)]
+                             for i, op in enumerate(["messages"] + ["count_tokens_beta"] * 3, 1)]
         done, = hub.done
         assert done["outcome"] == "interrupted" and done["yielded"] is True, done
         assert not any(done.get(k) for k in ("limited", "auth_rejected", "fallback"))
@@ -127,4 +145,4 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-exit-", dir="/tmp") as tm
             proc.terminate()
         assert proc.wait(timeout=10) == 0
         hub.shutdown()
-    print("Managed offline inference after tool result yielded once with no stopped goal and one auxiliary call")
+    print("Offline inference yielded once, synthetic header and open-frame checks passed")

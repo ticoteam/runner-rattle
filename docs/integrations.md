@@ -56,3 +56,21 @@ Reopening moves old files aside. Only a finished, readable local file up to
 On timeout an older completed file may be used. The in-memory CDP fixture
 answers pending immediately. No browser, DOM traversal, network download or
 upload of file bytes to the hub is involved.
+
+### Simulated model responses
+
+The local model listener accepts an optional sequence of open frames in
+the synthetic relay answer. It skips at most 32 initial ping or pong
+markers and requires a positive acknowledgment before returning success.
+Ordinary replies without a simulated transport retain the existing
+behavior. Invalid acknowledgments and stale replies return the fixed
+offline response without forwarding metadata.
+
+The follow-up to the [pinned header test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/model_exit/tests.rs#L487)
+checks nine allowed fields through a synthetic 429 reply. The listener
+constructs framing locally, excludes ambiguous keys and bounds accepted
+values. Request IDs must be synthetic labels beginning with req-. Turn
+state is a fixed example. The same managed test keeps the original failed
+inference and confirms that three later auxiliary requests leave it
+interrupted. The new checks await execution. They do not use a real
+WebSocket, forward model data or implement upstream streaming.

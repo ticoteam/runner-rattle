@@ -1,4 +1,6 @@
 {
+  "src/model_exit/tests.rs:487": ["tests/services/exit_turn.py","synthetic HTTP 429 metadata allowlist and reconstructed response framing"],
+  "src/model_exit/tests.rs:519": ["tests/services/exit_turn.py","partial, ordered ping and pong before synthetic open acknowledgment, no WebSocket transport"],
   "src/runner.rs:2363": ["tests/accounts/live_profiles.py","managed Claude profile added, removed and restored between heartbeats"],
   "src/execute/tests.rs:6659": ["tests/worktrees/run.py","call_memory.exercise publishes one main-lane notes commit to a sealed local receiver"],
   "src/lanes.rs:574": ["tests/lane_matrix.py","Current and kept request enums with public gates and one rejection per synthetic offer"],

@@ -59,7 +59,7 @@ impl Listener {
 }
 
 impl Peer {
-    fn respond(&mut self, status: u64) {
+    fn respond(&mut self, status: u64, metadata: &str) {
         let (head, body) = match status {
             200 => ("200 OK", r#"{"synthetic":true}"#),
             401 => ("401 Unauthorized", "{}"),
@@ -67,10 +67,11 @@ impl Peer {
             404 => ("404 Not Found", "{}"),
             405 => ("405 Method Not Allowed", "{}"),
             413 => ("413 Payload Too Large", "{}"),
+            429 => ("429 Too Many Requests", r#"{"error":{"code":"model_exit_refused"}}"#),
             503 => ("503 Service Unavailable", r#"{"error":{"code":"model_exit_offline"}}"#),
             _ => ("400 Bad Request", "{}"),
         };
-        self.reply = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
+        self.reply = format!("HTTP/1.1 {head}\r\n{metadata}Content-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
     }
 
     fn poll(&mut self, hub: &Hub, routes: &[Json], address: &str, label: &str,
@@ -112,19 +113,24 @@ impl Peer {
                 break;
             }
             self.input.clear();
-            if self.pending.is_none() { self.respond(code); }
+            if self.pending.is_none() { self.respond(code, ""); }
         }
         if let Some(call) = &mut self.pending {
             let Some(reply) = call.poll() else { return true };
             self.pending = None;
             self.reservation = None;
-            let result = if reply.ok() && reply.body.get("synthetic").flag() &&
-                reply.body.get("generation").number() == self.generation &&
-                reply.body.get("sequence").number() == self.sequence {
+            let result = if reply.ok() && super::response::matches_route(&reply.body, self.generation, self.sequence) {
                 reply.body.get("result").text()
             } else { "offline" };
             order.settle(self.sequence, self.inference, result);
-            self.respond(match result { "complete" => 200, "refused" => 403, _ => 503 });
+            let code = match result {
+                "complete" => 200,
+                "refused" if reply.body.get("provider_status").number() == 429 => 429,
+                "refused" => 403,
+                _ => 503,
+            };
+            let metadata = if code == 503 { String::new() } else { super::response::headers(&reply.body) };
+            self.respond(code, &metadata);
         }
         match self.socket.write(&self.reply[self.written..]) {
             Ok(0) => false,
