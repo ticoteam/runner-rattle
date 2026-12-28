@@ -296,7 +296,7 @@ fn saved() -> R<Json> {
 
 pub(super) fn run(input: &Json) -> R<Json> {
     let inspect = input.get("op").text() == "inspect";
-    let mut index = saved()?;
+    let mut index = if inspect && input.get("empty_index").flag() { Json::new() } else { saved()? };
     let now = input.get("now").number();
     let mut out = Json::new();
     let mut wanted = Json::new();

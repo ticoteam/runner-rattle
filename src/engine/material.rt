@@ -21,6 +21,19 @@ pub struct Material {
 }
 
 impl Material {
+    // Resolve relative runner state from this disposable root. The
+    // app-server's working directory can be a different checkout.
+    fn codex_folder(&self) -> String {
+        if self.path.is_empty() { return String::new(); }
+        let Ok(base) = std::env::current_dir() else { return String::new() };
+        let path = base.join(&self.path);
+        let skills = path.join(".claude/skills");
+        if !path.starts_with(&base) || std::fs::canonicalize(&skills).ok().as_ref() != Some(&skills) {
+            return String::new();
+        }
+        path.to_str().unwrap_or("").to_string()
+    }
+
     pub fn new(a: &Json) -> Material {
         Material {
             gateway: gateway::Gate::default(),
@@ -137,9 +150,14 @@ impl Worker {
         }
         open.remove("skills_dir");
         if !self.material.path.is_empty() {
-            let dir = Json::string(&self.material.path);
-            open.set("skills_dir", dir.clone());
-            env.set("TICO_SKILLS_DIR", dir);
+            // A kept Codex worker receives roots via RPC. Its startup
+            // environment cannot change when the next turn has new roots.
+            if open.get("provider").text() == "codex" {
+                open.set("skills_dir", Json::Text(self.material.codex_folder()));
+            } else {
+                open.set("skills_dir", Json::string(&self.material.path));
+                env.set("TICO_SKILLS_DIR", Json::string(&self.material.path));
+            }
         }
         if self.attempt.get("synthetic_lease").flag() {
             let (path, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
@@ -157,6 +175,7 @@ impl Worker {
     }
 
     pub fn renew_material(&mut self) -> Result<(), String> {
+        self.host.next_skills(&self.material.codex_folder());
         if self.attempt.get("synthetic_lease").flag() {
             // An exit snapshot can include output buffered across both turns.
             let (_, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;

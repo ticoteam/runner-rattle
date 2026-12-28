@@ -51,12 +51,14 @@ class Hub(Endpoint):
                 start_reserved=True, start_reservation_seconds=180)))
         if self.path.endswith("/start-place"):
             if data.get("waiting"):
+                hub.server_seconds = 181
                 hub.waiting.append((data["waiting"], time.monotonic() - hub.claimed))
                 return self.answer(dict(reserved=False))
             hub.trace.append("grant")
             return self.answer(dict(reserved=True))
         if self.path.endswith("/renew"):
             if hub.waiting:
+                hub.renewed_at = hub.server_seconds
                 hub.renewed.set()
             return self.answer(dict(lease_seconds=120))
         if self.path.endswith("/started"):
@@ -96,8 +98,16 @@ def case(binary, key):
         cfg = dict(projects_dir="projects", runner_id="sessionwaits", token="synthetic",
                    repos=dict(ops="projects/bot-ops"), url=f"http://127.0.0.1:{hub.server_port}",
                    synthetic_session_checkouts=True, synthetic_session_waits=True, synthetic_renew_ms=160)
+        if key == "refresh":
+            cfg["synthetic_standing"] = True
+            admin = (repo / ".git").stat()
+            (repo / ".git/rattle-standing").write_text(json.dumps(dict(bot="ops", runner="sessionwaits",
+                admin=f"{admin.st_dev}-{admin.st_ino}")))
+            (root / "fake/pi.py").write_text(PI.replace('assert here.parent.parent == home / "projects/sessions"',
+                'assert here == home / "projects/sessions/bot-ops/refresh" and "How you work in Tico" in (here / "AGENTS.md").read_text()'))
         (root / "runner.json").write_text(json.dumps(cfg))
         hub.task, hub.claimed, hub.events, hub.trace, hub.waiting = key, None, [], [], []
+        hub.server_seconds, hub.renewed_at = 0, None
         hub.renewed, hub.done = threading.Event(), threading.Event()
         threading.Thread(target=hub.serve_forever, daemon=True).start()
         copy = root / "projects/.rattle-copy-permit"
@@ -110,6 +120,8 @@ def case(binary, key):
                                       stdout=subprocess.DEVNULL)
             try:
                 assert hub.renewed.wait(8), (key, runner.poll(), hub.waiting, hub.trace)
+                assert hub.renewed_at == 181
+                assert not (repo / "AGENTS.md").exists()
                 assert len(hub.waiting) == 1 and hub.waiting[0][0] == "pre-start requirements"
                 assert hub.waiting[0][1] >= 1.4 and hub.trace == []
                 assert not checkout.exists() and not (root / "timeout-called").exists()
@@ -122,7 +134,11 @@ def case(binary, key):
                 if key != "drain":
                     runner.terminate()
                 assert runner.wait(timeout=10) == 0
-                if key == "released":
+                if key == "refresh":
+                    assert hub.trace[0] == "grant" and hub.trace[-2:] == ["started", "completed"], hub.trace
+                    assert (root / "opened").read_text().splitlines() == ["refresh"]
+                    assert git(root, repo.name, "show", "HEAD:AGENTS.md") == (repo / "AGENTS.md").read_text()
+                elif key == "released":
                     assert hub.trace[0] == "grant" and hub.trace[-2:] == ["started", "completed"], hub.trace
                     assert (root / "opened").read_text().splitlines() == [key]
                     assert (checkout / ".git").is_file()
@@ -148,7 +164,7 @@ def case(binary, key):
 
 
 def exercise(binary):
-    for case_name in ("timeout", "drain", "released"):
+    for case_name in ("timeout", "drain", "released", "refresh"):
         case(binary, case_name)
     print("cold copy and Git waits renewed, unstarted checkout timeout, drain and resumed placement passed")
 

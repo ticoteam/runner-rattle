@@ -27,6 +27,7 @@ mod pi_agent;
 mod pi_relay;
 mod permissions;
 mod progress;
+mod roots;
 mod shell;
 mod terminals;
 use shell::{labels as shell_labels, program};
@@ -80,6 +81,7 @@ pub struct Host {
     task_declined: bool,
     codex_totals: Json,
     commands: terminals::Commands,
+    roots: roots::Roots,
     codex_windows: codex_windows::Windows,
     keeps_context: bool,
     instructions: String,
@@ -218,6 +220,7 @@ impl Host {
             parking: park::Parking::default(),
             codex_totals: Json::new(),
             commands: terminals::Commands::default(),
+            roots: roots::Roots::default(),
             codex_windows: codex_windows::Windows::default(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
@@ -655,7 +658,8 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if !h.prestart && !h.pausing() && !h.commands.pending() && h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+    if !h.prestart && !h.pausing() && !h.commands.pending() && !h.roots.pending() &&
+        h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
             h.claude_limit_at.is_some())) { return Vec::new(); }

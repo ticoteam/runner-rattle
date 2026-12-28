@@ -386,7 +386,7 @@ impl Engine {
             && matches!(attempt.get("browser_exit"), Json::Null)
             && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
-            && !attempt.get("company_skills").flag()
+            && (!attempt.get("company_skills").flag() || matches!(attempt.get("config").get("runtime").text(), "codex" | ""))
             && crate::events::voice_call(&attempt).is_empty()
             && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
             && !attempt.get("lane").text().starts_with("entity:")
@@ -943,6 +943,7 @@ impl Engine {
                 }
                 let serve = permitted && w.started && !release && !w.completion.has("outcome") &&
                     w.fallback.is_none() && now < s.get("deadline_ms").number();
+                if w.started { w.material.model.serve(&self.hub, serve); }
                 w.host.poll_gateway(if serve { Some(&self.hub) } else { None });
                 if w.recovery.ready {
                     if permitted && !w.interrupted {
@@ -975,9 +976,6 @@ impl Engine {
                         }
                     }
                     if w.material.plans.ready() { w.poll_material(&self.hub, now, &self.services.exits); }
-                }
-                if w.started {
-                    w.material.model.serve(&self.hub, permitted && !w.interrupted && !w.completion.has("outcome"));
                 }
                 let call_id = crate::events::voice_call(&w.attempt);
                 let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);

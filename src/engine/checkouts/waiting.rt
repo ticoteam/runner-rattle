@@ -28,12 +28,18 @@ pub(super) fn reserve(config: &Json, attempt: &Json) -> Option<Reservation> {
     }
     let bot = attempt.get("bot").text().trim_start_matches("bot:");
     let lane = crate::worktrees::lane(attempt);
-    let task = lane.strip_prefix("task:")?;
-    if !component(bot) || !component(task) { return None; }
+    if !component(bot) { return None; }
     let base = format!("projects/bot-{bot}");
     if config.get("repos").get(bot).text() != base { return None; }
+    let target = if lane == "main" && config.get("synthetic_standing").flag() {
+        base.clone()
+    } else {
+        let task = lane.strip_prefix("task:")?;
+        if !component(task) { return None; }
+        format!("projects/sessions/bot-{bot}/{task}")
+    };
     let identity = crate::repositories::turn_stamp(&base);
-    Some(Reservation { base, identity, target: format!("projects/sessions/bot-{bot}/{task}") })
+    Some(Reservation { base, identity, target })
 }
 
 fn gate(path: &str) -> Result<Option<File>, String> {
@@ -55,7 +61,8 @@ impl Reservation {
             !fs::symlink_metadata(format!("{}/.git", self.base)).is_ok_and(|meta| meta.is_dir()) {
             return Err(CHANGED.to_string());
         }
-        let cold = !crate::worktrees::checkout_exists(&self.target)?;
+        let main = self.target == self.base;
+        let cold = !main && !crate::worktrees::checkout_exists(&self.target)?;
         let _copy = if cold {
             let Some(permit) = gate("projects/.rattle-copy-permit")? else { return Ok(None) };
             Some(permit)
@@ -64,6 +71,9 @@ impl Reservation {
         // taking the lock after the probe still cannot bypass that guard.
         let Some(available) = gate(&format!("{}/.git/tico-lock-recovery", self.base))? else { return Ok(None) };
         drop(available);
+        // A cold task inherits the committed standing files from main.
+        // Never rewrite an existing linked checkout to force this inheritance.
+        if main || cold { crate::bot_files::standing::ensure(config, attempt, &self.base)?; }
         let placed = crate::worktrees::for_attempt(config, attempt, false)?;
         if placed != self.target { return Err(CHANGED.to_string()); }
         Ok(Some(Checkout::capture(config, attempt, &placed)?))

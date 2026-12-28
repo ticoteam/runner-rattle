@@ -214,6 +214,11 @@ def task_locks(root):
                     dict(detail_json="{"), dict(detail_json="{}", detail={})]:
         live = dict(BASE, worktrees=[CLOSED, dict(sibling, **details)])
         assert check(root, "apply", recheck=live, **request)["freed_bytes"] == 0
+    for current in [[CLOSED], [CLOSED, dict(sibling, owner="bot:c")],
+                    [CLOSED, dict(sibling, path=CLOSED["path"])]]:
+        live = dict(BASE, worktrees=current)
+        assert check(root, "apply", recheck=live, **request)["freed_bytes"] == 0
+        assert cache.read_text() == "owned"
     # The same registration occurs twice. Taking the shared gate once
     # prevents self-contention. A different task and owner can keep running.
     unrelated = dict(bot="bot:other", task=dict(id="unrelated"), lane="task:unrelated")
@@ -251,8 +256,9 @@ def git_trace(root):
     assert sequences["stale"][-1] == "hash-object-changed"
 
 
-def supervised(root, op, late=False):
+def supervised(root, op, late=False, **fields):
     request = dict(BASE, op=op, shared=[])
+    request.update(fields)
     request["recheck"] = dict(request)
     (root / "disk-fixture" / "request.json").write_text(json.dumps(request))
     host = Path(__file__).resolve().parents[2] / "supervisor.py"
@@ -336,6 +342,47 @@ def protected_names(root):
     assert check(root, "apply")["candidate_count"] == 0
     assert all(path.exists() for path in paths) and dummy.exists()
     print("Disposable browser, package and retained directory sentinels prevented removal")
+
+
+def managed_base(root):
+    prep(root)
+    workspace = root / "disk-fixture/workspace"
+    gate = None
+    env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+               GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+    links = []
+    for name in ("app", "lib"):
+        repo = workspace / "repos" / ("acme__" + name)
+        repo.mkdir(parents=True)
+        for args in [("init", "-q", "-b", "main"), ("commit", "--allow-empty", "-qm", "seed")]:
+            subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=10)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True, timeout=5).strip()
+        key = "acme/" + name
+        marker = repo / ".git/tico-managed"
+        record = dict(name=key, revision=head, adopted=False)
+        marker.write_text(json.dumps(record))
+        gate = repo / ".git/tico-lock-recovery"
+        links.append(dict(CLOSED, repo=key, path="tasks/x/" + name))
+    cache = make(root, "workspace/tasks/x/app/node_modules/payload", "saved")
+    links.append(links[0])
+    with gate.open("wb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        report = supervised(root, "apply", worktrees=links)
+        assert report["blocked"] == [dict(kind="finished_task_cache", cause="in_use", count=1, bytes=5)]
+        assert cache.read_text() == "saved"
+    for changes in [dict(revision="0"*40), dict(adopted=True), dict(name="acme/other")]:
+        marker.write_text(json.dumps(dict(record, **changes)))
+        assert supervised(root, "apply", worktrees=links)["freed_bytes"] == 0
+    marker.write_text(json.dumps(record))
+    lock = repo / ".git/index.lock"
+    lock.touch()
+    assert supervised(root, "apply", worktrees=links)["freed_bytes"] == 0
+    assert lock.exists() and cache.read_text() == "saved"
+    lock.unlink()
+    assert supervised(root, "apply", worktrees=links)["freed_bytes"] == 5
+    assert not cache.exists() and (repo / ".git/HEAD").is_file()
+    print("managed task caches wait for both repository gates and verified local ownership")
 
 
 def git_cases(root):
@@ -455,6 +502,6 @@ def git_cases(root):
     print("disk cleanup verifies local history, index, locks, ignored data, assignment and generated caches")
 
 
-for case in [protected_names, package_records, git_cases]:
+for case in [protected_names, package_records, managed_base, git_cases]:
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
         case(Path(directory))

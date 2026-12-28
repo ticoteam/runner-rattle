@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:7309": ["tests/worktrees/checkout_locks.py", "real main Git gate blocks standing refresh, start reservation returned, renewal at synthetic server second 181 and verified instruction commit before launch"],
   "src/execute/tests.rs:7877": ["tests/services/exit_turn.py", "offline in-turn synthetic Claude messages request after tool, successful auxiliary call and durable yield without stopping the goal. No external tunnel"],
   "src/model_exit/tests.rs:373": ["src/services/model_exits.rt", "exact_claude_beta_query exercises fixed Claude targets through the synthetic HTTP decoder"],
   "src/model_exit/tests.rs:416": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener rejects a mixed-case content encoding"],

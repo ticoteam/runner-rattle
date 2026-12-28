@@ -69,6 +69,7 @@ phase storage standing python3 tests/worktrees/standing.py "$bin" || fail=1
 phase storage repositories python3 tests/repositories/run.py "$bin" || fail=1
 phase services accounts bash tests/accounts/run.sh "$bin" || fail=1
 phase services material python3 tests/material/check.py "$bin" || fail=1
+phase services roots python3 tests/material/roots.py "$bin" || fail=1
 phase admission integration python3 tests/integration.py "$bin" || fail=1
 phase admission negotiation python3 tests/negotiation.py "$bin" || fail=1
 phase admission offers python3 tests/capabilities.py "$bin" "$ref" || fail=1

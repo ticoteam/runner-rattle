@@ -854,12 +854,17 @@ def main():
     children.caller = proc
     try:
         if "git-credential" in command:
-            for line in sys.stdin:
-                if not line.strip():
-                    break
-                proc.stdin.write(line)
-            proc.stdin.write("\n")
-            proc.stdin.flush()
+            # Store and erase can finish without consuming fixture input.
+            # Preserve the helper's status even when it has already exited.
+            try:
+                for line in sys.stdin:
+                    if not line.strip():
+                        break
+                    proc.stdin.write(line)
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
         for line in proc.stdout:
             if not line.startswith("@"):
                 print(line, end="", flush=True)

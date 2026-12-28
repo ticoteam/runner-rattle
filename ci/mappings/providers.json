@@ -362,6 +362,7 @@
   "src/hosts/codex.rs:5721": ["src/providers/terminals.rt","child_start_survives_a_newer_turn_interruption tracks the earlier child, withholding its event from the newer owner"],
   "src/hosts/codex.rs:5755": ["tests/flight/diagnostics.py","calls keeps prior-child on earlier when current waits for nested and only records current failures"],
   "src/hosts/codex.rs:5795": ["tests/flight/diagnostics.py","calls stale completion and duplicate suppression"],
+  "src/hosts/codex.rs:5868": ["tests/material/roots.py","one Codex worker updates, removes, and reuses verified folders. Clearing failure withholds the prompt. Cold unsupported and warm retry cases exercise root acknowledgement"],
   "src/hosts/codex.rs:5905": ["tests/flight/diagnostics.py","leased Codex reports both turns of generated stderr with both issued labels removed"],
   "src/hosts/codex.rs:6004": ["tests/providers/replay.py","codex_compact"],
   "src/hosts/codex_limits.rs:281": ["tests/providers/windows.py","replay model does not overwrite plan"],

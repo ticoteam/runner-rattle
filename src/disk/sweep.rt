@@ -2,6 +2,7 @@ use super::{Counter, DAY, Json, add, counters, folder_state, git, listed};
 use std::fs::{self, File, Metadata};
 use std::os::unix::fs::MetadataExt;
 mod packages;
+mod tasks;
 
 // No caller-provided path is opened. Every file lives under this fixture
 // inside the private temporary directory created by the integration harness.
@@ -563,7 +564,13 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
                     add(&mut blocked, item.class, "in_use", was);
                     continue;
                 }
-                Some(guard)
+                match tasks::gates(&scope, &item.owner, req, live) {
+                    Ok(bases) => Some((guard, bases)),
+                    Err(reason) => {
+                        add(&mut blocked, item.class, reason, was);
+                        continue;
+                    }
+                }
             } else { None };
             if let Err(reason) = item.check(&scope, live) {
                 add(&mut blocked, item.class, reason, was);

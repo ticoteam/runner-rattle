@@ -436,6 +436,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/runners/assignments") and self.server.doctor:
             self.reply([dict(bot="test", state="active", runner_id="registration",
                              config=dict(runtime="codex", harness="unsupported"))])
+        elif self.path.endswith("/runners/me/repositories") and self.server.doctor:
+            self.reply(dict(repositories=[dict(full_name="Org/Repo"), dict(full_name="../bad")]))
+        elif self.path.endswith("/runners/eligible") and self.server.doctor:
+            self.reply([dict(bot="one", team="a", generation=5),
+                        dict(bot="here", team="a", runner_id="registration", generation=6),
+                        dict(bot="other", team="b", generation=7)])
         elif self.path.endswith("/runner-logins"):
             self.reply({"logins": [login]})
         elif self.path.endswith("/runner-subscription-refreshes"):
@@ -542,6 +548,8 @@ def registration(root, cmd, url):
     folder = root / "profiles" / "dev-2"
     assert json.loads((folder / "profile.json").read_text()) == dict(name="dev-2", share_operator=False)
     assert (folder / "claude").stat().st_mode & 0o777 == 0o700
+    assert (folder / "claude/.claude").is_dir() and (folder / "codex").is_dir()
+    assert not (folder / "antigravity").exists() and not (folder / "pi").exists()
     (folder.parent / "link").symlink_to(folder, target_is_directory=True)
     call("modern", "profile", "add", "link", ok=False)
     result = subprocess.run([*cmd, "--config", "modern.json", "doctor"], text=True,
@@ -549,8 +557,34 @@ def registration(root, cmd, url):
     assert result.returncode == 1
     output = json.loads(result.stdout)
     assert output["credentials_directory"] == "bots/secrets"
-    assert output["checks"] == [output["readiness"]["bots"]["test"]]
-    assert not output["checks"][0]["ready"] and output["checks"][0]["problems"]
+    assert list(output) == ["runner_id", "checks", "readiness", "repositories", "credentials_directory", "note"]
+    assert output["checks"] == [dict(output["readiness"]["bots"]["test"], bot="test")]
+    assert not output["checks"][0]["ready"]
+    assert any("does not run the unsupported harness" in s for s in output["checks"][0]["problems"])
+    assert output["readiness"]["engine"]["name"] == "rattle"
+    assert output["repositories"] == [dict(full_name="Org/Repo", state="cloning", last_fetch=None, size_mb=0)]
+    assert not (root / "repository-fixture").exists()
+    refresh = json.loads((root / "modern.json").read_text())
+    refresh["synthetic_repository_sources"] = {"org/repo": "fixture"}
+    (root / "inspect.json").write_text(json.dumps(refresh))
+    folder = root / "repository-fixture"
+    folder.mkdir()
+    cached = dict(full_name="Org/Repo", state="ready", last_fetch=None, size_mb=1)
+    index = folder / "index.json"
+    index.write_text(json.dumps({"org/repo": dict(cached, private="omit-this")}))
+    original = index.read_bytes()
+    saved = subprocess.run([*cmd, "--config=inspect.json", "doctor"], text=True,
+                           capture_output=True, timeout=10)
+    assert saved.returncode == 1 and json.loads(saved.stdout)["repositories"] == [cached]
+    assert index.read_bytes() == original and list(folder.iterdir()) == [index]
+    base = [*cmd, "--config=modern.json", "adopt"]
+    selected = subprocess.run([*base, "--team=a", "--bot", "other"], text=True, capture_output=True,
+                              timeout=10, check=True)
+    assert selected.stdout.splitlines() == ["Assigned one to this machine", "Assigned other to this machine"]
+    absent = subprocess.run([*base, "--team", "missing"], text=True, capture_output=True, timeout=10)
+    assert absent.returncode == 2 and "No eligible bots" in absent.stderr
+    assert [body for path, body in frames if path.endswith("/runners/adopt")] == [
+        dict(bot="one", expected_generation=5), dict(bot="other", expected_generation=7)]
 
 
 def commands(root, cmd):
@@ -562,15 +596,27 @@ def commands(root, cmd):
     for args in [["--config=x.json", "adopt"], ["--config", "a", "--config", "b", "run"],
                  ["status", "--unrecognized"], ["run", "extra"], ["profile", "list", "unknown"],
                  ["adopt", "--team", "a", "--team", "b"], ["screen", "enabled"],
+                 ["help", "missing"], ["profile", "unknown", "-h"],
+                 ["worktree", "add"], ["worktree", "attach", "--bad", "path"],
+                 ["worktree", "setup", "repo", "--task"], ["git-credential", "get", "get"],
+                 ["profile", "login", "demo", "pi"], ["profile", "login", "demo", "antigravity"],
+                 ["profile", "login", "absent", "codex"],
                  ["flight", "summary", "--dir=timings", "--since=-1m"],
                  ["enroll", "--label", "demo", "--projects", "bots"], []]:
-        proc = subprocess.run([*cmd, *args], text=True, capture_output=True, timeout=10)
+        proc = subprocess.run([*cmd, *args], input="", text=True, capture_output=True, timeout=10)
         assert proc.returncode == 2 and "usage:" in proc.stderr and not proc.stdout
     for args, expected in [(["--help"], "--config"), (["help", "profile"], "login"),
                            (["flight", "summary", "-h"], "--since"),
-                           (["profile", "add", "--help"], "--share-operator")]:
+                           (["profile", "add", "--help"], "--share-operator"),
+                           (["help", "profile", "login"], "claude  codex"),
+                           (["worktree", "attach", "-h"], "attach PATH [--task TASK]"),
+                           (["--config=absent.json", "-V"], "tico-runner 0.5.4")]:
         result = subprocess.run([binary, *args], text=True, capture_output=True, timeout=10, check=True)
         assert expected in result.stdout
+    for action in ("store", "erase"):
+        proc = subprocess.run([*cmd, "--config=unset.json", "git-credential", "--bot", "demo", action],
+                              input="\n", text=True, capture_output=True, timeout=10, check=True)
+        assert not proc.stdout and not proc.stderr
     result = subprocess.run([*cmd, "status", "--config=modern.json"], text=True, capture_output=True,
                             timeout=10, check=True)
     assert json.loads(result.stdout)["runner_id"] == "registration"

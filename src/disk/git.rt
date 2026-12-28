@@ -19,7 +19,7 @@ fn canonical(path: &str) -> Result<String, &'static str> {
 
 // Check the metadata directory before invoking any read-only Git commands.
 // Linked, borrowing and interrupted repositories stay in place.
-fn private_repository(path: &str) -> Result<(), &'static str> {
+pub(super) fn check_metadata(path: &str) -> Result<(), &'static str> {
     let project = fs::symlink_metadata(path).map_err(|_| "git_unreadable")?;
     let root = format!("{}/.git", path);
     if !project.is_dir() || !fs::symlink_metadata(root.as_str()).map_err(|_| "git_unreadable")?.is_dir() {
@@ -57,9 +57,22 @@ fn private_repository(path: &str) -> Result<(), &'static str> {
             }
         }
     }
+    Ok(())
+}
+
+fn private_repository(path: &str) -> Result<(), &'static str> {
+    check_metadata(path)?;
     let top = ask(path, &["rev-parse", "--show-toplevel"])?;
     if top.trim() != canonical(path)?.as_str() {
         return Err("git_unreadable");
+    }
+    Ok(())
+}
+
+pub(super) fn check_base(path: &str, revision: &str) -> Result<(), &'static str> {
+    private_repository(path)?;
+    if ask(path, &["rev-parse", "--verify", "HEAD^{commit}"])?.trim() != revision {
+        return Err("changed");
     }
     Ok(())
 }
