@@ -271,7 +271,7 @@ impl Worker {
                             if !self.recovery.compacting && !self.host.resume_rpc() &&
                                 self.retry_busy(&payload, now) {
                                 if self.waiting_capacity() {
-                                    rows.push(("error".to_string(), self.busy_note()));
+                                    rows.push(("retry_notice".to_string(), self.busy_note()));
                                     continue;
                                 }
                                 rows.push((kind, payload));
@@ -324,6 +324,10 @@ impl Worker {
         }
         let mut events = Vec::new();
         for (kind, mut payload) in rows {
+            if kind == "retry_notice" {
+                events.push(("error".to_string(), payload));
+                continue;
+            }
             if kind == "turn_completed" {
                 if payload.get("status").text() == "interrupted" {
                     let mut note = Json::new();
@@ -334,7 +338,7 @@ impl Worker {
             }
             if matches!(kind.as_str(), "delta" | "message" | "status" | "tokens" | "tool" |
                 "goal" | "diagnostic" | "error" | "turn_failed") {
-                if !self.voice.enabled() { payload.set("kind", Json::string(&kind)); }
+                if kind != "goal" && !self.voice.enabled() { payload.set("kind", Json::string(&kind)); }
                 let category = if kind == "turn_failed" { "error".to_string() } else { kind };
                 events.push((category, payload));
             }
@@ -386,6 +390,10 @@ impl Worker {
             return Ok(());
         }
         let Some(next) = self.fallback.take() else { return Ok(()) };
+        let usage = self.completion.get("usage");
+        if !self.recovery.restarting && usage.get("segments").list().len() >= 2 {
+            return Ok(());
+        }
         if !self.recovery.restarting && !self.attempt.get("fallback_side").flag() &&
             turn::sessions::side(&next) && !turn::sessions::side(&self.attempt) {
             let prior = turn::session(&self.attempt, &self.directory);
@@ -403,13 +411,24 @@ impl Worker {
         self.host = providers::Host::new();
         self.stopping = 0;
         self.keep = false;
-        self.completion = Json::new();
+        let mut completion = Json::new();
+        if self.completion.has("usage") { completion.set("usage", usage.clone()); }
+        let primary_limited = self.completion.get("primary_limited").flag() ||
+            (!self.completion.has("fallback") && self.completion.get("limited").flag());
         if self.recovery.restarting {
             self.recovery.restarting = false;
+            if self.completion.has("fallback") {
+                completion.set("fallback", self.completion.get("fallback").clone());
+            }
         } else {
             self.recovery = super::resume::Recovery::default();
-            self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+            self.recovery.meter.carry(usage);
+            completion.set("fallback", self.attempt.get("config").get("runtime").clone());
         }
+        if primary_limited && completion.has("fallback") {
+            completion.set("primary_limited", Json::Flag(true));
+        }
+        self.completion = completion;
         self.start(now)
     }
 

@@ -252,7 +252,8 @@ impl Outbox {
             self.call = Some(hub.raw(&format!("{}&sync=failed", endpoint(row)), &format!("{key}:not-synced"), &[]));
         } else {
             let root = files::repo(config, row.get("bot").text());
-            if root != "." && fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_err() {
+            if root != "." && files::safe(&root, false) &&
+                fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_err() {
                 if let Some((bytes, _)) = read(&root, row.get("path").text()) {
                     if digest(&bytes).as_deref() == Some(row.get("digest").text()) {
                         self.active.push(key.to_string());

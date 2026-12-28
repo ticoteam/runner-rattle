@@ -6,6 +6,7 @@ test "$(git -C "$ref" rev-parse HEAD)" = c4cf6bd11319fd042c6d2156ad8bdc991ba3532
 fail=0
 python3 ci/resources.py pipes python3 tests/pipes.py || fail=1
 python3 ci/resources.py reap python3 tests/reap/run.py "$bin" || fail=1
+python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$bin" "$ref" || fail=1
 test "$("$bin" --build-id)" = "$(python3 ci/stamp.py)"
 test "$("$bin" --release)" = dev
 test "$("$bin" --version)" = "tico-runner 0.5.4"

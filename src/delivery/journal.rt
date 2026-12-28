@@ -3,7 +3,7 @@
 use super::{Json, Outbox, Row};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const EXT: &str = ".outbox";
 
@@ -84,6 +84,22 @@ pub(super) fn prune(directory: &str) {
 }
 
 impl Outbox {
+    // A different owner can have delivered the attempt during the initial
+    // assignment read. Preserve the original receipt but take it out of the
+    // pending namespace before the terminal SQL row ages out of retention.
+    pub fn retire(directory: &str, aid: &str) -> Result<(), String> {
+        let error = "cannot retire superseded receipt";
+        let owner = Self::load(directory, aid, false).ok_or(error.to_string())?;
+        if owner.closed() { return Ok(()); }
+        let path = format!("{directory}/{aid}{EXT}");
+        let retired = format!("{path}.retired");
+        if !matches!(fs::symlink_metadata(&retired), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(error.to_string());
+        }
+        fs::rename(path, retired).map_err(|_| error.to_string())?;
+        File::open(directory).and_then(|f| f.sync_all()).map_err(|_| error.to_string())
+    }
+
     // The real runner has a supervisor. Standalone journal tests and the
     // in-memory timing model exercise delivery without any supervisor calls.
     pub fn attach_state(&mut self) -> Result<(), String> {
@@ -117,8 +133,10 @@ impl Outbox {
         // Linux O_NOFOLLOW guards the final component of a supplied test store.
         let mut file = OpenOptions::new()
             .read(true).append(true).create(create)
-            .mode(0o600).custom_flags(0x20000)
+            .mode(0o600).custom_flags(0x20800)
             .open(path.as_str()).ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file() || info.nlink() != 1 { return None; }
         file.try_lock().ok()?;
         let mut data = Vec::new();
         file.read_to_end(&mut data).ok()?;

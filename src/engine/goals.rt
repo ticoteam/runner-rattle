@@ -97,6 +97,10 @@ impl Worker {
 
     pub fn finish_session(&mut self) -> Result<(), String> {
         let cache = &self.recovery.cache;
+        let profile = self.attempt.get("_selected_profile").text();
+        if !profile.is_empty() && self.started && (self.completion.has("thread_id") || self.completion.has("usage")) {
+            self.completion.set("profile_used", Json::Text(profile.chars().take(80).collect()));
+        }
         if (self.attempt.get("run_notes").flag() || self.attempt.get("features").get("run_notes").flag()) &&
             self.completion.get("outcome").text() == "completed" {
             if let Some(report) = cache.reported() { self.completion.set("notes", report); }

@@ -41,6 +41,8 @@ SQL = {
     "failed-prune": "DELETE FROM attempt_failed_tools WHERE updated<datetime('now','-7 days')",
     "insert": "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?,?,?)",
     "open": "SELECT id,phase,completion,ack FROM attempts WHERE phase NOT IN ('synced','historical') ORDER BY rowid",
+    "current": "SELECT id,phase,completion,ack FROM attempts WHERE id=?",
+    "space": "SELECT page_count AS pages,freelist_count AS free FROM pragma_page_count,pragma_freelist_count",
     "attempt": "SELECT phase,payload FROM attempts WHERE id=?",
     "phase": "UPDATE attempts SET phase=? WHERE id=?",
     "finish": "UPDATE attempts SET completion=?,phase=? WHERE id=?",
@@ -137,6 +139,9 @@ def action(root, req, writer=None):
             statements = req["statements"]
             if not statements:
                 raise ValueError
+            if statements == [["compact", []]]:
+                db.execute("VACUUM")
+                return {"rows": []}
             if statements == [["schema", []]]:
                 db.execute("PRAGMA journal_mode=WAL")
                 with db:

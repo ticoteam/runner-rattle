@@ -55,8 +55,49 @@ struct Row {
     wire: String,
 }
 
+fn public_kind(kind: &str) -> bool {
+    matches!(kind, "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal")
+}
+
+// Only existing journals and SQLite imports can contain these old frames.
+// Never delete a sequence number or rewrite the durable source. Preserve a
+// recognized failure, but withhold unknown private fields from the network.
+fn legacy_event(row: &Json) -> Json {
+    let kind = row.get("kind").text();
+    let old = row.get("payload");
+    let mut payload = Json::new();
+    let category = if public_kind(kind) || kind == "turn_failed" {
+        match old {
+            Json::Object(_) => payload = old.clone(),
+            Json::Text(_) => payload.set("text", old.clone()),
+            _ => payload.set("value", old.clone()),
+        }
+        if kind == "turn_failed" {
+            payload.set("kind", Json::string(kind));
+            "error"
+        } else { kind }
+    } else {
+        if kind == "turn_completed" && old.get("status").text() == "interrupted" {
+            payload.set("interruption_complete", Json::Flag(true));
+        } else {
+            payload.set("text", Json::string("An earlier runner recorded an internal event."));
+        }
+        "diagnostic"
+    };
+    let mut event = Json::new();
+    event.set("seq", row.get("seq").clone());
+    event.set("kind", Json::string(category));
+    event.set("payload", payload);
+    event
+}
+
 impl Row {
     fn new(event: &Json, at: u64) -> Row {
+        let projected = if event.fields().len() != 3 || !public_kind(event.get("kind").text()) ||
+            !matches!(event.get("payload"), Json::Object(_)) {
+            Some(legacy_event(event))
+        } else { None };
+        let event = projected.as_ref().unwrap_or(event);
         let kind = event.get("kind").text();
         Row {
             at,
@@ -187,6 +228,19 @@ impl Outbox {
     // One terminated journal record commits a whole batch. Assigning a number
     // before a write fails never consumes a sequence in the next session.
     pub fn append_batch(&mut self, batch: &[(String, Json)], now: u64) -> bool {
+        if batch.iter().any(|(kind, payload)| !public_kind(kind) || !matches!(payload, Json::Object(_))) {
+            return false;
+        }
+        self.store_batch(batch, now)
+    }
+
+    // Startup only, before attaching the SQLite mirror. Appending an old row
+    // with its original kind and body keeps every future prefix comparison exact.
+    pub(crate) fn import_rows(&mut self, batch: &[(String, Json)]) -> bool {
+        !self.sqlite && self.file.is_some() && self.store_batch(batch, 0)
+    }
+
+    fn store_batch(&mut self, batch: &[(String, Json)], now: u64) -> bool {
         if self.closed() || self.completion.is_some() || self.broken {
             return false;
         }

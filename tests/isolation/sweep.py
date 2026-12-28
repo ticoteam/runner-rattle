@@ -41,6 +41,8 @@ if sys.argv[1] == 'resistant':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 print(json.dumps(dict(pid=os.getpid(), parent=os.getppid(), group=os.getpgid(0), session=os.getsid(0),
     start=int(pathlib.Path('/proc/self/stat').read_text().rsplit(')',1)[-1].split()[19]))), flush=True)
+if sys.argv[1] == 'reader':
+    os.kill(os.getpid(), signal.SIGSTOP)
 time.sleep(30)
 """
 
@@ -87,8 +89,31 @@ def sweep_groups(request):
                 for event in poll():
                     assert event["id"] == "owned" and event["code"] == -15
             assert set(host.live) == {"kept", "other", "resistant"}
-            retry = dict(fields, processes=[rows[key] for key in host.live], mark_timeout=True)
-            assert request("sweep", **retry)["targets"] == [rows["resistant"]["pid"]]
+            # A second synthetic mark reader is stopped before it can report.
+            # Its timeout must preserve earlier marks for escalation.
+            host.action(dict(op="spawn", provider="codex", id="reader", args=["reader"]))
+            reader = None
+            while reader is None:
+                for event in poll():
+                    assert event["op"] == "in" and event["id"] == "reader"
+                    reader = json.loads(event["line"])
+            assert reader["parent"] == host.live["reader"].pid
+            stat = Path("/proc") / str(reader["pid"]) / "stat"
+            while stat.read_text().rsplit(")", 1)[-1].split()[0] != "T":
+                assert time.monotonic() < deadline
+                time.sleep(.005)
+            began = time.monotonic()
+            assert not request("sweep", reader_limit_ms=20, reader_elapsed_ms=19)["stop_reader"]
+            time.sleep(.021)
+            retry = dict(fields, processes=[rows[key] for key in host.live if key != "reader"],
+                         reader_limit_ms=20, reader_elapsed_ms=int((time.monotonic()-began)*1000))
+            decision = request("sweep", **retry)
+            assert decision["targets"] == [rows["resistant"]["pid"]] and decision["stop_reader"]
+            host.action(dict(op="signal", id="reader", signal="KILL"))
+            while "reader" in host.live:
+                for event in poll():
+                    assert event["id"] == "reader" and event["code"] == -9
+            assert not stat.exists()
             host.action(dict(op="signal", id="resistant", signal="KILL"))
             while "resistant" in host.live:
                 for event in poll():

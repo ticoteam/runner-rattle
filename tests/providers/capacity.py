@@ -7,6 +7,7 @@ import sys
 import tempfile
 from threading import Event, Thread
 import time
+from wire import validate_completion, validate_events, validate_start
 
 assert __debug__
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,11 +111,13 @@ class Handler(BaseHTTPRequestHandler):
             _, aid, op = path.split("/")
             if op == "started":
                 hub.starts.append(aid)
+                hub.start_rows.append(data)
                 if aid == "lost":
                     # The selected child dies while the hub acknowledges start.
                     (hub.root / "exit-handoff").touch()
                     time.sleep(.5)
             if op == "events":
+                hub.batches.append(data)
                 hub.events.setdefault(aid, []).extend(data["events"])
                 return self.answer(dict(ack_seq=data["events"][-1]["seq"]))
             if op == "complete":
@@ -131,6 +134,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def exercise(root, hub):
     hub.root, hub.events, hub.done, hub.starts = root, {}, {}, []
+    hub.start_rows, hub.batches = [], []
     hub.end, hub.index, hub.earliest = Event(), 0, 0
     (root / "fake").mkdir()
     (root / "fake/codex.py").write_text(CHILD)
@@ -159,11 +163,22 @@ def exercise(root, hub):
     for i, delay in enumerate([2, 4, 8, 16, 30]):
         assert trace[10+i][2] - trace[9+i][2] >= delay - .02
     done = hub.done
+    for start in hub.start_rows:
+        validate_start(start)
+    for batch in hub.batches:
+        validate_events(batch)
+    for aid, result in done.items():
+        validate_completion(result)
+        assert [e["seq"] for e in hub.events.get(aid, [])] == list(range(1, result["last_seq"] + 1))
     assert [done[a]["outcome"] for a, _ in CASES] == [
-        "completed", "completed", "failed", "completed", "failed", "interrupted", "completed", "interrupted"], done
+        "completed", "completed", "failed", "completed", "failed", "interrupted", "completed", "interrupted"]
     assert done["initial"]["continues"] and not done["initial"].get("limited")
     assert not any(row.get("continues") for k, row in done.items() if k != "initial")
-    assert len([e for e in hub.events["initial"] if e["kind"] == "error"]) == 5
+    events = hub.events["initial"]
+    assert [e["kind"] for e in events] == ["status", "tool", "error"] + ["status", "error"] * 5
+    errors = [e["payload"] for e in events if e["kind"] == "error"]
+    assert [e["error"] for e in errors[:5]] == [f"Model overloaded, retrying ({i}/5)" for i in range(1, 6)]
+    assert errors[-1]["kind"] == "turn_failed" and "overloaded" in errors[-1]["error"]
     print("PASS idle death, started handoff failure, exit drain, five actual busy waits, continuation and clear")
 
 

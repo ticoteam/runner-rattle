@@ -1,6 +1,7 @@
 //! Loopback-only synthetic HTTP/1.1 transport. A pending upload never owns
 //! the execution loop. A complete framed reply can precede peer shutdown.
 mod framing;
+pub mod wire;
 use crate::json::Json;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -20,8 +21,7 @@ impl Reply {
     fn failed() -> Reply { Reply { status: 0, body: Json::Null } }
     pub fn ok(&self) -> bool { self.status >= 200 && self.status < 300 }
     pub fn retry(&self) -> bool {
-        self.status == 0 || self.status == 429 || self.status >= 500 ||
-            self.body.get("error").get("retryable").flag()
+        wire::retry(self.status)
     }
 }
 

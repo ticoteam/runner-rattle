@@ -16,6 +16,66 @@ fn auth_name(value: &str) -> &str {
     }
 }
 
+fn severity(status: &Json) -> u8 {
+    match status.get("authenticated").text() {
+        "rejected" => 0,
+        "failed" => 1,
+        "missing" => 2,
+        "ready" => 4,
+        _ => 3,
+    }
+}
+
+// A bot is judged against its own login. Only the runtime summary shows
+// the most urgent sign-in problem among logins used by this assignment set.
+fn login_summary(config: &Json, assignments: &Json, kind: &str, probe: &Json, row: &mut Json) -> bool {
+    let shared = config.get("features").get("computer_logins_v1").flag();
+    let mut names = Vec::new();
+    if shared {
+        let name = config.get("default_profile").text();
+        if !name.is_empty() && probe.get("profiles").has(name) { names.push(name.to_string()); }
+    } else {
+        for bot in assignments.list() {
+            if bot.get("state").text() == "archived" || bot.get("config").get("runtime").text() != kind {
+                continue;
+            }
+            let Ok(name) = crate::accounts::select(config, bot, false) else { continue };
+            if name.is_empty() || probe.get("profiles").has(&name) { names.push(name); }
+        }
+    }
+    names.sort();
+    names.dedup();
+    let own = names.is_empty() || names[0].is_empty();
+    let mut worst = probe;
+    let mut rank = 5;
+    let mut detail = Vec::new();
+    for name in &names {
+        let login = if name.is_empty() { probe } else { probe.get("profiles").get(name) };
+        let score = severity(login);
+        if score < rank {
+            rank = score;
+            worst = login;
+        }
+        let note = login.get("detail").text();
+        detail.push(if name.is_empty() { note.to_string() } else { format!("{name}: {note}") });
+    }
+    if names.len() > 1 || !own { row.set("detail", bounded(&detail.join("; "), 500)); }
+    let auth = auth_name(worst.get("authenticated").text());
+    row.set("authenticated", Json::string(auth));
+    if config.get("synthetic_accounts").flag() && config.has("account_profiles") {
+        if auth == "ready" && worst.has("account") { row.set("account", worst.get("account").clone()); }
+        // The machine's usage remains visible when a second login is out.
+        // Other named windows travel in the separate profile summary.
+        let source = if shared { worst } else { probe };
+        if (own || shared) && source.get("authenticated").text() == "ready" {
+            for key in ["weekly", "five_hour"] {
+                if source.has(key) { row.set(key, source.get(key).clone()); }
+            }
+        }
+    }
+    own
+}
+
 // Only the fields accepted by SlashCommand belong on the wire. Fixture
 // rows may also contain local command paths and provider-specific details.
 pub(super) fn controls(probe: &Json, out: &mut Json) {
@@ -208,7 +268,6 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         let probe = config.get("runtimes").get(name);
         let mut runtime = Json::new();
         runtime.set("installed", Json::Flag(probe.get("installed").flag()));
-        runtime.set("authenticated", Json::string(auth_name(probe.get("authenticated").text())));
         for (key, max) in [("version", 100), ("detail", 500), ("data_problem", 500)] {
             if let Json::Text(text) = probe.get(key) { runtime.set(key, bounded(text, max)); }
         }
@@ -218,10 +277,8 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
             runtime.set("models", Json::List(names));
         }
         controls(probe, &mut runtime);
-        if config.get("synthetic_accounts").flag() {
-            for key in ["account", "weekly", "five_hour"] {
-                if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
-            }
+        let own = login_summary(config, assignments, name, probe, &mut runtime);
+        if own && config.get("synthetic_accounts").flag() {
             let key = probe.get("key");
             let variable = key.get("name").text();
             let source = key.get("source").text();

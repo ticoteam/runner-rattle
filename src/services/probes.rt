@@ -86,3 +86,7 @@ pub fn admit(config: &Json, id: &str) -> bool {
     saved.set("job", Json::string(id));
     files::save(STATE, &saved)
 }
+
+pub fn recovered(config: &Json) -> bool {
+    files::record(STATE).is_none() || leftovers(config.get("job_probe")).is_some()
+}

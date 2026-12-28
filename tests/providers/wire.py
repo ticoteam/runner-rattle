@@ -1,10 +1,52 @@
-"""Validate the fields supplied by provider workers on supervised completions."""
+"""Validate provider wire fields against the pinned runner request contract."""
+
+
+def validate_start(row):
+    assert set(row) <= {"thread_id", "harness_allocated", "load_snapshot"}
+    assert type(row["thread_id"]) is str and 1 <= len(row["thread_id"]) <= 200
+    assert type(row.get("harness_allocated", False)) is bool
+
+
+def validate_events(batch):
+    assert set(batch) == {"events"}
+    assert isinstance(batch["events"], list) and 1 <= len(batch["events"]) <= 100
+    for event in batch["events"]:
+        assert set(event) == {"seq", "kind", "payload"}
+        assert event["kind"] in ("delta", "message", "tokens", "status", "error", "tool", "diagnostic", "goal")
+        assert type(event["seq"]) is int and event["seq"] >= 1
+        assert isinstance(event["payload"], dict)
+
+
 def validate_completion(row):
-    assert "thread_id" not in row and "error" not in row
+    assert set(row) <= {
+        "auth_rejected", "burst_checkout", "continues", "failure", "fallback", "last_seq",
+        "limit_resets_at", "limited", "load_snapshot", "notes", "outcome", "parent_message_id",
+        "primary_held", "primary_limited", "profile_used", "pushes", "retryable", "rotated",
+        "session", "source_continuation", "subscription_unavailable", "text", "timings", "tokens_in",
+        "tokens_out", "undelivered", "usage", "yielded",
+    }
     assert row["outcome"] in ("completed", "failed", "interrupted")
     assert type(row["last_seq"]) is int and row["last_seq"] >= 0
-    if "limited" in row:
-        assert type(row["limited"]) is bool
+    for name in ("continues", "limited", "primary_held", "primary_limited", "retryable", "yielded"):
+        assert type(row.get(name, False)) is bool
+    for name, cap in [("fallback", 80), ("profile_used", 80), ("limit_resets_at", 40), ("parent_message_id", 200)]:
+        if row.get(name) is not None:
+            assert type(row[name]) is str and len(row[name]) <= cap
+            if name == "parent_message_id":
+                assert row[name]
+    assert row.get("burst_checkout") in (None, "mismatch", "unpublished")
+    assert type(row.get("text", "")) is str and len(row.get("text", "")) <= 200000
+    missing = row.get("undelivered", [])
+    assert type(missing) is list and len(missing) <= 100
+    assert all(type(k) is str and 1 <= len(k) <= 200 for k in missing)
+    if row.get("failure") is not None:
+        failure = row["failure"]
+        assert set(failure) <= {"kind", "code", "retryable", "capacity"}
+        assert failure["kind"] in ("usage_limit", "provider_error", "transport_error",
+                                   "permission_error", "validation_error", "turn_memory_limit")
+        assert type(failure.get("capacity", False)) is bool
+        assert failure.get("retryable") is None or type(failure["retryable"]) is bool
+        assert failure.get("code") is None or (type(failure["code"]) is str and len(failure["code"]) <= 80)
     for key in ("tokens_in", "tokens_out"):
         if row.get(key) is not None:
             assert type(row[key]) is int and row[key] >= 0
@@ -20,7 +62,19 @@ def validate_completion(row):
         assert all(v in ("given", "held", "retracted", None) for v in row["notes"].values())
     if row.get("usage") is None:
         return
-    usage = row["usage"]
+    usage = row["usage"].copy()
+    parts = usage.pop("segments")
+    assert type(parts) is list and 1 <= len(parts) <= 2
+    assert "requests" not in usage
+    for part in parts + [usage]:
+        validate_part(part)
+    for key in ("input_tokens", "cached_tokens", "output_tokens"):
+        assert usage[key] == min(10**12, sum(p[key] for p in parts))
+    for key in ("billing", "effort", "harness", "model", "profile_used", "runtime"):
+        assert usage[key] == parts[-1][key]
+
+
+def validate_part(usage):
     fields = dict(effort=60, harness=60, runtime=60, model=120, profile_used=80)
     counts = ("input_tokens", "cached_tokens", "output_tokens", "cache_write_tokens", "cache_write_1h_tokens")
     assert set(usage) <= set(fields) | set(counts) | {"billing", "requests"}

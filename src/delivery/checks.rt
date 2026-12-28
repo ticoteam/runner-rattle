@@ -5,6 +5,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::time::Duration;
 
+fn text(value: &str) -> Json {
+    let mut row = Json::new();
+    row.set("text", Json::string(value));
+    row
+}
+
 fn ack(seq: u64) -> Json {
     let mut answer = Json::new();
     answer.set("ack_seq", Json::uint(seq));
@@ -67,7 +73,7 @@ fn timing() {
     assert_eq!(log.next(305_000, &load, false).unwrap().key.as_str(), "events:slow:6:6");
     assert!(log.reply(306_000, &mut load, 200, &ack(6)));
     assert!(log.idle());
-    assert!(log.append("delta", &Json::string(&"x".repeat(65534)), 306_001));
+    assert!(log.append("delta", &text(&"x".repeat(65525)), 306_001));
     assert!(log.next(306_001, &load, false).is_some());
     assert!(log.reply(306_002, &mut load, 200, &ack(7)));
     for _ in 0..99 {
@@ -82,7 +88,12 @@ fn timing() {
 // An idempotent synthetic hub. Repeated sequence numbers require identical data.
 fn accept(stored: &mut Vec<String>, request: &Request) -> bool {
     let batch = Json::parse(&request.body).unwrap();
+    if batch.fields().len() != 1 || batch.get("events").list().is_empty() ||
+        batch.get("events").list().len() > 100 { return false; }
     for row in batch.get("events").list() {
+        if row.fields().len() != 3 || !matches!(row.get("payload"), Json::Object(_)) ||
+            !matches!(row.get("kind").text(), "delta" | "message" | "tokens" | "status" |
+                "error" | "tool" | "diagnostic" | "goal") { return false; }
         let n = row.get("seq").number() as usize;
         if n == 0 || n > stored.len() + 1 {
             return false;
@@ -108,7 +119,7 @@ fn outage(directory: &str) {
     assert!(!log.reply(3, &mut load, 503, &Json::Null));
     let mut batch = Vec::new();
     for i in 1..=150 {
-        batch.push(("delta".to_string(), Json::uint(i)));
+        batch.push(("delta".to_string(), text(&i.to_string())));
     }
     assert!(log.append_batch(&batch, 4));
     assert!(log.append("tool", &Json::new(), 5));
@@ -144,7 +155,7 @@ fn outage(directory: &str) {
     for i in 1..=150 {
         let row = Json::parse(&kept[i]).unwrap();
         assert_eq!(row.get("kind").text(), "delta");
-        assert_eq!(row.get("payload").number(), i as u64);
+        assert_eq!(row.get("payload").get("text").text(), i.to_string().as_str());
     }
     assert!(restart.reply(3, &mut load, 200, &ack(152)));
     let completion = restart.next(4, &load, false).unwrap();
@@ -165,7 +176,7 @@ fn outage(directory: &str) {
 fn durability(directory: &str) {
     let mut load = Load::new();
     let mut log = Outbox::open(directory, "tail").unwrap();
-    assert!(log.append("message", &Json::string("before"), 0));
+    assert!(log.append("message", &text("before"), 0));
     let mut invalid = Vec::new();
     invalid.push(("tokens".to_string(), Json::new()));
     invalid.push((String::new(), Json::new()));
@@ -205,7 +216,7 @@ fn sizing(bytes: usize, count: usize, limit: usize, refusal_expected: bool) {
     let mut refused = false;
     let mut posts = 0;
     for n in 0..count {
-        let payload = Json::string(&n.to_string().repeat(bytes));
+        let payload = text(&n.to_string().repeat(bytes));
         assert!(log.append("delta", &payload, 0));
     }
     while !log.idle() {
@@ -244,17 +255,60 @@ fn compatibility() {
     assert!(log.reply(6, &mut load, 200, &ack(1)));
 }
 
+fn event_shape(directory: &str) {
+    let mut log = Outbox::open(directory, "legacy").unwrap();
+    for kind in ["turn_completed", "turn_failed", "_internal"] {
+        assert!(!log.append_batch(&[("delta".to_string(), text("first")),
+            (kind.to_string(), Json::new())], 0));
+    }
+    assert!(!log.append("message", &Json::string("plain"), 0));
+    assert!(!log.append("delta", &Json::Null, 0));
+    assert_eq!(log.last_seq(), 0);
+    assert!(Outbox::fresh("memory").import_rows(&[("delta".to_string(), Json::Null)]) == false);
+    let mut end = Json::new();
+    end.set("status", Json::string("interrupted"));
+    assert!(log.import_rows(&[
+        ("message".to_string(), Json::string("plain")),
+        ("turn_failed".to_string(), text("failed")),
+        ("turn_completed".to_string(), end),
+        ("_internal".to_string(), text("unreported")),
+    ]));
+    let mut load = Load::new();
+    assert!(log.recover(false));
+    let request = log.next(0, &load, true).unwrap();
+    assert_eq!(request.key.as_str(), "events:legacy:1:4");
+    let mut kept = Vec::new();
+    assert!(accept(&mut kept, &request));
+    let parsed = Json::parse(&request.body).unwrap();
+    let rows = parsed.get("events").list();
+    assert_eq!(rows[0].get("payload").get("text").text(), "plain");
+    assert_eq!(rows[1].get("kind").text(), "error");
+    assert_eq!(rows[2].get("kind").text(), "diagnostic");
+    assert!(rows[2].get("payload").get("interruption_complete").flag());
+    assert_eq!(rows[3].get("kind").text(), "diagnostic");
+    assert!(!request.body.contains("unreported"));
+    drop(log);
+    let mut log = Outbox::open(directory, "legacy").unwrap();
+    let retry = log.next(0, &load, true).unwrap();
+    assert_eq!(request.body, retry.body);
+    assert!(log.reply(1, &mut load, 200, &ack(4)));
+    log.next(2, &load, true).unwrap();
+    assert!(log.reply(3, &mut load, 200, &Json::new()));
+    let original = fs::read_to_string(format!("{directory}/legacy.outbox")).unwrap();
+    assert!(original.contains("unreported") && original.contains("turn_completed"));
+}
+
 fn journal_fault(directory: &str) {
     let mut log = Outbox::open(directory, "fault").unwrap();
     let mut load = Load::new();
-    assert!(log.append("delta", &Json::string("saved"), 0));
+    assert!(log.append("delta", &text("saved"), 0));
     // A read-only descriptor injects a failed durable reservation. Sending
     // must stop even though the event itself was committed successfully.
     let path = format!("{}/fault.outbox", directory);
     log.file = Some(fs::File::open(path.as_str()).unwrap());
     assert!(log.next(1, &load, true).is_none());
     assert!(log.failed());
-    assert!(!log.append("delta", &Json::string("rejected"), 2));
+    assert!(!log.append("delta", &text("rejected"), 2));
     drop(log);
     let mut recovered = Outbox::open(directory, "fault").unwrap();
     assert!(recovered.recover(false));
@@ -278,7 +332,7 @@ fn interrupted_prefix(directory: &str) {
     payload.set("text", Json::string("pending"));
     assert!(log.append("status", &payload, 0));
     for i in 2..=4 {
-        assert!(log.append("delta", &Json::uint(i), 0));
+        assert!(log.append("delta", &text(&i.to_string()), 0));
     }
     let full = log.next(0, &load, true).unwrap();
     assert_eq!(full.key.as_str(), "events:prefix:1:4");
@@ -295,7 +349,7 @@ fn interrupted_prefix(directory: &str) {
     assert!(!first.body.contains("planned_drain"));
     assert!(accept(&mut kept, &first));
     assert!(!log.reply(30, &mut load, 0, &Json::Null));
-    assert!(log.append("status", &Json::string("done"), 31));
+    assert!(log.append("status", &text("done"), 31));
     let mut done = Json::new();
     done.set("outcome", Json::string("completed"));
     assert!(log.finish(&done));
@@ -355,6 +409,7 @@ pub fn run(directory: &str) {
     sizing(500_000, 6, 2_000_000, false);
     sizing(150_000, 8, 400_000, true);
     compatibility();
+    event_shape(directory);
     interrupted_prefix(directory);
     journal_fault(directory);
     retention(directory);

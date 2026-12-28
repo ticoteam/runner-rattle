@@ -1,0 +1,16 @@
+#![dialect(Rattle)]
+
+#[total]
+pub fn retry(status: u64) -> bool
+    ensures network { status ≡ 0 → result ≡ true }
+    ensures backoff { status ≡ 429 → result ≡ true }
+    ensures transient { 500 ≤ status → status < 600 → result ≡ true }
+    ensures before { 0 < status → status < 429 → result ≡ false }
+    ensures after { 429 < status → status < 500 → result ≡ false }
+    ensures outside { 600 ≤ status → result ≡ false }
+{
+    if status == 0 { return true; }
+    if status == 429 { return true; }
+    if status < 500 { return false; }
+    status < 600
+}

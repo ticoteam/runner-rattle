@@ -189,9 +189,13 @@ impl Engine {
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         let profile = crate::accounts::select(&self.config, &attempt, true);
+        let requested = attempt.get("profile").text().to_string();
+        attempt.set("_requested_profile", Json::Text(requested));
+        attempt.remove("_selected_profile");
         if let Ok(name) = &profile {
             if self.config.get("synthetic_accounts").flag() && (!name.is_empty() || attempt.has("profile")) {
                 attempt.set("profile", Json::string(name));
+                attempt.set("_selected_profile", Json::string(name));
             }
         }
         if replay { attempt.remove("start_reserved"); }
@@ -225,7 +229,11 @@ impl Engine {
             spec.set("mcp_servers", Json::List(servers));
             attempt.set("config", spec);
         }
-        let thread = attempt.get("thread_id").text();
+        let logical = format!("{}|{}", bot, crate::turn::key(&attempt));
+        let thread = if attempt.get("thread_id").text().is_empty() &&
+            !attempt.get("conversation").get("id").text().is_empty() {
+            logical.as_str()
+        } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
             && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
@@ -264,8 +272,15 @@ impl Engine {
         Ok(())
     }
 
-    fn receive(&mut self, r: Pending, reply: Reply, now: u64) -> Result<(), String> {
+    fn receive(&mut self, r: Pending, mut reply: Reply, now: u64) -> Result<(), String> {
         let aid = &r.aid;
+        if reply.ok() && matches!(r.purpose, "heartbeat" | "claim" | "place" | "renew")
+            && !crate::hub::wire::readable(r.purpose, &reply.body) {
+            // A malformed success cannot grant a place, extend a lease or
+            // establish idle. Keep it distinct from validation rollback (422).
+            reply.status = 400;
+            reply.body = Json::new();
+        }
         let body = &reply.body;
         match r.purpose {
             "heartbeat" if reply.ok() => {
@@ -362,6 +377,7 @@ impl Engine {
                         w.next_start = now;
                     }
                     "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => w.interrupt(now),
+                    "place" if reply.ok() => w.admission.local = false,
                     "waiting" if reply.status == 422 => {
                         let call = self.hub.send(&format!("attempts/{aid}/start-place"), "",
                             r#"{"waiting":"pre-start requirements"}"#);
@@ -485,6 +501,7 @@ impl Engine {
         let active = self.workers.iter().filter(|w| !w.sealed).count() as u64;
         if !self.stopping { self.health.tick(&self.config, &self.hub, now, active); }
         let snapshot = self.health.snapshot(self.config.get("features").get("load_snapshot").flag(), active);
+        let mut places = self.workers.iter().filter(|w| !w.sealed && (w.started || w.admission.local)).count() as u64;
         for w in &mut self.workers {
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
@@ -549,7 +566,14 @@ impl Engine {
                     self.next_claim = now;
                 } else if permitted && !w.interrupted && !w.waiting_capacity() {
                     if wake { w.next_input = now; }
-                    drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot);
+                    let limit = if admission::person(w.attempt.get("message")) { state.get("capacity").number() }
+                        else { state.get("routine_limit").number() };
+                    let occupied = w.started || w.admission.local;
+                    if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || places < limit {
+                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot);
+                        if !occupied && w.admission.local { places += 1; }
+                        if occupied && !w.started && !w.admission.local { places = places.saturating_sub(1); }
+                    }
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
@@ -622,6 +646,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if let Some(pct) = held {
         if !pending && now >= w.next_start && w.attempt.has("start_reservation_seconds") {
             w.admission.grant = None;
+            w.admission.local = false;
             let mut wait = Json::new();
             wait.set("waiting", Json::Text(format!("computer busy: memory {pct}%")));
             let call = hub.send(&format!("attempts/{aid}/start-place"), "", &wait.stringify());
@@ -634,6 +659,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     if !w.started && now >= w.next_start &&
         !pending {
         w.next_start = now + 1000;
+        w.admission.local = true;
         if w.attempt.has("start_reservation_seconds") &&
             !w.admission.valid(now, w.attempt.get("start_reservation_seconds").number()) {
             let place = if allocated.is_some() { r#"{"harness_allocated":true}"# } else { "{}" };
@@ -696,6 +722,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     } else { Json::Null };
     let mut workers = Vec::new();
     for aid in recovery {
+        if !crate::state::refresh(&directory, &aid)? { continue; }
         let mut job = Json::new();
         job.set("id", Json::string(&aid));
         workers.push(Worker::new(job, &directory, String::new(), true)?);

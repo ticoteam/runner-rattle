@@ -1,0 +1,95 @@
+//! Readers for fields consumed by the runner. An unknown optional field is
+//! ignored. A known field of the wrong type is a protocol error.
+use crate::json::Json;
+mod policy;
+pub use policy::retry;
+
+fn valid(value: &Json, kind: &str) -> bool {
+    match kind {
+        "text" => matches!(value, Json::Text(_)),
+        "bool" => matches!(value, Json::Flag(_)),
+        "object" => matches!(value, Json::Object(_)),
+        "list" => matches!(value, Json::List(_)),
+        "strings" => matches!(value, Json::List(rows) if rows.iter().all(|v| matches!(v, Json::Text(_)))),
+        "int" => matches!(value, Json::Num(n) if n.parse::<i64>().is_ok()),
+        "uint" => matches!(value, Json::Num(n) if n.parse::<u64>().is_ok()),
+        "float" => matches!(value, Json::Num(n) if n.parse::<f64>().is_ok_and(|v| v.is_finite())),
+        "burst" => valid(value.get("confirmed_at_ms"), "uint") &&
+            valid(value.get("run_seconds"), "uint") && valid(value.get("draining"), "bool"),
+        "jobs" => matches!(value, Json::List(rows) if rows.iter().all(|v|
+            valid(v.get("id"), "text") && valid(v.get("stop"), "bool") && optional(v, "text", &["assigned_at"]))),
+        _ => false,
+    }
+}
+
+fn optional(body: &Json, kind: &str, names: &[&str]) -> bool {
+    names.iter().all(|name| matches!(body.get(name), Json::Null) || valid(body.get(name), kind))
+}
+
+pub fn readable(channel: &str, body: &Json) -> bool {
+    if matches!(channel, "started" | "complete") { return true; }
+    if !matches!(body, Json::Object(_)) { return false; }
+    match channel {
+        "heartbeat" => optional(body, "bool", &["start_places", "runtime_credential_source",
+            "subscription_accounts", "subscription_usage_sources", "subscription_usage_attempts",
+            "subscription_usage_models", "worktree_record_stamp", "performance", "browser_exit", "model_exit", "restart"])
+            && optional(body, "list", &["worktree_actions"])
+            && optional(body, "uint", &["worktree_actions_skipped", "turns_at_once"])
+            && optional(body, "strings", &["browser_exit_bots", "end_kept"])
+            && optional(body, "burst", &["burst_lease"]) && optional(body, "jobs", &["compute_jobs"]),
+        "claim" => optional(body, "object", &["attempt"]) && optional(body, "text", &["paused"])
+            && optional(body, "burst", &["burst_lease"]),
+        "start_place" | "place" => valid(body.get("reserved"), "bool") && optional(body, "bool", &["stop"]),
+        "events" => valid(body.get("ack_seq"), "int"),
+        "renew" => optional(body, "float", &["lease_seconds"]) && optional(body, "bool", &["stop"])
+            && optional(body, "text", &["stop_reason"]),
+        "ready" => optional(body, "int", &["seq", "after"]) && optional(body, "text", &["release"]),
+        "runner" => optional(body, "text", &["kind", "attempt_id", "run_id", "call_id"])
+            && !(body.has("run_id") && body.has("attempt_id")) && (!body.has("bots") || valid(body.get("bots"), "strings")),
+        _ => false,
+    }
+}
+
+pub fn stream(name: &str, mut frame: Json) -> Json {
+    if !readable(name, &frame) { return Json::new(); }
+    if name == "runner" && frame.has("run_id") {
+        frame.set("attempt_id", frame.get("run_id").clone());
+        frame.remove("run_id");
+    }
+    frame
+}
+
+pub fn check(input: &Json) -> Json {
+    let body = input.get("answer");
+    let status = input.get("status").number();
+    let mut channel = input.get("endpoint").text();
+    if channel == "runner_events" { channel = if body.has("release") { "ready" } else { "runner" }; }
+    let mut out = Json::new();
+    if status >= 400 {
+        out.set("code", body.get("error").get("code").clone());
+        out.set("detail", body.get("error").get("detail").clone());
+        out.set("retryable", Json::Flag(retry(status)));
+    } else if !readable(channel, body) {
+        out.set("code", Json::string("protocol"));
+        out.set("retryable", Json::Flag(false));
+    } else {
+        out.set("ok", Json::Flag(true));
+        let value = if matches!(channel, "runner" | "ready") { stream(channel, body.clone()) } else { body.clone() };
+        for key in ["model_exit", "start_places", "worktree_record_stamp", "worktree_actions", "paused",
+            "seq", "after", "kind", "bots", "attempt_id", "release", "stop", "lease_seconds", "ack_seq", "reserved"] {
+            if value.has(key) { out.set(key, value.get(key).clone()); }
+        }
+        if channel == "claim" {
+            let job = value.get("attempt");
+            out.set("assigned", Json::Flag(["id", "bot", "token"].iter().all(|k| valid(job.get(k), "text"))));
+        }
+    }
+    out
+}
+
+#[test]
+fn retry_class() {
+    for status in 0..=601 {
+        assert_eq!(retry(status), status == 0 || status == 429 || (500..600).contains(&status));
+    }
+}

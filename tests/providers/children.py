@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from wire import validate_completion
+from wire import validate_completion, validate_events, validate_start
 
 PROVIDERS = ("codex", "claude", "antigravity", "pi")
 TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
@@ -259,6 +259,7 @@ class FakeHub(BaseHTTPRequestHandler):
                 attempt["session_fence"] = 4
             self.answer(dict(attempt=attempt))
         elif self.path.endswith("/started"):
+            hub.starts.append(data)
             hub.begun.add(self.path.split("/")[-2])
             self.answer({})
         elif self.path.endswith("/inputs"):
@@ -282,6 +283,9 @@ class FakeHub(BaseHTTPRequestHandler):
             self.answer({}, status)
         elif self.path.endswith("/events"):
             aid = self.path.split("/")[-2]
+            hub.batches.append(data)
+            if aid in hub.done:
+                hub.inconsistent = True
             for row in data["events"]:
                 prior = hub.events.setdefault(aid, {}).setdefault(row["seq"], row)
                 if prior != row:
@@ -289,6 +293,8 @@ class FakeHub(BaseHTTPRequestHandler):
             self.answer(dict(ack_seq=data["events"][-1]["seq"]))
         elif self.path.endswith("/complete"):
             aid = self.path.split("/")[-2]
+            if aid in hub.done or data["last_seq"] != len(hub.events.get(aid, {})):
+                hub.inconsistent = True
             hub.done[aid] = data
             self.answer({})
             if len(hub.done) == len(TURNS):
@@ -302,6 +308,19 @@ class FakeHub(BaseHTTPRequestHandler):
 def check(value, label):
     if not value:
         raise AssertionError(label)
+
+
+def sequence(provider, prompt):
+    # The adapter sees turn_completed. The hub receives a separate completion
+    # after the ordinary events and a diagnostic for an acknowledged stop.
+    if provider == "codex":
+        if prompt == "drop":
+            return ["status", "diagnostic"]
+        active = ["status"] * (2 if prompt in ("refused", "carry", "goal") else 1)
+        goals = ["goal"] if prompt in ("goal", "goal-repeat") else []
+        return active + goals + ["delta", "message", "tokens"]
+    answers = ["message"] * (2 if provider == "pi" else 1)
+    return ["status", "delta", "tokens"] + answers + ["status"]
 
 
 def run(root, binary, hub):
@@ -336,6 +355,10 @@ def run(root, binary, hub):
                 runner.kill()
                 runner.wait()
     check(not hub.inconsistent, "non-idempotent event")
+    for request in hub.starts:
+        validate_start(request)
+    for batch in hub.batches:
+        validate_events(batch)
     for i, (provider, prompt) in enumerate(TURNS):
         aid = f"p{i}"
         completion = hub.done[aid]
@@ -347,6 +370,9 @@ def run(root, binary, hub):
             continue
         events = hub.events[aid]
         label = f"{provider} {prompt}"
+        check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
+        kinds = [row["kind"] for row in events.values()]
+        check(kinds == sequence(provider, prompt), label + " stream " + ",".join(kinds))
         resumed = prompt in ("second", "imported", "after-drop", "goal-repeat")
         check(completion["session"]["kind"] == ("resumed" if resumed else "new"), label + " report")
         if prompt == "goal":
@@ -359,6 +385,7 @@ def run(root, binary, hub):
             expected = ["m1", "m2"]
         check(hub.acks.get(aid, []) == expected, label + " acknowledgements")
         if prompt == "drop":
+            check(events[2]["payload"] == dict(interruption_complete=True), "stop confirmation")
             check(completion.get("outcome") == "interrupted" and completion.get("undelivered") == ["m1"],
                   "unread input delivered on stop")
             print("PASS supervisor", label)
@@ -376,18 +403,13 @@ def run(root, binary, hub):
         if provider == "claude" and prompt in ("first", "second"):
             check(usage["input_tokens"] == (2 if prompt == "first" else 3) and usage["cached_tokens"] == 2
                   and usage["output_tokens"] == 1, "uncached input")
-            check(usage["requests"] == ([[3, 2, 1, 1]] if prompt == "first" else [[3, 2, 1]]),
+            check(usage["segments"][0]["requests"] == ([[3, 2, 1, 1]] if prompt == "first" else [[3, 2, 1]]),
                   "negotiated request tuple")
             for field in ("cache_write_tokens", "cache_write_1h_tokens"):
                 check(usage.get(field) == (1 if prompt == "first" else None), "cache write negotiation")
         else:
             check(usage["input_tokens"] == 5 and usage["output_tokens"] == 1 and usage["cached_tokens"] == 0,
                   label + " completion meter")
-        check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
-        kinds = [row["kind"] for row in events.values()]
-        count = 2 if prompt in ("refused", "carry", "goal") else 1
-        check(kinds.count("turn_completed") == count and kinds.index("delta") < kinds.index("message"),
-              label + " terminal order")
         print("PASS supervisor", label)
     with closing(sqlite3.connect(database)) as db:
         phases = {(a, m): p for a, m, p in db.execute("SELECT attempt_id,message_id,phase FROM inputs")}
@@ -413,6 +435,7 @@ def run(root, binary, hub):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), FakeHub) as hub:
         hub.done, hub.events, hub.end, hub.acks = {}, {}, Event(), {}
+        hub.starts, hub.batches = [], []
         hub.goals, hub.begun = set(), set()
         hub.started, hub.inconsistent = 0, False
         Thread(target=hub.serve_forever, daemon=True).start()

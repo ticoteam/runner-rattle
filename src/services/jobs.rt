@@ -4,6 +4,11 @@ use super::{archive, files, http, probes, signal, spawn};
 pub fn request_key(action: &Json) -> Option<String> {
     let tag = action.get("tag").text();
     let assigned = action.get("body").get("assigned_at").text();
+    if tag == "end" && uuid(action.get("key").text()) {
+        return Some(action.get("key").text().to_string());
+    }
+    // Older synthetic end records used a deterministic key without storing
+    // it. Keep deriving the same key when resending one of those records.
     if !matches!(tag, "start" | "end") || assigned.is_empty() {
         return Some(action.get("key").text().to_string());
     }
@@ -41,6 +46,7 @@ struct Job {
     heard: u64,
     spec: Json,
     receipt: Json,
+    receipt_key: String,
     log: String,
     stopped: bool,
     docker: bool,
@@ -57,7 +63,8 @@ impl Job {
     fn new(id: &str, child: String) -> Self {
         Self {
             id: id.to_string(), cwd: String::new(), child, at: String::new(), stage: "fetch", next: 0,
-            started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, log: String::new(),
+            started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, receipt_key: String::new(),
+            log: String::new(),
             stopped: false, docker: false, taken: false, holds: false,
             pid: 0, resident: 0, sample_at: 0, disk: 0, disk_at: 0,
         }
@@ -75,6 +82,7 @@ impl Job {
         let mut record = Json::new();
         record.set("assigned_at", Json::string(&self.at));
         record.set("end", self.receipt.clone());
+        if !self.receipt_key.is_empty() { record.set("key", Json::string(&self.receipt_key)); }
         files::save(&self.id, &record)
     }
 
@@ -109,7 +117,11 @@ impl Job {
                 if record.get("assigned_at").text() == self.at {
                     if matches!(record.get("end"), Json::Object(_)) {
                         self.receipt = record.get("end").clone();
+                        let key = record.get("key").text();
+                        if uuid(key) { self.receipt_key = key.to_string(); }
                         self.stage = "end";
+                    } else if self.docker && self.spec.get("restartable").flag() {
+                        self.stage = "recover";
                     } else {
                         self.finish("failed", Json::Null, "Runner restarted during job", "runner_restart");
                     }
@@ -158,7 +170,9 @@ impl Job {
 
     fn send(&mut self, tag: &str, body: Json, actions: &mut Vec<Json>) {
         let path = format!("runners/compute/{}", self.id);
-        let key = if self.at.is_empty() || tag == "progress" {
+        let key = if tag == "end" && !self.receipt_key.is_empty() {
+            self.receipt_key.clone()
+        } else if self.at.is_empty() || tag == "progress" {
             String::new()
         } else {
             // Deterministic per assignment, even across simulated crashes.
@@ -204,6 +218,15 @@ impl Job {
     fn advance(&mut self, config: &Json, now: u64, allowed: bool, actions: &mut Vec<Json>) {
         if now < self.next { return; }
         if self.stage == "fetch" { self.send("fetch", Json::Null, actions); }
+        if self.stage == "recover" {
+            // Reporting the interruption lets the hub immediately reassign
+            // this job. Wait for a successful fixture daemon observation.
+            if !allowed || !probes::recovered(config) {
+                self.next = now.saturating_add(10_000);
+                return;
+            }
+            self.finish("failed", Json::Null, "Runner restarted during job", "runner_restart");
+        }
         if self.stage == "ready" && self.stopped {
             self.finish("stopped", Json::Null, "Stopped", "");
         }
@@ -243,9 +266,15 @@ impl Job {
                 self.stage = "running";
             }
         }
-        if self.stage == "save" && self.persist() {
-            self.stage = "end";
-            self.holds = false;
+        if self.stage == "save" {
+            if self.receipt_key.is_empty() {
+                let Ok(key) = crate::engine::id() else { return };
+                self.receipt_key = key;
+            }
+            if self.persist() {
+                self.stage = "end";
+                self.holds = false;
+            }
         }
         if self.stage == "end" {
             self.send("end", self.receipt.clone(), actions);
@@ -412,7 +441,10 @@ impl Jobs {
                 let reason = if job.id == offender { kind } else { "" };
                 job.monitor(config, now, reason, actions);
             } else {
-                let allowed = !self.closing && !(job.docker && docker && !job.taken);
+                // Closing bars jobs which would have to hold a restart.
+                // A pending start was admitted before sending its request.
+                let blocks = !job.at.is_empty() && !job.spec.get("restartable").flag();
+                let allowed = !(self.closing && blocks) && !(job.docker && docker && !job.taken);
                 job.advance(config, now, allowed, actions);
                 if job.taken && (job.stage == "ready" ||
                     (job.stage == "pending" && matches!(job.receipt, Json::Object(_)))) {

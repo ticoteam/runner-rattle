@@ -118,6 +118,11 @@ pub fn request(input: &Json) -> Json {
     let mut result = Json::new();
     let table = input.get("processes").list();
     if table.len() > 256 { return Json::op("table_limit"); }
+    let deadline = if input.has("reader_limit_ms") {
+        input.get("reader_limit_ms").number().clamp(20, 2000)
+    } else { 2000 };
+    let timeout = super::limits::elapsed(deadline, input.get("reader_elapsed_ms").number());
+    result.set("stop_reader", Json::Flag(timeout));
     let grants: Vec<String> = input.get("grants").list().iter().map(|s| s.text().to_string()).collect();
     let mut targets = Vec::new();
     for (i, row) in table.iter().enumerate() {
@@ -135,6 +140,6 @@ pub fn request(input: &Json) -> Json {
         }
     }
     result.set("targets", Json::List(targets.into_iter().map(Json::uint).collect()));
-    result.set("report", diagnostic(&stopped, input.get("mark_timeout").flag()));
+    result.set("report", diagnostic(&stopped, timeout || input.get("mark_timeout").flag()));
     result
 }

@@ -213,7 +213,7 @@ impl Events {
 
     fn dispatch(&mut self, frame: Frame) -> bool {
         self.heard = self.now;
-        let data = frame.value();
+        let data = crate::hub::wire::stream(&frame.name, frame.value());
         match frame.name.as_str() {
             "ready" => self.ready(&data),
             "reset" => self.catchup(true),

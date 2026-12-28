@@ -136,6 +136,37 @@ def versions(root):
     assert len(projected["version"]) == 100 and len(projected["detail"]) == 500
 
 
+def summary(root):
+    machine = dict(installed=True, authenticated="ready", synthetic=True,
+                   account=dict(type="chatgpt", email="own@example.test"),
+                   key=dict(name="DEMO_API_KEY", source="computer"),
+                   rateLimits=dict(primary=dict(usedPercent=17, resetsAt=420, windowDurationMins=10080)))
+    machine["profiles"] = dict(team=dict(authenticated="missing"))
+    settings = dict(config, synthetic_accounts=True, runtimes=dict(codex=machine),
+                    profiles=dict(team=dict(dir="profiles/team")))
+    personal = dict(assignment, profile="")
+    team = dict(assignment, bot="relationship-worker", profile="team")
+    def check(*bots):
+        report = run(root, [], settings, bots)["readiness"]
+        return report["runtimes"]["codex"], report["bots"]
+    runtime, bots = check(personal, team)
+    assert runtime["authenticated"] == "missing" and "team" in runtime["detail"]
+    assert runtime["weekly"]["used_percent"] == 17 and "account" not in runtime
+    assert runtime["key"] == machine["key"]
+    assert bots["demo"]["ready"] and not bots["relationship-worker"]["ready"]
+    runtime, _ = check(team)
+    assert "weekly" not in runtime and "profiles" not in runtime and "key" not in runtime
+    runtime, _ = check(personal)
+    assert runtime["account"]["email"] == "own@example.test"
+    settings.update(default_profile="team", features=dict(computer_logins_v1=True))
+    machine["profiles"]["team"] = dict(authenticated="ready", synthetic=True,
+        account=dict(type="chatgpt", email="team@example.test"),
+        rateLimits=dict(primary=dict(usedPercent=28, resetsAt=420, windowDurationMins=10080)))
+    runtime, _ = check(dict(team, computer_logins_v1=True))
+    assert runtime["weekly"]["used_percent"] == 28 and runtime["account"]["email"] == "team@example.test"
+    print("Services runtime priority, named login and usage separation passed")
+
+
 def extra_checks(root):
     repo = root / "bots" / "bot-reviewed"
     (repo / ".claude").mkdir(parents=True)
@@ -275,6 +306,8 @@ def jobs(root):
     rows = run(root, begin[:4])["states"]
     receipt = rows[-1]["actions"][0]
     assert receipt["body"]["failure_kind"] == "runner_restart"
+    assert uuid.UUID(receipt["key"]).version == 4
+    assert json.loads((root / "job-records" / f"{jid}.json").read_text())["key"] == receipt["key"]
     rows = run(root, [*begin[:4], answer("end", {}, 503), tick(59_999), tick(60_000),
                       answer("end", {}, 200), tick(60_001)])["states"]
     assert rows[3]["actions"][0] == receipt and rows[6]["actions"][0] == receipt
@@ -292,6 +325,18 @@ def jobs(root):
                       answer("end", {})], settings=limited)["states"]
     assert rows[6]["actions"][0]["signal"] == "KILL"
     assert rows[8]["actions"][0]["body"]["reason"] == "Memory limit exceeded"
+    linked = root / "unrelated"
+    linked.write_text("preserve")
+    record = root / "job-records" / f"{jid}.json"
+    record.hardlink_to(linked)
+    rows = run(root, [*begin[:4], answer("end", {})])["states"]
+    assert rows[3]["actions"][0]["body"]["failure_kind"] == "runner_restart"
+    assert linked.read_text() == "preserve" and not record.exists()
+    # A close between a start request and its response preserves the hold.
+    rows = run(root, [*begin[:4], event("close", closed=True), *begin[4:],
+                      event("exit", "svc-job-1", code=0), tick(), answer("end", {})])["states"]
+    assert rows[6]["holds_restart"] and rows[6]["actions"][0]["provider"] == "job"
+    assert not rows[8]["holds_restart"] and rows[8]["actions"][0]["tag"] == "end"
     print("Services durable job assignment, interrupted run, log, limit and receipt retry passed")
 
 
@@ -318,7 +363,10 @@ def pressure(root):
     assert not (root / "job-records" / f"{other}.json").exists()
     closed = run(root, [*begin[:4], event("close", closed=True), tick(),
                         event("close", closed=False), tick(), event("shutdown")])["states"]
-    assert not closed[5]["actions"] and len(closed[7]["actions"]) == 2
+    assert [a["id"] for a in closed[5]["actions"]] == ["svc-job-2"]
+    assert not closed[5]["holds_restart"]
+    assert [a["id"] for a in closed[7]["actions"]] == ["svc-job-1"]
+    assert closed[7]["holds_restart"]
     run(root, [event("beat", compute_jobs=[])])
     print("Services disk pressure, stale cleanup and admission barrier passed")
 
@@ -354,6 +402,26 @@ def probes(root):
     closed = rows[1]["actions"][0]
     assert closed["plain"] and not closed["docker"] and closed["closing"]
     assert not rows[2]["actions"][0]["docker"]
+    # A restartable Docker job cannot be handed back until the old
+    # assignment has been checked against a successful listing.
+    assert run(root, begin, options)["states"][-1]["actions"][0]["provider"] == "job"
+    rows = run(root, [*begin[:4], event("probe", job_probe=docker), tick(10_000),
+                      answer("end", {})], dict(options, job_probe=dict(docker, objects=None)))["states"]
+    assert not rows[3]["actions"]
+    assert rows[5]["actions"][0]["body"]["failure_kind"] == "runner_restart"
+    run(root, [event("beat", compute_jobs=[])])
+    other = "862b32a1-4716-4cc8-b78e-8ffeb35ef853"
+    rows = run(root, [
+        event("beat", compute_jobs=[listed, dict(listed, id=other)]), tick(),
+        answer("fetch", spec), answer("fetch", dict(spec, id=other), child="svc-job-2"), tick(),
+        answer("start", {}), tick(), tick(1_500_000), event("exit", "svc-job-1", code=-9),
+        tick(1_500_001), answer("start", dict(stop=True), child="svc-job-2"),
+        tick(1_500_002), answer("end", {}, child="svc-job-2"),
+    ], options)["states"]
+    assert [action["id"] for action in rows[4]["actions"]] == ["svc-job-1"]
+    assert rows[7]["actions"] == [dict(id="svc-job-1", op="signal", signal="KILL")]
+    assert [action["id"] for action in rows[9]["actions"]] == ["svc-job-2"]
+    run(root, [event("beat", compute_jobs=[])])
     start = [*begin[:2], answer("fetch", dict(job, restartable=True)), *begin[3:]]
     rows = run(root, [*start, event("in", "svc-job-1", line="🙂" * 5000 + "ok\0"),
                       tick(60_000), tick(1_500_000), event("exit", "svc-job-1", code=-9),
@@ -572,6 +640,7 @@ print('job-log')
             expected = hashlib.sha256(f"start {jid} {stamp}".encode()).hexdigest()[:32]
             assert keys[0] == str(uuid.UUID(expected))
             assert keys[1] != keys[0] and str(uuid.UUID(keys[1])) == keys[1]
+            assert uuid.UUID(keys[1]).version == 4
             output = io.BytesIO(base64.b64decode(receipt["output_base64"], validate=True))
             with tarfile.open(fileobj=output, mode="r:gz") as result:
                 assert result.extractfile("result.txt").read() == b"archive output"
@@ -589,6 +658,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     repository = fixture(root)
     readiness(root)
     versions(root)
+    summary(root)
     extra_checks(root)
     declarations(root, repository)
     watchers(root)

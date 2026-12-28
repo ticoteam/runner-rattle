@@ -5,7 +5,7 @@ pub mod diagnostics;
 mod imports;
 mod recovery;
 pub use imports::{close_pending, import_cursor, import_phase};
-pub use recovery::startup;
+pub use recovery::{startup, refresh};
 
 use crate::json::Json;
 use crate::process::exchange;

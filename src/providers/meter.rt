@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Default)]
 pub struct Meter {
+    prior: Option<Json>,
     input: u64,
     cached: u64,
     output: u64,
@@ -24,11 +25,35 @@ fn amount(value: &Json) -> u64 {
 const LIMIT: u64 = 1000000000000;
 
 impl Meter {
+    // Zero-cost failures can cross several configured runtimes before a
+    // second provider charges. Keep just the first priced segment here.
+    pub fn carry(&mut self, report: &Json) {
+        self.prior = report.get("segments").list().first().cloned();
+    }
+
     pub fn add(&mut self, data: &Json, a: &Json) -> Option<Json> {
+        let part = self.part(data, a)?;
+        let mut total = part.clone();
+        total.remove("requests");
+        let mut parts = Vec::new();
+        if let Some(previous) = &self.prior {
+            for name in ["input_tokens", "cached_tokens", "output_tokens"] {
+                let sum = previous.get(name).number().saturating_add(part.get(name).number());
+                total.set(name, n(sum.min(LIMIT)));
+            }
+            parts.push(previous.clone());
+        }
+        parts.push(part);
+        total.set("segments", Json::List(parts));
+        Some(total)
+    }
+
+    fn part(&mut self, data: &Json, a: &Json) -> Option<Json> {
         if !matches!(data, Json::Object(_)) { return None; }
         self.input = self.input.saturating_add(amount(data.get("input")));
         self.output = self.output.saturating_add(amount(data.get("output")));
         self.cached = self.cached.saturating_add(amount(data.get("cached")));
+        if self.input == 0 && self.output == 0 { return None; }
         let writes = amount(data.get("cache_write"));
         self.written = self.written.saturating_add(writes);
         if !null(data.get("cache_write_1h")) {
@@ -55,10 +80,14 @@ impl Meter {
         let billing = if !crate::accounts::binding(a).is_empty() && sub.get("runtime").text() == runtime &&
             !sub.get("kind").text().ends_with("_key") { "subscription" } else { "api" };
         let mut row = tag("billing", billing);
+        let profile = a.get("_selected_profile").text();
+        row.set("profile_used", if profile.is_empty() { Json::Null }
+            else { Json::Text(profile.chars().take(80).collect()) });
         for (key, source, cap) in [("runtime", "runtime", 60), ("harness", "harness", 60),
             ("model", "model", 120), ("effort", "reasoning_effort", 60)] {
             let raw = cfg.get(source).text();
-            if !raw.is_empty() { row.set(key, Json::Text(raw.chars().take(cap).collect())); }
+            let value = if raw.is_empty() && key == "harness" { runtime } else { raw };
+            row.set(key, Json::Text(value.chars().take(cap).collect()));
         }
         let cached = self.cached.min(self.input);
         let mut input = self.input.saturating_sub(cached);
@@ -105,14 +134,39 @@ fn reported_counts_obey_negotiated_schema() {
     assert_eq!(sum.get("output_tokens").number(), 5);
     assert_eq!(sum.get("cache_write_tokens").number(), 3050);
     assert!(!sum.has("cache_write_1h_tokens"));
-    assert_eq!(sum.get("requests").list().len(), 2000);
-    assert_eq!(sum.get("requests").list()[0].list().len(), 4);
+    assert!(!sum.has("requests"));
+    let segment = &sum.get("segments").list()[0];
+    assert_eq!(segment.get("requests").list().len(), 2000);
+    assert_eq!(segment.get("requests").list()[0].list().len(), 4);
     current.remove("usage_request_main");
     let legacy = Meter::default().add(&part, &current).unwrap();
-    assert_eq!(legacy.get("requests").list()[0].list().len(), 3);
+    assert_eq!(legacy.get("segments").list()[0].get("requests").list()[0].list().len(), 3);
     let excess = obj(vec![("input", n(10)), ("cached", n(20)), ("output", n(1000000000001))]);
     let clamped = Meter::default().add(&excess, &current).unwrap();
     assert_eq!(clamped.get("cached_tokens").number(), 10);
     assert_eq!(clamped.get("input_tokens").number(), 0);
     assert_eq!(clamped.get("output_tokens").number(), LIMIT);
+}
+
+#[test]
+fn charged_segments_keep_their_own_profile_and_totals() {
+    let mut meter = Meter::default();
+    let initial = obj(vec![("_selected_profile", s("demo")), ("config", tag("runtime", "codex"))]);
+    assert!(meter.add(&usage::increment(0, 0, 0), &initial).is_none());
+    let first = meter.add(&usage::increment(10, 4, 1), &initial).unwrap();
+    let mut next = Meter::default();
+    next.carry(&first);
+    let fallback = obj(vec![("config", tag("runtime", "claude"))]);
+    let sum = next.add(&usage::increment(5, 1, 4), &fallback).unwrap();
+    assert_eq!(sum.get("input_tokens").number(), 10);
+    assert_eq!(sum.get("cached_tokens").number(), 5);
+    assert_eq!(sum.get("output_tokens").number(), 5);
+    assert_eq!(sum.get("harness").text(), "claude");
+    let parts = sum.get("segments").list();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].get("profile_used").text(), "demo");
+    assert!(null(parts[1].get("profile_used")));
+    let more = next.add(&usage::increment(1, 0, 1), &fallback).unwrap();
+    assert_eq!(more.get("input_tokens").number(), 11);
+    assert_eq!(more.get("output_tokens").number(), 6);
 }

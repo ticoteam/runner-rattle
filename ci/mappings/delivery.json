@@ -25,6 +25,7 @@
   "src/turn_sweep.rs:924": ["tests/pipes.py", "ordinary fake Codex exit waits for the helper to reap the detached descendant"],
   "src/turn_sweep.rs:929": ["tests/pipes.py", "replacement under the same supervisor handle checks the previous fake Codex descendant is gone"],
   "src/turn_sweep.rs:935": ["tests/isolation/sweep.py", "sweep_groups selects a child by launch session under a private supervisor"],
+  "src/turn_sweep.rs:983": ["tests/isolation/sweep.py", "sweep_groups waits for the fixture reader to enter the stopped state then applies the Rattle timeout decision and checks reaping"],
   "src/turn_sweep.rs:1017": ["tests/isolation/sweep.py", "sweep_groups retains an identity through modeled mark timeout and terminates a resistant child"],
   "src/turn_sweep.rs:1057": ["tests/isolation/sweep.py", "sweep_decisions uses a synthetic mark to select a process without an observed ancestor"],
   "src/turn_sweep.rs:1243": ["tests/isolation/sweep.py", "sweep_decisions excludes a tracked pid whose current start time differs"],
@@ -54,5 +55,6 @@
   "src/sessions.rs:4431": ["tests/worktrees/run.py", "personal rooms see only committed base files"],
   "src/repositories.rs:3321": ["tests/repositories/run.py", "independent malformed mirror and synchronize retained stale ref lock"],
   "src/repositories.rs:3282": ["tests/repositories/run.py", "independent skips a busy repository gate and updates another"],
-  "src/state.rs:895": ["src/delivery/checks.rt", "retention honors the per-completion cap in the journal"]
+  "src/state.rs:861": ["tests/state/run.py", "retention_and_refresh preserves a completed result and skips the already synced attempt after an intervening assignment read"],
+  "src/state.rs:895": ["tests/state/run.py", "retention_and_refresh checks two capped removals, input and event cleanup and majority-free startup vacuum"]
 }

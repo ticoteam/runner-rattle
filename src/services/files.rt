@@ -82,8 +82,18 @@ pub fn forget_dir(id: &str) {
 
 pub fn record(id: &str) -> Option<Json> {
     let path = format!("job-records/{}.json", id);
-    if !file(&path) { return None; }
-    // A corrupt receipt may describe a started process. Keep it fenced.
+    // Missing and unreadable receipts need different treatment. A corrupt
+    // or linked receipt may describe a started process. Keep it fenced.
+    match fs::symlink_metadata("job-records") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Some(Json::Null),
+    }
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        _ => return Some(Json::Null),
+    }
     let saved = fs::read_to_string(path.as_str()).ok().and_then(|s| Json::parse(&s));
     Some(saved.unwrap_or(Json::Null))
 }
@@ -91,12 +101,14 @@ pub fn record(id: &str) -> Option<Json> {
 pub fn save(id: &str, value: &Json) -> bool {
     if !safe("job-records", true) { return false; }
     let path = format!("job-records/{}.json", id);
-    let tmp = format!("{}.tmp", path);
-    let Ok(mut out) = OpenOptions::new().write(true).create(true).truncate(true)
-        .mode(0o600).custom_flags(0x20000).open(tmp.as_str()) else { return false };
-    out.write_all(value.stringify().as_bytes()).is_ok() && out.sync_all().is_ok()
+    let tmp = format!("{}.{}.tmp", path, std::process::id());
+    let Ok(mut out) = OpenOptions::new().write(true).create_new(true)
+        .mode(0o600).open(tmp.as_str()) else { return false };
+    let saved = out.write_all(value.stringify().as_bytes()).is_ok() && out.sync_all().is_ok()
         && fs::rename(tmp.as_str(), path.as_str()).is_ok()
-        && File::open("job-records").and_then(|dir| dir.sync_all()).is_ok()
+        && File::open("job-records").and_then(|dir| dir.sync_all()).is_ok();
+    if !saved { let _ = fs::remove_file(tmp.as_str()); }
+    saved
 }
 
 pub fn forget(id: &str) {

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from wire import validate_completion
+from wire import validate_completion, validate_events, validate_start
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("initial", "first", "again", "other", "back", "compact", "current", "primary", "final")
@@ -46,6 +46,9 @@ if Path(__file__).stem == "codex":
         assert "a turn ran in a separate side session" not in text
     send(id=start["id"], result=dict(turn=dict(id=case)))
     send(method="turn/started", params=dict(threadId="original", turn=dict(id=case)))
+    usage = dict(inputTokens=4, cachedInputTokens=1, outputTokens=1, totalTokens=5)
+    send(method="thread/tokenUsage/updated", params=dict(threadId="original", turnId=case,
+                                                        tokenUsage=dict(last=usage, total=usage)))
     turn = dict(id=case, status="completed")
     if case not in ("initial", "primary", "final"):
         turn.update(status="failed", error=dict(message="Usage limit", codexErrorInfo="rateLimitExceeded"))
@@ -97,8 +100,16 @@ class Handler(BaseHTTPRequestHandler):
                        conversation=dict(id="room", kind="task"), pipeline_notes=dict(pipeline="pipeline-note"),
                        message=dict(id="now-" + case, body="message-" + case, from_actor="human:tester"),
                        history=[dict(id="prior", body="earlier", from_actor="bot:agent")])
+            if case == "initial":
+                job["profile"] = "demo"
+            if case == "final":
+                job.update(profile="other", computer_logins_v1=True)
             self.reply(dict(attempt=job))
+        elif self.path.endswith("/started"):
+            hub.starts.append((self.path.split("/")[-2], data))
+            self.reply({})
         elif self.path.endswith("/events"):
+            hub.batches.append((self.path.split("/")[-2], data))
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
         elif self.path.endswith("/complete"):
             hub.done[self.path.split("/")[-2]] = data
@@ -116,7 +127,8 @@ def run(root, binary, hub):
     for provider in ("codex", "pi"):
         (root / "fake" / (provider + ".py")).write_text(DOUBLES)
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="side", projects_dir="projects",
-                  token="synthetic", keep_warm=False, capacity=1)
+                  token="synthetic", keep_warm=False, capacity=1, synthetic_accounts=True, default_profile="demo",
+                  profiles=dict(demo=dict(dir="profiles/demo"), other=dict(dir="profiles/other")))
     (root / "runner.json").write_text(json.dumps(config))
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -134,17 +146,38 @@ def run(root, binary, hub):
                 child.wait()
     saved = {}
     state = root / "state-side"
+    assert [aid for aid, _ in hub.starts] == list(CASES)
+    for _, start in hub.starts:
+        validate_start(start)
+    for _, batch in hub.batches:
+        validate_events(batch)
     for case in CASES:
         row = hub.done[case]
         validate_completion(row)
         assert row["outcome"] == "completed", case
+        assert row["profile_used"] == "demo"
+        usage = row["usage"]
+        parts = usage["segments"]
+        assert all(p["profile_used"] == "demo" for p in parts)
+        assert parts[0]["runtime"] == parts[0]["harness"] == "codex"
+        assert parts[0]["model"] == "base" and parts[0]["input_tokens"] == 3 and parts[0]["cached_tokens"] == 1
+        events = [e for aid, batch in hub.batches if aid == case for e in batch["events"]]
+        assert [e["seq"] for e in events] == list(range(1, row["last_seq"] + 1))
         local, = [r["data"] for r in map(json.loads, (state / (case + ".outbox")).read_text().splitlines())
                   if r["op"] == "completion"]
         saved[case] = local["thread_id"]
         if case in ("initial", "primary", "final"):
             assert saved[case] == "original" and "fallback" not in row
+            assert len(parts) == 1 and not row.get("primary_limited")
         else:
             assert row["fallback"] == "pi" and row["text"] == case, case
+            assert row["primary_limited"] and not row.get("limited")
+            assert len(parts) == 2 and parts[1]["harness"] == parts[1]["runtime"] == "pi"
+            assert parts[1]["model"] == ("model-b" if case == "other" else "model-a")
+            assert usage["input_tokens"] == 13 and usage["cached_tokens"] == 1 and usage["output_tokens"] == 2
+            assert [e["kind"] for e in events] == ["status", "tokens", "error", "status",
+                                                   "tokens", "message", "message", "status"]
+            assert events[2]["payload"]["kind"] == "turn_failed"
             fresh = case in ("first", "other", "compact")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), case
             assert row["session"]["why"] == ("fallback_side" if fresh else None), case
@@ -161,6 +194,7 @@ def run(root, binary, hub):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.index, hub.done, hub.end = 0, {}, Event()
+        hub.starts, hub.batches = [], []
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)

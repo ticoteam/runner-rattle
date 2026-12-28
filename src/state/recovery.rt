@@ -11,12 +11,25 @@ const INVALID: &str = "inconsistent durable attempt state";
 
 pub fn startup(directory: &str) -> Result<Vec<String>, String> {
     query(directory, "schema", Vec::new())?;
+    // Only rebuild at open, before any turn starts, when a majority of
+    // pages are empty. A maintenance failure must not drop attempt state.
+    if let Ok(stats) = query(directory, "space", Vec::new()) {
+        if let Some(row) = stats.first() {
+            if row.get("free").number() > row.get("pages").number() / 2 {
+                let _ = query(directory, "compact", Vec::new());
+            }
+        }
+    }
     // Older development fixtures used only journals. INSERT OR IGNORE leaves
     // an existing receipt, including its active phase, intact at all times.
     for aid in delivery::pending(directory) {
         let mut receipt = Json::new();
-        receipt.set("id", Json::Text(aid));
+        receipt.set("id", Json::string(&aid));
         claim(directory, &receipt)?;
+        let prior = query(directory, "attempt", vec![Json::string(&aid)])?;
+        if prior.first().is_some_and(|row| matches!(row.get("phase").text(), "synced" | "historical")) {
+            Outbox::retire(directory, &aid)?;
+        }
     }
     let mut pending = Vec::new();
     for row in query(directory, "open", Vec::new())? {
@@ -26,6 +39,20 @@ pub fn startup(directory: &str) -> Result<Vec<String>, String> {
         if !log.closed() { pending.push(aid.to_string()); }
     }
     Ok(pending)
+}
+
+// A completed or externally acknowledged result can arrive after the first
+// listing, during the initial assignments read. Never seal over that result.
+pub fn refresh(directory: &str, aid: &str) -> Result<bool, String> {
+    let rows = query(directory, "current", vec![Json::string(aid)])?;
+    let Some(row) = rows.first() else { return Ok(false) };
+    if matches!(row.get("phase").text(), "synced" | "historical") {
+        Outbox::retire(directory, aid)?;
+        return Ok(false);
+    }
+    let mut log = Outbox::open(directory, aid).ok_or(INVALID.to_string())?;
+    reconcile(directory, aid, row, &mut log)?;
+    Ok(!log.closed())
 }
 
 struct Snapshot {
@@ -81,7 +108,7 @@ fn extend_log(directory: &str, aid: &str, prior: &[Json], log: &mut Outbox) -> R
                 extra.push((kind.to_string(), payload));
             }
         }
-        if !extra.is_empty() && !log.append_batch(&extra, 0) { return Err(INVALID.to_string()); }
+        if !extra.is_empty() && !log.import_rows(&extra) { return Err(INVALID.to_string()); }
         if rows.len() < 100 { return Ok(seq); }
     }
 }

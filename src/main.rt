@@ -47,6 +47,7 @@ fn main() {
         "--services" => lines(services::request),
         "--accounts" => lines(accounts::request),
         "--health" => lines(health::request),
+        "--wire" => lines(hub::wire::check),
         "--isolation" => lines(isolation::request),
         "--reap" => std::process::exit(reap::command(&args[1..])),
         "--repositories" => lines(repositories::request),

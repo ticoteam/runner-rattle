@@ -49,6 +49,8 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     let mut model = text(row, "model").trim();
     if !matches!(runtime, "pi" | "codex" | "claude" | "antigravity") ||
         model.is_empty() || present(text(row, "harness"), runtime).trim() != runtime { return None; }
+    let requested = if a.has("_requested_profile") { text(a, "_requested_profile") } else { text(a, "profile") };
+    if !requested.is_empty() && !matches!(runtime, "codex" | "claude") { return None; }
     if row.get("rejected").flag() && !row.get("subscribed").flag() { return None; }
     let primary = slot(text(c, "runtime"), text(c, "model"));
     let place = slot(runtime, model);

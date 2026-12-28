@@ -93,6 +93,15 @@ def phase(directory):
 
 
 class Hub(Endpoint):
+    def refusal(self, status, code, retryable=False):
+        envelope = dict(error=dict(code=code, detail="synthetic refusal", retryable=retryable))
+        closed(ANSWER["ErrorEnvelope"], envelope)
+        raw = json.dumps(envelope).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_GET(self):
         if self.path.endswith("/runners/assignments"):
             self.server.startup.set()
@@ -126,12 +135,20 @@ class Hub(Endpoint):
                 self.wfile.write(b"{}")
                 return
             if operation == "events":
+                if aid == "gap":
+                    return self.refusal(409, "event_gap")
                 hub.rows.setdefault(aid, []).extend(body["events"])
                 answer = dict(ack_seq=body["events"][-1]["seq"], historical=hub.lost.is_set())
                 closed(ANSWER["EventsAnswer"], answer)
                 return self.answer(answer)
             if operation == "complete":
                 hub.completed.setdefault(aid, []).append(body)
+                if aid == "refused":
+                    return self.refusal(422, "validation")
+                if aid == "old-wire":
+                    hub.retries.append(time.monotonic())
+                    if len(hub.retries) == 1:
+                        return self.refusal(429, "busy", True)
                 answer = dict(attempt_id=aid, outcome=body["outcome"], message=None)
                 if hub.lost.is_set():
                     answer["filed"] = True
@@ -310,6 +327,102 @@ def imported(root, hub):
     assert select(directory, "SELECT payload FROM events WHERE attempt_id='active' AND seq=1") == [("{}",)]
 
 
+def retention_and_refresh(root, hub):
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    path = state / "runner.sqlite"
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    hub.claimed = True
+    hub.resume.clear()
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        # Free a majority of pages before this registration opens.
+        db.execute("CREATE TABLE reclaimed(bytes BLOB)")
+        db.execute("INSERT INTO reclaimed VALUES(zeroblob(2097152))")
+        db.commit()
+        db.execute("DROP TABLE reclaimed")
+        db.execute("INSERT INTO attempts(id,payload,phase) VALUES('old','{}','historical')")
+        for n in range(203):
+            aid = f"synced-{n}"
+            db.execute("INSERT INTO attempts(id,payload,phase) VALUES(?,'{}','synced')", (aid,))
+            db.execute("INSERT INTO events VALUES(?,1,'status','{}')", (aid,))
+            db.execute("INSERT INTO inputs VALUES(?,'sample','done')", (aid,))
+        for aid in ("finished", "lost", "sent"):
+            db.execute("INSERT INTO attempts(id,payload,phase) VALUES(?,?,'running')", (aid, json.dumps(dict(id=aid))))
+        db.commit()
+    before = path.stat().st_size
+    old = json.dumps(dict(op="events", ack=0, data=[dict(seq=1, kind="status", payload={})])) + "\n"
+    (state / "old.outbox").write_text(old)
+    done = dict(outcome="completed", text="saved during assignment read", last_seq=0)
+    with running(root) as proc:
+        wait_for(hub.startup.is_set, proc)
+        assert in_flight(state) == 3
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE attempts SET phase='uploading',completion=? WHERE id='finished'", (json.dumps(done),))
+            db.execute("UPDATE attempts SET phase='synced' WHERE id='sent'")
+            db.commit()
+        assert in_flight(state) == 1
+        hub.resume.set()
+        wait_for(lambda: select(state, "SELECT count(*) FROM attempts WHERE phase='synced'") == [(200,)]
+                 and len(hub.completed) == 2, proc)
+    assert path.stat().st_size * 2 < before
+    assert (state / "sent.outbox.retired").exists() and not (state / "sent.outbox").exists()
+    assert (state / "old.outbox.retired").read_text() == old
+    assert set(hub.completed) == {"finished", "lost"} and hub.completed["finished"] == [done]
+    assert hub.completed["lost"][0]["outcome"] == "interrupted"
+    assert select(state, "SELECT id FROM attempts WHERE phase='historical'") == [("old",)]
+    assert select(state, "SELECT count(*) FROM events") == [(197,)]
+    assert select(state, "SELECT count(*) FROM inputs") == [(197,)]
+    assert not hub.launches and not (root / "starts").exists()
+    # A later pruning pass can remove the SQL receipt. Its superseded
+    # journal must never then be mistaken for a new interrupted attempt.
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.execute("DELETE FROM attempts WHERE id='sent'")
+        db.commit()
+    hub.startup.clear()
+    with running(root) as proc:
+        wait_for(hub.startup.is_set, proc)
+        assert not select(state, "SELECT phase FROM attempts WHERE id='sent'")
+        assert in_flight(state) == 0
+    assert set(hub.completed) == {"finished", "lost"}
+
+
+def legacy_wire(root, hub):
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    hub.claimed = True
+    hub.retries = []
+    kinds = [("delta", "synthetic text"), ("turn_failed", dict(error="synthetic failure")),
+             ("turn_completed", dict(status="interrupted")), ("unpublished-private", dict(local="synthetic-only"))]
+    with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        for aid in ("old-wire", "gap", "refused"):
+            local = dict(last_seq=len(kinds), outcome="interrupted", thread_id="fixture", error="local", limited=None)
+            db.execute("INSERT INTO attempts(id,payload,phase,completion) VALUES(?,'{}','uploading',?)",
+                       (aid, json.dumps(local)))
+            for i, (kind, value) in enumerate(kinds, 1):
+                db.execute("INSERT INTO events VALUES(?,?,?,?)", (aid, i, kind, json.dumps(value)))
+        db.commit()
+    with running(root) as proc:
+        wait_for(lambda: select(state, "SELECT count(*) FROM attempts WHERE phase IN ('historical','synced')") == [(3,)], proc)
+    assert select(state, "SELECT id,phase,ack FROM attempts ORDER BY id") == [
+        ("gap", "historical", 0), ("old-wire", "synced", 4), ("refused", "historical", 4)]
+    assert len(hub.retries) == 2 and hub.retries[1] - hub.retries[0] >= .95
+    sent = dict(last_seq=4, outcome="interrupted")
+    assert hub.completed == {"old-wire": [sent, sent], "refused": [sent]}
+    for rows in hub.rows.values():
+        assert [row["kind"] for row in rows] == ["delta", "error", "diagnostic", "diagnostic"]
+        assert rows[0]["payload"] == dict(text="synthetic text")
+        assert rows[2]["payload"] == dict(interruption_complete=True)
+        assert "synthetic-only" not in json.dumps(rows)
+    saved, = select(state, "SELECT completion FROM attempts WHERE id='old-wire'")[0]
+    assert json.loads(saved) == local
+    original = select(state, "SELECT kind,payload FROM events WHERE attempt_id='old-wire' ORDER BY seq")
+    assert [(kind, json.loads(payload)) for kind, payload in original] == kinds
+    assert not hub.launches
+
+
 def storage_guards(root):
     sys.path.insert(0, str(TESTS.parent))
     import sqlite_bridge
@@ -328,6 +441,8 @@ def storage_guards(root):
     assert "error" in run(schema) and not (root / "missing").exists()
     link.unlink()
     assert run(schema) == {"rows": []}
+    assert "error" in run([["compact", [1]]])
+    assert "error" in run([["space", []], ["compact", []]])
     assert "error" in run([["unknown", []]])
     event = ["append", ["attempt", 1, "delta", "{}"]]
     assert "error" in run([event, event])
@@ -365,6 +480,10 @@ def exercise(root, hub, case):
     try:
         if case == "import":
             imported(root, hub)
+        elif case == "refresh":
+            retention_and_refresh(root, hub)
+        elif case == "legacy-wire":
+            legacy_wire(root, hub)
         else:
             active(root, hub, case)
         wire_checks(hub)
@@ -378,7 +497,7 @@ def exercise(root, hub, case):
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 
-for scenario in ("complete", "crash", "import", "loss"):
+for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

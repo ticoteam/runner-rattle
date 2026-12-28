@@ -5,6 +5,7 @@ use crate::json::Json;
 
 #[derive(Default)]
 pub struct Admission {
+    pub local: bool,
     pub thread: String,
     pub body: String,
     pub grant: Option<u64>,
@@ -19,6 +20,7 @@ impl Admission {
     }
 
     pub fn refused(&mut self, now: u64) -> Option<u64> {
+        self.local = false;
         self.grant = None;
         self.refusals += 1;
         if self.refusals >= 5 { return None; }
@@ -41,6 +43,13 @@ impl Admission {
         self.body = data.stringify();
         Ok(())
     }
+}
+
+pub fn person(message: &Json) -> bool {
+    let refs = message.get("refs");
+    message.get("from_actor").text().starts_with("human:") ||
+        (message.get("sender_id").text() == "keeper" && !matches!(refs.get("carries"), Json::Null)
+            && refs.get("from").text().starts_with("human:"))
 }
 
 #[test]

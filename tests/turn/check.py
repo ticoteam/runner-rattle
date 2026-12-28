@@ -198,6 +198,10 @@ def routes(call):
                             dict(runtime="pi", model="tico-medium-1.0")]
     check(call("fallback", a, failure=spent)["config"]["runtime"] == "claude", "skip keyless pi and spent login")
     a["fixture_keys"] = ["OPENROUTER_API_KEY"]
+    check(call("fallback", dict(a, profile="selected"), failure=spent)["config"]["runtime"] == "claude",
+          "manual profile only covers codex and claude")
+    check(call("fallback", dict(a, profile="selected", _requested_profile=""), failure=spent)["config"]["runtime"] == "pi",
+          "inferred profile permits key-based pi fallback")
     a["config"]["gateway_fallback"] = "tico-fast-1.0"
     first = call("fallback", a, failure=spent)
     second = call("fallback", first, failure=spent)
