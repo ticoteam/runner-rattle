@@ -1,4 +1,10 @@
 {
+  "src/drive.rs:1413": ["tests/providers/capacity.py", "busy after tool use"],
+  "src/execute/tests.rs:4801": ["tests/providers/capacity.py", "idle death followed by cold session resume"],
+  "src/execute/tests.rs:4837": ["tests/providers/capacity.py", "completed turn immediately followed by EOF"],
+  "src/execute/tests.rs:4847": ["tests/providers/capacity.py", "selected child exits during start acknowledgment"],
+  "src/execute/tests.rs:4898": ["tests/providers/capacity.py", "five empty-input retries followed by continuation"],
+  "src/execute/tests.rs:4953": ["tests/providers/capacity.py", "cleared continuation"],
   "src/follow/tests/fv_trace.rs:194": [
     "tests/lifecycle/formal.py",
     "RunnerUpdateDrain normal"

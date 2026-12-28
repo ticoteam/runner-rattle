@@ -12,7 +12,7 @@ This service runs only with `synthetic_accounts` enabled. The line driver accept
 
 ## Evidence and gaps
 
-Run `bash tests/accounts/run.sh BINARY` in the trusted hosted workflow. The reference files below are relative to the pinned runner source. The [first account diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the initial shared-syntax cases under rustc. The [supervised subscription handoff and rejection diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52293426788) also passed. Registration and headers await hosted verification. Checked compilation, proof and checked execution remain pending.
+Run `bash tests/accounts/run.sh BINARY` in the trusted hosted workflow. The reference files below are relative to the pinned runner source. The [first account diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the initial shared-syntax cases under rustc. Later runs passed [supervised subscription handoff and rejection](https://github.com/ticoteam/runner-rattle/actions/runs/52293426788), [profile removal](https://github.com/ticoteam/runner-rattle/actions/runs/52294077479), [registration, headers and stale results](https://github.com/ticoteam/runner-rattle/actions/runs/52294826736). Checked compilation, proof and checked execution remain pending.
 
 | Reference | Synthetic case in tests/accounts/cases.py | Remaining boundary |
 | --- | --- | --- |
