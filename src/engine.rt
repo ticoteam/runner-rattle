@@ -296,13 +296,17 @@ impl Engine {
             && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
             && !attempt.get("config").get("stateless").flag();
         if keep { reg.set("thread", Json::string(thread)); }
+        // Pi changes effort over stdin. Other launch inputs still select
+        // a fresh process, including model and synthetic grant changes.
+        let mut launch = attempt.get("config").clone();
+        if launch.get("runtime").text() == "pi" { launch.remove("reasoning_effort"); }
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
             login,
             attempt.get("fixture_environment").clone(),
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),
             attempt.get("synthetic_subscription").get("revision").clone(),
-            attempt.get("config").clone(), Json::Text(crate::turn::key(&attempt)),
+            launch, Json::Text(crate::turn::key(&attempt)),
             attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
             attempt.get("bot_session_epoch").clone(),
             checkout.key(workspace.as_deref().unwrap_or(""))]);

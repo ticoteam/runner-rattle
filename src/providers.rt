@@ -83,6 +83,7 @@ pub struct Host {
     acp_history: acp_store::History,
     pi_queue: Vec<String>,
     pi_clear: Option<u64>,
+    pi_cutoff: bool,
     waiting: String,
     turns: u64,
     turn: String,
@@ -212,7 +213,7 @@ impl Host {
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
             acp_history: acp_store::History::default(),
-            pi_queue: Vec::new(), pi_clear: None,
+            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
@@ -251,6 +252,7 @@ impl Host {
         self.acp_usage = Json::new();
         self.pi_queue.clear();
         self.pi_clear = None;
+        self.pi_cutoff = false;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
         self.elapsed_ms = 0;
@@ -474,6 +476,7 @@ fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         }
     }
     let mut requested = req.get("effort").text();
+    if h.provider == "pi" && req.has("effort") { requested = pi::level(requested); }
     if h.provider == "antigravity" && requested.is_empty() {
         requested = h.config.get("effort").text();
         if requested.is_empty() { requested = "high"; }

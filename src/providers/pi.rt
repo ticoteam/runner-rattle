@@ -1,6 +1,9 @@
+//! Pi gateway labels and model metadata adapted from runner-rs/src/hosts/pi.rs,
+//! ticoteam/tico c4cf6bd113. See LICENSE and NOTICE.
 use super::*;
 
 fn model(name: &str) -> &str {
+    let name = name.trim();
     match name {
         "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
         "deepseek-v4-pro" => "deepseek/deepseek-v4-pro",
@@ -14,13 +17,18 @@ fn model(name: &str) -> &str {
     }
 }
 
-pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
-    if h.command && h.prompt.trim() == "/compact" { h.prompt = "/compact".to_string(); }
-    let level = match h.effort.as_str() {
+pub(super) fn level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "high" => "high",
         "max" | "xhigh" => "max",
         _ => "low",
-    };
+    }
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    if h.command && h.prompt.trim() == "/compact" { h.prompt = "/compact".to_string(); }
+    let level = level(&h.effort);
+    h.effort = level.to_string();
     if !h.running {
         let name = model(h.config.get("model").text());
         let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
@@ -86,17 +94,26 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     }
 }
 
-fn meter(out: &mut Vec<Json>, u: &Json, settled: bool) {
-    if null(u) { return; }
-    let input = usage::count(u, &["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"]);
-    let output = usage::count(u, &["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"]);
-    let mut total = usage::count(u, &["total", "total_tokens", "totalTokens"]);
+fn count(data: &Json, names: &[&str]) -> u64 {
+    for key in names {
+        let value = data.get(key);
+        let number = value.number().max(value.text().trim().parse::<u64>().unwrap_or(0));
+        if number > 0 && number <= 1000000000000000 { return number; }
+    }
+    0
+}
+
+fn meter(out: &mut Vec<Json>, u: &Json, settled: bool, refused: bool) {
+    if !matches!(u, Json::Object(_)) { return; }
+    let input = count(u, &["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"]);
+    let output = count(u, &["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"]);
+    let mut total = count(u, &["total", "total_tokens", "totalTokens"]);
     if total == 0 { total = input + output; }
-    if total == 0 && !settled { return; }
+    if total == 0 && (!settled || refused) { return; }
     let mut event = usage::tokens(input, output, total);
     if settled {
-        let cached = usage::count(u, &["cacheRead", "cache_read", "cachedTokens"]);
-        let written = usage::count(u, &["cacheWrite", "cache_write"]);
+        let cached = count(u, &["cacheRead", "cache_read", "cachedTokens"]);
+        let written = count(u, &["cacheWrite", "cache_write"]);
         let mut detail = usage::increment(input + cached + written, cached, output);
         detail.set("cache_write", n(written));
         let row = Json::List(vec![n(input + written), n(cached), n(output)]);
@@ -106,21 +123,35 @@ fn meter(out: &mut Vec<Json>, u: &Json, settled: bool) {
     emit(out, event);
 }
 
-fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
-    if msg.get("role").text() != "assistant" { return; }
-    h.accepted_turn = true;
+fn final_block(msg: &Json) -> &str {
+    if !msg.text().trim().is_empty() { return msg.text(); }
     let content = msg.get("content");
-    let mut text = content.text().to_string();
-    for block in content.list() {
-        if block.get("type").text() == "text" { text.push_str(block.get("text").text()); }
+    for block in content.list().iter().rev() {
+        if block.get("type").text() == "toolCall" { break; }
+        if !block.text().trim().is_empty() { return block.text(); }
+        if matches!(block.get("type").text(), "" | "text") && !block.get("text").text().is_empty() {
+            return block.get("text").text();
+        }
     }
-    if msg.get("stopReason").text() == "error" {
-        let error = msg.get("errorMessage").text();
-        if msg.get("provider").text() == "tico" && !text.is_empty() {
-            text.push_str(&format!("\n\n(The Tico AI Gateway cut this reply off: {})", error));
-        } else { h.error = error.to_string(); }
+    content.text()
+}
+
+fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
+    if !matches!(msg.get("role").text(), "" | "assistant") || (!ended && h.pi_cutoff) { return; }
+    h.accepted_turn = true;
+    let mut text = final_block(msg).to_string();
+    let error = msg.get("errorMessage").text();
+    let gateway = msg.get("provider").text() == "tico";
+    let failed = ended && msg.get("stopReason").text() == "error" && !error.is_empty();
+    if failed && gateway && !text.trim().is_empty() {
+        let reason = gateway_error(error).map(|event| event.get("error").text().to_string())
+            .unwrap_or_else(|| "The gateway stream ended before the reply was complete".to_string());
+        text = format!("{}\n\n(The Tico AI Gateway cut this reply off: {})", text.trim_end(), reason);
+        h.pi_cutoff = true;
+    } else if ended && msg.get("role").text() == "assistant" {
+        if failed { h.error = error.to_string(); }
+        meter(out, msg.get("usage"), true, gateway && failed);
     }
-    if ended { meter(out, msg.get("usage"), true); }
     if !text.is_empty() {
         if ended { emit(out, message(&text, false)); }
         h.answer = text;
@@ -130,10 +161,25 @@ fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
 // Classify only the documented synthetic gateway shapes. Unexpected
 // metadata in a response must not be quoted back as a diagnostic.
 fn gateway_error(raw: &str) -> Option<Json> {
-    let (status, body) = raw.split_once(':')?;
-    let doc = Json::parse(body.trim())?;
+    let (status, body) = raw.split_once(':').unwrap_or(("", ""));
+    let doc = Json::parse(body.trim()).unwrap_or(Json::Null);
     let nested = doc.get("error").get("code").text();
-    let code = if nested.is_empty() { doc.get("code").text() } else { nested };
+    let typed = if nested.is_empty() { doc.get("code").text() } else { nested };
+    let lower = raw.to_ascii_lowercase();
+    let mut code = typed;
+    if code.is_empty() {
+        for (id, phrase) in [
+            ("cap_reached", "monthly cap is reached"), ("cap_reached", "gateway cap reached"),
+            ("revoked_key", "gateway key was revoked"), ("unknown_key", "unknown gateway key"),
+            ("rate_limited", "too many refused keys"), ("out_of_credit", "this company is out of credit"),
+            ("unknown_model", "unknown model. tico models"), ("unsupported_field", "take text and tools only"),
+            ("bad_request", "not a chat completion the gateway can send"),
+            ("upstream_refused", "refused this request as it was sent"),
+            ("no_route", "no route for this model"), ("upstream_unavailable", "the model is unavailable"),
+        ] {
+            if lower.contains(id) || lower.contains(phrase) { code = id; break; }
+        }
+    }
     let label = match code {
         "cap_reached" => "Gateway cap reached for the month",
         "out_of_credit" => "Tico models are paused until company credit is added",
@@ -142,11 +188,14 @@ fn gateway_error(raw: &str) -> Option<Json> {
         "unknown_model" => "Select an available gateway model",
         "unsupported_field" | "bad_request" | "upstream_refused" => "The gateway refused the request",
         "no_route" => "The gateway has no route for this model",
-        "upstream_unavailable" => "The model is temporarily unavailable",
+        "upstream_unavailable" => "Tico AI Gateway is unavailable, try again",
         _ => return None,
     };
     let mut event = failure(&format!("{label} ({code})"));
-    match (status.trim(), code) {
+    if matches!(code, "cap_reached" | "rate_limited" | "out_of_credit") {
+        event.set("limit", Json::Flag(true));
+    }
+    match (status.trim(), typed) {
         ("429", "cap_reached" | "out_of_credit" | "rate_limited") => {
             event.set("class", s("usage_limit"));
             event.set("limit", Json::Flag(true));
@@ -164,9 +213,11 @@ fn gateway_error(raw: &str) -> Option<Json> {
 
 fn end(h: &mut Host, out: &mut Vec<Json>) {
     if !h.error.is_empty() && !h.interrupted {
-        if let Some(event) = gateway_error(&h.error) {
-            finish(h, out, event);
-            return;
+        if h.config.get("model").text().trim().starts_with("tico-") {
+            if let Some(event) = gateway_error(&h.error) {
+                finish(h, out, event);
+                return;
+            }
         }
         let mut err = failure(&h.error);
         if h.error.contains("cap_reached") || h.error.contains("out_of_credit") {
@@ -194,7 +245,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             let change = f.get("assistantMessageEvent");
             let text = change.get("delta").text();
             if change.get("type").text() == "text_delta" && !text.is_empty() { delta(out, "text", text); }
-            meter(out, f.get("usage"), false);
+            meter(out, f.get("usage"), false, false);
         }
         "message_end" | "turn_end" => assistant(h, out, f.get("message"), kind == "message_end"),
         "tool_execution_start" | "tool_execution_end" => {
@@ -219,7 +270,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             let detail = f.get("errorMessage").text();
             h.compacted = matches!(f.get("result"), Json::Object(_)) || detail.contains("Already compacted");
             if h.prompt == "/compact" && f.get("reason").text() == "manual" {
-                if h.compacted { meter(out, f.get("result").get("usage"), true); }
+                if h.compacted { meter(out, f.get("result").get("usage"), true, false); }
                 else if f.get("aborted").flag() { h.interrupted = true; }
                 else {
                     h.error = if detail.is_empty() { "pi could not compact the session".to_string() }
@@ -274,6 +325,6 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 #[test]
 fn accounts_for_both_cache_directions() {
     let mut out = Vec::new();
-    meter(&mut out, &obj(vec![("input", n(3)), ("cacheRead", n(7)), ("cacheWrite", n(9))]), true);
+    meter(&mut out, &obj(vec![("input", n(3)), ("cacheRead", n(7)), ("cacheWrite", n(9))]), true, false);
     assert_eq!(out[0].get("frame").get("usage").get("input").number(), 19);
 }

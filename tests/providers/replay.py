@@ -53,7 +53,7 @@ class Fake:
         self.closed = 0
         self.signals = []
 
-    def send(self, op, **fields):
+    def send(self, op, *, expect_refusal=False, **fields):
         msg = json.dumps(dict(op=op, **fields), ensure_ascii=False)
         self.child.stdin.write(msg + "\n")
         self.child.stdin.flush()
@@ -66,6 +66,8 @@ class Fake:
                 self.events.append(action["frame"])
             elif kind == "late":
                 check(self.provider == "antigravity", "late reply provider")
+            elif kind == "error" and expect_refusal:
+                check(bool(action.get("error")), "missing refusal reason")
             elif kind == "spawn":
                 check(action["provider"] == self.provider, "spawn target")
                 self.args.append(action["args"])
@@ -952,6 +954,69 @@ def child_retry(program, scenario):
         compare(host.send("tick", elapsed_ms=620000), [], "second child timeout")
         deliver(620100, "turn/completed", threadId="main", turn=dict(id="root", status="completed"))
         compare(host.events[-1]["kind"], "turn_completed", "root cannot finish")
+
+
+def pi_stream(program, case):
+    with fake(program, "pi", model=" tico-medium-1.0 ", effort=" XHIGH ") as host:
+        host.send("turn", prompt="demo")
+        args, = host.args
+        for key, value in [("--provider", "tico"), ("--model", "tico-medium-1.0"), ("--thinking", "max")]:
+            compare(args[args.index(key) + 1], value, "Pi configuration")
+        if case in ("late_abort", "stop"):
+            host.send("interrupt")
+            clear = host.frames[-1]
+            compare(clear["type"], "clear_queue", "queue first")
+            if case == "stop":
+                rejected, = host.send("steer", prompt="waiting", expect_refusal=True)
+                compare(rejected["op"], "error", "no steer while stopping")
+                return
+            host.incoming(dict(type="agent_settled", aborted=True))
+            host.send("turn", prompt="again")
+            compare(host.incoming(dict(type="response", id=clear["id"], success=True,
+                                       command="clear_queue")), [], "stale abort")
+            compare(host.send("tick", elapsed_ms=3000), [], "stale timeout")
+            return
+        if case == "partial":
+            before = "Hello there, friend"
+            error = "The model is unavailable. Try again later."
+            for part in ("Hello there, ", "friend"):
+                host.incoming(dict(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=part)))
+            host.incoming(dict(type="message_end", message=dict(role="assistant", provider="tico", content=before,
+                               stopReason="error", errorMessage=error, usage=dict(input=0, output=0))))
+            host.incoming(dict(type="turn_end", message=dict(role="assistant", content=before)))
+            expected = before + "\n\n(The Tico AI Gateway cut this reply off: " + (
+                "Tico AI Gateway is unavailable, try again (upstream_unavailable))")
+        elif case == "empty":
+            host.incoming(dict(type="message_end", message=dict(role="assistant", provider="tico", content=[],
+                               stopReason="error", errorMessage="This company is out of credit.",
+                               usage=dict(total=0))))
+            host.incoming(dict(type="agent_settled"))
+            check(not any(e["kind"] == "tokens" for e in host.events), "refusal billed")
+            fail, = [e for e in host.events if e["kind"] == "turn_failed"]
+            check(fail["limit"] and "out_of_credit" in fail["error"], "credit refusal")
+            return
+        elif case in ("tool", "trailing"):
+            host.incoming(dict(type="message_end", message=dict(role="assistant", content="checking")))
+            host.incoming(dict(type="tool_execution_start", toolName="read"))
+            old = dict(type="text", text="waiting")
+            host.incoming(dict(type="turn_end", message=dict(role="assistant", content=[old, dict(type="toolCall")])))
+            expected = ""
+            if case == "trailing":
+                blocks = [old, dict(type="thinking", thinking="omitted"), dict(type="text", text="done")]
+                host.incoming(dict(type="turn_end", message=dict(role="assistant", content=blocks)))
+                expected = "done"
+        else:
+            usage = dict(promptTokens="7", output=0, completion_tokens=3, cacheRead=4, cacheWrite=1)
+            host.incoming(dict(type="message_end", message=dict(role="assistant", content="done", usage=usage)))
+            event, = [e for e in host.events if e["kind"] == "tokens"]
+            compare((event["input"], event["output"], event["total"]), (7, 3, 10), "Pi usage aliases")
+            compare(event["usage"], dict(input=12, cached=4, cache_write=1, output=3, requests=[[8, 4, 3]]),
+                    "Pi usage details")
+            expected = "done"
+        host.incoming(dict(type="agent_settled"))
+        compare([e["text"] for e in host.events if e["kind"] == "message" and e["final"]],
+                [expected] if expected else [], "final reply")
+        check(any(e["kind"] == "turn_completed" for e in host.events), "completed")
 
 
 def pi_protocol(program, case):
@@ -1946,6 +2011,8 @@ def main(program, fixtures=None):
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
     cases += [("codex/" + k, codex_retry, k) for k in ("recovery", "deadline", "quota", "capacity")]
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
+    cases += [("pi/stream/" + k, pi_stream, k) for k in
+              ("partial", "empty", "tool", "trailing", "usage", "late_abort", "stop")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]

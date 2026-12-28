@@ -240,7 +240,7 @@ class ParkHub(Handler):
             self.reply({})
 
 
-ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
+ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
          "claude7", "claude8", "claude9", "claude10", "claude11", "claude12", "codex2",
          "codex3", "codex4", "codex5")
 CHILD = r'''
@@ -288,10 +288,24 @@ for line in sys.stdin:
         if name == "codex1":
             sys.exit(0)
     elif provider == "pi":
+        if req["type"] == "set_thinking_level":
+            log("level " + req["level"])
+            continue
         name = req["message"]
+        assert sys.argv[sys.argv.index("--session-id") + 1] == thread
+        assert sys.argv[sys.argv.index("--thinking") + 1] == ("low" if name in ("pi4", "pi5") else "high")
+        if name in ("pi4", "pi5"):
+            assert sys.argv[sys.argv.index("--model") + 1] == "moonshotai/kimi-k3"
         log(name)
         emit(type="session", id=thread)
-        emit(type="message_end", message=dict(role="assistant", content=name, usage=dict(input=348, output=1)))
+        if name == "pi3":
+            emit(type="message_end", message=dict(role="assistant", content="checking",
+                 usage=dict(input=5000, cacheRead=115000, output=2000)))
+            emit(type="tool_execution_start", toolName="read")
+            emit(type="message_end", message=dict(role="assistant", content=name,
+                 usage=dict(input=1000, cacheRead=50000, output=800)))
+        else:
+            emit(type="message_end", message=dict(role="assistant", content=name, usage=dict(input=348, output=1)))
         emit(type="agent_settled")
     else:
         name = req["message"]["content"][0]["text"]
@@ -334,6 +348,15 @@ class LifecycleHub(Handler):
             claim = dict(id=case, bot=provider, lease_seconds=90, prompt=case,
                          thread_id=provider + "-kept", config=config, run_session=True,
                          run_timings=True, run_timings_turn=True)
+            if provider == "pi":
+                if case in ("pi1", "pi2"):
+                    config["reasoning_effort"] = "HIGH" if case == "pi1" else "xhigh"
+                if case in ("pi4", "pi5"):
+                    config["model"] = "kimi-k3"
+                if case == "pi3":
+                    claim["usage_requests"] = True
+                if case == "pi5":
+                    claim["fixture_environment"] = dict(TICO_FIXTURE_FRESH="fixture")
             if provider == "claude" and case != "claude5":
                 claim.update(synthetic_subscription=dict(synthetic=True, kind="claude_token",
                              runtime="claude", revision=1, id="plan-b" if case == "claude3" else "plan-a"))
@@ -401,10 +424,15 @@ def run(root, binary, hub):
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
             warm = case in ("codex3", "codex5", "pi2", "pi3", "claude2", "claude7")
             assert row["timings"]["warm"] == warm, "warm " + case
+            if case == "pi3":
+                usage = row["usage"]
+                assert (usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"]) == (6000, 165000, 2800)
+                assert usage["segments"][0]["requests"] == [[5000, 115000, 2000], [1000, 50000, 800]]
             assert "rotated" not in row and "fallback" not in row
             if not case.startswith("codex"):
                 assert row["text"] == case
-        assert (hub.folder / "pi.log").read_text().splitlines() == ["launch", "pi1", "pi2", "pi3"]
+        assert (hub.folder / "pi.log").read_text().splitlines() == [
+            "launch", "pi1", "level max", "pi2", "level low", "pi3", "launch", "pi4", "launch", "pi5"]
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
             "launch", "claude5", "launch", "claude6", "claude7", "launch", "claude8", "launch", "claude9",

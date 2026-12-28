@@ -1,4 +1,7 @@
 {
+  "src/execute/tests.rs:740": ["tests/pressure.py", "acknowledged Pi yields to Claude only after memory recovers with renewals and no duplicate start or additional grant"],
+  "src/execute/tests.rs:845": ["tests/pressure.py", "legacy claim under pressure stopped by renewal without asking for a grant or launching Pi"],
+  "src/execute/tests.rs:1857": ["tests/pressure.py", "allocated Codex receives acknowledgement and starts despite a subsequent high Linux sample"],
   "src/execute/tests.rs:5987": ["tests/relationship.py", "simultaneous entity lanes, separate fake Pi sessions, workspace paths and permissions, ordered cleanup"],
   "src/execute/tests.rs:6042": ["tests/page.py", "managed Make page attempts run in fresh scratch with an origin marker and discard local reports after success and failure"],
   "src/runner.rs:2093": ["tests/negotiation.py", "real 413 halves instruction page, next heartbeat sends the other half once"],
