@@ -280,6 +280,47 @@ Both controls passed on 5b4aea1 under driver 4c25a22 with the unedited seed from
 
 In both modes Bazel reported 54 disk hits on restore and 58 action hits on the no-op. Each edit had 52 action hits, two internal actions and five sandboxed actions. The five remaining actions took minutes. Timing one worker per mode cannot establish how much of the difference comes from cache policy, command order or variation between machines.
 
+### Frozen development baseline, cold builds
+
+These results use 5b4aea1 and the pinned fixed-point compiler. The
+compiler itself was restored, while application and dependency caches
+started empty. The original [worker 1](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650334)
+and [worker 2](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650330)
+lost contact. Neither has a complete sample. A2 uses b80695e to
+record pressure and publish intermediate checkpoints on their replacements.
+A1 used 1b85743. All five successful samples recorded matching debug
+and optimized hashes respectively. Every listed phase exited zero.
+The median combines three original workers with two instrumented
+replacements. Times are seconds. The edit omitted the disk cache.
+
+| Worker | Fetch | Debug | No-op | Unit | Suite | Edit | Proofs | Optimized | Optimized suite |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [A2 replacement 1](https://github.com/ticoteam/runner-rattle/actions/runs/52369631509/job/161982166217) | 49.878 | 1041.783 | 23.885 | 339.020 | 794.792 | 988.516 | 720.736 | 1042.475 | 785.245 |
+| [A2 replacement 2](https://github.com/ticoteam/runner-rattle/actions/runs/52369631509/job/161982165947) | 45.465 | 1482.463 | 31.069 | 506.249 | 817.557 | 1428.138 | 1062.377 | 1514.484 | 809.716 |
+| [A1 worker 3](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650570) | 34.093 | 1032.369 | 23.400 | 347.400 | 801.040 | 1031.945 | 701.139 | 1032.231 | 793.419 |
+| [A1 worker 4](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650590) | 39.098 | 1238.609 | 33.330 | 434.366 | 844.336 | 1210.886 | 863.151 | 1254.100 | 859.298 |
+| [A1 worker 5](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650162) | 36.325 | 968.379 | 32.611 | 322.351 | 801.234 | 945.165 | 675.575 | 958.005 | 785.643 |
+| Mixed median | 39.098 | 1041.783 | 31.069 | 347.400 | 801.234 | 1031.945 | 720.736 | 1042.475 | 793.419 |
+
+### Separate optimized edits
+
+Driver 5347da1 used the same 5b4aea1 application and unedited A1 cold-5
+seed on five workers. The [first attempt at sample 1](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162005469706)
+lost contact. The rerun provided one new sample. The other four workers
+below retain their original job identities. Each successful worker recorded
+a matching baseline and no-op, a changed executable and source ID, the
+expected release response and a restored source. These seconds are separate
+from A1 and A2 totals. The edit again omitted the disk cache.
+
+| Worker | Restored optimized | No-op | Optimized edit |
+| --- | ---: | ---: | ---: |
+| [1, attempt 2](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162043720753) | 8.241 | 6.692 | 1132.399 |
+| [2](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162005469475) | 6.786 | 6.018 | 945.924 |
+| [3](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162005469656) | 6.760 | 6.126 | 961.547 |
+| [4](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162005469021) | 6.705 | 5.855 | 1313.318 |
+| [5](https://github.com/ticoteam/runner-rattle/actions/runs/52376411287/job/162005469527) | 10.362 | 8.909 | 1484.697 |
+| Median | 6.786 | 6.126 | 1132.399 |
+
 ### A1 restored builds
 
 All five warm jobs in [52359842170](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170)

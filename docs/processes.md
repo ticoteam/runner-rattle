@@ -4,6 +4,27 @@ The reference [Claude parent](https://github.com/ticoteam/tico/blob/c4cf6bd11319
 
 ## Process boundary
 
+The 28ceb1f candidate has three external components. These counts are
+source file sizes including comments and blank lines. They exclude the
+Rattle executable, system libraries, interpreter, Git, test hub and fake
+provider programs.
+
+| Component | Lines | Bytes | Responsibilities outside Rattle |
+| --- | ---: | ---: | --- |
+| [supervisor.py](../supervisor.py) | 1,150 | 59,393 | Start and observe fixture processes, exchange pipe messages, constrain file and Git operations, dispatch SQLite calls and manage shutdown |
+| [sqlite_bridge.py](../sqlite_bridge.py) | 257 | 16,019 | Execute fixed database operations and return rows or status through the supervisor |
+| [child_reaper.c](../child_reaper.c) | 179 | 6,372 | Track a launched child and adopted descendants, forward signals and collect exits |
+
+The three source files total 81,784 bytes. Their weight in the application
+is better judged by [runtime measurements](performance.md). SQLite calls
+executed in the Python process contribute to supervisor CPU. Reapers
+are measured as a separate group. The Rattle process owns turn scheduling,
+leases, retry decisions, provider protocol parsing, policy and recovery.
+The pinned library lacks a general child process launcher. The bridge
+also carries real implementation work for synthetic Git authorization
+and storage, so measuring the Rattle executable alone understates the
+cost of a managed turn.
+
 Each fake provider or service launched through supervisor.py gets a separate [Linux C helper](../child_reaper.c) process. It registers as a Linux child subreaper, forks a single known fixture script and closes its copies of the provider's standard streams. When the script exits, this helper can see and wait only for its own children, including descendants adopted after the provider exited. It terminates remaining adopted children before returning the leader's status. The helper takes no pid or group to kill from the runner. Ordinary shutdown and escalation go to the recorded child handle. The runner never scans unrelated processes. Jobs return the fake worker's pid for the existing resident-memory sampler through a startup pipe.
 
 The supervisor waits for process exit independently from draining stdout and stderr. Separate pipe readers drain remaining bytes after exit, including a final line without a newline. The exit event follows the drained output. The stderr tail retains at most 128 KiB and drops a partial first line after truncation. A bounded per-child stdin queue isolates a fixture that stops reading. Output backpressure still depends on the runner polling for events.
