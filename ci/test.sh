@@ -15,6 +15,7 @@ bash tests/services/run.sh "$bin" || fail=1
 python3 tests/flight/check.py "$bin" || fail=1
 python3 tests/integrations/check.py "$bin" || fail=1
 python3 tests/scenarios.py "$bin" || fail=1
+python3 tests/restart.py "$bin" || fail=1
 python3 tests/disk/run.py "$bin" || fail=1
 # Validate deterministic event counts without mixing diagnostic timing with Rattle results.
 bash tests/delivery/run.sh "$bin" sim >/dev/null || fail=1

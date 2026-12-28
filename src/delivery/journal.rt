@@ -138,6 +138,7 @@ impl Outbox {
     fn replay(&mut self, record: &Json) -> bool {
         let upto = record.get("ack").number();
         if self.closed() || !matches!(record.get("ack"), Json::Num(_))
+            || (self.reserved_end > 0 && upto > self.reserved_end)
             || upto < self.ack || upto > self.last_seq() {
             return false;
         }
@@ -158,6 +159,20 @@ impl Outbox {
                 }
             }
             "checkpoint" => {}
+            "sending" => {
+                let last = value.get("last").number();
+                let cap = value.get("cap").number();
+                let through = value.get("through").number();
+                if last <= self.ack || last > through || through > self.last_seq()
+                    || cap > super::MAX_ROWS as u64 || last - self.ack > cap
+                    || !matches!(value.get("legacy"), Json::Flag(_)) {
+                    return false;
+                }
+                self.through = through;
+                self.cap = cap as usize;
+                self.legacy = value.get("legacy").flag();
+                self.reserved_end = last;
+            }
             "completion" => {
                 if self.completion.is_some() || !matches!(value.get("last_seq"), Json::Num(_))
                     || value.get("last_seq").number() != self.last_seq() {

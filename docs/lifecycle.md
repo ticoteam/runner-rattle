@@ -8,7 +8,7 @@ The in-process API is `lifecycle::Lifecycle::new(&config)`, followed by `machine
 | --- | --- |
 | configuration | `capacity`, `release`, `desired`, `kind` (checkout by default, or docker), `pinned`, `runner_drain`, `planned_drain`, `drain_timeout_seconds`, `keep_limit` |
 | heartbeat | Optional `desired`, `restart`, `capacity`, `runner_drain`, `planned_drain`, `burst_lease` and `sent_ms`. Polls the simulated updater. Burst leases use `confirmed_at_ms`, `run_seconds` and `draining`. |
-| check | Check before claiming. Pass `pending_claim` and the count of external `processes`. An unresolved claim or worker delays launch. Read `blocked` and replay unanswered requests independently. |
+| check | Check before claiming. Pass `pending_claim`, `job_hold` and the count of external `processes`. An unresolved claim, worker or held job delays launch. Read `blocked` and replay unanswered requests independently. |
 | claim | Register a granted lease. Optional `lease_seconds`, `thread` and synthetic launch fingerprint `inputs`. |
 | start | Test the start boundary. A draining computer returns waiting claims. |
 | renew | Answer one due renewal with `sent_ms`, HTTP `status`, `lease_seconds`, `stop`, `stop_reason`. A network failure uses status zero. |
@@ -25,6 +25,12 @@ Every response gives `blocked`, `active`, `renew_due`, `draining`, `restart_read
 - `interrupt` marks a provider acknowledgment. `turn_end` marks completion. `release` waits on an interrupted turn for up to 15 seconds of simulated time, returns a running turn to the caller for `stop_host`, or parks an ended turn. `settle` rechecks ownership. The two-step handoff allows the next attempt to take and return the same process before that second check. `finish` combines completion, release and settlement, then retires the worker.
 - `acknowledged` preserves a start granted across a drain. `cannot_resume`, `burst`, `refused_burst_start`, `background` and `end_ran` change turn, burst and keeper eligibility. `recover` filters a supplied list of `attempts` to exclude live workers. The durable event and completion journal belongs to `delivery::Outbox`.
 
+## Supervised loopback endpoints
+
+The integrated runner can opt into update polling with `synthetic_updates: true`. The `updater_url` must be an HTTP loopback address on an unprivileged port. The hub supplies `version` and `features` on `GET /api/v2/runners/desired?kind=docker` or `kind=linux`. The fixture updater answers `GET /status` and accepts a single `version` field on `POST /update`. Docker HTTP 409 means a change is already in progress. The checkout variant uses the same fixture instead of executing an installer. No live updater is supported.
+
+The first completed poll opens the claim gate if no update requires it to stay closed. The default interval is ten seconds. A fixture may request `update_poll_ms` down to 100 ms. Sidecar and hub requests are polled alongside other work. Heartbeats include `kind`, `release` and `update` after receiving a desired release response. A per-runner state directory stores `docker-update-hold.json` and checkout deferral records in `update-status.json`. The runner ignores further update launches after shutdown starts.
+
 ## Evidence and limits
 
 The reference paths below are relative to the pinned Tico `runner-rs/src`. The centralized workflow invokes `tests/lifecycle/run.sh BINARY REFERENCE_ROOT` on a standard Ubuntu x64 GitHub runner. It runs the Python driver against the Rattle executable, writes only synthetic temporary JSONL and checks the upstream `formal/` files with EveryState 0.4.3. No reference runner code is loaded. The [initial diagnostic workflow](https://github.com/ticoteam/runner-rattle/actions/runs/52284665324) exercised the common Rust syntax through rustc. Its EveryState checks validate the diagnostic execution. The Rattle compiler and proof results remain separate.
@@ -35,11 +41,12 @@ The reference paths below are relative to the pinned Tico `runner-rs/src`. The c
 | follow/tests/fv_trace.rs | `drain_cases` drives normal, decide-race and drain. The protected model must accept all three. The broken model must reject decide-race with code 20 at line 6. | Passed rustc diagnostic, checked build pending |
 | Both upstream models and broken configs | `formal.py` checks both fixed configs and each broken invariant separately. Six promises must fail with code 12 and their own name. NeverParkWhileTurnStillRunning still holds on the old code. | Passed rustc diagnostic, checked build pending |
 | follow.rs | `updates` covers version ordering, legacy 20 minute claim window, deferred target replacement, Docker restart hold reload, absent updater, 409, failure backoff and target reset. | Passed rustc diagnostic, checked build pending |
+| follow.rs | `loopback.py` runs the supervised runner twice per kind. It checks durable holds through HTTP 409, a process restart, outage and wrong-target replies, then release after a matching verdict. A failed checkout launch delays retries across a restart. | Awaiting hosted verification |
 | drain.rs, lease.rs, drive.rs, runner.rs | `attempts` covers 10 second renewals, deadlines relative to send time, transient failures, permanent loss and salvage, quarantine, waiting/running/unresumable limits, burst cutoff and recovery ownership. | Passed rustc diagnostic, checked build pending |
 | keeper.rs | `sessions` covers background pin, stale owner, changed launch fingerprint, failed token clearing, lane exclusion, idle eviction and shutdown. | Passed rustc diagnostic, checked build pending |
 | lifecycle/guards.rt | Contracts for the generation equality test and monotonic burst cutoff. They do not establish end-to-end concurrency safety. | Pending proof check |
 
-The two TLA+ models have finite bounds. The observations cover the above schedules, with explicit interleavings at call boundaries. They do not prove real-time liveness, process-group cleanup, thread scheduling or behavior under an OS crash. Renewal scheduling here is driven by clock events. Worker starvation and a dedicated renewal transport require separate integration coverage. Keeper handles, launch fingerprints, background probes and token clearing are simulated. The Docker hold can be reloaded explicitly. Cross-process storage of update state, native launcher diagnostics, failed-checkout repair, service managers, and actual update installation are outside these tests. No installation or real update is attempted.
+The two TLA+ models have finite bounds. The observations cover the above schedules, with explicit interleavings at call boundaries. They do not prove real-time liveness, process-group cleanup, thread scheduling or behavior under an OS crash. Renewal scheduling here is driven by clock events. Worker starvation and a dedicated renewal transport require separate integration coverage. Keeper handles, launch fingerprints, background probes and token clearing are simulated. Native launcher diagnostics, failed-checkout repair, service managers and actual update installation are outside these tests. No installation or real update is attempted.
 
 ## Development record
 

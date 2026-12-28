@@ -11,7 +11,8 @@ import sys
 import threading
 
 PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
-             "watcher", "mcp", "browser", "screen", "search", "tool", "login"}
+             "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite"}
+CLONE_DIRS = {".rattle-personal", ".rattle-fetch"}
 GIT = {"status", "rev-parse", "worktree", "check-ref-format",
        "symbolic-ref", "ls-files", "rev-list"}
 
@@ -82,11 +83,11 @@ class Processes:
                 args[6] = str(below(self.root, cwd / args[6]))
             elif len(args) == 6 and args[:5] == ["clone", "-q", "--no-local", "--", "."]:
                 dest = below(self.root, cwd / args[5])
-                if ".rattle-personal" not in dest.relative_to(self.root).parts:
-                    raise ValueError("invalid personal checkout")
+                if CLONE_DIRS.isdisjoint(dest.relative_to(self.root).parts[:-1]):
+                    raise ValueError("invalid temporary checkout")
             elif args in (["remote"], ["remote", "remove", "origin"]):
-                if ".rattle-personal" not in cwd.relative_to(self.root).parts:
-                    raise ValueError("not a personal checkout")
+                if CLONE_DIRS.isdisjoint(cwd.relative_to(self.root).parts[:-1]):
+                    raise ValueError("not a temporary checkout")
             elif not args or args[0] not in GIT:
                 raise ValueError("unknown git operation")
             if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
@@ -105,6 +106,13 @@ class Processes:
             script = below(self.root, "fake/" + req["provider"] + ".py")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] == "rewrite":
+                if not re.fullmatch(r"\.rattle-rewrites/temp-[0-9]+/work", cwd.relative_to(self.root).as_posix()):
+                    raise ValueError("invalid inbox rewrite directory")
+                home = below(self.root, cwd.parent / "home")
+                if home.parent != cwd.parent or not home.is_dir():
+                    raise ValueError("invalid inbox rewrite home")
+                env["HOME"] = str(home)
             if req["provider"] == "watcher":
                 for name in ("TICO_WATCHER", "TICO_WATCHER_STATE", "HUB_BOT"):
                     if name in req.get("env", {}):

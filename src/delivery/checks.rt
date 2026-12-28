@@ -93,7 +93,7 @@ fn outage(directory: &str) {
     assert!(Outbox::open(directory, "../bad").is_none());
     assert!(pending(directory).is_empty());
     assert!(log.append("status", &Json::new(), 0));
-    log.next(0, &load, false).unwrap();
+    let refused = log.next(0, &load, false).unwrap();
     assert!(!log.reply(3, &mut load, 503, &Json::Null));
     let mut batch = Vec::new();
     for i in 1..=150 {
@@ -103,7 +103,9 @@ fn outage(directory: &str) {
     assert!(log.append("tool", &Json::new(), 5));
     assert!(log.next(SECOND + 2, &load, true).is_none());
     let first = log.next(SECOND + 3, &load, false).unwrap();
-    assert_eq!(first.key.as_str(), "events:outage:1:100");
+    assert_eq!(first.key.as_str(), "events:outage:1:1");
+    assert_eq!(first.key, refused.key);
+    assert_eq!(first.body, refused.body);
     assert!(accept(&mut kept, &first));
     assert!(!log.reply(SECOND + 4, &mut load, 0, &Json::Null));
     assert!(!log.shown);
@@ -119,9 +121,13 @@ fn outage(directory: &str) {
     assert_eq!(repeat.key, first.key);
     assert_eq!(repeat.body, first.body);
     assert!(accept(&mut kept, &repeat));
-    assert!(restart.reply(1, &mut load, 200, &ack(100)));
+    assert!(restart.reply(1, &mut load, 200, &ack(1)));
+    let batch = restart.next(1, &load, false).unwrap();
+    assert_eq!(batch.key.as_str(), "events:outage:2:101");
+    assert!(accept(&mut kept, &batch));
+    assert!(restart.reply(2, &mut load, 200, &ack(101)));
     let rest = restart.next(2, &load, false).unwrap();
-    assert_eq!(rest.key.as_str(), "events:outage:101:152");
+    assert_eq!(rest.key.as_str(), "events:outage:102:152");
     assert!(accept(&mut kept, &rest));
     assert_eq!(kept.len(), 152);
     for i in 1..=150 {
@@ -227,6 +233,93 @@ fn compatibility() {
     assert!(log.reply(6, &mut load, 200, &ack(1)));
 }
 
+fn journal_fault(directory: &str) {
+    let mut log = Outbox::open(directory, "fault").unwrap();
+    let mut load = Load::new();
+    assert!(log.append("delta", &Json::string("saved"), 0));
+    // A read-only descriptor injects a failed durable reservation. Sending
+    // must stop even though the event itself was committed successfully.
+    let path = format!("{}/fault.outbox", directory);
+    log.file = Some(fs::File::open(path.as_str()).unwrap());
+    assert!(log.next(1, &load, true).is_none());
+    assert!(log.failed());
+    assert!(!log.append("delta", &Json::string("rejected"), 2));
+    drop(log);
+    let mut recovered = Outbox::open(directory, "fault").unwrap();
+    assert!(recovered.recover(false));
+    assert!(!recovered.failed());
+    assert_eq!(recovered.last_seq(), 1);
+    let req = recovered.next(0, &load, true).unwrap();
+    assert_eq!(req.key.as_str(), "events:fault:1:1");
+    assert!(recovered.reply(0, &mut load, 200, &ack(1)));
+    recovered.next(1, &load, true).unwrap();
+    assert!(recovered.reply(1, &mut load, 200, &Json::Null));
+}
+
+// A split followed by a negotiated downgrade is a different request than
+// either of the rejected ones. Only the accepted prefix can be retried.
+fn interrupted_prefix(directory: &str) {
+    let mut log = Outbox::open(directory, "prefix").unwrap();
+    let mut load = Load::new();
+    let mut kept = Vec::new();
+    let mut payload = Json::new();
+    payload.set("planned_drain", Json::Flag(true));
+    payload.set("text", Json::string("pending"));
+    assert!(log.append("status", &payload, 0));
+    for i in 2..=4 {
+        assert!(log.append("delta", &Json::uint(i), 0));
+    }
+    let full = log.next(0, &load, true).unwrap();
+    assert_eq!(full.key.as_str(), "events:prefix:1:4");
+    assert!(log.reply(10, &mut load, 413, &Json::Null));
+    let half = log.next(10, &load, false).unwrap();
+    assert_eq!(half.key.as_str(), "events:prefix:1:2");
+    let mut detail = Json::new();
+    detail.set("detail", Json::string("unknown planned_drain"));
+    let mut problem = Json::new();
+    problem.set("error", detail);
+    assert!(log.reply(20, &mut load, 422, &problem));
+    let first = log.next(20, &load, false).unwrap();
+    assert_eq!(first.key, half.key);
+    assert!(!first.body.contains("planned_drain"));
+    assert!(accept(&mut kept, &first));
+    assert!(!log.reply(30, &mut load, 0, &Json::Null));
+    assert!(log.append("status", &Json::string("done"), 31));
+    let mut done = Json::new();
+    done.set("outcome", Json::string("completed"));
+    assert!(log.finish(&done));
+    assert!(log.next(SECOND + 29, &load, true).is_none());
+    let retry = log.next(SECOND + 30, &load, false).unwrap();
+    assert_eq!(retry.body, first.body);
+    assert_eq!(retry.key, first.key);
+    drop(log);
+    for _ in 0..2 {
+        let mut replay = Outbox::open(directory, "prefix").unwrap();
+        assert!(replay.recover(false));
+        let duplicate = replay.next(0, &load, true).unwrap();
+        assert_eq!(duplicate.key, first.key);
+        assert_eq!(duplicate.body, first.body);
+        assert!(accept(&mut kept, &duplicate));
+        assert!(replay.reply(1, &mut load, 200, &ack(2)));
+        // Simulate loss of the process before deferred ack persistence.
+        assert_eq!(replay.persisted, 0);
+    }
+    let mut replay = Outbox::open(directory, "prefix").unwrap();
+    for (key, upto) in [("events:prefix:1:2", 2), ("events:prefix:3:4", 4), ("events:prefix:5:5", 5)] {
+        let request = replay.next(1, &load, true).unwrap();
+        assert_eq!(request.key.as_str(), key);
+        assert!(accept(&mut kept, &request));
+        assert!(replay.reply(1, &mut load, 200, &ack(upto)));
+    }
+    assert_eq!(kept.len(), 5);
+    let finish = replay.next(1, &load, true).unwrap();
+    assert_eq!(finish.key.as_str(), "complete:prefix");
+    let result = Json::parse(&finish.body).unwrap();
+    assert_eq!(result.get("last_seq").number(), 5);
+    assert_eq!(result.get("outcome").text(), "completed");
+    assert!(replay.reply(1, &mut load, 200, &Json::Null));
+}
+
 fn retention(directory: &str) {
     let history = format!("{}/history", directory);
     let mut load = Load::new();
@@ -251,6 +344,8 @@ pub fn run(directory: &str) {
     sizing(500_000, 6, 2_000_000, false);
     sizing(150_000, 8, 400_000, true);
     compatibility();
+    interrupted_prefix(directory);
+    journal_fault(directory);
     retention(directory);
     println!("delivery selftest passed");
 }
@@ -266,6 +361,12 @@ pub fn crash(directory: &str, restart: bool) {
         assert!(log.append("delta", &Json::string("synthetic"), 0));
     }
     let request = log.next(0, &load, true).unwrap();
+    if !restart {
+        assert!(log.append("status", &Json::string("terminal"), 1));
+        let mut done = Json::new();
+        done.set("outcome", Json::string("completed"));
+        assert!(log.finish(&done));
+    }
     println!("{} {}", request.key, request.body);
     if !restart {
         std::io::stdout().flush().unwrap();
@@ -273,8 +374,13 @@ pub fn crash(directory: &str, restart: bool) {
         return;
     }
     assert!(log.reply(1, &mut load, 200, &ack(1)));
-    let complete = log.next(2, &load, true).unwrap();
+    let late = log.next(2, &load, true).unwrap();
+    assert_eq!(late.key.as_str(), "events:crash:2:2");
+    assert!(late.body.contains("terminal"));
+    assert!(log.reply(2, &mut load, 200, &ack(2)));
+    let complete = log.next(3, &load, true).unwrap();
     assert_eq!(complete.key.as_str(), "complete:crash");
+    assert_eq!(Json::parse(&complete.body).unwrap().get("outcome").text(), "completed");
     assert!(log.reply(3, &mut load, 200, &Json::Null));
     drop(log);
     assert!(pending(directory).is_empty());

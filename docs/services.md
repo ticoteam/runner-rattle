@@ -15,7 +15,7 @@ The synthetic service driver accepts `--services` only with `TICO_SYNTHETIC=1` a
 
 ## Evidence
 
-Paths below refer to the reference runner's src directory. Local cases are in tests/services/cases.py. The [initial hosted diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) at `3c44e2c` exercised the shared syntax using rustc. The Rattle proof verdict and runtime results need their own verification.
+Paths below refer to the reference runner's src directory. Local cases are in tests/services/cases.py. The [initial hosted diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) at `3c44e2c` and [extended diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52287284260) at `d102ae2` exercised the shared syntax using rustc. The Rattle proof verdict and runtime results need their own verification.
 
 | Reference area | Local evidence | Status |
 | --- | --- | --- |
@@ -24,9 +24,9 @@ Paths below refer to the reference runner's src directory. Local cases are in te
 | sidejobs.rs | `side` covers importer filtering and push hints, disabling on 403, Close eligibility, failure reporting, retry and stop escalation. Mail and calendar remain server services. | Initial diagnostic passed, checked build pending |
 | readiness.rs, perbot.rs, declared_access.rs, mcp.rs | `readiness` covers profile separation, old file names, legacy Antigravity configuration, subscription override, drift, grant name reporting, MCP checks and deduplicated mail requests. | Initial diagnostic passed, checked build pending |
 | runner.rs | `loopback` launches the test supervisor, hub and runner and checks the fake job log and watcher report. | Initial diagnostic passed, checked build pending |
-| job_repo.rs, jobs.rs | `archives` covers USTAR, compressed and raw input, symlink and traversal rejection, and corrupted trailers. The extended `loopback` case fetches a specific revision in a synthetic two-commit repository, overlays a file, and reads an output archive from the final POST. | Extended cases awaiting CI |
+| job_repo.rs, jobs.rs | `archives` covers USTAR, compressed and raw input, symlink and traversal rejection, and corrupted trailers. The extended `loopback` case fetches a specific revision in a synthetic two-commit repository, overlays a file, and reads an output archive from the final POST. | Extended diagnostic passed, checked build pending |
 | jobs.rs, job_probes.rs | `pressure` checks the single offender rule, cleanup after a restart and the admission barrier. | Extended cases awaiting CI |
-| readiness.rs, mcp.rs | `declarations` checks MCP transport support, naming, deduplication, granted fallback and instruction paging with successful and failed acknowledgments. | Extended cases awaiting CI |
+| readiness.rs, mcp.rs | `declarations` checks MCP transport support, naming, deduplication, granted fallback and instruction paging with successful and failed acknowledgments. | Extended diagnostic passed, checked build pending |
 
 The job journal uses an atomic rename and directory sync. Its idempotency keys are deterministic and assignment-specific. They differ from the reference UUID format. Time uses the logical clock. Linux memory sampling reads direct-child RSS every five seconds. A supplied low-disk report triggers a bounded folder scan. The synthetic harness also accepts deterministic memory and disk values. The scan visits at most 8,192 entries per job to depth 32. Real cgroups, accounting for descendant processes, Docker cleanup and host free-space polling remain unsupported.
 

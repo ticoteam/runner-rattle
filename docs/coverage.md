@@ -22,6 +22,8 @@ The source scan masks comments, character literals and strings. It records sourc
 
 **Candidate-only** means an area of this implementation and a possible test entry point exist. It does not mean this particular feature exists, runs, or passes. A candidate test may exercise only an adjacent function. **Unmapped** identifies a remaining gap. Both carry an unknown checked result. Keep diagnostic runs of the shared syntax subset separate from checked Rattle results. The generated inventory does not automatically promote any row based on a suite exit status.
 
+For disk cleanup, the line-indexed review identifies the related scenario within tests/disk/run.py when a fixture covers part of the source test. These rows are marked **partial-fixture**. The remaining disk tests are **individual-gap**, with no test candidate assigned. Classifying a pressure threshold or guard in a fixture cannot establish full parity for a test involving real Git history, process handles or mounts.
+
 ## Feature map
 
 | Public contract or service | Implementation and evidence to inspect | Open boundary |

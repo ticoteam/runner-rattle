@@ -29,3 +29,12 @@ These times are from the hosted logs in UTC. The temporary compiler was rustc 1.
 | 11:40 | [d102ae2 inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52287284215) | The second mapping assigned candidate areas to another 26 tests. These remain pending individual verification. No reference test was promoted to a pass by this change. |
 
 At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seconds. The counter is cumulative. The three workers continued on subsequent assignments. Provider work expanded into prompts and optional integrations, lifecycle work into manifests and job handling, and delivery work into worktrees, disk cleanup and source inventory. Coordinator guidance replaced the original worker selection, clarified shared benchmark parameters, and reserved the separate Rust baseline for centralized measurement. No human intervention count is inferred from automated messages.
+
+## Recovery and host integration
+
+| UTC | Engineering record |
+| --- | --- |
+| 11:43–11:45 | [4f0ba74](https://github.com/ticoteam/runner-rattle/actions/runs/52287855678) passed eight cold child turns, the simulated pacing equality check and migrated disk cases in the supplemental suite. The interim goal counter at 11:45:33 showed 1,302,146 tokens and 1,900 elapsed seconds. |
+| 11:46 | The delivery review found a retry identity defect. New rows could widen a previously sent request after a lost response. Saving the selected sequence range and negotiated compatibility mode before sending adds a journal sync. We will measure that cost in wall mode. Recovery tests now withhold the event reply until later output and a completion are durable, then withhold the completion reply across a second crash. |
+| 11:46–11:48 | [4f85cee](https://github.com/ticoteam/runner-rattle/actions/runs/52288307781) passed simulated updater holds, launcher deferrals and four Codex retry cases. The [source scan](https://github.com/ticoteam/runner-rattle/actions/runs/52288307885) reported zero spelling warnings in 57 modules. Its checked job was skipped. The compiler is still in the reference stage. |
+| 11:48 | The provider review found that a successful Codex RPC only accepts a steering request. The host also needs a matching parent user message before acknowledging the input to the hub. The input journal separates dispatch, application and acknowledgement. The lifecycle review distinguished ongoing inbox rewrite work from the obsolete fresh-install mail migration. |

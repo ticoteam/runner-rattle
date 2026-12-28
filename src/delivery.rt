@@ -108,6 +108,9 @@ pub struct Outbox {
     synced: bool,
     historical: bool,
     flight: Option<Flight>,
+    // Last sequence of an upload that might already be held by the hub.
+    // A later append, terminal event or restart must not widen its key.
+    reserved_end: u64,
     through: u64,
     cap: usize,
     legacy: bool,
@@ -131,6 +134,7 @@ impl Outbox {
             synced: false,
             historical: false,
             flight: None,
+            reserved_end: 0,
             through: 0,
             cap: MAX_ROWS,
             legacy: false,
@@ -147,6 +151,10 @@ impl Outbox {
 
     pub fn closed(&self) -> bool {
         self.synced || self.historical
+    }
+
+    pub fn failed(&self) -> bool {
+        self.broken
     }
 
     pub fn idle(&self) -> bool {
@@ -278,10 +286,12 @@ impl Outbox {
             self.through = self.last_seq();
             self.cap = MAX_ROWS;
         }
+        let replay = self.reserved_end > self.ack;
+        let until = if replay { self.reserved_end } else { self.through };
         let mut count = 0usize;
         let mut body = String::from("{\"events\":[");
         for row in &self.rows {
-            if count >= self.cap || self.ack + count as u64 == self.through {
+            if count >= self.cap || self.ack + count as u64 == until {
                 break;
             }
             let alt = if self.legacy { row.compatible() } else { None };
@@ -291,7 +301,7 @@ impl Outbox {
             };
             // A single oversize row must still get a definitive hub answer.
             if count > 0 {
-                if body.len() + 1 + wire.len() + 2 > BODY_LIMIT {
+                if !replay && body.len() + 1 + wire.len() + 2 > BODY_LIMIT {
                     break;
                 }
                 body.push(',');
@@ -300,15 +310,31 @@ impl Outbox {
             count += 1;
         }
         body.push_str("]}");
+        let last = self.ack + count as u64;
+        if !replay {
+            let mut prefix = Json::new();
+            prefix.set("last", Json::uint(last));
+            prefix.set("through", Json::uint(self.through));
+            prefix.set("cap", Json::uint(self.cap as u64));
+            prefix.set("legacy", Json::Flag(self.legacy));
+            if !self.save("sending", prefix) {
+                return None;
+            }
+            self.reserved_end = last;
+        }
         self.flight = Some(Flight { began: now, count });
         Some(Request {
             path: format!("attempts/{}/events", self.aid),
-            key: format!("events:{}:{}:{}", self.aid, self.ack + 1, self.ack + count as u64),
+            key: format!("events:{}:{}:{}", self.aid, self.ack + 1, last),
             body,
         })
     }
 
     fn acknowledge(&mut self, upto: u64) {
+        if upto > self.ack {
+            self.reserved_end = 0;
+            self.legacy = false;
+        }
         while self.ack < upto {
             let row = self.rows.pop_front().unwrap();
             self.shown |= row.visible;
@@ -324,6 +350,7 @@ impl Outbox {
             load.observe(now.saturating_sub(sent.began));
         }
         if status == 413 && sent.count > 1 {
+            self.reserved_end = 0;
             self.cap = sent.count / 2;
             return true;
         }
@@ -331,13 +358,13 @@ impl Outbox {
             || answer.get("error").get("detail").stringify().contains("planned_drain")) {
             for row in self.rows.iter().take(sent.count) {
                 if row.compatible().is_some() {
+                    self.reserved_end = 0;
                     self.legacy = true;
                     self.cap = sent.count;
                     return true;
                 }
             }
         }
-        self.legacy = false;
         if status >= 200 && status < 300 {
             if sent.count == 0 {
                 self.synced = self.save("synced", Json::Flag(true));
@@ -362,7 +389,6 @@ impl Outbox {
             self.historical = self.save("historical", Json::Flag(true));
             return false;
         }
-        self.through = self.ack;
         self.retry_at = now.saturating_add(SECOND);
         false
     }

@@ -78,6 +78,16 @@ NAMES = {
 }
 INDEX = {name: area for area, names in NAMES.items() for name in names.split()}
 
+# These line numbers are stable only at PIN. Identifying an analogous fixture
+# does not make the test a pass. Reviewed but uncovered cases stay explicit.
+DISK_CASES = {
+    "decide": {3233, 3242, 3268, 3294, 3921},
+    "ordinary": {3318, 3462, 3515, 3552, 3601, 3783, 3853, 4162, 4321, 4489, 4691, 4864, 4933},
+    "recheck": {3363, 3614, 4268, 4665},
+    "daily": {3950, 4747},
+    "migrated": {4880, 5349, 5382},
+}
+
 
 def area(path, name=""):
     module = path.removeprefix("src/").split("/")[0].removesuffix(".rs")
@@ -170,6 +180,12 @@ for path in paths:
         ignored_here = bool(re.search(r"#\s*\[\s*ignore\b", attributes + (preceding[0] if preceding else "")))
         ignored += int(ignored_here)
         row.update(name=name, ignored=ignored_here, asynchronous=bool(re.search(r"\basync\b", attributes)))
+        if path == "src/disk_clean.rs":
+            fixture = next((fn for fn, lines in DISK_CASES.items() if row["line"] in lines), None)
+            row["related_scenario"] = fixture
+            row["status"] = "partial-fixture" if fixture else "individual-gap"
+            if not fixture:
+                row["test_candidate"] = None
         if name.startswith("$"):
             gaps.append(dict(row, reason="macro-test-template"))
         tests.append(row)
