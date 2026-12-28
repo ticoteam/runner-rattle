@@ -2,6 +2,7 @@ use crate::json::Json;
 use super::{access, files};
 mod repository;
 mod sizes;
+mod trust;
 pub(super) use sizes::Sizes;
 
 fn runtime_valid(runtime: &str) -> bool {
@@ -424,6 +425,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     if config.has("harness_versions") { doc.set("harnesses", super::releases::report(config)); }
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
+    trust::report(config, &mut doc);
     if config.get("synthetic_session_sizes").flag() {
         if let Json::Object(_) = config.get("_session_worktrees") {
             doc.set("session_worktrees", config.get("_session_worktrees").clone());

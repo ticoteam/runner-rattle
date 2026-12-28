@@ -9,7 +9,7 @@ const OPTIONAL: &[&str] = &["worktrees", "profiles", "repositories", "restart",
 const READINESS: &[&str] = &["engine", "worktree_recovery", "worktree_waits", "worktrees",
     "harnesses", "shared_env", "recent_errors", "container_exec", "github_auth",
     "browser_launch", "disk", "disk_cleanup", "session_worktrees", "screen", "isolated",
-    "browser", "relationship_lanes", "compute"];
+    "browser", "relationship_lanes", "compute", "trust"];
 // Newest optional wire contracts first for a server that gives no index.
 const ORDER: &[&str] = &[
     "burst_lease_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",

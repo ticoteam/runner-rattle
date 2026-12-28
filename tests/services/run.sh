@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 failed=0
+python3 ci/resources.py services-trust python3 "$(dirname "$0")/trust.py" "$1" || failed=1
 python3 ci/resources.py services-versions python3 "$(dirname "$0")/versions.py" "$1" || failed=1
 python3 ci/resources.py services-mac_metrics python3 "$(dirname "$0")/mac_metrics.py" "$1" || failed=1
 python3 ci/resources.py services-cases python3 "$(dirname "$0")/cases.py" "${1:?runner binary}" || failed=1

@@ -344,3 +344,7 @@ supply `models_cache` text and `spawned_ms`. In that case only a cache at
 least as recent as process startup can replace the first page set. The
 timestamp parser requires a zone and supports 1970 to 2099. No installed
 provider is queried.
+
+### Antigravity ownership, D119
+
+[Lifetime checks](../tests/providers/agy_lifetime.py) use blank lines, a truncated provider message, ignored termination signals and process-owned file locks. The protocol harness exercises reuse of a single plan home. The managed fixture still launches separate processes for successive plan or personal turns. It checks lifetime and room cleanup. Warm managed plan reuse and preserving the room inode across a refresh remain open.

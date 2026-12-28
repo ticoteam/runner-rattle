@@ -1377,6 +1377,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     }
     let _registration = registration(&format!("{directory}/lock"))?;
     let mut config = crate::cli::locked(path, id)?;
+    config.remove("_server_trust");
     // Refuse a bad setting before recovery touches any saved attempt.
     let retry_ms = delivery::retry_ms(&config)?;
     faults::install(&directory);

@@ -1,4 +1,8 @@
 {
+  "src/hosts/acp.rs:402": ["tests/providers/agy_lifetime.py","output and partial, including unclosed quota line"],
+  "src/hosts/antigravity.rs:6480": ["tests/providers/agy_lifetime.py","warm, SIGTERM refusal and exit locks"],
+  "src/hosts/antigravity.rs:7618": ["tests/providers/agy_lifetime.py","plan_host only for reuse, plans are cold under management"],
+  "src/execute/tests.rs:3209": ["tests/providers/agy_lifetime.py","rooms, partial cleanup only, personal turns cold"],
   "src/redact.rs:1325": ["src/flight/redaction.rt","listing_and_noting_values_builds_nothing"],
   "src/redact.rs:1346": ["src/flight/redaction/matcher.rt","costly_text_falls_back_without_losing_a_match, cost threshold only"],
   "src/redact.rs:1377": ["src/flight/redaction.rt","index_stays_small_for_long_values_that_begin_alike, index arrays only"],

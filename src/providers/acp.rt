@@ -557,7 +557,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         }
         return;
     }
-    if null(f) && !line.is_empty() && h.error.len() < 4096 {
+    if null(f) && !line.trim().is_empty() && h.error.len() < 4096 {
         if !h.error.is_empty() { h.error.push('\n'); }
         h.error.push_str(line);
     }

@@ -1,0 +1,74 @@
+//! State how a synthetic machine keeps turns apart, for hubs that read it.
+//! The value is a constant. Text from settings, a marker, an assignment or a
+//! hub reply is never copied into the report.
+use crate::json::Json;
+
+const GROUP: &str = "cloud_machine";
+
+#[derive(Clone, Copy)]
+enum Separation {
+    Isolated,
+    TrustGroup,
+    NoRelay,
+}
+
+fn classify(isolated: bool, cloud: bool) -> Separation {
+    if isolated {
+        Separation::Isolated
+    } else if cloud {
+        Separation::TrustGroup
+    } else {
+        Separation::NoRelay
+    }
+}
+
+fn separation(config: &Json) -> Separation {
+    let isolated = config.get("synthetic_integrations").get("isolated").flag() ||
+        config.get("synthetic_turn_users").number() != 0;
+    classify(isolated, !isolated && crate::integrations::machine::detected(config))
+}
+
+/// An older hub refuses a readiness field it does not know. A kept config
+/// answer replaces the heartbeat's feature flag, including when it is false.
+fn accepted(config: &Json) -> bool {
+    if config.has("_server_trust") { return config.get("_server_trust").flag(); }
+    config.get("features").get("readiness_trust").flag()
+}
+
+fn field(separation: Separation, takes: bool) -> Option<&'static str> {
+    match separation {
+        Separation::TrustGroup if takes => Some(GROUP),
+        _ => None,
+    }
+}
+
+pub(super) fn report(config: &Json, doc: &mut Json) {
+    // Ask the hub's side first, so an older hub costs no marker read.
+    if !accepted(config) { return; }
+    if let Some(value) = field(separation(config), true) { doc.set("trust", Json::string(value)); }
+}
+
+#[test]
+fn only_a_trust_group_is_named_and_only_to_a_hub_that_takes_it() {
+    assert_eq!(field(classify(false, true), true), Some("cloud_machine"));
+    assert_eq!(field(classify(false, true), false), None);
+    for cloud in [false, true] { assert_eq!(field(classify(true, cloud), true), None); }
+    assert_eq!(field(classify(false, false), true), None);
+}
+
+#[test]
+fn a_kept_config_answer_replaces_the_feature_flag() {
+    let mut config = Json::parse(r#"{"trust":"planted","features":{"readiness_trust":"true"}}"#).unwrap();
+    assert!(!accepted(&config));
+    config.set("features", Json::parse(r#"{"readiness_trust":true}"#).unwrap());
+    assert!(accepted(&config));
+    config.set("_server_trust", Json::Flag(false));
+    assert!(!accepted(&config));
+    config.set("_server_trust", Json::Flag(true));
+    config.remove("features");
+    assert!(accepted(&config));
+    // Permission alone names nothing on a machine without the fixture.
+    let mut doc = Json::new();
+    report(&config, &mut doc);
+    assert!(doc.fields().is_empty());
+}

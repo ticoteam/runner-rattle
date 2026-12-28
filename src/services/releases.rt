@@ -28,6 +28,7 @@ pub struct Harness {
     models: bool,
     computer_logins: Option<bool>,
     compute_jobs: Option<bool>,
+    trust: Option<bool>,
     legacy: bool,
     reads: u64,
 }
@@ -66,6 +67,9 @@ impl Harness {
 
     pub fn project(&mut self, config: &mut Json, now: u64) {
         config.set("_listed_models", Json::Flag(self.models));
+        if let Some(confirmed) = self.trust {
+            config.set("_server_trust", Json::Flag(confirmed));
+        }
         if let Some(confirmed) = self.compute_jobs {
             config.set("_server_compute_jobs", Json::Flag(confirmed));
         }
@@ -120,6 +124,9 @@ impl Harness {
         let compute = body.get("readiness_compute_jobs").flag();
         self.changed |= self.compute_jobs != Some(compute);
         self.compute_jobs = Some(compute);
+        let trust = body.get("readiness_trust").flag();
+        self.changed |= self.trust != Some(trust);
+        self.trust = Some(trust);
         let legacy = body.get("readiness_listed_legacy").flag();
         self.changed |= self.models != models || self.legacy != legacy;
         self.models = models;

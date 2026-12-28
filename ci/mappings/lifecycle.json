@@ -1,4 +1,5 @@
 {
+  "src/readiness.rs:1669": ["tests/services/trust.py","allowed, absent, refused and held with synthetic markers"],
   "src/follow.rs:2149": ["tests/lifecycle/launch.py","projected launch arguments checked against pinned parser declarations"],
   "src/follow.rs:2265": ["tests/lifecycle/launch.py","separate unit names and explicit bus settings"],
   "src/follow.rs:2318": ["tests/lifecycle/launch.py","custom bus and runtime directory"],
