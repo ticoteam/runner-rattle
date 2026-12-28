@@ -4,6 +4,7 @@ use super::{Json, command, storage};
 use crate::hub::{Call, Hub};
 
 pub struct Maintenance {
+    review: super::review::Review,
     listing: Option<Call>,
     next: u64,
     actions: Vec<Json>,
@@ -30,7 +31,7 @@ fn protects(active: &[(&Json, &str)], task: &str, path: &str) -> bool {
 
 impl Maintenance {
     pub fn new() -> Maintenance {
-        Maintenance { listing: None, next: 0, actions: Vec::new(), report: Json::Null,
+        Maintenance { review: super::review::Review::default(), listing: None, next: 0, actions: Vec::new(), report: Json::Null,
             attempts: Json::new(), backups: Json::new(), deferred: false }
     }
 
@@ -38,7 +39,7 @@ impl Maintenance {
         self.listing.is_some() && (!self.actions.is_empty() || matches!(self.report, Json::Null))
     }
 
-    pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() }
+    pub fn pending(&self) -> bool { self.listing.is_some() || !self.actions.is_empty() || self.review.pending() }
 
     pub fn accept(&mut self, config: &Json, body: &Json) {
         let links = config.get("synthetic_worktree_links");
@@ -168,12 +169,20 @@ impl Maintenance {
     }
 
     pub fn due(&self, config: &Json, now: u64, idle: bool) -> bool {
+        if self.review.due(config) && (idle || self.review.pending()) { return true; }
         (now >= self.next || (idle && self.deferred)) &&
             !config.get("synthetic_worktree_links").fields().is_empty() &&
             (idle || self.actions.iter().any(|a| a.get("action").text() == "remove"))
     }
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
+        if self.review.due(config) {
+            self.review.tick(config, hub, active.is_empty());
+            if config.get("synthetic_worktree_links").fields().is_empty() || now < self.next ||
+                (!active.is_empty() && !self.actions.iter().any(|a| a.get("action").text() == "remove")) {
+                return false;
+            }
+        }
         if self.listing.is_none() { self.listing = Some(hub.send("runners/me/worktrees", "", "")); }
         let Some(call) = &mut self.listing else { return false };
         let Some(reply) = call.poll() else { return false };

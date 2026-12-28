@@ -58,6 +58,10 @@ fn strip(body: &mut Json, key: &str) -> bool {
     if key == "usage.model_weekly" {
         return strip(body, "readiness.model_weekly") | strip(body, "profiles.model_weekly");
     }
+    if key == "accounts" {
+        return strip(body, "readiness.runtime_usage") | strip(body, "readiness.account") |
+            strip(body, "profiles.account") | strip(body, "profiles.five_hour");
+    }
     if OPTIONAL.contains(&key) { return remove(body, key); }
     if let Json::Object(fields) = body {
         for (name, value) in fields {
@@ -78,8 +82,12 @@ fn strip(body: &mut Json, key: &str) -> bool {
                                 if field == "goals" {
                                     changed |= remove(row, "goals") | remove(row, "commands");
                                 } else if group == "runtimes" && field == "runtime_usage" {
-                                    changed |= remove(row, "weekly") | remove(row, "five_hour") | remove(row, "model_weekly");
-                                } else if group == "runtimes" && matches!(field, "key" | "model_weekly") {
+                                    changed |= remove(row, "weekly") | remove(row, "five_hour");
+                                } else if group == "runtimes" && matches!(field, "key" | "model_weekly" | "account" | "credential_source") {
+                                    changed |= remove(row, field);
+                                } else if group == "bots" && field == "bot_profiles" {
+                                    changed |= remove(row, "profile") | remove(row, "sign_in");
+                                } else if group == "bots" && matches!(field, "mail_request" | "tools" | "repository") {
                                     changed |= remove(row, field);
                                 }
                             }
@@ -132,12 +140,26 @@ pub struct Negotiation {
     pub body: Json,
     held: Vec<(String, u64)>,
     posts: u64,
+    accounts: bool,
+    source: bool,
+    models: bool,
 }
 
 impl Negotiation {
-    pub fn new() -> Self { Self { body: Json::new(), held: Vec::new(), posts: 0 } }
+    pub fn new() -> Self {
+        Self { body: Json::new(), held: Vec::new(), posts: 0, accounts: false, source: false, models: false }
+    }
+
+    pub fn accepted(&mut self, answer: &Json) {
+        self.accounts = answer.get("subscription_accounts").flag();
+        self.source = answer.get("runtime_credential_source").flag();
+        self.models = answer.get("subscription_usage_models").flag();
+    }
 
     pub fn begin(&mut self, mut body: Json, now: u64) {
+        if !self.accounts { strip(&mut body, "accounts"); }
+        if !self.source { strip(&mut body, "readiness.credential_source"); }
+        if !self.models { strip(&mut body, "usage.model_weekly"); }
         self.held.retain(|(_, end)| *end > now);
         for (field, _) in &self.held { strip(&mut body, field); }
         self.posts = 1;
@@ -212,7 +234,10 @@ impl Negotiation {
             self.body.set("capacity", Json::uint(32));
             return true;
         }
-        if detail.contains("model_weekly") && self.hold("usage.model_weekly", now) { return true; }
+        if detail.contains("model_weekly") && strip(&mut self.body, "usage.model_weekly") {
+            self.models = false;
+            return true;
+        }
         for path in paths {
             if extra {
                 if let Some(rest) = path.strip_prefix("readiness.") {
@@ -222,12 +247,22 @@ impl Negotiation {
                         "goals" | "commands" => "goals",
                         "weekly" | "five_hour" if field.starts_with("runtimes.") => "runtime_usage",
                         "key" if field.starts_with("runtimes.") => "key",
+                        "profile" | "sign_in" if field.starts_with("bots.") => "bot_profiles",
+                        "mail_request" | "tools" | "repository" if field.starts_with("bots.") => tail,
                         _ if READINESS.contains(&field) => field,
                         _ => continue,
                     };
                     if self.hold(&format!("readiness.{key}"), now) { return true; }
                 }
             }
+        }
+        if strip(&mut self.body, "readiness.credential_source") {
+            self.source = false;
+            return true;
+        }
+        if strip(&mut self.body, "accounts") {
+            self.accounts = false;
+            return true;
         }
         false
     }
@@ -238,8 +273,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accounts_require_a_current_grant() {
+        let mut negotiation = Negotiation::new();
+        let mut page = Json::new();
+        let full = Json::parse(r#"{"readiness":{"runtimes":{"claude":{"installed":true,"credential_source":"computer","account":{},"weekly":{},"five_hour":{}}}},"profiles":[{"runtimes":{"codex":{"signed_in":true,"weekly":{},"account":{},"five_hour":{}}}}]}"#).unwrap();
+        let basic = r#"{"readiness":{"runtimes":{"claude":{"installed":true}}},"profiles":[{"runtimes":{"codex":{"signed_in":true,"weekly":{}}}}]}"#;
+        let grant = Json::parse(r#"{"subscription_accounts":true,"runtime_credential_source":true}"#).unwrap();
+        negotiation.begin(full.clone(), 0);
+        assert_eq!(negotiation.body.stringify(), basic);
+        negotiation.accepted(&grant);
+        negotiation.begin(full.clone(), 1);
+        assert_eq!(negotiation.body.stringify(), full.stringify());
+        assert!(negotiation.retry(422, "old server", 2, &mut page));
+        let row = negotiation.body.get("readiness").get("runtimes").get("claude");
+        assert!(!row.has("credential_source") && row.has("account") && row.has("weekly"));
+        assert!(negotiation.retry(422, "old server", 3, &mut page));
+        assert_eq!(negotiation.body.stringify(), basic);
+        assert!(!negotiation.retry(422, "old server", 4, &mut page));
+        negotiation.begin(full.clone(), 5);
+        assert_eq!(negotiation.body.stringify(), basic);
+        negotiation.accepted(&grant);
+        negotiation.begin(full.clone(), 6);
+        assert_eq!(negotiation.body.stringify(), full.stringify());
+        negotiation.accepted(&Json::new());
+        negotiation.begin(full, 7);
+        assert_eq!(negotiation.body.stringify(), basic);
+    }
+
+    #[test]
     fn older_hub_rejects_only_model_week() {
         let mut negotiation = Negotiation::new();
+        negotiation.accepted(&Json::parse(r#"{"subscription_accounts":true,"subscription_usage_models":true}"#).unwrap());
         let mut page = Json::new();
         let body = Json::parse(r#"{"readiness":{"runtimes":{"claude":{"model_weekly":{},"weekly":{}}}},"profiles":[{"runtimes":{"claude":{"model_weekly":{},"five_hour":{}}}}]}"#).unwrap();
         negotiation.begin(body, 0);

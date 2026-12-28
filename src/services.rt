@@ -110,11 +110,15 @@ impl Services {
     }
     pub fn readiness_changed(&mut self) -> bool {
         self.accounts.changed() | self.optional.changed() | self.sizes.collect() |
+            std::mem::take(&mut self.harness.owner.changed) |
             std::mem::take(&mut self.harness.changed) | std::mem::take(&mut self.reach.changed) |
             std::mem::take(&mut self.runtime.changed)
     }
     pub fn screen_wake(&mut self, hint: bool, pushed: bool) { self.optional.wake(hint, pushed); }
     pub fn harness_hint(&mut self, live: bool, config: bool) { self.harness.hint(live, config); }
+    pub fn harness_activity(&mut self, hint: bool, pending: bool, running: &[String], now: u64) {
+        self.harness.owner.activity(hint, pending, running, now);
+    }
     pub fn display(&mut self, config: &Json, attempt: &mut Json) { self.optional.display(config, attempt); }
     pub fn account_hint(&mut self, key: &str) {
         self.runtime.request();
@@ -192,6 +196,8 @@ impl Services {
             self.reach.event(e, self.now);
         } else if id == "svc-harness" {
             self.harness.event(e);
+        } else if id == "svc-harness-actions" {
+            self.harness.owner.event(e, self.now);
         } else if id.starts_with("svc-optional") {
             self.optional.event(e, self.now);
         } else if id.starts_with("svc-auth-") {
@@ -219,6 +225,7 @@ impl Services {
         self.runtime.tick(self.jobs.closing, self.now, &mut actions);
         if !self.jobs.closing && (config.get("synthetic_harness").flag() || self.runtime.configured()) {
             self.harness.tick(self.now, &mut actions);
+            self.harness.owner.tick(config, self.harness.pushed, self.now, &mut actions);
         }
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
         if self.accounts.take_probe() { self.runtime.request(); }
@@ -348,6 +355,10 @@ pub fn request(input: &Json) -> Json {
             "harness_hint" => {
                 state.harness_hint(e.get("live").flag(), e.get("config").flag());
                 state.relays(e.get("pushed").flag());
+            }
+            "harness_activity" => {
+                let running: Vec<String> = e.get("running").list().iter().map(|r| r.text().to_string()).collect();
+                state.harness_activity(e.get("hint").flag(), e.get("pending").flag(), &running, state.now);
             }
             "display" => {
                 let mut attempt = e.get("attempt").clone();

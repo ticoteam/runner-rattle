@@ -13,7 +13,7 @@ fn iso_clock_offsets() {
     assert_eq!(timestamp("2025-02-29T00:00:00Z"), None);
 }
 
-pub(super) fn timestamp(value: &str) -> Option<u64> {
+pub(crate) fn timestamp(value: &str) -> Option<u64> {
     if !value.is_ascii() || value.len() < 20 || value.len() > 40 { return None; }
     for (i, byte) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {
         if value.as_bytes()[i] != byte { return None; }

@@ -59,6 +59,16 @@ If Git fails during automatic task creation, the next turn can retry only an ini
 
 [Hosted storage job 161788565429](https://github.com/ticoteam/runner-rattle/actions/runs/52313159524/job/161788565429) passed the first lanes fixture, including waiting priorities, cancellation, path selection and alias refusals. Directory replacement during a wait, rule digests and failed initialization retry were added later.
 
+The next diagnostic at `daf20b1` passed queued directory replacement and prompt content checks, then failed the saved digest assertion. The fake PI child had never confirmed the session. It now returns the session ID supplied by the runner, so accepted turns can save the digest. The assertion still compares the independently assembled block.
+
+## Low-space session review
+
+[Session review](../src/worktrees/review.rt) requires synthetic_session_checkouts and an explicit low_disk flag under synthetic_session_review. It runs once in a private generated root, scans up to 4096 session directories under projects/sessions and requests at most 500 keys per page from the loopback hub. Duplicate or unrelated records and failed pages prevent cleanup. Missing records and absent timestamps do not qualify. A worker becoming active during a scan cancels that scan.
+
+The local report lists finished tasks first, then tasks belonging to another bot, then the bot's own tasks. Open tasks need an owner and a full day of inactivity. The fixture supplies a synthetic clock and held lanes. Open tasks appear in the report only. Applying cleanup additionally requires a matching registered task path, branch, owner and locally confirmed closure, unchanged policy in runner.json and all ordinary Git and publication checks. One review considers at most ten closed removals. No task branch is deleted. Departed bot cleanup, automatic free-space sensing in this path, saving dirty sessions and removal of open tasks remain gaps.
+
+[The fixture](../tests/worktrees/review.py) uses 1201 generated session folders, including three linked worktrees. A duplicate on the middle page must prevent all removals. A subsequent complete review checks the 500, 500 and 201 page sizes, ordering across pages, the one-day boundary, held and older records, and preservation of a dirty registered checkout and a symlink. This pass began around 14:21 UTC on 2026-12-28.
+
 ## Session checkout sizes
 
 The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_sizes.rs comparison](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/session_sizes.rs) for generated trees under `projects_dir/sessions`. Opt in with `synthetic_session_sizes`. A background thread counts real, immediate session directories for each valid bot, totals allocated 512-byte blocks on the same device, and counts each multiply linked file once per bot. The heartbeat includes the 200 largest bot totals, ordered by bot name for ties. The measurement timestamp travels with the totals. A missing sessions directory produces an empty report. An unreadable subtree or a traversal exceeding the synthetic 200,000-entry budget preserves the previous report.

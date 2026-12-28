@@ -1,0 +1,166 @@
+//! Claude launch decisions from synthetic probe output. No PATH search,
+//! version subprocess, inherited operator configuration or real model query.
+//! Model compatibility data adapted from runner-rs/src/hosts/claude.rs
+//! (c4cf6bd1, Apache-2.0). That file credits the T3 Code model manifest,
+//! revision b3b67b31860d (MIT, copyright 2026 T3 Tools Inc.).
+use super::*;
+
+type Version = (u64, u64, u64);
+
+fn release(word: &str) -> Option<Version> {
+    let (first, rest) = word.split_once('.')?;
+    let (second, third) = rest.split_once('.')?;
+    for n in [first, second, third] {
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    }
+    Some((first.parse().ok()?, second.parse().ok()?, third.parse().ok()?))
+}
+
+fn suffix(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn probe(text: &str) -> Option<Version> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some((before, _)) = lower.split_once("(claude code)") else { continue };
+        if !before.ends_with(' ') && !before.ends_with('\t') { continue; }
+        let Some(mut word) = before.split_whitespace().last() else { continue };
+        if let Some((base, build)) = word.split_once('+') {
+            if !suffix(build) { continue; }
+            word = base;
+        }
+        if let Some((base, preview)) = word.split_once('-') {
+            if !suffix(preview) { continue; }
+            word = base;
+        }
+        if let Some(v) = release(word) { return Some(v); }
+    }
+    None
+}
+
+pub(super) fn allows(config: &Json, patch: u64) -> bool {
+    // The synthetic host with no probe emulates the current fixture CLI.
+    // A probe explicitly returning no version enables no optional flags.
+    if !config.has("synthetic_claude_version") { return true; }
+    probe(config.get("synthetic_claude_version").text()).is_some_and(|v| v >= (2, 1, patch))
+}
+
+pub(super) fn compatible(text: &str) -> Vec<Json> {
+    let version = probe(text);
+    let mut result = Vec::new();
+    for (model, patch) in [
+        ("opus-5-6", 354), ("sonnet-5-6", 354), ("opus-5-5", 280), ("sonnet-5-5", 284),
+        ("fable-5-2", 321), ("fable-5-1", 257), ("fable-5", 169), ("opus-5", 219),
+        ("opus-4-8", 154), ("opus-4-7", 111), ("opus-4-6", 0), ("opus-4-5", 0),
+        ("sonnet-5", 0), ("sonnet-4-6", 0), ("haiku-5-5", 293), ("haiku-4-5", 0),
+    ] {
+        if patch > 0 && version.is_some_and(|v| v < (2, 1, patch)) { continue; }
+        result.push(s(&format!("claude-{model}")));
+    }
+    result
+}
+
+pub(super) fn advice(source: &str, installed: &str) -> Option<String> {
+    for line in source.trim().lines() {
+        let Some(body) = line.strip_prefix("API Error: 400 Claude Code ") else { continue };
+        let Some((first, tail)) = body.split_once(" does not support this model; version ") else { continue };
+        let Some((last, _)) = tail.split_once(" or newer is required.") else { continue };
+        let (Some(reported), Some(required)) = (release(first), release(last)) else { continue };
+        let note = if let Some(own) = probe(installed).filter(|v| *v >= required && *v > reported) {
+            format!("Claude Code {}.{}.{} meets this model's requirement. The refusal names version {}. Check whether an API endpoint or proxy rewrote the version.",
+                own.0, own.1, own.2, first)
+        } else {
+            format!("Update Claude Code on this computer. Version {} cannot run this model, which needs {} or newer.", first, last)
+        };
+        return Some(format!("{} Claude Code said: {}", note, source.trim()));
+    }
+    None
+}
+
+pub(super) fn permission(config: &Json) -> &'static str {
+    let mut restricted = false;
+    let mut automatic = true;
+    for row in config.get("synthetic_claude_settings").list() {
+        let p = row.get("permissions");
+        restricted |= p.get("disableBypassPermissionsMode").text() == "disable";
+        if row.get("disableAutoMode").text() == "disable" || p.get("disableAutoMode").text() == "disable" {
+            automatic = false;
+        }
+    }
+    if !restricted { "bypassPermissions" } else if automatic { "auto" } else { "default" }
+}
+
+fn label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 120 &&
+        value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn environment(h: &mut Host) {
+    let mut env = h.config.get("fixture_env").clone();
+    if !matches!(env, Json::Object(_)) { env = Json::new(); }
+    let search = "TICO_FIXTURE_ENABLE_TOOL_SEARCH";
+    if !env.has(search) { env.set(search, s("true")); }
+    let window = "TICO_FIXTURE_CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+    env.remove(window);
+    let setting = h.config.get("compact_at");
+    let count = if setting.text().is_empty() { setting.number() }
+        else { setting.text().parse::<u64>().unwrap_or(0) };
+    if count > 0 { env.set(window, Json::Text(count.to_string())); }
+    h.config.set("fixture_env", env);
+}
+
+pub(super) fn options(h: &Host, args: &mut Vec<Json>) {
+    let cfg = &h.config;
+    let model = cfg.get("model").text().trim();
+    if !model.is_empty() && model != "default" && !model.starts_with("gpt-") {
+        args.push(s("--model")); args.push(s(model));
+    }
+    let effort = h.effort.trim().to_ascii_lowercase();
+    if allows(cfg, 38) && matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+        args.push(s("--effort")); args.push(s(&effort));
+    }
+    if allows(cfg, 94) {
+        args.push(s("--thinking-display")); args.push(s("summarized"));
+    }
+    let mut settings = obj(vec![("showThinkingSummaries", Json::Flag(true))]);
+    if cfg.get("synthetic_auto_memory").flag() {
+        settings.set("autoMemoryDirectory", s("memory/claude"));
+    }
+    let style = cfg.get("output_style").text().trim();
+    if style != "default" && label(style) { settings.set("outputStyle", s(style)); }
+    args.push(s("--settings"));
+    args.push(s(&crate::turn::pretty(&settings)));
+    let bot = cfg.get("fixture_env").get("HUB_BOT").text();
+    if h.session.is_empty() && allows(cfg, 76) && label(bot) {
+        args.push(s("--name")); args.push(s(&format!("Tico {}", bot)));
+    }
+}
+
+#[test]
+fn own_release_and_model_thresholds() {
+    for input in ["", "v2.1.326 (Claude Code)", "2.1.354", "wrapper 1.2.3"] {
+        assert!(probe(input).is_none());
+        assert_eq!(compatible(input).len(), 16);
+    }
+    assert_eq!(probe("fixture 3.0.0\n 2.1.40-beta.1+test (claude code)"), Some((2, 1, 40)));
+    let old = compatible("2.1.290 (Claude Code)");
+    assert!(old.iter().any(|v| v.text() == "claude-sonnet-5-5"));
+    assert!(!old.iter().any(|v| v.text() == "claude-haiku-5-5"));
+    assert_eq!(compatible("2.1.353 (Claude Code)").len(), 14);
+    assert_eq!(compatible("2.1.354 (Claude Code)").len(), 16);
+}
+
+#[test]
+fn explicit_unknown_version_disables_claude_steering() {
+    let mut h = Host::new();
+    h.active = true;
+    h.provider = "claude".to_string();
+    h.config = Json::new();
+    for version in ["", "wrapper 2.1.999", "2.1.295 (Claude Code)", "v2.1.300 (Claude Code)"] {
+        h.config.set("synthetic_claude_version", s(version));
+        assert!(!h.supports_steer());
+    }
+    h.config.set("synthetic_claude_version", s("wrapper 4.0.0\n2.1.296 (Claude Code)"));
+    assert!(h.supports_steer());
+}

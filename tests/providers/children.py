@@ -24,7 +24,7 @@ SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
 # The child asserts all setup frames before producing a reply. A missing
 # resume flag or an unexpected request therefore fails its synthetic turn.
 CHILD = r'''
-import json, sys
+import json, os, sys
 from pathlib import Path
 provider = Path(__file__).stem
 session = "session-" + provider
@@ -78,6 +78,17 @@ elif provider == "claude":
     request = json.loads(sys.stdin.readline())
     assert request["type"] == "user" and request["uuid"]
     prompt = checked(request["message"]["content"][0]["text"], resumed)
+    if prompt in ("first", "second"):
+        assert args.count("--settings") == 1
+        settings = json.loads(args[args.index("--settings") + 1])
+        assert settings == dict(showThinkingSummaries=True, outputStyle="Concise", autoMemoryDirectory="memory/claude")
+        assert ("--name" in args) == (prompt == "first")
+        if prompt == "first":
+            assert args[args.index("--name") + 1] == "Tico fixture-claude"
+        assert args[args.index("--effort") + 1] == "xhigh"
+        assert args[args.index("--thinking-display") + 1] == "summarized"
+        assert os.environ["TICO_FIXTURE_CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+        assert os.environ["TICO_FIXTURE_ENABLE_TOOL_SEARCH"] == "true"
     emit(type="system", subtype="init", session_id=session)
     if prompt == "steer":
         steer = json.loads(sys.stdin.readline())
@@ -246,6 +257,8 @@ class FakeHub(BaseHTTPRequestHandler):
             if provider == "codex" and prompt == "first":
                 attempt["config"]["fixture_elicitation"] = True
             if provider == "claude" and prompt in ("first", "second"):
+                attempt["config"].update(synthetic_claude_version="2.1.354 (Claude Code)", compact_at=120000,
+                    output_style="Concise", synthetic_auto_memory=True, reasoning_effort="XHIGH")
                 attempt.update(usage_requests=True, usage_request_main=prompt == "first",
                                usage_cache_writes=prompt == "first", usage_cache_write_1h=True)
             if prompt in ("goal", "goal-repeat"):

@@ -5,6 +5,7 @@ mod storage;
 mod git;
 mod rooms;
 mod maintenance;
+mod review;
 mod turns;
 mod rules;
 pub use rules::attach_rules;

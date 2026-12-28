@@ -470,12 +470,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.endswith("/runners/heartbeat"):
             runtime = data["readiness"]["runtimes"]["codex"]
             self.server.reports.append(runtime)
+            if len(self.server.reports) == 1:
+                self.reply(dict(subscription_accounts=True))
+                return
             if "weekly" in runtime or "key" in runtime:
                 field = "weekly" if "weekly" in runtime else "key"
                 path = "body.readiness.StructuredReadiness.runtimes.codex."
                 self.reply(dict(error=dict(detail=path + field + ": Extra input")), 422)
                 return
-            self.reply({})
+            self.reply(dict(subscription_accounts=True))
         elif self.path.endswith("/runner-logins/fixture/report"):
             if data["state"] == "finishing":
                 # Simulate an edit by a separate local fixture. Only profile
@@ -632,7 +635,9 @@ for line in sys.stdin:
         try:
             assert done.wait(10)
             assert completed.wait(12) and released.wait(5)
-            initial, reduced, accepted = hub.reports[:3]
+            before_grant, initial, reduced, accepted = hub.reports[:4]
+            assert not {"weekly", "five_hour", "account"}.intersection(before_grant)
+            assert before_grant["key"] == initial["key"]
             assert "weekly" in initial and "five_hour" in initial
             assert "weekly" not in reduced and "five_hour" not in reduced
             assert reduced["key"] == dict(name="DEMO_API_KEY", source="computer")

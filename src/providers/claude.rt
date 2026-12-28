@@ -19,24 +19,21 @@ fn id(h: &mut Host, req: &Json) -> String {
 fn args(h: &Host) -> Vec<Json> {
     let mut args = vec![s("-p"), s("--input-format"), s("stream-json"), s("--replay-user-messages"),
         s("--output-format"), s("stream-json"), s("--verbose"), s("--include-partial-messages"),
-        s("--setting-sources"), s("project,local"), s("--strict-mcp-config"),
-        s("--permission-mode"), s("bypassPermissions"), s("--disallowedTools"), s("AskUserQuestion")];
+        s("--setting-sources"), s("project,local")];
+    let managed = h.config.get("synthetic_managed_mcp").flag();
+    if !managed { args.push(s("--strict-mcp-config")); }
+    args.push(s("--permission-mode")); args.push(s(version::permission(&h.config)));
+    args.push(s("--disallowedTools")); args.push(s("AskUserQuestion"));
     let servers = mcp::settings(h);
     if !h.config.get("skills_dir").text().is_empty() {
         args.push(s("--add-dir"));
         args.push(h.config.get("skills_dir").clone());
     }
-    if !servers.fields().is_empty() {
+    if !managed && !servers.fields().is_empty() {
         args.push(s("--mcp-config"));
         args.push(s(&obj(vec![("mcpServers", servers)]).stringify()));
     }
-    let model = h.config.get("model").text();
-    if !model.is_empty() && model != "default" && !model.starts_with("gpt-") {
-        args.push(s("--model")); args.push(s(model));
-    }
-    if matches!(h.effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-        args.push(s("--effort")); args.push(s(&h.effort));
-    }
+    version::options(h, &mut args);
     if !h.session.is_empty() {
         args.push(s("--resume")); args.push(s(&h.session));
     } else {
@@ -58,6 +55,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
         // A new process may have restored a different transcript balance.
         // An earlier process's last result is not a saved cost-state receipt.
         if h.turns > 1 { h.cost_state = Json::Null; }
+        version::environment(h);
         let argv = args(h);
         h.start(out, argv);
     }

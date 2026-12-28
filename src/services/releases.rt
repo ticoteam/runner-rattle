@@ -1,9 +1,11 @@
 //! Local, declarative compatibility checks for four synthetic CLI probes.
 //! The service never retrieves, installs or updates a program.
 use crate::json::Json;
+mod actions;
 
 #[derive(Default)]
 pub struct Harness {
+    pub owner: actions::Owner,
     live: bool,
     pub pushed: bool,
     branch: bool,
@@ -67,6 +69,7 @@ impl Harness {
             let wanted = self.required.iter().any(|s| s == name) ||
                 (optional && policy.get("policy").text() != "off");
             policy.set("wanted", Json::Flag(wanted));
+            self.owner.project(name, &mut policy, self.required.iter().any(|s| s == name));
             policies.set(name, policy);
         }
         config.set("harness_versions", policies);
@@ -234,8 +237,11 @@ pub fn report(config: &Json) -> Json {
     let mut result = Json::new();
     for (kind, policy) in config.get("harness_versions").fields() {
         let (id, label, _) = defaults(kind);
-        let probe = config.get("runtimes").get(kind);
-        let Some(check) = evaluation(kind, probe, policy) else { continue };
+        let mut probe = config.get("runtimes").get(kind).clone();
+        if config.get("synthetic_harness").flag() && policy.has("_fixture_version") {
+            probe.set("version", policy.get("_fixture_version").clone());
+        }
+        let Some(check) = evaluation(kind, &probe, policy) else { continue };
         let present = probe.get("installed").flag();
         let managed = present && policy.get("managed").flag();
         let pinned = policy.get("policy").text() == "pinned";
@@ -257,10 +263,15 @@ pub fn report(config: &Json) -> Json {
         row.set("version", Json::Text(probe.get("version").text().chars().take(100).collect()));
         row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
         row.set("wanted", Json::Flag(policy.get("wanted").flag()));
-        row.set("state", Json::string("idle"));
-        row.set("detail", check.get("detail").clone());
+        if config.get("synthetic_harness").flag() && policy.get("_waiting").flag() {
+            row.set("state", Json::string("updating"));
+            row.set("detail", Json::string("Waiting for an idle session"));
+        } else {
+            row.set("state", Json::string("idle"));
+            row.set("detail", check.get("detail").clone());
+        }
         row.set("update_available", Json::Flag(managed && check.get("newer").flag() && !check.get("held").flag()));
-        super::ready::controls(probe, &mut row);
+        super::ready::controls(&probe, &mut row);
         result.set(id, row);
     }
     result

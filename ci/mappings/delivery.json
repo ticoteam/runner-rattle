@@ -122,6 +122,8 @@
   "src/worktrees.rs:6093": ["tests/worktrees/conflicts.py", "non-UTF-8 conflict bytes survive removal request"],
   "src/sessions.rs:3991": ["tests/worktrees/lanes.py", "a real local ref conflict prevents task creation without main checkout fallback, retry requires empty path and unchanged base, no timeout simulation"],
   "src/sessions.rs:4212": ["tests/worktrees/run.py", "separate room copy and replaced destination safeguards"],
+  "src/sessions.rs:4262": ["tests/worktrees/review.py", "1201 generated directories yield exact 500, 500, 201 loopback request pages and a malformed page blocks cleanup"],
+  "src/sessions.rs:4284": ["tests/worktrees/review.py", "globally orders finished, other and owned idle tasks with held lanes, missing times and day cutoff, retains open and dirty checkouts"],
   "src/sessions.rs:4361": ["tests/worktrees/run.py", "discard cannot follow a symlink inside the room"],
   "src/sessions.rs:4398": ["tests/worktrees/run.py", "replaced room retained until original inode restored"],
   "src/sessions.rs:4431": ["tests/services/placement.py", "person chat in a managed copy stages the next revision after a recent fetch"],

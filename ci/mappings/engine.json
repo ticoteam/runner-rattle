@@ -4,6 +4,7 @@
   "src/runner.rs:2245": ["tests/outage.py", "first request reports sanitized surviving faults before the assignments read, even when both endpoints fail"],
   "src/runner.rs:2322": ["tests/negotiation.py", "capacity rejection recognized separately from nested readiness names, including a mixed refusal"],
   "src/runner.rs:2333": ["src/engine/negotiation.rt", "older_hub_rejects_only_model_week checks readiness and profile usage after a scoped rollback"],
+  "src/runner.rs:2346": ["src/engine/negotiation.rt", "accounts_require_a_current_grant checks default suppression, grant, two ordered rollback steps and renewed opt-in"],
   "src/runner.rs:2529": ["tests/negotiation.py", "mixed checks start_places rejection, retry on the legacy protocol then a lane-aware claim without the flag"],
   "src/runner.rs:2563": ["src/cli/sizing.rt", "owner limit, absent or null limit and machine capacity. Mixed loopback checks the fresh capacity offer"],
   "src/runner.rs:2605": ["tests/integration.py", "same key and body after lost claim response, subsequent concurrent turns"],

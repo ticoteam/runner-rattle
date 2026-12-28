@@ -170,6 +170,66 @@ def harness_schedule(root):
     print("Services harness default, assignment sharing and branch reread passed")
 
 
+def harness_labels(root):
+    policy = dict(managed=True, latest="2.1.380")
+    cli = dict(installed=True, version="2.1.360", authenticated="ready")
+    settings = dict(config, synthetic_harness=True, harness_versions=dict(claude=policy),
+                    runtimes=dict(claude=cli))
+    active = event("harness_activity", running=["claude"])
+    idle = event("harness_activity")
+    view = event("readiness")
+    pin = dict(id="lock", synthetic=True, action="pin", harness="claude-code")
+    owner = "svc-harness-actions"
+
+    def reports(events, fixture=settings, bots=()):
+        rows = run(root, events, settings=fixture, bots=bots)["states"]
+        snapshots = [row["actions"][0]["harnesses"] for op, row in zip(events, rows) if op == view]
+        messages = [a["body"]["state"] for row in rows for a in row["actions"]
+                    if a.get("id") == owner and a.get("tag", "").startswith("report-")]
+        return snapshots, messages
+
+    def action(row):
+        return answer("actions", dict(actions=[row, row, dict(row, id="skip", synthetic=False)],
+                                      choices={"claude-code": False, "pi": True}), child=owner)
+
+    def versions(rows):
+        return [r["claude-code"]["version"] for r in rows]
+
+    # Labels wait for a pending claim or any unknown host. An active Claude
+    # turn keeps the automatic change warm for an hour after it ends.
+    rows, _ = reports([dict(idle, pending=True), tick(), view, dict(active, running=["unknown"]),
+                       tick(1), view, idle, tick(2), view])
+    assert versions(rows) == ["2.1.360", "2.1.360", "2.1.380"]
+    rows, _ = reports([active, tick(), dict(idle, at_ms=1000), tick(3600999), view, tick(3601000), view])
+    assert versions(rows) == ["2.1.360", "2.1.380"]
+    assert rows[0]["claude-code"]["state"] == "updating"
+    rows, _ = reports([active, tick(), tick(172800000), view, dict(idle, at_ms=172800001),
+                       tick(172800001), view])
+    assert versions(rows) == ["2.1.360", "2.1.380"]
+
+    bot = dict(assignment, config=dict(runtime="pi", task_model=dict(runtime="claude", model="demo")))
+    unpin = dict(pin, id="release", action="unpin")
+    rows, messages = reports([active, tick(), action(pin), tick(1), view,
+        answer("report-lock", {}, 503, owner), tick(2000), tick(2001), answer("report-lock", {}, child=owner),
+        idle, tick(3602000), view, action(unpin), tick(3602001), view], bots=[bot])
+    assert messages == ["done", "done", "done"]
+    assert versions(rows) == ["2.1.360", "2.1.360", "2.1.380"]
+    assert rows[0]["claude-code"]["wanted"] and rows[0]["claude-code"]["pin"] == "2.1.360"
+    assert rows[0]["claude-code"]["state"] == "idle" and not rows[-1]["claude-code"]["pinned"]
+    update = dict(pin, id="change", action="update")
+    rows, messages = reports([active, tick(), action(update), tick(1), view,
+        answer("report-change", {}, child=owner), dict(idle, at_ms=2), tick(2), view])
+    assert messages == ["running", "done"] and versions(rows) == ["2.1.360", "2.1.380"]
+    unmanaged = dict(settings, harness_versions=dict(claude=dict(policy, managed=False)))
+    rows, messages = reports([tick(), action(update), tick(1), view], unmanaged)
+    assert messages == ["failed"] and versions(rows) == ["2.1.360"]
+    assert rows[0]["claude-code"]["source"] == "path" and rows[0]["pi"]["wanted"]
+    held = dict(settings, harness_versions=dict(claude=dict(policy, broken=["2.1.380"])))
+    rows, _ = reports([tick(), view], held)
+    assert versions(rows) == ["2.1.360"] and "held back" in rows[0]["claude-code"]["detail"]
+    print("Synthetic harness versions waited for idle and accepted only scoped owner actions")
+
+
 def mcp_probes(root):
     folder = root / "bots" / "bot-checks"
     folder.mkdir()
@@ -773,6 +833,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     readiness(root)
     versions(root)
     harness_schedule(root)
+    harness_labels(root)
     mcp_probes(root)
     summary(root)
     extra_checks(root)

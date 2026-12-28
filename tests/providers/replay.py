@@ -924,6 +924,59 @@ def pi_protocol(program, case):
         compare(event.get("limit"), category == "429", "gateway limit")
 
 
+def claude_flags(program, case):
+    patch = {"wrapper": -1, "older": 37, "effort": 38, "name": 76, "display": 94}.get(case, 354)
+    version = "wrapper 2.1.999" if patch < 0 else f"wrapper 3.0.1\n2.1.{patch}-rc.1 (Claude Code)"
+    env = dict(HUB_BOT="fixture")
+    if case == "managed":
+        env["TICO_FIXTURE_ENABLE_TOOL_SEARCH"] = "false"
+    policy = []
+    if case in ("managed", "auto"):
+        policy.append(dict(permissions=dict(disableBypassPermissionsMode="disable")))
+    if case == "managed":
+        policy.append(dict(disableAutoMode="disable"))
+    model = "gpt-example" if case == "older" else " claude-opus-5 "
+    config = dict(synthetic_claude_version=version, synthetic_claude_settings=policy,
+                  synthetic_managed_mcp=case == "managed", fixture_env=env, effort=" XHIGH ", model=model,
+                  compact_at="150000" if case == "display" else "auto", output_style="default",
+                  session_id="old" if case == "resume" else "", fork_from="old" if case == "fork" else "",
+                  mcp_servers=[dict(name="fixture", transport="http", url="http://127.0.0.1:8911/mcp",
+                                    headers=dict(Authorization="fixture-withheld"))])
+    with fake(program, "claude", **config) as host:
+        actions = host.send("turn", prompt="fixture-withheld")
+        spawned, = [action for action in actions if action["op"] == "spawn"]
+        args = spawned["args"]
+        check("fixture-withheld" not in json.dumps(args), "hidden request in launch")
+
+        def option(key, wanted):
+            compare(args.count(key), int(wanted is not None), key + " count")
+            if wanted is not None:
+                compare(args[args.index(key) + 1], wanted, key)
+
+        option("--permission-mode", {"managed": "default", "auto": "auto"}.get(case, "bypassPermissions"))
+        option("--model", None if case == "older" else "claude-opus-5")
+        option("--name", "Tico fixture" if patch >= 76 and case != "resume" else None)
+        option("--effort", "xhigh" if patch >= 38 else None)
+        option("--thinking-display", "summarized" if patch >= 94 else None)
+        option("--settings", json.dumps(dict(showThinkingSummaries=True)))
+        compare("--fork-session" in args, case == "fork", "fork only")
+        for key in ("--mcp-config", "--strict-mcp-config"):
+            compare(key in args, case != "managed", "managed integration")
+        scope = spawned["env"]
+        compare(scope.get("TICO_FIXTURE_ENABLE_TOOL_SEARCH"), "false" if case == "managed" else "true", "search")
+        compare(scope.get("TICO_FIXTURE_CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+                "150000" if case == "display" else None, "compact threshold")
+        if case in ("proxy", "older"):
+            refusal = "API Error: 400 Claude Code 2.1.30 does not support this model; version 2.1.94 or newer is required."
+            host.incoming(dict(type="result", subtype="success", is_error=True, result=refusal))
+            host.send("exit", code=1)
+            error, = [e for e in host.events if e["kind"] == "turn_failed"]
+            compare(error.get("code"), "unsupported_version", "version refusal")
+            note = error["error"]
+            check(("proxy" if case == "proxy" else "Update Claude Code") in note, "version advice")
+            check(note.endswith(refusal), "reported version retained")
+
+
 def claude_stream(program, case):
     with fake(program, "claude", keep=True) as host:
         host.send("turn", prompt="main")
@@ -1363,6 +1416,8 @@ def main(program, fixtures=None):
     cases += [("claude/held/" + k, claude_held, k) for k in ("ambient", "awaited", "follow", "ordinary")]
     cases += [("claude/stream/" + k, claude_stream, k) for k in
               ("activity", "progress", "boundary", "early", "labels", "server")]
+    cases += [("claude/flags/" + k, claude_flags, k) for k in
+              ("wrapper", "older", "effort", "name", "display", "resume", "fork", "managed", "auto", "proxy")]
     cases += [("native_controls/" + k, native_controls, k) for k in
               ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
                "managed", "review", "missing", "other_refusal")]

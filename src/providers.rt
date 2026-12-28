@@ -19,6 +19,11 @@ mod pi;
 mod permissions;
 mod progress;
 mod usage;
+mod version;
+
+pub(crate) fn supported_claude_models(version: &str) -> Vec<Json> {
+    version::compatible(version)
+}
 
 pub(crate) fn claude_windows(info: &Json) -> Vec<Json> {
     claude::rate_windows(info)
@@ -156,7 +161,7 @@ impl Host {
         match self.provider.as_str() {
             "codex" => self.accepted_turn,
             "antigravity" => acp::steerable(self),
-            "claude" => !self.config.has("echo") || self.config.get("echo").flag(),
+            "claude" => version::allows(&self.config, 296) && (!self.config.has("echo") || self.config.get("echo").flag()),
             "pi" => true,
             _ => false,
         }

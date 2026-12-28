@@ -14,7 +14,7 @@ supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
 plan = dict(synthetic=True, id="demo", runtime="claude", kind="claude_login", revision=1)
 job = dict(id="hold", bot="fixture", prompt="hello", lease_seconds=60,
            config=dict(runtime="claude"), synthetic_subscription=plan)
-accepted = dict(subscription_usage_sources=True, subscription_usage_attempts=True,
+accepted = dict(subscription_accounts=True, subscription_usage_sources=True, subscription_usage_attempts=True,
                 subscription_usage_models=True)
 config = dict(runner_id="sim", synthetic_accounts=True, fixture_epoch_s=1760000000,
               runtimes=dict(claude=dict(installed=True, authenticated="missing"),

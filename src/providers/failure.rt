@@ -109,22 +109,6 @@ fn cooldown(text: &str, now: u64) -> Option<Json> {
     if super::null(&stamp) { None } else { Some(stamp) }
 }
 
-fn version(text: &str) -> bool {
-    let mut pieces = text.split('.');
-    for _ in 0..3 {
-        let Some(piece) = pieces.next() else { return false };
-        if piece.is_empty() || !piece.bytes().all(|b| b.is_ascii_digit()) { return false; }
-    }
-    pieces.next().is_none()
-}
-
-fn obsolete(text: &str) -> bool {
-    let Some(after) = text.strip_prefix("API Error: 400 Claude Code ") else { return false };
-    let Some((current, rest)) = after.split_once(" does not support this model; version ") else { return false };
-    let Some((needed, _)) = rest.split_once(" or newer is required.") else { return false };
-    version(current) && version(needed)
-}
-
 pub(super) fn claude(h: &super::Host, event: &mut Json) {
     let last = h.pending.last().unwrap_or(&Json::Null);
     let status = last.get("api_error_status").number();
@@ -142,8 +126,9 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
         event.set("code", s("authentication_failed"));
         event.set("auth_rejected", Json::Flag(true));
         event.set("retryable", Json::Flag(false));
-    } else if status == 400 && obsolete(text) {
+    } else if let Some(note) = super::version::advice(text, h.config.get("synthetic_claude_version").text()) {
         rejected(event, "unsupported_version");
+        event.set("error", Json::Text(note));
     } else if gateway || status == 429 || status == 529 || (blocked && status == 0) ||
         status == 402 || credit(text) || credit(fallback) || super::limit(text) {
         event.set("class", s("usage_limit"));

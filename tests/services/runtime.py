@@ -38,6 +38,7 @@ class Hub(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             self.server.reports.append(body["readiness"])
+            return self.reply(dict(subscription_accounts=True))
         self.reply({})
 
 
@@ -67,6 +68,9 @@ def exercise(root, server, legacy):
         assert server.asked
         assert "account" not in rows["codex"]
         assert rows["claude"]["account"]["email"] == "demo@example.test"
+        assert "claude-fable-5-1" in rows["claude"]["models"]
+        assert "claude-fable-5-2" not in rows["claude"]["models"]
+        assert "claude-opus-5-6" not in rows["claude"]["models"]
         assert rows["claude"]["account"]["checked_at"].startswith("2025-10-09T08:53:")
         assert server.reports[-1]["bots"]["relationship-worker"]["ready"]
         assert rows["antigravity"]["listed_models"] == [
@@ -105,7 +109,8 @@ elif op == "initialize":
         dict(resolvedModel="demo",displayName="Demo",supportedEffortLevels=["high"]),
         dict(resolvedModel="older",overflow=True)]))
 elif kind == "claude":
-    reply.update(loggedIn=True, email="demo@example.test", subscriptionType="Pro")
+    reply.update(loggedIn=True, email="demo@example.test", subscriptionType="Pro",
+                 version="2.1.320 (Claude Code)")
 print(json.dumps(reply))
 """)
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:

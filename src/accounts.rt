@@ -7,6 +7,7 @@ mod windows;
 mod catalog;
 pub use windows::{subscribed, window, Window};
 mod credits;
+pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
 mod work;

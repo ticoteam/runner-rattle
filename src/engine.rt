@@ -339,6 +339,7 @@ impl Engine {
         match r.purpose {
             "faults" => {}
             "heartbeat" if reply.ok() => {
+                self.negotiation.accepted(body);
                 let mut grants = Json::new();
                 for key in ["voice_inputs_v1", "relay_hints_v1"] {
                     let sent = self.negotiation.body.get("capabilities").list().iter().any(|v| v.text() == key);
@@ -505,6 +506,20 @@ impl Engine {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
             self.services.harness_hint(self.events.live(), self.events.take("config"));
+            if self.config.has("harness_versions") {
+                let mut active = Vec::new();
+                for w in &self.workers {
+                    for attempt in std::iter::once(&w.attempt).chain(w.fallback.iter()) {
+                        let runtime = match attempt.get("config").get("runtime").text() {
+                            "claude-code" | "claude_code" => "claude",
+                            "agy" => "antigravity",
+                            name => name,
+                        };
+                        if !active.iter().any(|r| r == runtime) { active.push(runtime.to_string()); }
+                    }
+                }
+                self.services.harness_activity(self.events.take("harness"), self.claim.is_some(), &active, now);
+            }
             self.services.screen_wake(self.events.take("screen"), self.events.screen_pushed());
             if self.services.readiness_changed() { self.beat = now; }
             for key in ["logins", "refresh", "claude_logins", "keys"] {

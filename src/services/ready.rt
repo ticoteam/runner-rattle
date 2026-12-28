@@ -349,6 +349,9 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
             let names = models.iter().filter(|m| !m.text().is_empty()).take(50)
                 .map(|m| bounded(m.text(), 200)).collect();
             runtime.set("models", Json::List(names));
+        } else if name == "claude" && probe.get("installed").flag() && probe.has("probe") {
+            let compatible = crate::providers::supported_claude_models(probe.get("version").text());
+            runtime.set("models", Json::List(compatible));
         }
         controls(probe, &mut runtime);
         let own = login_summary(config, assignments, name, probe, &mut runtime);
