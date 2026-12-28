@@ -4,7 +4,7 @@ from pathlib import Path
 
 def build_id():
     names = ["BUILD.bazel", "MODULE.bazel", ".bazelversion", "ci/stamp.py",
-             "supervisor.py", "child_reaper.py", "sqlite_bridge.py"]
+             "supervisor.py", "child_reaper.c", "ci/reaper.sh", "sqlite_bridge.py"]
     files = [Path(name) for name in names]
     for folder in ("src", "proofs", "specs", "lemmas", "harnesses"):
         files.extend(p for p in Path(folder).rglob("*") if p.is_file())

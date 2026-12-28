@@ -67,6 +67,7 @@ def behavior_edit(expected):
 
 
 def profile():
+    phase("compile-reaper", "bash", "ci/reaper.sh")
     phase("fetch", *bazel, "fetch", repo, "//:runner_test", "//:optimized")
     build("clean-debug", "debug", "//:runner")
     debug = inspect("bazel-bin/runner", "debug")
@@ -86,6 +87,7 @@ def profile():
 
 
 def runtime():
+    phase("compile-reaper", "bash", "ci/reaper.sh")
     build("runtime-build", "runtime", "//:optimized")
     path = "bazel-bin/runner.optimized"
     phase("runtime-suite", "bash", "ci/test.sh", path, "reference")

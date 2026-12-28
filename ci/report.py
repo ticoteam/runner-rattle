@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 
 ROUNDS = set(range(1, 6))
-BUILDS = ("launcher", "fetch", "clean-debug", "noop", "unit", "suite", "incremental-edit",
+BUILDS = ("launcher", "compile-reaper", "fetch", "clean-debug", "noop", "unit", "suite", "incremental-edit",
           "proofs", "clean-optimized", "optimized-suite")
 LOADS = [(n, p) for n in (1, 10, 30) for p in ("adaptive", "fixed")]
 

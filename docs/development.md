@@ -97,4 +97,7 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D6 13:15–13:17 | [23e35e3](https://github.com/ticoteam/runner-rattle/actions/runs/52302766109/job/161753455905) | All three barrier loads passed. At 30 simultaneous children, per-attempt Python reapers account for 85.8% of non-provider runner and adapter PSS. [Frozen performance evidence](performance.md) retains this host overhead. Plan a smaller Linux process helper as an independent iteration. |
 | D7 13:17 | Continuity and placement | Add private ACP thread receipts, missing Claude session recovery, refused-transcript handling, per-turn fetch freshness, session worktree sizes and 3,000-event restart coverage. Keep the previous runner for the D6 measurement. |
 
+| D7 13:17–13:19 | [43c8758](https://github.com/ticoteam/runner-rattle/actions/runs/52303162760/job/161754803428) | Wire and process samples passed. 30 Python reapers used 126,514 KiB PSS. |
+| D8 13:19 | Native helper experiment | Same application sources as D7. Replace the per-child Python helper with a narrowly scoped Linux C subreaper. Preserve independent child trees, signals and status receipts. Account for compilation as its own phase. Awaiting hosted comparison. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.

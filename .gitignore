@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 /results-private/
 /source_id.bzl
+/.fixture-reaper

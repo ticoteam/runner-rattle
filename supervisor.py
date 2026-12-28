@@ -13,7 +13,9 @@ import subprocess
 import sys
 import threading
 import sqlite_bridge
-import child_reaper
+
+REAPER = Path(__file__).resolve().with_name(".fixture-reaper")
+REAPER_SIGNALS = {signal.SIGCHLD, signal.SIGINT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2}
 
 PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
              "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite"}
@@ -98,11 +100,11 @@ def launch(root, cwd, script, args, env, record):
         status = os.open(record,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     read, notify = os.pipe() if script.name == "job.py" else (-1, -1)
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, child_reaper.MASK)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, REAPER_SIGNALS)
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-S", str(Path(child_reaper.__file__).resolve()),
-             str(os.getpid()), str(status), str(notify), str(script), *args], cwd=cwd,
+            [REAPER, str(os.getpid()), str(status), str(notify), sys.executable, "-I",
+             str(script), *args], cwd=cwd,
             pass_fds=tuple(fd for fd in (status, notify) if fd >= 0), env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             text=True, encoding="utf8", errors="replace")
