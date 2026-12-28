@@ -16,9 +16,6 @@ pub use workload::command;
 const SECOND: u64 = 1_000_000;
 const BODY_LIMIT: usize = 1_800_000;
 const MAX_ROWS: usize = 100;
-// The shortest retry matches the shortest upload window.
-const RETRY_MIN_MS: u64 = 50;
-const RETRY_MAX_MS: u64 = 60_000;
 
 // Read the optional delay after a failed upload, in whole milliseconds. A
 // present but unusable value is an error, never a silent default.
@@ -29,8 +26,8 @@ pub fn retry_ms(config: &Json) -> Result<Option<u64>, String> {
         _ => None,
     };
     match value {
-        Some(ms) if ms >= RETRY_MIN_MS && ms <= RETRY_MAX_MS => Ok(Some(ms)),
-        _ => Err(format!("upload_retry_ms must be a whole number from {RETRY_MIN_MS} to {RETRY_MAX_MS}")),
+        Some(ms) if bounds::valid_delay(ms) => Ok(Some(ms)),
+        _ => Err("upload_retry_ms must be a whole number from 50 to 60000".to_string()),
     }
 }
 
@@ -500,8 +497,7 @@ impl Outbox {
                 // journal write will checkpoint the highest accepted sequence.
                 return !self.rows.is_empty() || self.checkpoint();
             }
-        } else if self.completion.is_some() && status >= 400 && status < 500
-            && status != 429 {
+        } else if bounds::retire_failure(self.completion.is_some(), status) {
             self.historical = self.save("historical", Json::Flag(true));
             return false;
         }

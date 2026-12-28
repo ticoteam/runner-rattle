@@ -8,7 +8,7 @@ The pinned [standard library rule](https://github.com/anthropics/rattle/blob/323
 
 ## Reviewable obligations
 
-The crate root uses Rattle's Rust dialect. Seven plain Rattle modules define thirty-two total functions. The D76 build included twenty-nine. The [D96 test crate](https://github.com/ticoteam/runner-rattle/actions/runs/52355284847/job/161933451815) including the three additional functions passed its proof build step at 18:20:10 UTC. Application and runtime results are recorded separately. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
+The crate root uses Rattle's Rust dialect. Seven plain Rattle modules now define thirty-four total functions. D113 adds two delivery predicates with proof attempts pending. The D76 build included twenty-nine. The [D96 test crate](https://github.com/ticoteam/runner-rattle/actions/runs/52355284847/job/161933451815) including the three additional functions passed its proof build step at 18:20:10 UTC. Application and runtime results are recorded separately. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
 
 | Source and operation | Claim to check for all inputs | Independent exercise |
 | --- | --- | --- |
@@ -50,3 +50,13 @@ The [checked script](../ci/checked.sh) measures the proof build, debug build, un
 ## Additional adapter boundary for ACP
 
 D27 adds an opt-in read-only query of a synthetic Antigravity step database. The supervisor accepts a generated state directory and session label. The bridge reads a bounded private file, deserializes it in memory and returns either a cursor or a limited list of step kinds and a final payload fragment. SQL, file validation, decoding, shell and Python execution remain outside the proof boundary. Rattle decides whether a particular turn should continue after a late 404 or report the final error. No provider installation is consulted.
+
+### Delivery follow-up after the maintenance exercise
+
+The two D113 predicates check the closed interval of allowed retry delays
+and the decision to retire a client error after compatibility branches have
+run. The latter requires a saved completion and a status in 400 through 499
+other than 429. The deterministic exercise checks both states with all
+codes 0 through 600 and the maximum unsigned value. The obligations exclude
+JSON parsing, the milliseconds conversion, the storage write and actual
+delivery timing. They were added separately from the timed worker edit.

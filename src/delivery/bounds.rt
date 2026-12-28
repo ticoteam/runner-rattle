@@ -2,6 +2,31 @@
 #![dialect(Rattle)]
 
 #[total]
+pub fn valid_delay(ms: u64) -> bool
+    ensures lower { result ≡ true → 50 ≤ ms }
+    ensures upper { result ≡ true → ms ≤ 60000 }
+    ensures complete { 50 ≤ ms → ms ≤ 60000 → result ≡ true }
+{
+    if ms < 50 { return false; }
+    ms <= 60000
+}
+
+// Called only after any supported compatibility retry or split.
+#[total]
+pub fn retire_failure(saved: bool, status: u64) -> bool
+    ensures sealed { result ≡ true → saved ≡ true }
+    ensures client { result ≡ true → 400 ≤ status × status < 500 }
+    ensures throttled { status ≡ 429 → result ≡ false }
+    ensures before { saved ≡ true → 400 ≤ status → status < 429 → result ≡ true }
+    ensures after { saved ≡ true → 429 < status → status < 500 → result ≡ true }
+{
+    if !saved { return false; }
+    if status < 400 { return false; }
+    if status == 429 { return false; }
+    status < 500
+}
+
+#[total]
 pub fn window(requested: u64) -> u64
     ensures exact { result ≡ specs.upload_window requested }
     ensures { 50000 ≤ result × result ≤ 1000000 }

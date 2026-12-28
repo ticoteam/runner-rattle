@@ -555,6 +555,15 @@ fn retention(directory: &str) {
 }
 
 fn retry_config() {
+    for n in [0, 1, 49, 50, 51, 999, 1000, 59_999, 60_000, 60_001, u64::MAX] {
+        assert_eq!(super::bounds::valid_delay(n), (50..=60_000).contains(&n));
+    }
+    for saved in [false, true] {
+        for status in (0..=600).chain([u64::MAX]) {
+            assert_eq!(super::bounds::retire_failure(saved, status),
+                saved && (400..500).contains(&status) && status != 429);
+        }
+    }
     let read = |raw: &str| super::retry_ms(&Json::parse(raw).unwrap());
     assert_eq!(read("{}").unwrap(), None);
     assert_eq!(Load::configured(None).retry_us, SECOND);

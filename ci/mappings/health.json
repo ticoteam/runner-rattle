@@ -1,4 +1,5 @@
 {
+  "src/perf.rs:826": ["tests/services/mac_metrics.py","synthetic macOS ps, vm_stat, CPU time and swap units"],
   "src/idle_load.rs:353": ["tests/health.py", "idle basename punctuation"],
   "src/idle_load.rs:369": ["tests/health.py", "idle threshold equality"],
   "src/idle_load.rs:381": ["tests/health.py", "idle per-name maxima and exclusions"],
