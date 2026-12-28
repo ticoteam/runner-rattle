@@ -17,4 +17,11 @@ export MEASURE_FLAVOR=diagnostic
 python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
 python3 ci/resources.py unit "$out/unit" --test-threads=1
 python3 ci/resources.py compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
-python3 ci/resources.py suite bash ci/test.sh "$out/runner" "$PWD/reference"
+failed=0
+python3 ci/resources.py suite bash ci/test.sh "$out/runner" "$PWD/reference" || failed=1
+if [[ ${PACE_CONTROL:-false} == true ]]; then
+    for size in 1 10 30 0; do
+        python3 ci/resources.py "elapsed-$size" python3 ci/paced.py "$out/runner" "$size" adaptive 1 || failed=1
+    done
+fi
+exit "$failed"

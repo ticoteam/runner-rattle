@@ -1,0 +1,44 @@
+//! Voice protocol strings adapted from ticoteam/tico c4cf6bd113,
+//! runner-rs/src/execute/voice.rs (Apache-2.0). The clock and notification
+//! state machine live at the worker boundary. No audio service is contacted.
+use super::*;
+
+pub fn primer(raw: &str, header: &str, codex: bool) -> String {
+    let mut body = if header.trim().is_empty() { raw.to_string() }
+        else if let Some((head, last)) = raw.rsplit_once("\n\n") {
+            format!("{}\n\n{}\n\n{}", head.trim_end(), header.trim(), last)
+        } else { format!("{}\n\n{}", header.trim(), raw) };
+    let brief = "answer in one or two short spoken sentences";
+    if codex && !body.to_lowercase().contains(brief) {
+        body = format!("For call replies, {}.\n{}", brief, body);
+    }
+    body
+}
+
+pub fn question(turn: &Json, stamp: &mut String) -> Result<String, String> {
+    let notes = text(turn, "notes");
+    let mut digest = Json::op("sha256");
+    digest.set("text", Json::string(notes));
+    let result = crate::process::exchange(&digest)?;
+    let current = text(&result, "hex");
+    if current.len() != 64 { return Err("Cannot verify voice notes".to_string()); }
+    let utterance = format!("Participant utterance:\n{}", text(turn, "text"));
+    if stamp.as_str() == current { return Ok(utterance); }
+    *stamp = current.to_string();
+    Ok(format!("Updated call notes (context only):\n{}\n\n{}", notes, utterance))
+}
+
+pub fn answer(spoken: &str, result: &str) -> String {
+    let first = spoken.trim();
+    let last = result.trim();
+    if last.starts_with(first) { last.to_string() }
+    else if first.ends_with(last) { first.to_string() }
+    else { format!("{}\n\n{}", first, last) }
+}
+
+#[test]
+fn sentence_join_preserves_spoken_prefix() {
+    assert_eq!(answer("hello", "hello there"), "hello there");
+    assert_eq!(answer("one two", "two"), "one two");
+    assert_eq!(answer("one", "two"), "one\n\ntwo");
+}

@@ -3,6 +3,7 @@
 mod worker;
 mod inputs;
 mod goals;
+mod voice;
 mod negotiation;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
@@ -175,6 +176,7 @@ impl Engine {
         }
         let thread = attempt.get("thread_id").text();
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && crate::events::voice_call(&attempt).is_empty()
             && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
             && !attempt.get("lane").text().starts_with("entity:")
             && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
@@ -359,14 +361,21 @@ impl Engine {
                 }
                 let permitted = !s.get("lost").flag() && !s.get("stopped").flag() &&
                     !self.stopping && !state.get("draining").flag();
-                w.poll_goal(now, &self.hub, permitted && !w.interrupted);
+                let call_id = crate::events::voice_call(&w.attempt);
+                let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);
+                let interval = self.events.interval(&w.aid, call_id);
+                if w.voice.enabled() && w.started {
+                    w.poll_voice(now, &self.hub, permitted && !w.interrupted, wake, interval);
+                } else if !w.voice.enabled() {
+                    w.poll_goal(now, &self.hub, permitted && !w.interrupted);
+                }
                 let input_pending = w.settle_inputs(now, &self.hub, permitted);
                 if input_pending {
                     // Continue lease and upload work until control delivery settles.
                 } else if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
                     if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
                 } else if w.completion.has("outcome") {
-                    let park = w.keep && !w.exited && !s.get("lost").flag() && !self.stopping &&
+                    let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     let finished = w.finish(now, park)?;
                     self.lifecycle.apply(&finished);
@@ -380,9 +389,7 @@ impl Engine {
                     }
                     self.next_claim = now;
                 } else if !s.get("lost").flag() {
-                    let call_id = crate::events::voice_call(&w.attempt);
-                    if self.events.inputs(&w.aid, &w.bot, call_id, now) { w.next_input = now; }
-                    let interval = self.events.interval(&w.aid, call_id);
+                    if wake { w.next_input = now; }
                     drive(w, &self.hub, &mut self.requests, now, interval);
                 }
             }
@@ -451,7 +458,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
             let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
             schedule(queue, "started", aid, call, now);
         }
-    } else if w.started && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
+    } else if w.started && !w.voice.enabled() && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
         !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {
         let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
         schedule(queue, "inputs", aid, call, now);

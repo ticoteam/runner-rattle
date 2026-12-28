@@ -4,6 +4,7 @@ use crate::json::Json;
 mod context;
 pub mod continuity;
 pub mod goals;
+pub mod voice;
 mod labels;
 pub mod sessions;
 

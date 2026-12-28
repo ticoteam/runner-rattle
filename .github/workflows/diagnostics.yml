@@ -24,6 +24,8 @@ jobs:
             runner_support
           persist-credentials: false
       - name: Exercise common syntax and synthetic tests
+        env:
+          PACE_CONTROL: ${{ contains(github.event.head_commit.message, '[pace-check]') }}
         run: bash ci/dialect.sh
       - name: Verify phase accounting and expected failure capture
         if: always()

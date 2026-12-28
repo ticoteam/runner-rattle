@@ -1,0 +1,243 @@
+// Elapsed loopback workload. Each lane has its own pending upload and input
+// request. All SQLite requests share the production supervisor protocol.
+use super::{Clock, EVENTS, Json, Load, NEVER, SECOND, Turn, release, sample};
+use crate::hub::{Call, Hub};
+use crate::state;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::mpsc::{Receiver, Sender, channel, TryRecvError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const DIRECTORY: &str = "state-bench";
+type Emission = (u64, (String, Json));
+
+// Keep the producer independent of blocking fsync and supervisor calls.
+// One producer services all scheduled releases in a single monotonic domain.
+fn emit(clock: Clock, channels: Vec<Sender<Emission>>) {
+    let mut steps = vec![0usize; channels.len()];
+    loop {
+        let mut earliest = NEVER;
+        for (n, i) in steps.iter().enumerate() {
+            earliest = earliest.min(release(n as u64 * 7000, *i));
+        }
+        if earliest == NEVER { return; }
+        let now = clock.wait(earliest);
+        for (n, tx) in channels.iter().enumerate() {
+            let start = n as u64 * 7000;
+            while release(start, steps[n]) <= now {
+                let row = sample(steps[n]);
+                tx.send((clock.read(0), row)).unwrap();
+                steps[n] += 1;
+            }
+        }
+    }
+}
+
+struct Lane {
+    turn: Turn,
+    generated: Vec<u64>,
+    input: Receiver<Emission>,
+    upload: Option<Call>,
+    poll: Option<Call>,
+    uploads: u64,
+    polls: u64,
+    flush_to: u64,
+}
+
+impl Lane {
+    fn new(n: usize, fixed: bool, input: Receiver<Emission>) -> Lane {
+        let mut turn = Turn::new(DIRECTORY, n, fixed);
+        let mut receipt = Json::new();
+        receipt.set("id", Json::string(&turn.queue.aid));
+        state::claim(DIRECTORY, &receipt).unwrap();
+        turn.queue.attach_state().unwrap();
+        state::running(DIRECTORY, &turn.queue.aid).unwrap();
+        Lane { turn, input, generated: Vec::new(), upload: None, poll: None,
+            uploads: 0, polls: 0, flush_to: 0 }
+    }
+
+    fn receive(&mut self, load: &mut Load, clock: &Clock) {
+        if let Some(call) = &mut self.upload {
+            if let Some(reply) = call.poll() {
+                let now = clock.read(0);
+                let ack = reply.body.get("ack_seq").number();
+                let queue = &mut self.turn.queue;
+                assert!(reply.ok() && ack == queue.reserved_end);
+                assert!(queue.reply(now, load, reply.status, &reply.body));
+                self.upload = None;
+                if self.turn.fixed && !queue.idle() {
+                    queue.through = queue.last_seq();
+                }
+            }
+        }
+        if let Some(call) = &mut self.poll {
+            if let Some(reply) = call.poll() {
+                assert!(reply.ok());
+                self.poll = None;
+                self.turn.pass_at = clock.read(0) + SECOND;
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.turn.queue.ack == EVENTS as u64 && self.upload.is_none() && self.poll.is_none()
+    }
+
+    fn step(&mut self, hub: &Hub, load: &mut Load, clock: &Clock) -> u64 {
+        self.receive(load, clock);
+        if self.done() { return NEVER; }
+        let mut batch = Vec::new();
+        while self.generated.len() < EVENTS {
+            match self.input.try_recv() {
+                Ok((at, row)) => {
+                    self.generated.push(at);
+                    batch.push(row);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => panic!("producer stopped prematurely"),
+            }
+        }
+        self.turn.commit(&batch, clock.read(0), clock);
+        let now = clock.read(0);
+        if self.turn.pass_at <= now {
+            self.turn.pass_at = NEVER;
+            self.turn.flush_pass = true;
+            // A later append cannot indefinitely postpone this input poll.
+            self.flush_to = self.turn.queue.last_seq();
+        }
+        if self.turn.flush_pass && self.turn.queue.ack >= self.flush_to {
+            self.turn.flush_pass = false;
+            let path = format!("attempts/{}/inputs", self.turn.queue.aid);
+            self.poll = Some(hub.send(&path, "", "{}"));
+            self.polls += 1;
+        }
+        if self.turn.deadline(now, load) <= now {
+            let request = self.turn.queue.next(now, load, true).unwrap();
+            self.upload = Some(hub.send(&request.path, &request.key, &request.body));
+            self.uploads += 1;
+        }
+        // The nonblocking client writes bytes on its first poll.
+        self.receive(load, clock);
+        if self.done() { return NEVER; }
+        let now = clock.read(0);
+        let due = self.turn.emitted(self.generated.len());
+        let mut wake = (if due <= now { now + 100 } else { due }).min(self.turn.pass_at)
+            .min(self.turn.deadline(now, load));
+        if self.upload.is_some() || self.poll.is_some() { wake = wake.min(now + 500); }
+        if self.turn.flush_pass && self.turn.queue.ack >= self.flush_to { wake = now; }
+        wake
+    }
+
+    fn check(&self) {
+        let queue = &self.turn.queue;
+        assert_eq!(self.generated.len(), EVENTS);
+        assert_eq!(self.turn.writes.len(), EVENTS);
+        assert_eq!(queue.ack, EVENTS as u64);
+        assert!(queue.idle() && !queue.failed());
+        let mut journal = 0;
+        let file = fs::read_to_string(format!("{DIRECTORY}/{}.outbox", queue.aid)).unwrap();
+        for line in file.lines() {
+            let record = Json::parse(line).unwrap();
+            if record.get("op").text() == "events" {
+                for row in record.get("data").list() {
+                    let (kind, payload) = sample(journal);
+                    journal += 1;
+                    assert_eq!(row.get("seq").number(), journal as u64);
+                    assert_eq!(row.get("kind").text(), kind.as_str());
+                    assert_eq!(row.get("payload").stringify(), payload.stringify());
+                }
+            }
+        }
+        assert_eq!(journal, EVENTS);
+        let mut count = 0;
+        loop {
+            let page = state::event_page(DIRECTORY, &queue.aid, count as u64).unwrap();
+            if page.is_empty() { break; }
+            for row in page {
+                let (kind, payload) = sample(count);
+                count += 1;
+                assert_eq!(row.get("seq").number(), count as u64);
+                assert_eq!(row.get("kind").text(), kind.as_str());
+                assert_eq!(row.get("payload").text(), payload.stringify().as_str());
+            }
+        }
+        assert_eq!(count, EVENTS);
+    }
+
+    fn timing(&self, anchor: u64) -> String {
+        let mut record = Json::new();
+        record.set("id", Json::string(&self.turn.queue.aid));
+        let mut emitted = Vec::new();
+        let mut generated = Vec::new();
+        let mut committed = Vec::new();
+        for i in 0..EVENTS {
+            let due = self.turn.emitted(i);
+            assert!(due <= self.generated[i] && self.generated[i] <= self.turn.writes[i]);
+            emitted.push(Json::uint(anchor + due));
+            generated.push(Json::uint(anchor + self.generated[i]));
+            committed.push(Json::uint(anchor + self.turn.writes[i]));
+        }
+        record.set("emitted", Json::List(emitted));
+        record.set("generated", Json::List(generated));
+        record.set("committed", Json::List(committed));
+        record.stringify()
+    }
+}
+
+pub(super) fn run(size: usize, policy: &str, url: &str) {
+    assert!(size == 1 || size == 10 || size == 30);
+    assert!(policy == "adaptive" || policy == "fixed");
+    let hub = Hub::new(url).unwrap();
+    fs::create_dir(DIRECTORY).unwrap();
+    assert!(state::startup(DIRECTORY).unwrap().is_empty());
+    let mut lanes = Vec::new();
+    let mut channels = Vec::new();
+    for n in 0..size {
+        let (tx, rx) = channel();
+        channels.push(tx);
+        lanes.push(Lane::new(n, policy == "fixed", rx));
+    }
+    let mut load = Load::new();
+    let anchor = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+    let clock = Clock { wall: true, origin: Instant::now() };
+    let release_clock = Clock { wall: true, origin: clock.origin };
+    let producer = std::thread::spawn(move || emit(release_clock, channels));
+    loop {
+        let now = clock.read(0);
+        load.turns = 0;
+        for lane in &lanes {
+            if lane.turn.queue.active(now) { load.turns += 1; }
+        }
+        let mut wake = NEVER;
+        for lane in &mut lanes {
+            wake = wake.min(lane.step(&hub, &mut load, &clock));
+        }
+        if wake == NEVER { break; }
+        clock.wait(wake);
+    }
+    let elapsed = clock.read(0);
+    producer.join().unwrap();
+    let mut file = OpenOptions::new().create_new(true).write(true).open("timing.ndjson").unwrap();
+    let mut uploads = 0;
+    let mut polls = 0;
+    for lane in &mut lanes {
+        assert!(lane.done());
+        lane.check();
+        // Upload-only benchmark. Seal locally without an extra network call.
+        let mut done = Json::new();
+        done.set("outcome", Json::string("completed"));
+        assert!(lane.turn.queue.finish(&done));
+        writeln!(file, "{}", lane.timing(anchor)).unwrap();
+        uploads += lane.uploads;
+        polls += lane.polls;
+    }
+    let mut result = Json::new();
+    result.set("turns", Json::uint(size as u64));
+    result.set("mode", Json::string("http"));
+    result.set("policy", Json::string(policy));
+    result.set("rows", Json::uint((size * EVENTS) as u64));
+    result.set("uploads", Json::uint(uploads));
+    result.set("polls", Json::uint(polls));
+    result.set("clock_us", Json::uint(elapsed));
+    println!("{}", result.stringify());
+}

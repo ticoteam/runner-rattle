@@ -188,6 +188,27 @@ def updates():
     ], **update)
     assert not held[1]["blocked"] and held[1]["draining"] and held[1]["posts"] == 0
     assert held[2]["blocked"] and held[3]["posts"] == 1
+    shutdown = run([op("heartbeat"), op("shutdown"), op("check")], **update)
+    assert shutdown[-1]["blocked"] and not shutdown[-1]["posts"]
+    failed = dict(state="failed", target=update["desired"])
+    waits = run([op("heartbeat"), op("heartbeat", at_ms=21_600_000)], **update, endpoint=failed)
+    assert waits[0]["state"] == "failed" and waits[1]["pending"]
+    stalled = run([op("heartbeat", at_ms=899_999), op("heartbeat", at_ms=900_000),
+                   op("heartbeat", at_ms=22_500_000)], **update,
+                  endpoint=dict(failed, state="updating", alive=False))
+    assert stalled[0]["running"] and stalled[1]["state"] == "failed" and stalled[2]["pending"]
+    dirty = dict(failed, state="blocked")
+    retry = run([op("heartbeat"), op("check", processes=1), op("heartbeat", at_ms=600_000),
+                 op("check"), op("heartbeat")], **update, endpoint=dirty)
+    assert retry[2]["state"] == "blocked" and retry[-1]["pending"]
+    low = dict(failed, error="no space left", free_now=10)
+    disk = run([op("heartbeat"), op("endpoint", **dict(low, free_now=11)), op("heartbeat")],
+               kind="docker", **update, endpoint=low)
+    assert disk[0]["state"] == "failed" and disk[2]["pending"]
+    for fixture in [dict(dirty, before_start=True), dict(dirty, checkout_clean=True),
+                    dict(failed, error="could not start the update: fixture", launcher_repaired=True),
+                    dict(failed, lock="index.lock", lock_cleared=True)]:
+        assert run([op("heartbeat")], endpoint=fixture, **update)[0]["pending"]
     print("Lifecycle version, updates, claims, deferrals and hold recovery passed")
 
 

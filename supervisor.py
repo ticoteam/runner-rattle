@@ -1,5 +1,6 @@
 """Trusted development harness. Only process I/O and local Git live here."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,6 +64,8 @@ class Processes:
         op, key = req["op"], req.get("id", "")
         if op == "sqlite":
             return sqlite_bridge.action(self.root, req)
+        if op == "sha256":
+            return dict(hex=hashlib.sha256(req["text"].encode("utf-8")).hexdigest())
         if op == "poll":
             batch = []
             for i in range(128):

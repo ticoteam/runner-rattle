@@ -2,6 +2,7 @@
 // use the same outbox, request builder, scheduler and single-writer test hub.
 use super::{Json, Load, Outbox, SECOND, checks};
 use std::time::{Duration, Instant};
+mod http;
 
 const NEVER: u64 = u64::MAX;
 const EVENTS: usize = 2012;
@@ -121,6 +122,10 @@ impl Clock {
     }
 }
 
+fn release(start: u64, i: usize) -> u64 {
+    if i == EVENTS { NEVER } else { start + i.min(2009) as u64 * 10_000 }
+}
+
 struct Turn {
     queue: Outbox,
     start: u64,
@@ -150,7 +155,7 @@ impl Turn {
     }
 
     fn emitted(&self, i: usize) -> u64 {
-        if i == EVENTS { NEVER } else { self.start + i.min(2009) as u64 * 10_000 }
+        release(self.start, i)
     }
 
     fn wake(&self) -> u64 {
@@ -166,10 +171,14 @@ impl Turn {
         while self.emitted(base + batch.len()) <= now {
             batch.push(sample(base + batch.len()));
         }
+        self.commit(&batch, now, clock);
+    }
+
+    fn commit(&mut self, batch: &[(String, Json)], now: u64, clock: &Clock) {
         if batch.is_empty() {
             return;
         }
-        assert!(self.queue.append_batch(&batch, now));
+        assert!(self.queue.append_batch(batch, now));
         let committed = clock.read(now);
         for _ in 0..batch.len() {
             self.writes.push(committed);
@@ -229,8 +238,8 @@ impl Turn {
         let rows = envelope.get("events").list();
         assert!(!rows.is_empty() && rows.len() <= 100);
         // Include preparation and durable range reservation before ingress.
-        let arrived = hub.post(clock.read(now), rows.len());
-        self.answer_at = arrived;
+        let arrived = clock.read(now);
+        self.answer_at = hub.post(arrived, rows.len());
         for row in rows {
             let i = self.delivered;
             let (kind, data) = sample(i);
@@ -306,6 +315,7 @@ pub fn command(args: Vec<String>) {
         "selftest" => checks::run(&args[1]),
         "crash" => checks::crash(&args[1], false),
         "restart" => checks::crash(&args[1], true),
+        "http" => http::run(args[1].parse::<usize>().unwrap(), &args[2], &args[3]),
         "bench" => {
             let size = args[1].parse::<usize>().unwrap();
             let directory: &str = if args.len() > 3 { args[3].as_str() } else { "" };

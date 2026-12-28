@@ -89,6 +89,7 @@ fn stream(h: &mut Host, out: &mut Vec<Json>, parent: &str, event: &Json) {
     match event.get("type").text() {
         "message_start" => usage::record(h, parent, event.get("message")),
         "message_delta" => usage::record(h, parent, event),
+        "content_block_stop" if parent.is_empty() && h.config.get("voice").flag() => emit(out, item("voice_boundary")),
         "content_block_delta" if parent.is_empty() => {
             let change = event.get("delta");
             match change.get("type").text() {
@@ -183,6 +184,9 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, msg: &Json, error: &str) {
+    if parent.is_empty() && h.config.get("voice").flag() && !msg.get("model").text().is_empty() {
+        emit(out, obj(vec![("kind", s("voice_model")), ("model", msg.get("model").clone())]));
+    }
     usage::record(h, parent, msg);
     let id = msg.get("id").text();
     for block in msg.get("content").list() {

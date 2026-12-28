@@ -39,6 +39,10 @@ pub fn claim(directory: &str, attempt: &Json) -> Result<(), String> {
     Ok(())
 }
 
+pub fn event_page(directory: &str, aid: &str, after: u64) -> Result<Vec<Json>, String> {
+    query(directory, "rows", vec![Json::string(aid), Json::uint(after), Json::uint(100)])
+}
+
 pub fn running(directory: &str, aid: &str) -> Result<(), String> {
     query(directory, "phase", vec![Json::string("running"), Json::string(aid)])?;
     Ok(())

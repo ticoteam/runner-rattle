@@ -1,0 +1,285 @@
+//! One active question per call. A control poll never owns the child stream.
+use super::{Call, Hub, Json, Worker, id};
+use crate::turn::voice;
+
+fn s(raw: &str) -> Json { Json::string(raw) }
+
+pub struct Voice {
+    enabled: bool,
+    codex: bool,
+    warmed: bool,
+    warming: bool,
+    stopping: bool,
+    restart: bool,
+    closing: bool,
+    cancel_at: Option<u64>,
+    phase: String,
+    ticket: String,
+    pending: Option<Call>,
+    poll_start: u64,
+    next: u64,
+    notes: String,
+    question: String,
+    last: String,
+    spoken: String,
+    answer: String,
+    model: String,
+    sent: u64,
+    timing: Json,
+    context: u64,
+}
+
+impl Voice {
+    pub fn new(a: &Json) -> Voice {
+        let meeting = a.get("message").get("refs").get("live_meeting");
+        let enabled = !crate::events::voice_call(a).is_empty();
+        let codex = matches!(a.get("config").get("runtime").text(), "codex" | "");
+        Voice {
+            enabled, codex, warmed: false, warming: false, stopping: false,
+            restart: false, closing: false, cancel_at: None, phase: String::new(),
+            ticket: String::new(), pending: None, poll_start: 0, next: 0,
+            notes: meeting.get("notes_stamp").text().to_string(), question: String::new(),
+            last: String::new(), spoken: String::new(), answer: String::new(),
+            model: String::new(), sent: 0, timing: Json::new(), context: 0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn stopping(&mut self) { self.stopping = true; self.pending = None; }
+
+    fn begin(&mut self, question: &str, now: u64) {
+        self.sent = now;
+        self.warming = question.is_empty();
+        self.question = question.to_string();
+        self.last = self.question.clone();
+        self.spoken.clear();
+        self.answer.clear();
+        self.model.clear();
+        self.context = 0;
+        self.timing = Json::new();
+        self.timing.set("poll_ms", Json::uint(now.saturating_sub(self.poll_start)));
+    }
+
+    fn note(&mut self, field: &str, now: u64) {
+        if !self.timing.has(field) { self.timing.set(field, Json::uint(now.saturating_sub(self.sent))); }
+    }
+
+    fn emit(&self, rows: &mut Vec<(String, Json)>, text: &str, final_answer: bool) {
+        let mut data = Json::new();
+        data.set("voice_turn", s(&self.question));
+        data.set("text", s(text));
+        if final_answer {
+            data.set("final", Json::Flag(true));
+            data.set("timing", self.timing.clone());
+            if !self.codex { data.set("model", s(&self.model)); }
+        }
+        let kind = if final_answer { "message" } else { "delta" };
+        rows.push((kind.to_string(), data));
+    }
+
+    fn boundary(&mut self, rows: &mut Vec<(String, Json)>) {
+        if self.spoken.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+            self.spoken.push(' ');
+            self.emit(rows, " ", false);
+        }
+    }
+
+    pub fn event(&mut self, kind: &str, data: &Json, now: u64, completion: &mut Json,
+                 rows: &mut Vec<(String, Json)>) {
+        if kind == "tokens" {
+            self.context = data.get("input").number();
+            for (key, source) in [("tokens_in", "input"), ("tokens_out", "output")] {
+                let usage = if self.codex && data.has("usage") { data.get("usage") } else { data };
+                completion.set(key, Json::uint(completion.get(key).number().saturating_add(usage.get(source).number())));
+            }
+        }
+        if matches!(kind, "turn_completed" | "turn_failed") {
+            let canceled = self.cancel_at.take().is_some();
+            if self.stopping {
+                completion.set("outcome", s("interrupted"));
+            } else if self.closing {
+                completion.set("outcome", s("completed"));
+            } else if kind == "turn_failed" && !canceled {
+                if self.warmed && self.codex && data.get("process_exit").flag() {
+                    self.restart = true;
+                } else {
+                    completion.set("outcome", s("failed"));
+                    completion.set("error", s("Voice provider failed"));
+                }
+            } else if self.warming {
+                self.warmed = true;
+            } else if !canceled && !self.question.is_empty() {
+                self.note("first_frame_ms", now);
+                self.note("first_text_ms", now);
+                self.emit(rows, &voice::answer(&self.spoken, &self.answer), true);
+                if !self.codex && self.context >= 24000 { self.restart = true; }
+            }
+            if canceled && !self.codex { self.restart = true; }
+            self.question.clear();
+            self.warming = false;
+            self.next = 0;
+            return;
+        }
+        if self.question.is_empty() || self.stopping || self.closing || self.cancel_at.is_some() { return; }
+        self.note("first_frame_ms", now);
+        let text = data.get("text").text();
+        match kind {
+            "voice_model" => self.model = data.get("model").text().to_string(),
+            "voice_boundary" => self.boundary(rows),
+            "delta" if !text.is_empty() && data.get("delta_kind").text() != "thought" => {
+                self.note("first_text_ms", now);
+                self.spoken.push_str(text);
+                self.emit(rows, text, false);
+            }
+            "message" => {
+                if self.codex { self.boundary(rows); }
+                if !text.is_empty() {
+                    self.note("first_text_ms", now);
+                    self.answer = text.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn exited(&mut self, _now: u64, completion: &mut Json) {
+        if completion.has("outcome") { return; }
+        if self.stopping {
+            completion.set("outcome", s("interrupted"));
+        } else if self.closing {
+            completion.set("outcome", s("completed"));
+        } else if self.restart || self.cancel_at.is_some() || (self.codex && self.warmed) {
+            self.restart = true;
+            self.cancel_at = None;
+            self.pending = None;
+            self.next = 0;
+        } else {
+            completion.set("outcome", s("failed"));
+            completion.set("error", s("Voice child exited"));
+        }
+    }
+}
+
+impl Worker {
+    fn speak(&mut self, now: u64, question: &str, prompt: String) -> Result<(), String> {
+        self.voice.begin(question, now);
+        let mut turn = Json::op("turn");
+        turn.set("uuid", s(&id()?));
+        turn.set("prompt", Json::Text(prompt));
+        self.handle(&turn, now)
+    }
+
+    fn prime(&mut self, now: u64, state: &Json) -> Result<(), String> {
+        let mut open = self.attempt.get("config").clone();
+        let provider = match open.get("runtime").text() {
+            "" | "codex" => "codex",
+            "claude" | "claude-code" | "claude_code" => "claude",
+            _ => return Err("Voice calls require a supported provider".to_string()),
+        };
+        let primer = if self.voice.restart {
+            self.voice.notes = state.get("notes_stamp").text().to_string();
+            voice::primer(state.get("primer").text(), "", self.voice.codex)
+        } else {
+            voice::primer(self.attempt.get("message").get("body").text(),
+                self.attempt.get("run_header").text(), self.voice.codex)
+        };
+        if self.voice.restart && state.get("primer").text().is_empty() {
+            return Err("Missing replacement voice primer".to_string());
+        }
+        self.voice.restart = false;
+        self.voice.warmed = false;
+        self.host = crate::providers::Host::new();
+        open.set("op", s("open"));
+        open.set("provider", s(provider));
+        open.set("thread_id", s(&id()?));
+        open.set("session_id", s(""));
+        open.set("cwd", s(&self.cwd));
+        open.set("home", s(&self.directory));
+        open.set("keep", Json::Flag(true));
+        open.set("voice", Json::Flag(true));
+        self.handle(&open, now)?;
+        self.speak(now, "", primer)
+    }
+
+    fn voice_step(&mut self, now: u64, hub: &Hub, interval: u64) -> Result<(), String> {
+        if let Some(since) = self.voice.cancel_at {
+            if now.saturating_sub(since) >= 2000 {
+                if self.voice.closing { self.completion.set("outcome", s("completed")); }
+                else { self.voice.restart = true; self.kill(); }
+                self.voice.cancel_at = None;
+            }
+            return Ok(());
+        }
+        if self.voice.restart && !self.exited {
+            self.voice.pending = None;
+            self.close();
+            if self.stopping == 0 { self.stopping = now + 2000; }
+            else if now >= self.stopping { self.kill(); }
+            return Ok(());
+        }
+        if self.voice.codex && self.host.is_active() && !self.host.accepted() &&
+            now.saturating_sub(self.voice.sent) >= 10000 {
+            if !self.voice.warmed { return Err("Voice primer was not acknowledged".to_string()); }
+            self.voice.restart = true;
+            return Ok(());
+        }
+        if let Some(call) = &mut self.voice.pending {
+            let Some(reply) = call.poll() else { return Ok(()) };
+            self.voice.pending = None;
+            if !reply.ok() {
+                if reply.retry() { self.voice.next = now + 400; return Ok(()); }
+                return Err("Voice input unavailable".to_string());
+            }
+            self.voice.ticket.clear();
+            let state = reply.body.get("call_voice");
+            let closed = matches!(state, Json::Null) || state.get("closed").flag();
+            if closed {
+                self.voice.closing = true;
+                if self.host.is_active() {
+                    self.voice.cancel_at = Some(now);
+                    self.handle(&Json::op("interrupt"), now)?;
+                } else { self.completion.set("outcome", s("completed")); }
+                return Ok(());
+            }
+            if self.exited {
+                self.stopping = 0;
+                return self.prime(now, state);
+            }
+            let turn = state.get("turn");
+            let question = turn.get("id").text();
+            if !self.voice.question.is_empty() {
+                if self.voice.question.as_str() != question {
+                    self.voice.cancel_at = Some(now);
+                    self.handle(&Json::op("interrupt"), now)?;
+                }
+            } else if self.voice.phase == "ready" && !self.voice.warming &&
+                !question.is_empty() && question != self.voice.last.as_str() {
+                let text = voice::question(turn, &mut self.voice.notes)?;
+                self.speak(now, question, text)?;
+            }
+        }
+        if now < self.voice.next || self.voice.cancel_at.is_some() { return Ok(()); }
+        let phase = if self.voice.restart { "restart" }
+            else if !self.voice.warmed || !self.voice.question.is_empty() { "busy" } else { "ready" };
+        if self.voice.phase != phase || self.voice.ticket.is_empty() {
+            self.voice.ticket = format!("voice-input:{}", id()?);
+        }
+        self.voice.phase = phase.to_string();
+        let path = format!("attempts/{}/inputs?voice={}", self.aid, phase);
+        self.voice.pending = Some(hub.send(&path, &self.voice.ticket, "{}"));
+        self.voice.poll_start = now;
+        self.voice.next = now.saturating_add(interval);
+        Ok(())
+    }
+
+    pub fn poll_voice(&mut self, now: u64, hub: &Hub, permitted: bool, wake: bool, interval: u64) {
+        if !self.started || self.sealed || self.completion.has("outcome") { return; }
+        if !permitted {
+            self.voice.stopping();
+            if !self.interrupted { self.interrupt(now); }
+            return;
+        }
+        if wake { self.voice.next = 0; }
+        if let Err(reason) = self.voice_step(now, hub, interval) { self.fail(&reason); }
+    }
+}

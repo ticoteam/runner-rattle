@@ -16,17 +16,49 @@ struct Endpoint {
     posted: u64,
     unreadable: bool,
     unsaved: bool,
+    at: u64,
+    retry_after: u64,
+    retry_now: bool,
+    clean: bool,
+    old: bool,
+    checkpoint: String,
+    disk_baseline: u64,
 }
 
 impl Endpoint {
     fn answer(&mut self, event: &Json) {
         self.status = event.get("state").text().to_string();
         self.to = event.get("to").text().to_string();
+        if self.to.is_empty() { self.to = event.get("target").text().to_string(); }
         self.start_code = number_or(event, "start_code", 200);
         self.alive = self.status == "restarting" || self.status == "pulling"
-            || self.status == "uncertain" || self.status == "updating";
+            || self.status == "uncertain" || (self.status == "updating" &&
+                (!event.has("alive") || event.get("alive").flag())) || event.get("alive").flag();
         self.unreadable = event.get("unreadable").flag();
         self.unsaved = event.get("unsaved").flag();
+        self.at = event.get("at_ms").number();
+        self.retry_after = event.get("not_before_ms").number();
+        self.old = event.get("before_start").flag();
+        self.clean = event.get("checkout_clean").flag();
+        let problem = if event.has("error") { event.get("error") } else { event.get("message") };
+        let reason = problem.text().to_ascii_lowercase();
+        let disk = ["no space left", "not enough disk space", "disk full", "enospc"]
+            .iter().any(|phrase| reason.contains(*phrase));
+        self.retry_now = false;
+        if disk && self.status != "blocked" && event.has("free_now") {
+            let free = event.get("free_now").number();
+            let checkpoint = format!("{} {} {}", self.to, self.at, reason);
+            if self.checkpoint != checkpoint {
+                self.checkpoint = checkpoint;
+                self.disk_baseline = number_or(event, "disk_free", free);
+            }
+            self.retry_now = free > self.disk_baseline;
+        }
+        // The fixture only asserts observations. No lock or checkout path
+        // from a status reply is ever opened or modified.
+        self.retry_now |= event.get("lock_cleared").flag() &&
+            matches!(event.get("lock").text(), "index.lock" | "HEAD.lock" | "packed-refs.lock");
+        self.retry_now |= reason.starts_with("could not start the update:") && event.get("launcher_repaired").flag();
     }
 
     fn launch(&mut self, to: &str, docker: bool) -> bool {
@@ -115,6 +147,7 @@ pub struct Follower {
     deferring: String,
     claimed_during_update: bool,
     main_busy: bool,
+    active: bool,
     external: bool,
     queued: Option<String>,
 }
@@ -143,7 +176,7 @@ impl Follower {
             retry: Delay::default(), epoch: 0, pending: String::new(),
             since: 0, state: "idle", deciding: None, decisions: 0,
             deferring: String::new(), claimed_during_update: false, main_busy: false,
-            external: false, queued: None,
+            active: false, external: false, queued: None,
         }
     }
 
@@ -193,6 +226,7 @@ impl Follower {
             if api.to.trim_start_matches('v') == self.desired.as_str() {
                 match api.status.as_str() {
                     "pulling" | "restarting" => return "updating",
+                    "failed" | "rolled_back" if api.retry_now => return "waiting",
                     "failed" | "healthy" => return "failed",
                     "rolled_back" => return "rolled_back",
                     _ => {}
@@ -203,7 +237,35 @@ impl Follower {
                 return "updating";
             }
             if self.retry.target == self.desired && now < self.retry.until {
+                if self.retry.cause == "stale" { return "failed"; }
                 return if self.retry.blocked { "blocked" } else { "deferred" };
+            }
+            if api.to == self.desired {
+                let age = now.saturating_sub(api.at);
+                if api.status == "updating" {
+                    if age < 900_000 { return "updating"; }
+                    if self.retry.cause == "stale" && self.retry.target == self.desired {
+                        return "waiting";
+                    }
+                    self.retry.target = self.desired.clone();
+                    self.retry.until = now.saturating_add(21_600_000);
+                    self.retry.cause = "stale".to_string();
+                    return "failed";
+                }
+                if api.status == "blocked" && (api.old || api.clean) { return "waiting"; }
+                if api.retry_after > 0 && matches!(api.status.as_str(), "idle" | "busy" | "waiting" | "blocked") {
+                    if now >= api.retry_after { return "waiting"; }
+                    return if api.status == "blocked" { "blocked" } else { "deferred" };
+                }
+                if api.status == "blocked" && age >= 600_000 && !self.active { return "waiting"; }
+                if !api.retry_now && age < 21_600_000 {
+                    match api.status.as_str() {
+                        "failed" => return "failed",
+                        "rolled_back" => return "rolled_back",
+                        "blocked" => return "blocked",
+                        _ => {}
+                    }
+                }
             }
         }
         "waiting"
@@ -295,6 +357,7 @@ impl Follower {
     }
 
     pub fn check(&mut self, now: u64, active: bool) -> bool {
+        self.active = active;
         if self.running() || !self.deferring.is_empty() || (self.modern && self.restart.is_some()) {
             return true;
         }

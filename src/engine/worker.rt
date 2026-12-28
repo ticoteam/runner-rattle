@@ -42,6 +42,7 @@ pub struct Worker {
     pub interrupted: bool,
     pub inputs: super::inputs::Inputs,
     pub goal: super::goals::Goal,
+    pub voice: super::voice::Voice,
     pub fallback: Option<Json>,
     pub tools_ran: bool,
     pub keep: bool,
@@ -64,11 +65,12 @@ impl Worker {
         let child = format!("turn-{aid}");
         let inputs = super::inputs::Inputs::open(directory, &aid)?;
         let goal = super::goals::Goal::new(&attempt);
+        let voice = super::voice::Voice::new(&attempt);
         Ok(Worker {
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
-            directory: directory.to_string(), interrupted: false, inputs, goal,
+            directory: directory.to_string(), interrupted: false, inputs, goal, voice,
             fallback: None, tools_ran: false, keep: false,
         })
     }
@@ -92,6 +94,7 @@ impl Worker {
         crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
         self.started = true;
+        if self.voice.enabled() { return Ok(()); }
         let mut open = self.attempt.get("config").clone();
         if !matches!(open, Json::Object(_)) { open = Json::new(); }
         let runtime = open.get("runtime").text().to_string();
@@ -159,6 +162,10 @@ impl Worker {
                     let mut payload = action.get("frame").clone();
                     let kind = payload.get("kind").text().to_string();
                     payload.remove("kind");
+                    if self.voice.enabled() {
+                        self.voice.event(&kind, &payload, now, &mut self.completion, &mut rows);
+                        continue;
+                    }
                     match kind.as_str() {
                         "tool" => self.tools_ran = true,
                         "delta" if payload.get("delta_kind").text() != "thought" => self.mark("first_text", now),
@@ -199,6 +206,10 @@ impl Worker {
             }
         }
         if !self.outbox.append_batch(&rows, now * 1000) { return Err("journal append failed".to_string()); }
+        if self.voice.enabled() {
+            if exit { self.voice.exited(now, &mut self.completion); }
+            return Ok(());
+        }
         let session = self.host.session_id();
         if !session.is_empty() && self.completion.get("thread_id").text() != session {
             if !turn::remember(&self.attempt, &self.directory, session) {
@@ -222,6 +233,7 @@ impl Worker {
     pub fn interrupt(&mut self, now: u64) {
         if self.interrupted || self.sealed { return; }
         self.interrupted = true;
+        if self.voice.enabled() { self.voice.stopping(); }
         self.fallback = None;
         self.stopping = now + 5000;
         if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
@@ -248,7 +260,7 @@ impl Worker {
     }
 
     pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
-        self.finish_session()?;
+        if !self.voice.enabled() { self.finish_session()?; }
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
