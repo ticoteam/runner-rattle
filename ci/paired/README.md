@@ -72,9 +72,23 @@ It identifies both replacement jobs by ID and accepts only complete pairs
 with successful command exits. A cold leg from one run can never seed a
 reported warm leg from the other.
 
-In the trusted reporting job, after both attempts finish, use
-`python3 ci/pair_report.py --recovery 52398118923`. Without that option
-the report selects only the original jobs, writes the incomplete data to
-`paired-results.json` and fails the five-pair check. The loss ledger keeps
-both failed jobs' times and any available billing records separate. For
-a replacement, the trigger interval starts with the recovery run.
+The [first replacement for pair 5](https://github.com/ticoteam/runner-rattle/actions/runs/52398118923/job/162079373225)
+also lost communication before the debug checkpoint at 23:13:38 UTC,
+3,119 seconds after starting. The [second replacement](https://github.com/ticoteam/runner-rattle/actions/runs/52406351876/job/162107205276)
+uses f5293e4. Only the recovery workflow's display name and matrix
+changed. It selects pair 5 alone and verifies the same driver blobs.
+
+In the trusted reporting job after all three runs finish, use
+`python3 ci/pair_report.py --recovery 52398118923 --second-recovery 52406351876`.
+The second option requires the first. The reader selects original jobs
+1, 3 and 4, pair 2 from the first recovery and pair 5 from the second.
+With only the first option, pair 5 still points to its failed first
+replacement. With no options, the reader selects the original jobs.
+Either incomplete selection writes the available evidence to
+`paired-results.json` and fails the five-pair check.
+
+`original_losses` records the initial two failures. When the first
+recovery is selected, `recovery_losses` records its failed pair 5.
+Each row includes its own trigger interval, duration, available billing
+and immediate replacement job ID if selected. The reader refuses to
+replace a successful job. Failed times stay outside matched build times.

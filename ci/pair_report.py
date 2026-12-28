@@ -20,6 +20,9 @@ ORIGINAL = {1: 162048979871, 2: 162048979872, 3: 162048979515, 4: 162048980040, 
 RECOVERY = 52398118923
 RECOVERY_REV = "0a1af11a3863ca1ddfa10689c85c7d50c4274ead"
 REPLACEMENTS = {2: 162079373831, 5: 162079373225}
+SECOND = 52406351876
+SECOND_REV = "f5293e422a7935e8d3695a079018da3dfb3f6546"
+RETRY = {5: 162107205276}
 COMPILER = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
 STAGES = ["debug", "unit", "tests", "edit", "proof", "optimized", "validation", "opt-edit"]
 BUILDS = ("debug", "debug-noop", "debug-edit", "unit", "proofs",
@@ -248,26 +251,50 @@ def workflow(run_id, revision, path, expected):
     return run, by_id, charged
 
 
-def select(number, job, recover):
-    assert job["id"] == ORIGINAL[number]
+def selection(number, recover, second):
+    """Ordered provenance of a single pair. Never switch workers between legs."""
+    assert not second or recover
+    chain = [(RUN, ORIGINAL[number])]
     if recover and number in REPLACEMENTS:
-        assert job["conclusion"] == "failure"
-        return RECOVERY, REPLACEMENTS[number]
-    return RUN, job["id"]
+        chain.append((RECOVERY, REPLACEMENTS[number]))
+    if second and number in RETRY:
+        chain.append((SECOND, RETRY[number]))
+    return chain
+
+
+def loss(number, study, job_id, replacement):
+    run, jobs, charges = study
+    job = jobs[job_id]
+    assert job["id"] == job_id and job["conclusion"] == "failure"
+    return dict(pair=number, run=run["id"], job=job_id, result="lost communication",
+                created_to_start_s=elapsed(job["created_at"], job["started_at"]),
+                duration_s=elapsed(job["started_at"], job["completed_at"]),
+                trigger_to_result_s=elapsed(run["created_at"], job["completed_at"]),
+                billed_ms=charges.get(job_id), replacement=replacement)
 
 
 def selection_controls():
+    try:
+        selection(5, False, True)
+    except AssertionError:
+        pass
+    else:
+        raise ValueError("Skipped the first recovery")
     for n in NUMBERS:
-        job = dict(id=ORIGINAL[n], conclusion="failure")
-        assert select(n, job, False) == (RUN, ORIGINAL[n])
-        want = (RECOVERY, REPLACEMENTS[n]) if n in REPLACEMENTS else (RUN, ORIGINAL[n])
-        assert select(n, job, True) == want
-        if n in REPLACEMENTS:
+        first = [(RUN, ORIGINAL[n])]
+        assert selection(n, False, False) == first
+        both = first + ([(RECOVERY, REPLACEMENTS[n])] if n in (2, 5) else [])
+        assert selection(n, True, False) == both
+        assert selection(n, True, True) == both + ([(SECOND, RETRY[5])] if n == 5 else [])
+    for cases, next_jobs in ((ORIGINAL, REPLACEMENTS), (REPLACEMENTS, RETRY)):
+        for n, replacement in next_jobs.items():
+            job_id = cases[n]
+            study = ({}, {job_id: dict(id=job_id, conclusion="success")}, {})
             try:
-                select(n, dict(job, conclusion="success"), True)
+                loss(n, study, job_id, replacement)
             except AssertionError:
                 continue
-            raise ValueError("Replaced a successful original sample")
+            raise ValueError("Replaced a successful sample")
 
 
 def main():
@@ -275,26 +302,27 @@ def main():
         raise SystemExit("Requires a trusted measurement job with assertions enabled")
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--recovery", type=int, choices=[RECOVERY])
+    parser.add_argument("--second-recovery", type=int, choices=[SECOND])
     options = parser.parse_args()
+    if options.second_recovery and not options.recovery:
+        parser.error("--second-recovery requires --recovery")
     counts_controls()
     pressure_controls()
     selection_controls()
     studies = {RUN: workflow(RUN, DRIVER, "paired.yml", ORIGINAL)}
     if options.recovery:
         studies[RECOVERY] = workflow(RECOVERY, RECOVERY_REV, "paired-recovery.yml", REPLACEMENTS)
-    rows, gaps, losses = {}, [], []
+    if options.second_recovery:
+        studies[SECOND] = workflow(SECOND, SECOND_REV, "paired-recovery.yml", RETRY)
+    rows, gaps, losses, recovery_losses = {}, [], [], []
     for n in NUMBERS:
-        original_run, jobs, original_charges = studies[RUN]
-        first = jobs[ORIGINAL[n]]
-        run_id, job_id = select(n, first, options.recovery is not None)
+        chain = selection(n, options.recovery, options.second_recovery)
         if n in REPLACEMENTS:
-            assert first["conclusion"] == "failure"
-            losses.append(dict(pair=n, run=RUN, job=first["id"], result="lost communication",
-                               created_to_start_s=elapsed(first["created_at"], first["started_at"]),
-                               duration_s=elapsed(first["started_at"], first["completed_at"]),
-                               trigger_to_result_s=elapsed(original_run["created_at"], first["completed_at"]),
-                               billed_ms=original_charges.get(first["id"]),
-                               replacement=job_id if run_id == RECOVERY else None))
+            losses.append(loss(n, studies[RUN], ORIGINAL[n], chain[1][1] if len(chain) > 1 else None))
+        if n in RETRY and RECOVERY in studies:
+            recovery_losses.append(loss(n, studies[RECOVERY], REPLACEMENTS[n],
+                                        chain[2][1] if len(chain) > 2 else None))
+        run_id, job_id = chain[-1]
         run, selected, charged = studies[run_id]
         job = selected[job_id]
         try:
@@ -302,7 +330,8 @@ def main():
         except (AssertionError, ValueError, TypeError, OSError, KeyError, subprocess.CalledProcessError) as error:
             gaps.append(dict(pair=n, run=run_id, job=job_id, result=job["conclusion"], issue=type(error).__name__))
     result = dict(run=RUN, revision=DRIVER, app_revision=APP, recovery=options.recovery,
-                  original_losses=losses, samples=rows, rejected=gaps)
+                  second_recovery=options.second_recovery, original_losses=losses,
+                  recovery_losses=recovery_losses, samples=rows, rejected=gaps)
     try:
         result["summary"] = summarize(rows)
     finally:
