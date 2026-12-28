@@ -67,6 +67,12 @@ The next diagnostic at `daf20b1` passed queued directory replacement and prompt 
 
 [Hosted storage job 161793750732](https://github.com/ticoteam/runner-rattle/actions/runs/52314672317/job/161793750732) passed the confirmed PI digest case, queued directory replacement and failed initialization retry. Same-directory branch replacement and late-lock cases came later.
 
+## Agent rules and prompt reuse
+
+For a generated checkout under projects, [the prompt cache](../src/turn/cache.rt) reads up to 64 KiB of a regular AGENT.md using the bounded file helper at turn start. It uses a digest of those bytes to decide whether to shorten the standing prompt. Every symlink, including a valid local link, receives the full standing prompt. Missing or unreadable rules clear the prior fingerprint after a successful turn. Restored or changed rules require one full turn before shortening resumes. The prompt-only harness with the generic projects directory still supplies an explicit synthetic identity.
+
+[The loopback fixture](../tests/worktrees/guidance.py) observes thirteen fake Claude turns. It records whether each prompt includes the full standing section or its reminder and whether the session was resumed. Targets include a changing local file, a sibling outside that checkout within the disposable root and a dangling link. The test then removes, restores and changes a regular rules file. The hash operation runs in the supervisor outside Rattle proof coverage. This pass began around 15:30 UTC on 2026-12-28.
+
 ## Open releases and closed cleanup
 
 The [release handler](../src/worktrees/release.rt) requires an idle runner, an open listed task, release_requested in its detail, a release flag on its remove action and explicit allow_release in the matching local link. It checks the local registration and policies again before moving. A dirty tree, unsaved history, pending file work, another Git operation or an unverifiable path prevents release. No automatic backup runs for an open release request.

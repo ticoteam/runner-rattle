@@ -1,0 +1,66 @@
+//! Partial plan snapshots as described by runner-rs/src/hosts/codex_limits.rs
+//! (ticoteam/tico c4cf6bd113), which credits T3 Code, MIT, Copyright (c)
+//! 2026 T3 Tools Inc. See NOTICE and licenses/MIT-T3-Code.txt.
+use super::{Json, n, obj, s, usage};
+
+#[derive(Default)]
+pub(super) struct Windows {
+    snapshot: Option<Json>,
+    sent: Vec<String>,
+}
+
+fn numeric(value: &Json) -> Option<f64> {
+    let Json::Num(raw) = value else { return None };
+    let x = raw.parse::<f64>().ok()?;
+    if x.is_finite() { Some(x) } else { None }
+}
+
+fn reading(row: &Json, position: &str, fallback: u64) -> Option<Json> {
+    let window = row.get(position);
+    let raw = window.get("usedPercent");
+    let percent = numeric(raw)?;
+    let used = if percent < 0.0 { n(0) } else if percent > 100.0 { n(100) } else { raw.clone() };
+    let minutes = match window.get("windowDurationMins") {
+        Json::Num(value) => Json::Num(value.clone()),
+        _ => n(fallback),
+    };
+    let stamp = numeric(window.get("resetsAt")).unwrap_or(0.0);
+    let reset = if stamp > 0.0 { usage::date(&n(stamp as u64)) } else { Json::Null };
+    Some(obj(vec![("kind", s("rate_limits")), ("used_percent", used), ("window_minutes", minutes),
+        ("resets_at", reset), ("plan_type", row.get("planType").clone())]))
+}
+
+impl Windows {
+    pub(super) fn begin(&mut self) { self.sent.clear(); }
+
+    pub(super) fn observe(&mut self, input: &Json) {
+        if !matches!(input, Json::Object(_)) { return; }
+        match input.get("limitId") {
+            Json::Null | Json::Flag(false) => {}
+            Json::Text(id) if id.is_empty() || id == "codex" => {}
+            _ => return,
+        }
+        let snapshot = self.snapshot.get_or_insert(Json::new());
+        // Replace a supplied position as a whole, including explicit null.
+        // Keep only fields that can contribute to a plan window.
+        for key in ["primary", "secondary", "planType"] {
+            if input.has(key) { snapshot.set(key, input.get(key).clone()); }
+        }
+    }
+
+    pub(super) fn changed(&mut self) -> Vec<Json> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Vec::new() };
+        let monthly = matches!(snapshot.get("planType").text(), "free" | "go");
+        let mut sent = Vec::new();
+        let mut rows = Vec::new();
+        for (key, minutes) in [("primary", if monthly { 43200 } else { 300 }), ("secondary", 10080)] {
+            if let Some(event) = reading(snapshot, key, minutes) {
+                let wire = event.stringify();
+                if !self.sent.contains(&wire) { rows.push(event); }
+                sent.push(wire);
+            }
+        }
+        self.sent = sent;
+        rows
+    }
+}

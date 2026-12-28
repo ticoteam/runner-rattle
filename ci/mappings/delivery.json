@@ -20,6 +20,8 @@
   "src/checkout_groups.rs:965": ["tests/repositories/run.py", "groups compares unknown and absent ACL observations at mode 0775"],
   "src/checkout_groups.rs:993": ["tests/repositories/run.py", "groups keeps lost flag after a denied listing and partial entry error, clears after modeled clean scan"],
   "src/checkout_groups.rs:1015": ["tests/repositories/run.py", "groups models named ACL user permissions 0, 5 and 7 before selecting a borrowed group"],
+  "src/execute/tests.rs:3785": ["tests/worktrees/guidance.py", "same resumed synthetic Claude session receives full standing context on stable, updated, escaping and dangling AGENT.md links"],
+  "src/execute/tests.rs:3825": ["tests/worktrees/guidance.py", "missing rules invalidate the prior fingerprint and restored or changed regular rules need one full turn before shortening"],
   "src/execute/tests.rs:6556": ["tests/repositories/burst.py", "exercise publishes a completed clean commit into a paired bare local copy, blocks dirty and wrong-repository turns"],
   "src/execute/tests.rs:6592": ["tests/repositories/burst.py", "exercise blocks a new turn on an uncommitted edit or a commit absent from the synthetic published branch"],
   "src/execute/tests.rs:6614": ["tests/repositories/burst.py", "exercise classifies running and claimed receipts across restarts without publishing unreviewed commits"],

@@ -24,6 +24,26 @@ fn fingerprint(parts: &context::Sections, group: &[usize], salt: &str) -> String
     digest(&Json::List(list).stringify())
 }
 
+fn guidance(attempt: &Json, cwd: &str) -> String {
+    // The prompt-only harness has no checkout. A real fixture checkout
+    // must supply its own current evidence even if the claim includes a
+    // previous synthetic revision. A link never establishes equivalence.
+    if cwd == "projects" { return text(attempt, "fixture_guidance").to_string(); }
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !cwd.starts_with("projects/") || attempt.get("personal").flag() {
+        return String::new();
+    }
+    let Ok(root) = std::fs::canonicalize(".") else { return String::new() };
+    if root.parent() != Some(std::path::Path::new("/tmp")) ||
+        !root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("runner-rattle-")) {
+        return String::new();
+    }
+    let Ok(content) = crate::bot_files::regular::text(&format!("{cwd}/AGENT.md"), 65536) else {
+        return String::new();
+    };
+    digest(&content)
+}
+
 #[derive(Default)]
 pub struct Cache {
     pub instructions: String,
@@ -52,7 +72,7 @@ impl Cache {
         }
     }
 
-    pub fn prepare(&mut self, original: &Json, dir: &str, session: &str) -> String {
+    pub fn prepare(&mut self, original: &Json, dir: &str, session: &str, cwd: &str) -> String {
         *self = Cache::default();
         let refs = original.get("message").get("refs");
         if !original.has("message") || yes(refs.get("command")) || yes(refs.get("goal_action")) {
@@ -114,11 +134,9 @@ impl Cache {
         }
         meta.set("rules", Json::Text(rules_digest));
         let layout = context::sections(&a);
-        // A missing fixture identity cannot establish unchanged instructions.
-        // No user checkout or real AGENTS.md is opened.
-        let guidance = text(&a, "fixture_guidance");
+        let guidance = guidance(&a, cwd);
         let key = if guidance.is_empty() { String::new() } else {
-            Json::List(vec![cfg.get("runtime").clone(), cfg.get("model").clone(), Json::string(guidance)]).stringify()
+            Json::List(vec![cfg.get("runtime").clone(), cfg.get("model").clone(), Json::Text(guidance)]).stringify()
         };
         let standing = fingerprint(&layout, &layout.standing, &key);
         let task = a.get("task");

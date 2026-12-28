@@ -307,3 +307,5 @@ import release
 release.exercise(BINARY, HOST)
 import branches
 branches.exercise(BINARY, HOST)
+import guidance
+guidance.exercise(BINARY, HOST)

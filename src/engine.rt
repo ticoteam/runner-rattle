@@ -205,7 +205,16 @@ impl Engine {
         // profile refresh, the durable claim and repository preparation.
         let mut lease = event("claim", aid, now);
         if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
-        let preparation = self.lifecycle.register(&lease, attempt.has("start_reservation_seconds"))?;
+        let mismatch = admission::mismatch(attempt.get("config"));
+        let preparation = self.lifecycle.register(&lease, !mismatch && attempt.has("start_reservation_seconds"))?;
+        if mismatch {
+            // Keep the lease and deliver a durable runner failure without
+            // preparing a checkout, account, place, or provider process.
+            crate::state::claim(&self.directory, &attempt)?;
+            let rejected = admission::reject_pair(attempt, &self.directory, now)?;
+            self.workers.push(rejected);
+            return Ok(());
+        }
         let page = matches!(attempt.get("make_page").get("task"), Json::Object(_));
         let relationship = !page && attempt.get("lane").text().starts_with("entity:");
         let disposable = page || relationship;
@@ -255,6 +264,7 @@ impl Engine {
             self.beat = now;
         }
         self.services.display(&self.config, &mut attempt);
+        let browser_exit = self.services.exits.prepare(&self.config, &mut attempt, now);
         let login = self.services.host_identity(&self.config, &mut attempt);
         if !disposable && !matches!(attempt.get("routine"), Json::Null) {
             let bot = attempt.get("bot").text().trim_start_matches("bot:");
@@ -310,6 +320,7 @@ impl Engine {
         } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
             && !attempt.get("_managed_plans").flag()
+            && !attempt.has("browser_exit")
             && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
@@ -369,6 +380,7 @@ impl Engine {
         }
         w.mark("claimed", now);
         if !plans_ok { w.fail("Invalid synthetic subscription request"); }
+        else if let Err(reason) = browser_exit { w.fail(reason); }
         else if let Err(reason) = profile {
             w.fail(&reason);
             crate::providers::failure::unavailable(&w.attempt, &reason, &mut w.completion);
@@ -423,6 +435,7 @@ impl Engine {
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
                 self.services.listed(body);
+                self.services.exits.heartbeat(body, r.sent);
                 self.worktree_maintenance.accept(&self.config, body);
                 self.ready = true;
             }
@@ -775,7 +788,7 @@ impl Engine {
                             Err(reason) => w.fail(reason),
                         }
                     }
-                    if w.material.plans.ready() { w.poll_material(&self.hub, now); }
+                    if w.material.plans.ready() { w.poll_material(&self.hub, now, &self.services.exits); }
                 }
                 let call_id = crate::events::voice_call(&w.attempt);
                 let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);

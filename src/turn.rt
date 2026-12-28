@@ -2,6 +2,7 @@
 use crate::json::Json;
 
 mod context;
+mod guards;
 pub mod playbook;
 pub mod cache;
 pub mod continuity;
@@ -114,6 +115,17 @@ pub fn held_primary(a: &mut Json) {
 }
 
 pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
+    fallback_after(attempt, failure, false)
+}
+
+#[test]
+fn tool_witnesses_are_independent() {
+    for mask in 0..8 {
+        assert_eq!(guards::may_repeat(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0), mask == 0);
+    }
+}
+
+pub fn fallback_after(attempt: &Json, failure: &Json, observed: bool) -> Option<Json> {
     let held = failure.get("held").flag() && attempt.get("_held_login").flag();
     let limited = held || failure.get("limit").flag() || failure.get("limited").flag() ||
         text(failure, "class") == "usage_limit";
@@ -121,7 +133,7 @@ pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
         quota::settle(attempt, "limit", failure.get("reset_epoch").number());
     }
     // Never repeat a turn whose tools may already have changed something.
-    if yes(failure.get("tools_ran")) || yes(failure.get("uncertain_start")) ||
+    if !guards::may_repeat(observed, yes(failure.get("tools_ran")), yes(failure.get("uncertain_start"))) ||
         yes(attempt.get("paid_by")) || yes(attempt.get("voice_reply")) ||
         yes(attempt.get("continuing")) || yes(attempt.get("native_control")) ||
         yes(attempt.get("message").get("refs").get("command")) ||

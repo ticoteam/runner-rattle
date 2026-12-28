@@ -14,6 +14,7 @@ fn policy(h: &Host) -> Json {
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>) {
     if h.running { prompt(h, out); return; }
+    h.codex_windows = codex_windows::Windows::default();
     h.start(out, vec![s("app-server")]);
     let client = obj(vec![("name", s("tico-keeper")), ("title", s("Tico keeper")), ("version", s("0.1"))]);
     let caps = obj(vec![("experimentalApi", Json::Flag(true)),
@@ -515,14 +516,9 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
 }
 
 fn rates(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
-    let limits = p.get("rateLimits");
-    for key in ["primary", "secondary"] {
-        let window = limits.get(key);
-        if null(window) { continue; }
-        let event = obj(vec![("kind", s("rate_limits")), ("used_percent", window.get("usedPercent").clone()),
-            ("window_minutes", window.get("windowDurationMins").clone()),
-            ("resets_at", usage::date(window.get("resetsAt"))), ("plan_type", limits.get("planType").clone())]);
-        if h.first(event.stringify()) { publish(out, p.get("threadId").text(), p.get("turnId").text(), event); }
+    h.codex_windows.observe(p.get("rateLimits"));
+    for event in h.codex_windows.changed() {
+        publish(out, p.get("threadId").text(), p.get("turnId").text(), event);
     }
 }
 
@@ -699,6 +695,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             }
         }
         "turn/started" if !h.children.has(thread) => {
+            h.codex_windows.begin();
             h.active = true;
             h.accepted_turn = true;
             h.thread = thread.to_string();

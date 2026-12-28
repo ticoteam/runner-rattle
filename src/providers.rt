@@ -10,6 +10,7 @@ mod acp_steps;
 mod acp_work;
 mod claude;
 mod codex;
+mod codex_windows;
 mod context;
 mod echo;
 pub mod failure;
@@ -70,6 +71,7 @@ pub struct Host {
     command: bool,
     task_declined: bool,
     codex_totals: Json,
+    codex_windows: codex_windows::Windows,
     keeps_context: bool,
     instructions: String,
     turn_text: String,
@@ -203,6 +205,7 @@ impl Host {
             emitted: Vec::new(),
             parking: park::Parking::default(),
             codex_totals: Json::new(),
+            codex_windows: codex_windows::Windows::default(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
@@ -222,6 +225,7 @@ impl Host {
 
     fn begin(&mut self, req: &Json) {
         self.active = true;
+        self.codex_windows.begin();
         self.interrupted = false;
         self.compacted = false;
         self.compact_since = None;

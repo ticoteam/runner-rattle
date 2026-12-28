@@ -288,7 +288,7 @@ impl Worker {
         let command = turn::command(&self.attempt);
         begin.set("command", Json::Flag(command));
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
-        let mut prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id());
+        let mut prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id(), &self.cwd);
         if matches!(self.attempt.get("config").get("runtime").text(), "antigravity" | "agy") &&
             self.attempt.get("resumed").flag() {
             let strict = self.attempt.get("continuing").flag() || !self.attempt.get("continue_thread").text().is_empty();
@@ -428,9 +428,9 @@ impl Worker {
                             self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
                                 (self.attempt.get("synthetic_verification").flag() &&
                                     payload.get("auth_rejected").flag());
-                            if !self.interrupted && !self.tools_ran && !self.capacity.message &&
+                            if !self.interrupted && !self.capacity.message &&
                                 !self.recovery.mirror_failed {
-                                self.fallback = turn::fallback(&self.attempt, &payload);
+                                self.fallback = turn::fallback_after(&self.attempt, &payload, self.tools_ran);
                             }
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
                             self.completion.set("error", payload.get("error").clone());

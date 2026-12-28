@@ -5,6 +5,7 @@ mod gateway;
 
 pub struct Material {
     gateway: gateway::Gate,
+    exit: crate::services::exits::Probe,
     pub plans: crate::accounts::activation::Gate,
     done: bool,
     deadline: u64,
@@ -22,6 +23,7 @@ impl Material {
     pub fn new(a: &Json) -> Material {
         Material {
             gateway: gateway::Gate::default(),
+            exit: crate::services::exits::Probe::new(a),
             plans: crate::accounts::activation::Gate::new(a),
             done: !a.get("company_skills").flag(), deadline: 0, pending: None,
             listed: false, receipt: false, wanted: Vec::new(), index: 0,
@@ -29,7 +31,7 @@ impl Material {
         }
     }
 
-    pub fn ready(&self) -> bool { self.done && self.plans.ready() }
+    pub fn ready(&self) -> bool { self.done && self.plans.ready() && self.exit.ready() }
 
     fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
         if self.done { return; }
@@ -90,13 +92,15 @@ impl Material {
 }
 
 impl Worker {
-    pub fn poll_material(&mut self, hub: &Hub, now: u64) {
+    pub fn poll_material(&mut self, hub: &Hub, now: u64, exits: &crate::services::exits::Book) {
         if let Err(reason) = self.check_gateway(now) { self.fail(&reason); return; }
+        if let Err(reason) = self.material.exit.poll(exits, hub, now) { self.fail(reason); return; }
         self.material.advance(hub, now, &self.directory, &self.bot, &self.aid);
     }
 
     pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
         let mut env = environment::projected(&self.attempt);
+        self.material.exit.project(&mut env);
         self.material.plans.process(&self.directory, &mut env)?;
         let page = matches!(self.attempt.get("make_page").get("task"), Json::Object(_));
         if !page && self.lane.starts_with("entity:") {

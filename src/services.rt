@@ -3,6 +3,7 @@
 mod access;
 mod archive;
 mod artifacts;
+pub(crate) mod exits;
 mod fetch;
 mod gzip;
 pub(crate) mod files;
@@ -65,6 +66,7 @@ struct Pending {
 }
 
 pub struct Services {
+    pub(crate) exits: exits::Book,
     sizes: ready::Sizes,
     artifacts: artifacts::Outbox,
     optional: optional::Optional,
@@ -84,6 +86,7 @@ pub struct Services {
 impl Services {
     pub fn new() -> Self {
         Self {
+            exits: exits::Book::default(),
             sizes: ready::Sizes::default(),
             artifacts: artifacts::Outbox::default(),
             optional: optional::Optional::default(),

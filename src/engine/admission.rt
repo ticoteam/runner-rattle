@@ -4,6 +4,37 @@ mod rules;
 pub(super) use rules::{room, fresh_allocation};
 use super::{Hub, Json, Parked, Pending, Worker, schedule};
 
+pub(super) fn mismatch(config: &Json) -> bool {
+    let harness = config.get("harness").text();
+    !harness.is_empty() && harness != config.get("runtime").text()
+}
+
+pub(super) fn reject_pair(attempt: Json, directory: &str, now: u64) -> Result<Worker, String> {
+    let config = attempt.get("config");
+    let harness = config.get("harness").text();
+    let runtime = config.get("runtime").text();
+    let reason = if [harness, runtime].iter().all(|value|
+        matches!(*value, "gemini" | "claude" | "pi" | "antigravity" | "codex")) {
+        format!("This computer runs the {harness} harness as runtime {harness}, not {runtime}: update the server, then run the turn again")
+    } else { "The selected harness requires its own runtime. Check the server configuration.".to_string() };
+    let mut detail = Json::new();
+    detail.set("runner_error", Json::string(&reason));
+    detail.set("error_type", Json::string("runtime"));
+    let mut note = Json::new();
+    note.set("text", Json::Text(format!("runtime: execution interrupted ({reason}); inspect local runner")));
+    let mut worker = Worker::new(attempt, directory, String::new(), false)?;
+    worker.claimed = now;
+    worker.mark("claimed", now);
+    worker.interrupted = true;
+    worker.fail(&reason);
+    for row in [&detail, &note] {
+        if !worker.outbox.append("diagnostic", row, now.saturating_mul(1000)) {
+            return Err("Cannot record a harness mismatch".to_string());
+        }
+    }
+    Ok(worker)
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Gate {
     #[default]

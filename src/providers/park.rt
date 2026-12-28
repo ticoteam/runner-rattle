@@ -90,6 +90,10 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         return;
     }
     let params = frame.get("params");
+    if method == "account/rateLimits/updated" {
+        h.codex_windows.observe(params.get("rateLimits"));
+        return;
+    }
     let thread = params.get("threadId").text();
     if thread != h.thread.as_str() { return; }
     match method {

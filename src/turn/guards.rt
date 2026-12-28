@@ -1,0 +1,15 @@
+#![dialect(Rattle)]
+
+// A driver may fail after a tool was observed and before it can report
+// the tool in a final frame. Either witness fences the next provider.
+#[total]
+pub fn may_repeat(observed: bool, reported: bool, uncertain: bool) -> bool
+    ensures local { result ≡ true → observed ≡ false }
+    ensures provider { result ≡ true → reported ≡ false }
+    ensures certain { result ≡ true → uncertain ≡ false }
+    ensures clean { observed ≡ false → reported ≡ false → uncertain ≡ false → result ≡ true }
+{
+    if observed { return false; }
+    if reported { return false; }
+    !uncertain
+}

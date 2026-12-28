@@ -1,4 +1,7 @@
 {
+  "src/execute/tests.rs:3055": ["src/turn.rt", "tool_witnesses_are_independent and tests/turn/check.py for uncertain starts"],
+  "src/execute/tests.rs:3066": ["tests/harness_pair.py", "company Codex candidate before a tool runs and refusal after a tool"],
+  "src/execute/tests.rs:3103": ["tests/harness_pair.py", "legacy Gemini and mismatched Pi report interrupted with no CLI or start"],
   "src/execute/tests.rs:7005": ["tests/reserved.py", "six simultaneous claims compete for three places, with two routine turns and a direct then carried human message"],
   "src/execute/tests.rs:740": ["tests/pressure.py", "acknowledged Pi yields to Claude only after memory recovers with renewals and no duplicate start or additional grant"],
   "src/execute/tests.rs:845": ["tests/pressure.py", "legacy claim under pressure stopped by renewal without asking for a grant or launching Pi"],

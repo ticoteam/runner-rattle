@@ -36,6 +36,8 @@ The local main-branch refresh and retirement checks reject hidden entries report
 
 [The editor fixture](../tests/repositories/edits.py) sets assume-unchanged and skip-worktree on a real local tracked file. It also makes a same-size edit while preserving the modification time, once after fetching and again just before retirement. Each failed operation must leave the existing revision, marker and edited bytes in place. These checks use the supervisor outside the Rattle proof boundary. An independent writer can still act between the last comparison and the Git operation. This pass began around 15:23 UTC on 2026-12-28.
 
+[Hosted storage job 161832365946](https://github.com/ticoteam/runner-rattle/actions/runs/52325951272/job/161832365946) passed managed assignment, local content and worktree fixture checks at that revision.
+
 ## Git command limits
 
 The repository gate explicitly unlocks its file on drop. A fixture retains a second reference to the same open file, checks a new lock is refused while the gate is held, and reacquires it after release while the original file remains open. This models the open-file lifetime involved in fork inheritance. The Rattle fixture does not fork.
