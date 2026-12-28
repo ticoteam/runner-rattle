@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 #[derive(Default)]
 pub(super) struct Checkout {
     stamp: String,
+    revision: String,
     waited: bool,
 }
 
@@ -29,7 +30,10 @@ impl Checkout {
         if cwd == projects || cwd.starts_with(".rattle-personal/") {
             return Ok(Checkout::default());
         }
-        Ok(Checkout { stamp: observe(cwd)?, waited: false })
+        let _gate = crate::repositories::guard(cwd)?;
+        let stamp = observe(cwd)?;
+        let revision = crate::worktrees::checkout_head(cwd, "HEAD")?;
+        Ok(Checkout { stamp, revision, waited: false })
     }
 
     pub(super) fn key(&self, cwd: &str) -> Json {
@@ -42,7 +46,12 @@ impl Checkout {
         if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
         if self.waited {
             let _gate = crate::repositories::guard(cwd)?;
-            if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+            // HEAD can stay symbolic while the same branch moves to a
+            // different commit during the preceding holder's turn.
+            if self.stamp != observe(cwd)? ||
+                self.revision != crate::worktrees::checkout_head(cwd, "HEAD")? {
+                return Err(CHANGED.to_string());
+            }
             self.waited = false;
         }
         Ok(())

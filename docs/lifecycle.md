@@ -93,3 +93,16 @@ At [the reference renewal incident](https://github.com/ticoteam/tico/blob/c4cf6b
 [96e2dc5](https://github.com/ticoteam/runner-rattle/actions/runs/52309923019/job/161777668426) exercised two real supervisor stalls. After a 503, a successful renewal and a stop, the fourth renewal proved the stop response had reached the renewal thread. Each case produced one interrupted completion. Stalling at claim commit produced zero starts, while stalling at prompt delivery produced one. This uses a 75 ms synthetic interval.
 
 [63874ec](https://github.com/ticoteam/runner-rattle/actions/runs/52310684140/job/161780223636) covered the [1.5 second grace](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/start.rs#L514-L558) during a blocked claim receipt with a 250 ms synthetic renewal interval. Slow preparation released at 1.521 s, renewed six times and requested a fresh grant after 1.610 s. Fast preparation made no extra request. Refusal and stop both allowed local I/O to finish and prevented launch. A lease with no remaining safety margin failed before admission. This covers the real HTTP path and a synchronous I/O boundary. Contended Git locks and the full set of asynchronous preparation steps still need individual cases. Both runs used the diagnostic projection.
+
+## Input receipts at local cutoff
+
+[Hosted D41](https://github.com/ticoteam/runner-rattle/actions/runs/52324994932/job/161829078948) exercised the [pinned cutoff cases](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs#L5770-L5875) in the diagnostic executable. A supervised fake Codex accepted the steer during an active turn. The driver waited for the accepted RPC and a read-only SQLite observation of the steered phase before sending SIGINT followed by SIGTERM or expiring the burst window on a subsequent claim response. The provider recorded a late read only while answering turn/interrupt. The driver checked the phase journal, synced SQLite completion, hub completion and acknowledgement key.
+
+| Cut | Read | Processes / starts / steers / interrupts | Input ACKs | Final input phase | Undelivered |
+|---|---|---|---|---|---|
+| Repeated stop | Never | 1 / 1 / 1 / 1 | 0 | carried | m-late |
+| Repeated stop | During interrupt | 1 / 1 / 1 / 1 | 1 | acked | Absent |
+| Expired drain | Never | 1 / 1 / 1 / 1 | 0 | carried | m-late |
+| Expired drain | During interrupt | 1 / 1 / 1 / 1 | 1 | acked | Absent |
+
+All four results were interrupted. The combined phase used 5.747 s wall, 0.514 s user and 0.182 s system CPU, averaging 0.121 cores. Maximum single-process RSS was 22,284 KiB. The fixture and waited children are included. Filesystem block counts were 0 in and 5,408 out with 4,689 voluntary and 14 involuntary context switches. The signal bridge, synthetic provider, hub and SQLite bridge are outside proof coverage. The separate lease-loss case still forbids an acknowledgement after ownership ends.

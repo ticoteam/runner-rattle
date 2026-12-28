@@ -114,6 +114,10 @@ fn select_thread(h: &mut Host, out: &mut Vec<Json>) {
     let mut config = obj(vec![("shell_environment_policy", env), ("features.memories", Json::Flag(false)),
         ("model_auto_compact_token_limit", n(if threshold == 0 { 250000 } else { threshold }))]);
     if !h.effort.is_empty() { config.set("model_reasoning_effort", s(&h.effort)); }
+    let level = h.config.get("verbosity").text().trim().to_ascii_lowercase();
+    if matches!(level.as_str(), "low" | "medium" | "high") {
+        config.set("model_verbosity", Json::Text(level));
+    }
     let servers = mcp::settings(h);
     if !servers.fields().is_empty() { config.set("mcp_servers", servers); }
     args.set("config", config);
@@ -124,6 +128,14 @@ fn select_thread(h: &mut Host, out: &mut Vec<Json>) {
         if h.prestart { args.set("excludeTurns", Json::Flag(true)); }
         h.call(out, "thread/resume", args);
     }
+}
+
+fn refused<'a>(agent: &'a str, broken: &Json) -> Option<&'a str> {
+    let (_, raw) = agent.split_once('/')?;
+    let version = raw.split_whitespace().next()?.split(['+', '-']).next()?;
+    if version.len() > 48 || version.split('.').count() != 3 ||
+        !version.split('.').all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())) { return None; }
+    if crate::services::blocked_release(version, broken) { Some(version) } else { None }
 }
 
 fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
@@ -193,7 +205,16 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     }
     match h.waiting.as_str() {
         "initialize" => {
-            h.keeps_context = context::retained(result.get("userAgent").text());
+            let agent = result.get("userAgent").text();
+            if let Some(version) = refused(agent, h.config.get("_broken_codex")) {
+                let reason = format!("Codex {version} is a known-broken release. Update Codex on this computer.");
+                publish(out, &h.thread, &h.turn, failure(&reason));
+                h.active = false;
+                h.waiting.clear();
+                h.stop(out, true);
+                return;
+            }
+            h.keeps_context = context::retained(agent);
             send(out, rpc("initialized", Json::new(), 0));
             h.waiting.clear();
             if !h.prestart || h.thread_requested { setup(h, out); }
@@ -421,12 +442,32 @@ fn tool(info: &Json) -> (String, String) {
     (name, summary)
 }
 
+fn skills(h: &mut Host, out: &mut Vec<Json>, item: &Json) {
+    let id = item.get("id").text();
+    if id.is_empty() || id.len() > 256 || id.contains('/') || id.contains('\\') { return; }
+    for part in item.get("content").list() {
+        let name = part.get("name").text();
+        if part.get("type").text() != "skill" || !crate::turn::skills::name_ok(name) { continue; }
+        let key = format!("skill:{id}:{name}");
+        if !h.first(key.clone()) { continue; }
+        let mut event = obj(vec![("kind", s("tool")), ("tool", s("Skill")), ("status", s("completed")),
+            ("item_id", s(&key)), ("parent_id", Json::Null)]);
+        let done = event.clone();
+        event.set("status", s("started"));
+        event.set("summary", s(""));
+        event.set("skill", s(name));
+        publish(out, &h.thread, &h.turn, event);
+        publish(out, &h.thread, &h.turn, done);
+    }
+}
+
 fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
     let info = p.get("item");
     let kind = info.get("type").text();
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
     if kind == "userMessage" && thread == h.thread.as_str() && turn == h.turn.as_str() {
+        skills(h, out, info);
         let mid = info.get("clientId").text();
         if !mid.is_empty() && h.steer_ids.fields().iter().any(|(_, v)| v.text() == mid) && !h.steer_read(mid) {
             h.recorded.push(mid.to_string());

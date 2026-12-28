@@ -243,7 +243,7 @@ class ParkHub(Handler):
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
          "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
          "claude7", "claude8", "claude9", "claude10", "claude11", "claude12", "codex2",
-         "codex3", "codex4", "codex5")
+         "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
 import json, os, sys
@@ -284,10 +284,17 @@ if provider == "pi":
         assert servers["docs"]["url"].endswith("/router")
         assert not config and not (directory / "models.json").exists()
 if provider == "codex":
-    emit(id=rpc("initialize")["id"], result={})
+    if os.environ.get("TICO_FIXTURE_BROKEN"):
+        emit(id=rpc("initialize")["id"], result=dict(userAgent="fixture/0.170.0 (synthetic)"))
+        if sys.stdin.readline():
+            log("unexpected")
+        sys.exit(0)
+    emit(id=rpc("initialize")["id"], result=dict(userAgent="fixture/0.171.0 (synthetic)"))
     rpc("initialized")
     setup = json.loads(sys.stdin.readline())
     log(setup["method"])
+    options = setup["params"]["config"]
+    assert options["features.memories"] is False
     if setup["method"] == "thread/resume":
         assert setup["params"]["threadId"] == thread
     emit(id=setup["id"], result=dict(thread=dict(id=thread)))
@@ -297,12 +304,24 @@ for line in sys.stdin:
         assert req["method"] == "turn/start"
         name = req["params"]["input"][0]["text"]
         log(name)
+        if name in ("codex7", "codex8", "codex9"):
+            assert options["model_verbosity"] == "low"
+            level = "medium" if name == "codex7" else "high"
+            assert options["model_reasoning_effort"] == req["params"]["effort"] == level
+        else:
+            assert "model_verbosity" not in options
         if name == "codex5":
             # A retained process accepted a new prompt and crashed before
             # the response arrived. A retry would duplicate that prompt.
             sys.exit(1)
         emit(id=req["id"], result=dict(turn=dict(id=name)))
         emit(method="turn/started", params=dict(threadId=thread, turn=dict(id=name)))
+        if name == "codex7":
+            content = [dict(type="skill", name="demo", path="/fixture-private/SKILL.md"),
+                       dict(type="text", text="$mention"), dict(type="skill", name="../other")]
+            for method in ("item/started", "item/completed"):
+                emit(method=method, params=dict(threadId=thread, turnId=name,
+                     item=dict(type="userMessage", id="um", content=content)))
         emit(method="turn/completed", params=dict(threadId=thread, turn=dict(id=name, status="completed")))
         if name == "codex1":
             sys.exit(0)
@@ -373,6 +392,11 @@ class LifecycleHub(Handler):
             claim = dict(id=case, bot=provider, lease_seconds=90, prompt=case,
                          thread_id=provider + "-kept", config=config, run_session=True,
                          run_timings=True, run_timings_turn=True)
+            if case == "codex6":
+                claim["fixture_environment"] = dict(TICO_FIXTURE_BROKEN="yes")
+                config["_broken_codex"] = []
+            if case in ("codex7", "codex8", "codex9"):
+                config.update(verbosity=" LOW ", reasoning_effort="medium" if case == "codex7" else "high")
             if provider == "pi":
                 config.update(synthetic_pi_agent=True, model="tico-medium-1.1", compact_at=750000,
                               synthetic_gateway_url=f"http://127.0.0.1:{hub.server_port}/v1/gateway",
@@ -395,6 +419,7 @@ class LifecycleHub(Handler):
             self.reply(dict(attempt=claim))
             return
         if op == "events":
+            hub.events.setdefault(aid, []).extend(data["events"])
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
             return
         if op == "heartbeat":
@@ -426,6 +451,9 @@ def run(root, binary, hub):
         (hub.folder / "codex.py").write_text(FAKE)
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="park", projects_dir="projects",
                token="synthetic", keep_warm=True, capacity=1)
+    if cycles:
+        cfg["harness_versions"] = dict(codex=dict(broken=["0.170.0"]))
+        hub.events = {}
     (root / "runner.json").write_text(json.dumps(cfg))
     p = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -442,7 +470,13 @@ def run(root, binary, hub):
                 p.kill()
                 p.wait()
     if cycles:
-        assert [key for key, _ in hub.starts] == list(ORDER)
+        assert [key for key, _ in hub.starts] == [case for case in ORDER if case != "codex6"]
+        validate_completion(hub.done["codex6"])
+        assert hub.done["codex6"]["outcome"] == "failed"
+        assert any("known-broken release" in e["payload"].get("error", "") for e in hub.events["codex6"])
+        calls = [e["payload"] for e in hub.events["codex7"] if e["kind"] == "tool"]
+        assert [row["status"] for row in calls] == ["started", "completed"]
+        assert calls[0]["skill"] == "demo" and "fixture-private" not in json.dumps(hub.events)
         for case, body in hub.starts:
             validate_start(body)
             assert body["thread_id"] == case.rstrip("0123456789") + "-kept"
@@ -455,7 +489,7 @@ def run(root, binary, hub):
             assert row["outcome"] == ("failed" if failed else "completed"), "outcome " + case
             fresh = case in ("codex1", "claude1", "claude5", "pi1")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
-            warm = case in ("codex3", "codex5", "pi2", "pi3", "pi6", "pi8", "claude2", "claude7")
+            warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8", "claude2", "claude7")
             assert row["timings"]["warm"] == warm, "warm " + case
             if case == "pi3":
                 usage = row["usage"]
@@ -475,6 +509,7 @@ def run(root, binary, hub):
             "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [
             "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
+            "launch", "launch", "thread/resume", "codex7", "launch", "thread/resume", "codex8", "codex9",
             "launch", "thread/resume", "codex4", "codex5"]
         print("PASS warm Pi and Claude, cold Codex resume, completed exit and unreplayed crash")
         return

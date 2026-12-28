@@ -49,14 +49,14 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 20 make_page | Default from D28 | [Managed D27](https://github.com/ticoteam/runner-rattle/actions/runs/52317437072/job/161803243264) checked two independent sessions, origin marker, isolated workspace variables, private checkout preservation and discarded reports after success and failure. Explicit publication by an external CLI remains untested. |
 | 21 fork_session_v1 | Default | Managed fork claim in providers/threads.py. |
 | 22 fresh_session_v1 | Default | Managed fresh claim and session restoration in providers/threads.py. |
-| 23 plan_switch_resume_v1 | Off | Cross-plan managed continuation remains open. |
+| 23 plan_switch_resume_v1 | Synthetic accounts and plans from D40 | [D39 switches](https://github.com/ticoteam/runner-rattle/actions/runs/52324345887/job/161826835613) verified independent Codex receipts and cross-plan Claude and Antigravity continuation across process restarts. D40 and D41 later failed the separate automatic activation witness. |
 | 24 voice_sessions_v1 | Default | Managed question and interruption sequences in voice/check.py. |
 | 25 push_hints_v1 | Event stream and sync_bots | Event scheduling and local fetch fixtures. Managed end-to-end stale-push race remains open. |
 | 26 voice_session_resume_v1 | Default from D38 | [Managed D36](https://github.com/ticoteam/runner-rattle/actions/runs/52322210650/job/161819567834) checks controller restart, idle exit, missing rollout, fresh primer and job isolation in voice/check.py. Abrupt controller death remains separate. |
 | 27 voice_inputs_v1 | Event stream | Targeted call hints in events.rt, managed polling in voice/check.py. Joint wakeup needs evidence. |
 | 28 relay_hints_v1 | Event stream | Event-driven polling in services/harness.py and relay timing fixtures. |
 | 29 model_exit_v1 | Off | No general exit forwarding. |
-| 30 antigravity_plan_v1 | Off | ACP execution has no complete plan lifecycle. |
+| 30 antigravity_plan_v1 | Synthetic accounts, plans and ACP plans from D42 | [D39](https://github.com/ticoteam/runner-rattle/actions/runs/52324345887/job/161826835613) verified two format labels, setup refusal and private marker cleanup. No live auth state is moved. |
 | 31 model_exit_claude_v1 | Off | No Claude exit forwarding. |
 | 32 model_exit_codex_v1 | Off | No Codex exit forwarding. |
 | 33 burst_preparation_v1 | Configured synthetic checkout pair | Managed repositories/burst.py requires local checkout verification to emit a preparation ticket. |

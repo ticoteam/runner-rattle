@@ -305,3 +305,5 @@ import departures
 departures.exercise(BINARY, HOST)
 import release
 release.exercise(BINARY, HOST)
+import branches
+branches.exercise(BINARY, HOST)

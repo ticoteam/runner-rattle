@@ -269,7 +269,7 @@ impl Engine {
         } else if relationship {
             worktrees::relationship::create(&self.directory, aid)
         } else if attempt.get("personal").flag() {
-            worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
+            worktrees::personal_for_turn(&self.config, &attempt)
         } else {
             worktrees::for_turn(&self.config, &attempt)
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
@@ -287,6 +287,11 @@ impl Engine {
         // A claim cannot opt its child into network service or choose
         // another endpoint. Only the existing synthetic hub can reply.
         spec.remove("synthetic_pi_relay");
+        spec.remove("_broken_codex");
+        let broken = self.config.get("harness_versions").get("codex").get("broken");
+        if !broken.list().is_empty() && matches!(spec.get("runtime").text(), "" | "codex") {
+            spec.set("_broken_codex", broken.clone());
+        }
         if self.config.get("synthetic_pi_relay").flag() && spec.get("runtime").text() == "pi" &&
             spec.get("synthetic_pi_agent").flag() && spec.get("model").text().trim().starts_with("tico-") {
             let origin = self.config.get("url").text().trim_end_matches('/');

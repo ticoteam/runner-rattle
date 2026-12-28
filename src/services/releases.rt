@@ -194,6 +194,27 @@ fn excludes(rules: &Json, version: &[u64]) -> Option<bool> {
     Some(blocked)
 }
 
+pub(crate) fn blocked_release(version: &str, broken: &Json) -> bool {
+    let Some(token) = version.split_whitespace().find(|part| {
+        let raw = part.strip_prefix('v').unwrap_or(part);
+        raw.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+    }) else { return false };
+    let head = token.strip_prefix('v').unwrap_or(token).split(|c| c == '-' || c == '+').next().unwrap_or("");
+    release(head).is_some() && excludes(broken, &installed(token)) == Some(true)
+}
+
+#[test]
+fn broken_cli_requires_a_known_match() {
+    let rules = Json::parse(r#"["0.140.0", ">=0.142.1 <0.142.4"]"#).unwrap();
+    assert!(blocked_release("codex-cli 0.140.0", &rules));
+    assert!(blocked_release("v0.142.2-beta.1", &rules));
+    assert!(!blocked_release("0.142.4", &rules));
+    assert!(!blocked_release("0.142", &rules));
+    assert!(!blocked_release("0x142a2", &rules));
+    assert!(!blocked_release("unknown", &rules));
+    assert!(!blocked_release("0.142.2", &Json::string("0.142.2")));
+}
+
 fn defaults(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "claude" => ("claude-code", "Claude Code", "2.1.74"),

@@ -287,9 +287,13 @@ omissions = [
          upgrade_gap="Existing installations retain retired local mail data and connector artifacts."),
 ]
 def unique(pairs):
-    if len(dict(pairs)) != len(pairs):
-        raise ValueError("duplicate reviewed fixture")
-    return dict(pairs)
+    entries = {}
+    for key, link in pairs:
+        if key in entries:
+            conflicts.append(f"{key} repeated inside {file}")
+            continue
+        entries[key] = link
+    return entries
 
 
 indexed = {f"{row['reference']}:{row['line']}": row for row in tests}

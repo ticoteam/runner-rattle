@@ -728,6 +728,51 @@ def codex_compact(program, case):
         compare([e["kind"] for e in host.events if e["kind"].startswith("turn_")], [want], "compact outcome")
 
 
+def codex_options(program, case):
+    levels = {"fresh": "high", "resume": "medium", "unknown": None, "default": None}
+    value = {"fresh": " HIGH ", "resume": "Medium", "unknown": "unrecognized"}.get(case, "default")
+    policy = dict(granular=dict(mcp_elicitations=True, request_permissions=False, rules=False,
+                                sandbox_approval=False, skill_approval=False))
+    with fake(program, "codex", session_id="main" if case == "resume" else "",
+              output_style="Concise", verbosity=value, _broken_codex=[">=0.169.0 <0.171.0"]) as host:
+        host.send("turn", prompt="test")
+        version = {"blocked": "fixture/0.170.0 synthetic", "unknown": "unknown"}.get(case, "fixture/0.171.0")
+        host.ack("initialize", userAgent=version)
+        if case == "blocked":
+            compare([f["method"] for f in host.frames], ["initialize"], "blocked before initialized")
+            compare(host.signals, ["TERM"], "retire broken process")
+            check(any("known-broken release" in e.get("error", "") for e in host.events), "version refused")
+            return
+        setup = host.frames[-1]
+        args = setup["params"]
+        compare(args["config"].get("model_verbosity"), levels.get(case), "normalized verbosity")
+        compare(args["config"]["features.memories"], False, "thread memory")
+        check("Concise" not in json.dumps(setup), "Claude style leaked into Codex thread")
+        host.ack("thread/resume" if case == "resume" else "thread/start", thread=dict(id="main"))
+        for msg in (args, host.frames[-1]["params"]):
+            compare(msg["approvalPolicy"], policy, "granular approval policy")
+            compare(msg["approvalsReviewer"], "user", "approval reviewer")
+        if case != "skills":
+            return
+        host.ack("turn/start", turn=dict(id="one"))
+        host.incoming(dict(method="turn/started", params=dict(threadId="main", turn=dict(id="one"))))
+        host.incoming(dict(method="thread/started", params=dict(thread=dict(id="sub", parentThreadId="main"))))
+        selected = dict(type="skill", name="demo", path="/fixture-private/SKILL.md")
+        parts = [dict(type="text", text="$demo"), dict(type="mention", name="demo"), selected, selected,
+                 dict(selected, name="../demo"), dict(selected, name="Demo")]
+        for thread, item, turn in (("main", "first", "one"), ("main", "", "one"),
+                                   ("sub", "subitem", "subturn"), ("main", "old", "stale")):
+            for phase in ("started", "completed"):
+                host.incoming(dict(method="item/" + phase, params=dict(threadId=thread, turnId=turn,
+                                   item=dict(type="userMessage", id=item, content=parts))))
+        calls = [e for e in host.events if e.get("tool") == "Skill"]
+        base = dict(kind="tool", tool="Skill", thread_id="main", turn_id="one",
+                    item_id="skill:first:demo", parent_id=None)
+        compare(calls, [dict(base, status="started", summary="", skill="demo"), dict(base, status="completed")],
+                "selected skills")
+        check("fixture-private" not in json.dumps(host.events), "selection path leaked")
+
+
 def codex_context(program, version):
     instructions = "Rule\n\n" + "☂" * 2200 + "\n" + "item " * 9000
     question = "Requested work"
@@ -2221,6 +2266,8 @@ def main(program, fixtures=None):
               ("early", "item", "interrupted", "timeout", "exit")]
     cases += [("codex/context/" + (k or "unknown"), codex_context, k) for k in
               ("", "0.170.2", "0.171.0", "1.0.0")]
+    cases += [("codex/options/" + k, codex_options, k) for k in
+              ("fresh", "resume", "unknown", "default", "blocked", "skills")]
     cases += [("claude/meter/" + k, claude_meter, k) for k in
               ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
     cases += [("claude/saved-cost/" + k, claude_saved_cost, k) for k in

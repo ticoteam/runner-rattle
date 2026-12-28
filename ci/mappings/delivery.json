@@ -1,5 +1,4 @@
 {
-  "src/repositories.rs:3282": ["tests/repositories/assignment.py", "a held per-key gate leaves two independent repositories ready from one loopback listing, held and withdrawn bots cannot start in the generic workspace"],
   "src/repositories.rs:3441": ["tests/repositories/mirrors.py", "opt-in generated bare mirror with missing refs and a single published packed main is retained before cloning, with repeat refusal"],
   "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],
   "src/repositories.rs:3592": ["tests/repositories/formats.py", "conditional real Git reftable case preserves branches, stash, index and linked worktree on config refusal if the hosted Git supports it"],
@@ -183,7 +182,7 @@
   "src/sessions.rs:4582": ["tests/worktrees/lanes.py", "session task key, explicit task lane, rejected traversal and shared repository leaf selection"],
   "src/sessions.rs:4620": ["tests/worktrees/lanes.py", "PI receives one labeled rules block per path under a 16 KiB total file budget and the session records its digest"],
   "src/repositories.rs:3321": ["tests/repositories/run.py", "independent malformed mirror and synchronize retained stale ref lock"],
-  "src/repositories.rs:3282": ["tests/repositories/run.py", "independent skips a busy repository gate and updates another"],
+  "src/repositories.rs:3282": ["tests/repositories/assignment.py", "two independent repositories progress despite a held gate, held and withdrawn bots cannot start in the generic workspace. Companion independent case in tests/repositories/run.py"],
   "src/state.rs:861": ["tests/state/run.py", "retention_and_refresh preserves a completed result and skips the already synced attempt after an intervening assignment read"],
   "src/state.rs:698": ["tests/state/run.py", "session_changes clears stale runtime and side mappings while keeping unrelated bot, room, profile and task rows"],
   "src/state.rs:809": ["tests/state/run.py", "session_changes observes a first nonzero epoch before start, then the replacement session resumes at the same epoch"],

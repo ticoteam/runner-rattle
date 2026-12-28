@@ -13,6 +13,7 @@ mod probes;
 mod reach;
 mod ready;
 mod releases;
+pub(crate) use releases::blocked_release;
 mod runtime;
 mod side;
 mod watch;

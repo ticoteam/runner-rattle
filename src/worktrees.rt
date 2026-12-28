@@ -14,11 +14,12 @@ mod review;
 mod turns;
 mod rules;
 pub use rules::attach_rules;
-pub use turns::{for_turn, lane};
+pub use turns::{for_turn, lane, personal_for_turn};
 pub use maintenance::Maintenance;
 pub use rooms::{personal, page, clear_personal, sweep_personal};
 pub(crate) use git::rebuildable;
 pub(crate) use git::verify_tracked;
+pub(crate) use git::head as checkout_head;
 
 use crate::json::Json;
 

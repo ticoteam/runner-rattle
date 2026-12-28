@@ -6,9 +6,11 @@ use super::{Json, storage};
 use crate::bot_files::regular;
 
 pub fn attach_rules(config: &Json, attempt: &mut Json) {
-    if !config.get("synthetic_session_checkouts").flag() || attempt.get("personal").flag() {
+    if attempt.get("personal").flag() {
+        attempt.remove("_repo_rules");
         return;
     }
+    if !config.get("synthetic_session_checkouts").flag() { return; }
     attempt.remove("_repo_rules");
     let root = config.get("projects_dir").text();
     let root = if root.is_empty() { "projects" } else { root };
