@@ -74,6 +74,7 @@ pub struct Side {
     next: u64,
     pub hinted: bool,
     pub pushed: bool,
+    requests: Vec<(String, Json)>,
 }
 
 impl Side {
@@ -81,6 +82,7 @@ impl Side {
         Self {
             importers: Child::new("importers"), close_calls: Child::new("close-calls"),
             serial: 0, enabled: false, asking: false, next: 0, hinted: false, pushed: false,
+            requests: Vec::new(),
         }
     }
 
@@ -90,6 +92,15 @@ impl Side {
 
     pub fn event(&mut self, event: &Json, now: u64) {
         let id = event.get("id").text();
+        if !id.is_empty() && event.get("op").text() == "in" &&
+            (id == self.importers.id || id == self.close_calls.id) && self.requests.len() < 128 {
+            let line = event.get("line").text();
+            if line.len() <= 8192 {
+                if let Some(request) = Json::parse(line) {
+                    self.requests.push((id.to_string(), request));
+                }
+            }
+        }
         if event.get("op").text() == "answer" && id == "svc-importers" && self.asking {
             self.asking = false;
             if !self.enabled { return; }
@@ -114,6 +125,57 @@ impl Side {
             let failed = event.get("code").stringify() != "0";
             if id == self.importers.id { self.importers.exited(now, failed); }
             if id == self.close_calls.id { self.close_calls.exited(now, failed); }
+        }
+    }
+
+    fn store(&self, directory: &str, id: &str, request: &Json) -> Result<Json, String> {
+        let op = request.get("op").text();
+        let source = request.get("source").text();
+        let external = request.get("external_id").text();
+        if id == self.close_calls.id && op == "close_pending" && request.get("limit").number() <= 100 {
+            let mut args = Json::new();
+            for field in ["resource_type", "external_id", "created", "checked", "remove", "limit"] {
+                if request.has(field) { args.set(field, request.get(field).clone()); }
+            }
+            return crate::state::close_pending(directory, &args);
+        }
+        if id != self.importers.id || !self.importers.sources.iter().any(|s| s == source) {
+            return Err("unsupported source".to_string());
+        }
+        let field = |key: &str| match request.get(key) {
+            Json::Text(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let value = match op {
+            "import_cursor" => crate::state::import_cursor(directory, source, field("cursor"))?,
+            "import_phase" if !external.is_empty() => {
+                crate::state::import_phase(directory, source, external, field("phase"), field("meeting_id"))?
+            }
+            _ => return Err("unsupported operation".to_string()),
+        };
+        Ok(match value { Some(text) => Json::Text(text), None => Json::Null })
+    }
+
+    // Only the supervised path can perform SQLite exchanges. Never block
+    // while parsing process events or read from the JSON-lines test driver.
+    pub fn preserve(&mut self, config: &Json) {
+        let runner = config.get("runner_id").text();
+        if !config.get("synthetic_import_state").flag() || runner.is_empty() ||
+            !runner.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+            self.requests.clear();
+            return;
+        }
+        let directory = format!("state-{}", runner);
+        for (id, request) in std::mem::take(&mut self.requests) {
+            if self.importers.id != id && self.close_calls.id != id { continue; }
+            let answer = self.store(&directory, &id, &request);
+            let mut frame = Json::op(request.get("op").text());
+            frame.set("ok", Json::Flag(answer.is_ok()));
+            frame.set("value", answer.unwrap_or(Json::Null));
+            let mut action = Json::op("out");
+            action.set("id", Json::Text(id));
+            action.set("frame", frame);
+            let _ = crate::process::exchange(&action);
         }
     }
 

@@ -11,6 +11,7 @@ const IO_ERROR: &str = "Input journal unavailable";
 
 pub struct Inputs {
     path: String,
+    aid: String,
     directory: String,
     phases: Json,
     messages: Json,
@@ -46,11 +47,30 @@ impl Inputs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(IO_ERROR.to_string()),
         }
-        Ok(Inputs {
-            path, phases, directory: directory.to_string(), messages: Json::new(),
+        let mut state = Inputs {
+            path, phases, aid: aid.to_string(), directory: directory.to_string(), messages: Json::new(),
             ack: None, ack_id: String::new(), retry_at: 0, retries: 0, failed: false,
             prior_answer: String::new(), prior_input: 0, prior_output: 0,
-        })
+        };
+        let rows = crate::state::continuity::input_rows(directory, aid)?;
+        for row in &rows {
+            let mid = row.get("message_id").text();
+            if state.phases.has(mid) { continue; }
+            if !safe(mid) { return Err(IO_ERROR.to_string()); }
+            let phase = match row.get("phase").text() {
+                "applied" | "acked" | "carried" | "dispatching" => row.get("phase").text(),
+                "done" => "acked",
+                _ => "dispatching",
+            };
+            state.mark(mid, phase)?;
+        }
+        for (mid, phase) in state.phases.fields() {
+            if !rows.iter().any(|r| r.get("message_id").text() == mid.as_str() &&
+                r.get("phase").text() == phase.text()) {
+                crate::state::continuity::input_phase(directory, aid, mid, phase.text())?;
+            }
+        }
+        Ok(state)
     }
 
     fn mark(&mut self, mid: &str, phase: &str) -> Result<(), String> {
@@ -64,7 +84,7 @@ impl Inputs {
         file.write_all(data.as_bytes()).and_then(|_| file.sync_all())
             .and_then(|_| File::open(self.directory.as_str())?.sync_all()).map_err(|_| IO_ERROR.to_string())?;
         self.phases.set(mid, Json::string(phase));
-        Ok(())
+        crate::state::continuity::input_phase(&self.directory, &self.aid, mid, phase)
     }
 
     fn ids(&self, phase: &str) -> Vec<String> {

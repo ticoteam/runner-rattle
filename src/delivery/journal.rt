@@ -84,6 +84,23 @@ pub(super) fn prune(directory: &str) {
 }
 
 impl Outbox {
+    // The real runner has a supervisor. Standalone journal tests and the
+    // in-memory timing model exercise delivery without any supervisor calls.
+    pub fn attach_state(&mut self) -> Result<(), String> {
+        crate::state::validate(&self.directory, &self.aid)?;
+        self.sqlite = true;
+        Ok(())
+    }
+
+    pub fn restore_checkpoint(&mut self, upto: u64) -> bool {
+        if self.sqlite || self.closed() || upto < self.ack || upto > self.last_seq()
+            || (self.reserved_end > 0 && upto > self.reserved_end) {
+            return false;
+        }
+        self.acknowledge(upto);
+        self.checkpoint()
+    }
+
     pub fn open(directory: &str, aid: &str) -> Option<Outbox> {
         if !valid_id(aid) || directory.is_empty() {
             return None;
@@ -215,6 +232,11 @@ impl Outbox {
         if file.write_all(line.as_bytes()).is_err() || file.sync_data().is_err() {
             // A write failure might have left a prefix. Never concatenate
             // another transaction onto it. Reopen and inspect the journal.
+            self.broken = true;
+            return false;
+        }
+        if self.sqlite && crate::state::mirror(&self.directory, &self.aid, &record).is_err() {
+            // A committed journal prefix repairs the interrupted transaction.
             self.broken = true;
             return false;
         }

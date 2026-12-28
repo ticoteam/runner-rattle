@@ -51,6 +51,7 @@ impl Worker {
     pub fn new(attempt: Json, directory: &str, cwd: String, recovering: bool) -> Result<Worker, String> {
         let aid = attempt.get("id").text().to_string();
         let mut outbox = Outbox::open(directory, &aid).ok_or("cannot acquire journal".to_string())?;
+        outbox.attach_state()?;
         if outbox.closed() || (recovering && !outbox.recover(false)) {
             return Err("attempt already closed or unavailable".to_string());
         }
@@ -88,6 +89,7 @@ impl Worker {
     }
 
     pub fn start(&mut self, now: u64) -> Result<(), String> {
+        crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
         self.started = true;
         let mut open = self.attempt.get("config").clone();
@@ -97,6 +99,7 @@ impl Worker {
             "claude-code" | "claude_code" => "claude", "agy" => "antigravity",
             "" => "codex", other => other,
         };
+        crate::state::continuity::restore(&self.attempt, &self.directory)?;
         let session = turn::session(&self.attempt, &self.directory);
         self.prepare_session(&session)?;
         open.set("goal", self.goal.request());
@@ -114,6 +117,7 @@ impl Worker {
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
+        crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
         self.host = parked.host;
         self.child = parked.child;
@@ -201,6 +205,7 @@ impl Worker {
                 return Err("session state unavailable".to_string());
             }
             self.completion.set("thread_id", Json::string(session));
+            crate::state::continuity::save(&self.attempt, &self.directory)?;
         }
         if self.exited && exit && !self.completion.has("outcome") {
             self.fail("child ended without a terminal event");

@@ -33,7 +33,7 @@ pub fn key(a: &Json) -> String {
     "bot".to_string()
 }
 
-fn reusable(a: &Json) -> bool {
+pub fn reusable(a: &Json) -> bool {
     !relationship(a) && !page(a) && !yes(a.get("fresh_session")) &&
         !yes(a.get("fork_thread")) && !yes(a.get("fallback_side")) &&
         !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
@@ -41,7 +41,7 @@ fn reusable(a: &Json) -> bool {
 
 // Length-independent tuple encoding prevents a colon in an id from
 // overlapping the following key. No claim string ever enters the filename.
-fn scope(a: &Json, logical: &str) -> String {
+pub fn scope(a: &Json, logical: &str) -> String {
     let c = a.get("conversation");
     let cfg = a.get("config");
     let room = if text(c, "scope") == "personal" {
@@ -58,7 +58,7 @@ fn scope(a: &Json, logical: &str) -> String {
     Json::List(parts).stringify()
 }
 
-fn epoch(a: &Json, logical: &str) -> u64 {
+pub fn epoch(a: &Json, logical: &str) -> u64 {
     if matches!(logical, "bot" | "public") && a.has("bot_session_epoch") {
         a.get("bot_session_epoch").number()
     } else { a.get("session_epoch").number() }
@@ -110,6 +110,18 @@ pub fn record(a: &Json, dir: &str) -> Json {
     else { Json::Null }
 }
 
+pub fn can_import(a: &Json, dir: &str) -> Result<bool, String> {
+    if !reusable(a) || dir.is_empty() { return Ok(false); }
+    let Some(store) = open(dir, true) else { return Err("cannot read local session ledger".to_string()) };
+    let name = key(a);
+    if store.records.has(&scope(a, &name)) { return Ok(false); }
+    if name.starts_with("root:") {
+        let old = format!("conversation:{}", text(a.get("conversation"), "root_id"));
+        if store.records.has(&scope(a, &old)) { return Ok(false); }
+    }
+    Ok(true)
+}
+
 pub fn session(a: &Json, dir: &str) -> String {
     let saved = record(a, dir);
     if !text(&saved, "refused").is_empty() { return String::new(); }
@@ -121,18 +133,27 @@ pub fn remember(a: &Json, dir: &str, id: &str) -> bool {
 }
 
 pub fn update(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
+    persist(a, dir, id, changes, false)
+}
+
+pub fn import(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
+    persist(a, dir, id, changes, true)
+}
+
+fn persist(a: &Json, dir: &str, id: &str, changes: &Json, importing: bool) -> bool {
     if !reusable(a) { return true; }
     if id.is_empty() || id.len() > 1024 { return false; }
     let Some(mut store) = open(dir, true) else { return false };
     let logical = key(a);
     let name = scope(a, &logical);
     let prior = store.records.get(&name);
+    if importing && store.records.has(&name) { return false; }
     let clear = epoch(a, &logical);
     let fence = a.get("session_fence").number();
     if prior.get("epoch").number() > clear || prior.get("fence").number() > fence { return false; }
     let same = compatible(prior, a, &logical) && text(prior, "session") == id;
     if same && null_changes(changes) && text(prior, "refused").is_empty() { return true; }
-    if !same && !null_changes(changes) { return false; }
+    if !same && !null_changes(changes) && !importing { return false; }
     let mut row = Json::new();
     row.set("scope", Json::string(&name));
     row.set("epoch", Json::uint(clear));
@@ -140,6 +161,9 @@ pub fn update(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
     row.set("session", Json::string(id));
     if same && prior.has("revision") && !changes.has("revision") {
         row.set("revision", prior.get("revision").clone());
+    }
+    if same && prior.has("cursor") && !changes.has("cursor") {
+        row.set("cursor", prior.get("cursor").clone());
     }
     for (key, value) in changes.fields() { row.set(key, value.clone()); }
     let encoded = format!("{}\n", row.stringify());

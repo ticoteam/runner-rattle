@@ -277,6 +277,7 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
     if kind == "agentMessage" {
         if ended {
             let phase = info.get("phase").text();
+            if !h.children.has(thread) { h.answer = info.get("text").text().to_string(); }
             let mut event = message(info.get("text").text(), phase == "final_answer");
             event.set("item_id", info.get("id").clone());
             if phase == "commentary" { event.set("progress", Json::Flag(true)); }
@@ -285,7 +286,9 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
         return;
     }
     for child in info.get("receiverThreadIds").list() {
-        if !child.text().is_empty() { h.children.set(child.text(), s(&h.turn)); }
+        if !child.text().is_empty() && child.text() != h.thread.as_str() && !h.children.has(child.text()) {
+            h.children.set(child.text(), s(&h.turn));
+        }
     }
     let child = info.get("agentThreadId").text();
     let agent = kind == "subAgentActivity";
@@ -300,7 +303,9 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
     let mut event = obj(vec![("kind", s("tool")), ("item_id", s(&id)), ("status", s(state)),
         ("tool", s(&name)), ("parent_id", parent.clone())]);
     if agent {
-        h.children.set(child, s(&h.turn));
+        if !child.is_empty() && child != h.thread.as_str() && !h.children.has(child) {
+            h.children.set(child, s(&h.turn));
+        }
         event.set("subagent", obj(vec![("id", s(child)), ("type", info.get("agentPath").clone()),
             ("parent_id", parent), ("model", info.get("model").clone()), ("status", s(state))]));
     } else if !ended { event.set("summary", s(&summary)); }
@@ -370,6 +375,11 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let p = frame.get("params");
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
+    if h.waiting != "initialize" && h.children.has(thread) {
+        if h.children.get(thread).text() != h.turn.as_str() || !h.active { return; }
+        if !matches!(method, "item/started" | "item/completed") ||
+            p.get("item").get("type").text() == "agentMessage" { return; }
+    }
     // After RPC negotiation this host owns one root thread. The legacy
     // notification-only stream has no thread/start response and may span
     // several provider turns, so it is scoped by its notifications instead.
@@ -383,6 +393,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.turn = id.to_string();
             h.seen.clear();
             h.retry_since = None;
+            h.answer.clear();
         } else if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
     }
     if !h.children.has(thread) && h.turn.as_str() == turn &&
@@ -411,14 +422,20 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.goal_active = state == "active";
             let note = goal.get("note").text();
             let note = if note.is_empty() && state == "stopped" { raw } else { note };
+            let waiting = crate::turn::goals::waiting(&h.answer);
+            let note = if state == "met" && !waiting.is_empty() { waiting.as_str() } else { note };
             publish(out, thread, "", obj(vec![("kind", s("goal")), ("status", s(state)),
                 ("note", s(note)), ("objective", crate::turn::goals::human(goal.get("objective")))]));
         }
         "thread/started" => {
             let info = p.get("thread");
             let parent = info.get("source").get("subAgent").get("thread_spawn").get("parent_thread_id");
-            if !null(info.get("parentThreadId")) || !null(parent) {
-                h.children.set(info.get("id").text(), s(&h.turn));
+            let parent = if null(info.get("parentThreadId")) { parent.text() } else { info.get("parentThreadId").text() };
+            let child = info.get("id").text();
+            if !parent.is_empty() && !child.is_empty() && child != parent && child != h.thread.as_str() &&
+                !h.children.has(child) && (parent == h.thread.as_str() || h.children.has(parent)) {
+                let owner = if h.children.has(parent) { h.children.get(parent).clone() } else { s(&h.turn) };
+                h.children.set(child, owner);
             }
         }
         "turn/started" if !h.children.has(thread) => {

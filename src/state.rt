@@ -1,0 +1,96 @@
+//! One private SQLite database per registration. The supervisor binds values
+//! to a closed set of statements and returns rows from the last statement.
+pub mod continuity;
+mod imports;
+mod recovery;
+pub use imports::{close_pending, import_cursor, import_phase};
+pub use recovery::startup;
+
+use crate::json::Json;
+use crate::process::exchange;
+
+fn statement(name: &str, params: Vec<Json>) -> Json {
+    Json::List(vec![Json::string(name), Json::List(params)])
+}
+
+fn transaction(directory: &str, statements: Vec<Json>) -> Result<Vec<Json>, String> {
+    let mut request = Json::op("sqlite");
+    request.set("directory", Json::string(directory));
+    request.set("statements", Json::List(statements));
+    if let Json::Object(fields) = exchange(&request)? {
+        for (key, value) in fields {
+            if key == "rows" {
+                if let Json::List(rows) = value { return Ok(rows); }
+            }
+        }
+    }
+    Err("missing SQLite response".to_string())
+}
+
+fn query(directory: &str, name: &str, params: Vec<Json>) -> Result<Vec<Json>, String> {
+    transaction(directory, vec![statement(name, params)])
+}
+
+pub fn claim(directory: &str, attempt: &Json) -> Result<(), String> {
+    let mut receipt = attempt.clone();
+    receipt.remove("attempt_credential");
+    query(directory, "insert", vec![attempt.get("id").clone(),
+        Json::Text(receipt.stringify()), Json::string("claimed")])?;
+    Ok(())
+}
+
+pub fn running(directory: &str, aid: &str) -> Result<(), String> {
+    query(directory, "phase", vec![Json::string("running"), Json::string(aid)])?;
+    Ok(())
+}
+
+pub fn validate(directory: &str, aid: &str) -> Result<(), String> {
+    let rows = query(directory, "attempt", vec![Json::string(aid)])?;
+    if let Some(row) = rows.first() {
+        if !matches!(row.get("phase").text(), "synced" | "historical" | "") {
+            return Ok(());
+        }
+    }
+    Err("missing or closed attempt".to_string())
+}
+
+fn prune(directory: &str) -> Result<(), String> {
+    let synced = Json::string("synced");
+    let old = query(directory, "old", vec![synced.clone(), Json::uint(200), Json::uint(3)])?;
+    let mut commands = Vec::new();
+    for row in old {
+        let id = row.get("id");
+        commands.push(statement("drop-events", vec![id.clone()]));
+        commands.push(statement("drop-inputs", vec![id.clone()]));
+        commands.push(statement("drop-attempt", vec![id.clone(), synced.clone()]));
+    }
+    if !commands.is_empty() {
+        transaction(directory, commands)?;
+    }
+    Ok(())
+}
+
+pub fn mirror(directory: &str, aid: &str, record: &Json) -> Result<(), String> {
+    let id = Json::string(aid);
+    let op = record.get("op").text();
+    let data = record.get("data");
+    let mut commands = Vec::new();
+    match op {
+        "events" => {
+            for event in data.list() {
+                commands.push(statement("append", vec![id.clone(), event.get("seq").clone(),
+                    event.get("kind").clone(), Json::Text(event.get("payload").stringify())]));
+            }
+        }
+        "completion" => commands.push(statement("finish", vec![
+            Json::Text(data.stringify()), Json::string("uploading"), id.clone()])),
+        "synced" | "historical" =>
+            commands.push(statement("phase", vec![Json::string(op), id.clone()])),
+        "sending" | "checkpoint" => {}
+        _ => return Err("unknown state transition".to_string()),
+    }
+    commands.push(statement("ack", vec![record.get("ack").clone(), id]));
+    transaction(directory, commands)?;
+    if op == "synced" { let _ = prune(directory); }
+    Ok(())
+}

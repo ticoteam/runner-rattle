@@ -1,0 +1,111 @@
+"""Bound SQLite statements for the disposable Linux harness. No arbitrary SQL."""
+from contextlib import closing
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+
+
+# Same storage layout as the pinned state format. Initialization is additive.
+TABLES = {
+    "attempts": "id TEXT PRIMARY KEY,payload TEXT NOT NULL,phase TEXT NOT NULL,completion TEXT,ack INTEGER NOT NULL DEFAULT 0",
+    "events": "attempt_id TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(attempt_id,seq)",
+    "inputs": "attempt_id TEXT NOT NULL,message_id TEXT NOT NULL,phase TEXT NOT NULL,PRIMARY KEY(attempt_id,message_id)",
+    "attempt_stderr": "attempt_id TEXT PRIMARY KEY,tail TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,uploaded INTEGER NOT NULL DEFAULT 0,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
+    "attempt_failed_tools": "attempt_id TEXT NOT NULL,item_id TEXT NOT NULL,detail TEXT NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(attempt_id,item_id)",
+    "sessions": "bot TEXT NOT NULL,conversation TEXT NOT NULL,runtime TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(bot,conversation,runtime)",
+    "session_epochs": "bot TEXT NOT NULL,conversation_id TEXT NOT NULL,session TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(bot,conversation_id,session)",
+    "session_cursors": "thread TEXT PRIMARY KEY,message TEXT NOT NULL",
+    "session_repo_rules": "thread TEXT PRIMARY KEY,digest TEXT NOT NULL",
+    "session_sizes": "thread TEXT PRIMARY KEY,turns INTEGER NOT NULL,last_input INTEGER NOT NULL",
+    "left_out_reported": "bot TEXT NOT NULL,path TEXT NOT NULL,stamp TEXT NOT NULL,PRIMARY KEY(bot,path)",
+    "import_cursors": "source TEXT PRIMARY KEY,cursor TEXT NOT NULL",
+    "imports": "source TEXT NOT NULL,external_id TEXT NOT NULL,phase TEXT NOT NULL,meeting_id TEXT,PRIMARY KEY(source,external_id)",
+    "close_transcript_pending": "resource_type TEXT NOT NULL,external_id TEXT NOT NULL,created TEXT NOT NULL,last_checked TEXT NOT NULL,PRIMARY KEY(resource_type,external_id)",
+}
+SQL = {
+    "insert": "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?,?,?)",
+    "open": "SELECT id,phase,completion,ack FROM attempts WHERE phase NOT IN ('synced','historical') ORDER BY rowid",
+    "attempt": "SELECT phase,completion,ack FROM attempts WHERE id=?",
+    "phase": "UPDATE attempts SET phase=? WHERE id=?",
+    "finish": "UPDATE attempts SET completion=?,phase=? WHERE id=?",
+    "ack": "UPDATE attempts SET ack=max(ack,?) WHERE id=?",
+    "rows": "SELECT seq,kind,payload FROM events WHERE attempt_id=? AND seq>? ORDER BY seq LIMIT ?",
+    "append": "INSERT INTO events(attempt_id,seq,kind,payload) VALUES(?,?,?,?)",
+    "old": "SELECT id FROM attempts WHERE phase=? AND id NOT IN (SELECT id FROM attempts ORDER BY rowid DESC LIMIT ?) ORDER BY rowid LIMIT ?",
+    "drop-events": "DELETE FROM events WHERE attempt_id=?",
+    "drop-inputs": "DELETE FROM inputs WHERE attempt_id=?",
+    "drop-attempt": "DELETE FROM attempts WHERE id=? AND phase=?",
+    "input-set": "INSERT OR REPLACE INTO inputs(attempt_id,message_id,phase) VALUES(?,?,?)",
+    "input-get": "SELECT message_id,phase FROM inputs WHERE attempt_id=?",
+    "session-set": "INSERT OR REPLACE INTO sessions(bot,conversation,runtime,thread) VALUES(?,?,?,?)",
+    "session-get": "SELECT thread FROM sessions WHERE bot=? AND conversation=? AND runtime=?",
+    "rules-set": "INSERT OR REPLACE INTO session_repo_rules(thread,digest) VALUES(?,?)",
+    "rules-get": "SELECT digest FROM session_repo_rules WHERE thread=?",
+    "epoch-set": "INSERT OR REPLACE INTO session_epochs(bot,conversation_id,session,epoch) VALUES(?,?,?,?)",
+    "epoch-get": "SELECT epoch FROM session_epochs WHERE bot=? AND conversation_id=? AND session=?",
+    "cursor-set": "INSERT OR REPLACE INTO session_cursors(thread,message) VALUES(?,?)",
+    "cursor-get": "SELECT message FROM session_cursors WHERE thread=?",
+    "cursor": "SELECT cursor FROM import_cursors WHERE source=?",
+    "set-cursor": "INSERT OR REPLACE INTO import_cursors(source,cursor) VALUES(?,?)",
+    "import": "SELECT phase,meeting_id FROM imports WHERE source=? AND external_id=?",
+    "set-import": "INSERT OR REPLACE INTO imports(source,external_id,phase,meeting_id) VALUES(?,?,?,?)",
+    "set-import-phase": "INSERT INTO imports(source,external_id,phase) VALUES(?,?,?) ON CONFLICT(source,external_id) DO UPDATE SET phase=excluded.phase",
+    "close": "SELECT * FROM close_transcript_pending WHERE resource_type=? AND external_id=?",
+    "page": "SELECT * FROM close_transcript_pending ORDER BY last_checked LIMIT ?",
+    "drop-close": "DELETE FROM close_transcript_pending WHERE resource_type=? AND external_id=?",
+    "set-close": "INSERT INTO close_transcript_pending(resource_type,external_id,created,last_checked) VALUES(?,?,?,?) ON CONFLICT(resource_type,external_id) DO UPDATE SET last_checked=excluded.last_checked",
+}
+
+
+def database(root, directory):
+    if (root.parent != Path("/tmp").resolve() or root.resolve() != root
+            or not root.name.startswith("runner-rattle-") or root.stat().st_uid != os.getuid()
+            or root.stat().st_mode & 0o077 or not re.fullmatch(r"state-[a-zA-Z0-9._-]{1,220}", directory)):
+        raise ValueError
+    folder = root / directory
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError
+    folder.chmod(0o700)
+    for suffix in ("", "-shm", "-wal", "-journal"):
+        path = folder / ("runner.sqlite" + suffix)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError
+        path.chmod(0o600)
+    return folder / "runner.sqlite"
+
+
+def action(root, req):
+    try:
+        path = database(root, req["directory"])
+        with closing(sqlite3.connect(path, timeout=10)) as db:
+            path.chmod(0o600)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            statements = req["statements"]
+            if not statements:
+                raise ValueError
+            if statements == [["schema", []]]:
+                db.execute("PRAGMA journal_mode=WAL")
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    for name, columns in TABLES.items():
+                        db.execute(f"CREATE TABLE IF NOT EXISTS {name}({columns})")
+                    db.execute("CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1) "
+                               "WHERE phase NOT IN ('synced','historical')")
+                return {"rows": []}
+            with db:
+                for name, params in statements:
+                    if not isinstance(params, list):
+                        raise ValueError
+                    cursor = db.execute(SQL[name], params)
+                return {"rows": [dict(row) for row in cursor]}
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
+        return {"error": "SQLite storage operation failed"}

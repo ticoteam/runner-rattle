@@ -80,6 +80,11 @@ impl Services {
     }
 
     pub fn running(&self) -> Json { self.jobs.running() }
+    pub fn hint(&mut self) { self.side.hinted = true; }
+    pub fn relays(&mut self, active: bool) {
+        if self.side.pushed && !active { self.side.hinted = true; }
+        self.side.pushed = active;
+    }
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
         if config.has("job_probe") {
@@ -121,6 +126,7 @@ impl Services {
 
     pub fn tick(&mut self, config: &Json, assignments: &Json, hub: &Hub, now_ms: u64) {
         self.now = now_ms;
+        self.side.preserve(config);
         let mut index = 0;
         while index < self.pending.len() {
             if let Some(reply) = self.pending[index].call.poll() {

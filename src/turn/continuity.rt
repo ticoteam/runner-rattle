@@ -61,6 +61,8 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     if outcome == "completed" && !revision.text().is_empty() {
         changes.set("revision", revision.clone());
     }
+    let cursor = text(a.get("message"), "id");
+    if outcome == "completed" && !cursor.is_empty() { changes.set("cursor", Json::string(cursor)); }
     if changes.fields().is_empty() && !sessions::record(a, dir).get("interrupted").flag() { return true; }
     sessions::update(a, dir, id, &changes)
 }

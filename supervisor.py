@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+import sqlite_bridge
 
 PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
              "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite"}
@@ -60,6 +61,8 @@ class Processes:
 
     def action(self, req):
         op, key = req["op"], req.get("id", "")
+        if op == "sqlite":
+            return sqlite_bridge.action(self.root, req)
         if op == "poll":
             batch = []
             for i in range(128):

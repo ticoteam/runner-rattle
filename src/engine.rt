@@ -154,6 +154,7 @@ impl Engine {
         if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
             return Err("invalid or duplicate attempt".to_string());
         }
+        crate::state::claim(&self.directory, &attempt)?;
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let task = attempt.get("task").get("id").text();
         let workspace = if attempt.get("personal").flag() {
@@ -440,13 +441,14 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     let lock = OpenOptions::new().write(true).create(true).open(format!("{directory}/lock"))
         .map_err(|_| "cannot open runner lock".to_string())?;
     lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    let recovery = crate::state::startup(&directory)?;
     worktrees::sweep_personal(&config)?;
     crate::flight::record(&directory, "", "start", 0);
     if config.get("capacity").number() == 0 { config.set("capacity", Json::uint(1)); }
     let hub = Hub::new(config.get("url").text())?;
     let assignments = hub.request("runners/assignments", "")?;
     let mut workers = Vec::new();
-    for aid in delivery::pending(&directory) {
+    for aid in recovery {
         let mut job = Json::new();
         job.set("id", Json::string(&aid));
         workers.push(Worker::new(job, &directory, String::new(), true)?);

@@ -1,0 +1,108 @@
+//! Secondary continuity index for development databases. A local receipt
+//! (including a refused session) always wins over an older database row.
+use super::{query, statement, transaction, Json};
+use crate::turn::sessions;
+
+fn s(text: &str) -> Json { Json::string(text) }
+
+pub fn input_phase(dir: &str, aid: &str, mid: &str, phase: &str) -> Result<(), String> {
+    query(dir, "input-set", vec![s(aid), s(mid), s(phase)])?;
+    Ok(())
+}
+
+pub fn input_rows(dir: &str, aid: &str) -> Result<Vec<Json>, String> {
+    query(dir, "input-get", vec![s(aid)])
+}
+
+struct Address {
+    bot: Json,
+    conversation: Json,
+    provider: Json,
+    room: Json,
+    epoch: u64,
+    fence: u64,
+}
+
+impl Address {
+    fn new(a: &Json) -> Address {
+        let key = sessions::key(a);
+        let c = a.get("conversation");
+        let cfg = a.get("config");
+        let room = if matches!(key.as_str(), "bot" | "public") { "" } else { c.get("id").text() };
+        let protected = !a.get("profile").text().is_empty() || c.get("scope").text() == "personal" ||
+            cfg.get("task_model_fallback").flag() || a.get("personal").flag();
+        let name = if protected { format!("scoped:{}", sessions::scope(a, &key)) } else { key.clone() };
+        let runtime = cfg.get("runtime").text();
+        Address {
+            bot: a.get("bot").clone(), conversation: s(&name),
+            provider: s(if runtime.is_empty() { "codex" } else { runtime }),
+            room: s(room), epoch: sessions::epoch(a, &key), fence: a.get("session_fence").number(),
+        }
+    }
+
+    fn epoch_key(&self, fence: bool) -> Vec<Json> {
+        let room = if fence { s("\0computer") } else { self.room.clone() };
+        vec![self.bot.clone(), room, self.conversation.clone()]
+    }
+
+    fn session_key(&self) -> Vec<Json> {
+        vec![self.bot.clone(), self.conversation.clone(), self.provider.clone()]
+    }
+}
+
+fn first(dir: &str, name: &str, args: Vec<Json>, key: &str) -> Result<Json, String> {
+    let rows = query(dir, name, args)?;
+    Ok(match rows.first() { Some(row) => row.get(key).clone(), None => Json::Null })
+}
+
+pub fn restore(a: &Json, dir: &str) -> Result<(), String> {
+    if !sessions::can_import(a, dir)? { return Ok(()); }
+    let address = Address::new(a);
+    let thread = first(dir, "session-get", address.session_key(), "thread")?;
+    let id = thread.text();
+    if id.is_empty() || id.len() > 1024 { return Ok(()); }
+    for fence in [false, true] {
+        let expected = if fence { address.fence } else { address.epoch };
+        let old = first(dir, "epoch-get", address.epoch_key(fence), "epoch")?;
+        if old.number() != expected { return Ok(()); }
+    }
+    let mut metadata = Json::new();
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision")] {
+        let tag = s(&format!("{name}:{id}"));
+        let saved = first(dir, "rules-get", vec![tag], "digest")?;
+        if saved.text().is_empty() { continue; }
+        if name == "interrupted" { metadata.set(key, Json::Flag(true)); }
+        else if name == "refused" {
+            metadata.set(key, s(if saved.text() == "not_found" { "not_found" } else { "resume_failed" }));
+        } else { metadata.set(key, saved); }
+    }
+    let cursor = first(dir, "cursor-get", vec![thread.clone()], "message")?;
+    if !cursor.text().is_empty() { metadata.set("cursor", cursor); }
+    // Insert id and marker together so a crash cannot revive a refused transcript.
+    if !sessions::import(a, dir, id, &metadata) { return Err("session import failed".to_string()); }
+    Ok(())
+}
+
+pub fn save(a: &Json, dir: &str) -> Result<(), String> {
+    if !sessions::reusable(a) { return Ok(()); }
+    let row = sessions::record(a, dir);
+    let thread = row.get("session");
+    if thread.text().is_empty() { return Err("missing session receipt".to_string()); }
+    let address = Address::new(a);
+    let mut args = address.session_key();
+    args.push(thread.clone());
+    let mut commands = vec![statement("session-set", args)];
+    for fence in [false, true] {
+        let mut key = address.epoch_key(fence);
+        key.push(Json::uint(if fence { address.fence } else { address.epoch }));
+        commands.push(statement("epoch-set", key));
+    }
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision")] {
+        let tag = s(&format!("{}:{}", name, thread.text()));
+        let text = if row.get(key).flag() { "1" } else { row.get(key).text() };
+        commands.push(statement("rules-set", vec![tag, s(text)]));
+    }
+    if row.has("cursor") { commands.push(statement("cursor-set", vec![thread.clone(), row.get("cursor").clone()])); }
+    transaction(dir, commands)?;
+    Ok(())
+}

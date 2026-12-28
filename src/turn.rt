@@ -5,7 +5,7 @@ mod context;
 pub mod continuity;
 pub mod goals;
 mod labels;
-mod sessions;
+pub mod sessions;
 
 pub use sessions::{key, remember, session};
 pub use context::pretty;

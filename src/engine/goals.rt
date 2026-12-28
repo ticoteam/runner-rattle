@@ -73,6 +73,12 @@ impl Worker {
     pub fn prepare_session(&mut self, session: &str) -> Result<(), String> {
         let a = &mut self.attempt;
         let prior = continuity::revision(a, &self.directory, session);
+        if !session.is_empty() && !a.has("after") {
+            let saved = crate::turn::sessions::record(a, &self.directory);
+            if saved.get("session").text() == session && !saved.get("cursor").text().is_empty() {
+                a.set("after", saved.get("cursor").clone());
+            }
+        }
         self.goal.row = goals::request(a, &prior);
         self.goal.across = matches!(a.get("config").get("runtime").text(), "codex" | "");
         self.goal.enabled = self.goal.row.has("action") &&
@@ -93,6 +99,9 @@ impl Worker {
         } else { Json::Null };
         if !continuity::finish(&self.attempt, &self.directory, &self.completion, &stamp) {
             return Err("session metadata unavailable".to_string());
+        }
+        if self.completion.has("thread_id") {
+            crate::state::continuity::save(&self.attempt, &self.directory)?;
         }
         Ok(())
     }

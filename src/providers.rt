@@ -362,6 +362,8 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 }
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
+    h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
+    if h.retry_since.is_none() && h.pi_clear.is_none() { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

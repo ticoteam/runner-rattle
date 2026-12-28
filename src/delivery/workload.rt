@@ -88,6 +88,9 @@ impl Hub {
         result.set("deltas", Json::uint(2000 * size as u64));
         result.set("clock_us", Json::uint(duration));
         result.set("uploads", Json::uint(self.uploads.len() as u64));
+        result.set("polls", Json::uint(self.polls.len() as u64));
+        result.set("first_samples", Json::uint(self.first.len() as u64));
+        result.set("control_samples", Json::uint(self.control.len() as u64));
         result.set("upload_p95_us", Json::uint(percentile(&mut self.uploads, 95)));
         result.set("input_p95_us", Json::uint(percentile(&mut self.polls, 95)));
         result.set("first_p50_us", Json::uint(percentile(&mut self.first, 50)));
@@ -207,7 +210,7 @@ impl Turn {
         self.queue.due(now, load, false).unwrap_or(NEVER)
     }
 
-    fn schedule(&mut self, hub: &mut Hub, load: &Load, now: u64) {
+    fn schedule(&mut self, hub: &mut Hub, load: &Load, now: u64, clock: &Clock) {
         if self.pass_at <= now {
             self.pass_at = NEVER;
             self.flush_pass = true;
@@ -225,7 +228,8 @@ impl Turn {
         let envelope = Json::parse(&request.body).unwrap();
         let rows = envelope.get("events").list();
         assert!(!rows.is_empty() && rows.len() <= 100);
-        let arrived = hub.post(now, rows.len());
+        // Include preparation and durable range reservation before ingress.
+        let arrived = hub.post(clock.read(now), rows.len());
         self.answer_at = arrived;
         for row in rows {
             let i = self.delivered;
@@ -284,7 +288,7 @@ fn bench(size: usize, policy: &str, directory: &str) {
         }
         for lane in &mut lanes {
             if lane.timer <= at {
-                lane.schedule(&mut hub, &load, clock.read(at));
+                lane.schedule(&mut hub, &load, clock.read(at), &clock);
             }
         }
     }

@@ -3,7 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 
 def build_id():
-    names = ["BUILD.bazel", "MODULE.bazel", ".bazelversion", "ci/stamp.py", "supervisor.py"]
+    names = ["BUILD.bazel", "MODULE.bazel", ".bazelversion", "ci/stamp.py", "supervisor.py", "sqlite_bridge.py"]
     files = [Path(name) for name in names]
     for folder in ("src", "proofs", "specs", "lemmas", "harnesses"):
         files.extend(p for p in Path(folder).rglob("*") if p.is_file())

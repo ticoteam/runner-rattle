@@ -2,7 +2,7 @@
 // supervisor pipe and polls all outstanding renewals independently.
 use crate::hub::{Call, Hub};
 use crate::json::Json;
-use std::sync::mpsc::{channel, Receiver, Sender, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, Sender, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -116,11 +116,41 @@ impl Renewer {
         self.live.iter().any(|(key, _)| key == aid)
     }
 
-    pub fn receive(&self) -> Option<Json> {
+    pub fn receive(&mut self) -> Option<Json> {
         let pipe = self.pipe.as_ref()?;
-        while let Ok(reply) = pipe.replies.try_recv() {
-            if self.live.iter().any(|(_, serial)| *serial == reply.serial) { return Some(reply.event); }
+        loop {
+            match pipe.replies.try_recv() {
+                Ok(reply) => {
+                    if self.live.iter().any(|(_, serial)| *serial == reply.serial) { return Some(reply.event); }
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => break,
+            }
         }
+        // A lost worker reopens the ordinary main-loop renewal path.
+        self.live.clear();
+        self.pipe = None;
         None
     }
+}
+
+#[test]
+fn stale_renewal_after_re_registration() {
+    let (commands, pending) = channel();
+    let (finished, replies) = channel();
+    let mut renewer = Renewer::default();
+    renewer.url = "http://127.0.0.1:14567".to_string();
+    renewer.pipe = Some(Pipe { commands, replies });
+    renewer.add("one", 100);
+    renewer.remove("one");
+    renewer.add("one", 200);
+    assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));
+    assert!(matches!(pending.try_recv(), Ok(Command::Drop(1))));
+    assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));
+    assert!(finished.send(Renewal { serial: 1, event: Json::op("lost") }).is_ok());
+    assert!(finished.send(Renewal { serial: 2, event: Json::op("renew") }).is_ok());
+    assert!(renewer.receive().unwrap().get("op").text() == "renew");
+    assert!(renewer.receive().is_none());
+    drop(finished);
+    assert!(renewer.receive().is_none() && !renewer.registered("one"));
 }

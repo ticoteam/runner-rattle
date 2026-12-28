@@ -1,0 +1,135 @@
+//! Recover only durable state. Never run the provider again on restart.
+//! While the registration lock is held an owner can extend either committed
+//! prefix. Conflicts stop startup rather than making a new choice of result.
+use super::{Json, claim, mirror, query};
+use crate::delivery::{self, Outbox};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+
+const INVALID: &str = "inconsistent durable attempt state";
+
+pub fn startup(directory: &str) -> Result<Vec<String>, String> {
+    query(directory, "schema", Vec::new())?;
+    // Older development fixtures used only journals. INSERT OR IGNORE leaves
+    // an existing receipt, including its active phase, intact at all times.
+    for aid in delivery::pending(directory) {
+        let mut receipt = Json::new();
+        receipt.set("id", Json::Text(aid));
+        claim(directory, &receipt)?;
+    }
+    let mut pending = Vec::new();
+    for row in query(directory, "open", Vec::new())? {
+        let aid = row.get("id").text();
+        let mut log = Outbox::open(directory, aid).ok_or(INVALID.to_string())?;
+        reconcile(directory, aid, &row, &mut log)?;
+        if !log.closed() { pending.push(aid.to_string()); }
+    }
+    Ok(pending)
+}
+
+struct Snapshot {
+    rows: Vec<Json>,
+    ack: u64,
+    result: Json,
+    closed: String,
+}
+
+fn snapshot(directory: &str, aid: &str) -> Result<Snapshot, String> {
+    // Outbox::open already validated the id and each record, repaired a torn
+    // tail and acquired the file lock. Include even already acknowledged rows.
+    let mut text = String::new();
+    OpenOptions::new().read(true).custom_flags(0x20000)
+        .open(format!("{directory}/{aid}.outbox"))
+        .and_then(|mut f| f.read_to_string(&mut text)).map_err(|_| INVALID.to_string())?;
+    let mut data = Snapshot { rows: Vec::new(), ack: 0, result: Json::Null, closed: String::new() };
+    for line in text.lines() {
+        let record = Json::parse(line).ok_or(INVALID.to_string())?;
+        data.ack = record.get("ack").number();
+        match record.get("op").text() {
+            "events" => data.rows.extend_from_slice(record.get("data").list()),
+            "completion" => data.result = record.get("data").clone(),
+            "synced" | "historical" => data.closed = record.get("op").text().to_string(),
+            _ => {}
+        }
+    }
+    Ok(data)
+}
+
+fn count(value: &Json) -> Result<u64, String> {
+    if let Json::Num(text) = value {
+        return text.parse::<u64>().map_err(|_| INVALID.to_string());
+    }
+    Err(INVALID.to_string())
+}
+
+fn extend_log(directory: &str, aid: &str, prior: &[Json], log: &mut Outbox) -> Result<u64, String> {
+    let mut seq = 0;
+    loop {
+        let rows = query(directory, "rows", vec![Json::string(aid), Json::uint(seq), Json::uint(100)])?;
+        let mut extra = Vec::new();
+        for row in &rows {
+            seq += 1;
+            let kind = row.get("kind").text();
+            let payload = Json::parse(row.get("payload").text()).ok_or(INVALID.to_string())?;
+            if count(row.get("seq"))? != seq || kind.is_empty() { return Err(INVALID.to_string()); }
+            if let Some(event) = prior.get((seq-1) as usize) {
+                if event.get("kind").text() != kind || event.get("payload").stringify() != payload.stringify() {
+                    return Err(INVALID.to_string());
+                }
+            } else {
+                extra.push((kind.to_string(), payload));
+            }
+        }
+        if !extra.is_empty() && !log.append_batch(&extra, 0) { return Err(INVALID.to_string()); }
+        if rows.len() < 100 { return Ok(seq); }
+    }
+}
+
+fn reconcile(directory: &str, aid: &str, row: &Json, log: &mut Outbox) -> Result<(), String> {
+    let data = snapshot(directory, aid)?;
+    let saved = extend_log(directory, aid, &data.rows, log)?;
+    let ack = count(row.get("ack"))?;
+    if ack > saved || (ack > data.ack && !log.restore_checkpoint(ack)) {
+        return Err(INVALID.to_string());
+    }
+    if let Json::Text(text) = row.get("completion") {
+        let result = Json::parse(text).ok_or(INVALID.to_string())?;
+        if count(result.get("last_seq"))? != log.last_seq() {
+            return Err(INVALID.to_string());
+        }
+        if matches!(data.result, Json::Null) {
+            if !log.finish(&result) { return Err(INVALID.to_string()); }
+        } else if data.result.stringify() != result.stringify() {
+            return Err(INVALID.to_string());
+        }
+    } else if row.get("phase").text() == "uploading" && matches!(data.result, Json::Null) {
+        return Err(INVALID.to_string());
+    }
+    // Repair an interruption after journal sync but before SQLite commit.
+    // Publish the terminal phase only after every missing row is durable.
+    let mut end = saved as usize;
+    while end < data.rows.len() {
+        let next = (end + 100).min(data.rows.len());
+        let mut record = Json::op("events");
+        record.set("data", Json::List(data.rows[end..next].to_vec()));
+        record.set("ack", Json::uint(data.ack.min(next as u64)));
+        mirror(directory, aid, &record)?;
+        end = next;
+    }
+    let mut record = Json::op("checkpoint");
+    record.set("ack", Json::uint(data.ack.max(ack)));
+    if !matches!(data.result, Json::Null) && (matches!(row.get("completion"), Json::Null)
+        || row.get("phase").text() != "uploading") {
+        record.set("op", Json::string("completion"));
+        record.set("data", data.result);
+        mirror(directory, aid, &record)?;
+    } else if data.ack > ack {
+        mirror(directory, aid, &record)?;
+    }
+    if !data.closed.is_empty() {
+        record.set("op", Json::Text(data.closed));
+        mirror(directory, aid, &record)?;
+    }
+    Ok(())
+}
