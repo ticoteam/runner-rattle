@@ -36,3 +36,9 @@ A second [Python sample](https://github.com/ticoteam/runner-rattle/actions/runs/
 [The hosted build](../ci/reaper.sh) compiles the helper separately, restricts the interpreter to the hosted Python or the system Python, and reports the executable's size. The helper takes a private synthetic script, validates its location, registers the subreaper and invokes the interpreter in isolated mode. It is trusted external code. No proof covers the helper. Test both the guard conditions and the signal and adoption behavior before relying on its memory result.
 
 In the [D8 diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52303532959) six reaper and six background scenarios passed. With 30 held providers the smaller reapers used 3,238 KiB PSS combined. See [memory attribution and limits](performance.md) for the matched samples and process boundaries.
+
+### Cold launch failure and warm process checks
+
+The generated reaper status file is created exclusively by the supervisor before launch. When creation fails, the caller records a sanitized process failure and releases the cold login hold. [The cold start fixture](../tests/cold.py) leaves an existing record at that location and offers another job. The pin opens the status file in its own reaper. Here the failing path starts neither a reaper nor a provider.
+
+For a supervised Claude fixture the reaper also returns the child PID. The supervisor reads the two generated processes' Linux child lists, checks for a single worker thread and repeats the ownership check before reporting eligibility. The runner checks both before parking and before reuse. Inaccessible or unexpected state prevents reuse. A process can change after the last observation. This is a runtime observation outside the proof boundary.

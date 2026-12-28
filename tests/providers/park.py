@@ -244,7 +244,8 @@ class ParkHub(Handler):
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
          "claude1", "claude2", "claude3", "claude4", "claude16", "claude17", "claude18",
-         "claude19", "claude20", "claude21", "claude5", "claude6",
+         "claude19", "claude20", "claude21", "claude22", "claude23", "claude24", "claude25",
+         "claude5", "claude6",
          "claude13", "claude14", "claude15", "claude7", "claude8", "claude9", "claude10",
          "claude11", "claude12", "codex2",
          "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
@@ -263,6 +264,26 @@ def emit(**fields):
 def log(action):
     with (folder / (provider + ".log")).open("a") as file:
         print(action, file=file)
+
+def leave_helper(name):
+    import fcntl, signal
+    read, write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(read)
+        if name == "claude24" and os.fork() != 0:
+            os._exit(0)
+        with (folder / (name + ".held")).open("w") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            os.write(write, b"1")
+            os.close(write)
+            while True:
+                signal.pause()
+    os.close(write)
+    assert os.read(read, 1) == b"1"
+    os.close(read)
+    if name == "claude24":
+        assert os.waitpid(child, 0)[1] == 0
 
 def rpc(method):
     req = json.loads(sys.stdin.readline())
@@ -385,6 +406,8 @@ for line in sys.stdin:
             emit(type="user", isReplay=True, uuid=req["uuid"])
         if name == "claude19":
             sys.exit(1)
+        if name in ("claude22", "claude24"):
+            leave_helper(name)
         if name == "claude20":
             import fcntl, signal, time
             lease = (folder / "held").open("w")
@@ -536,7 +559,7 @@ def run(root, binary, hub):
             fresh = case in ("codex1", "claude1", "claude5", "pi1")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
             warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8",
-                            "claude2", "claude7", "claude13", "claude15", "claude19")
+                            "claude2", "claude7", "claude13", "claude15", "claude19", "claude22", "claude24")
             assert row["timings"]["warm"] == warm, "warm " + case
             if case == "pi3":
                 usage = row["usage"]
@@ -551,10 +574,14 @@ def run(root, binary, hub):
         assert len(set((hub.folder / "dirs").read_text().splitlines())) == 5
         assert not list((root / "state-park").glob("pi-agent-*"))
         assert (hub.folder / "retiring").exists(), "parked child did not reach output close"
+        for name in ("claude22", "claude24"):
+            with (hub.folder / (name + ".held")).open() as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
             "launch", "claude16", "launch", "claude17", "launch", "claude18",
             "claude19", "launch", "claude20", "launch", "claude21",
+            "claude22", "launch", "claude23", "claude24", "launch", "claude25",
             "launch", "claude5", "launch", "claude6", "claude13", "launch", "claude14", "claude15",
             "claude7", "launch", "claude8", "launch", "claude9", "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [

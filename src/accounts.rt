@@ -143,6 +143,8 @@ struct Entry {
     signed: bool,
     signed_out: bool,
     unknown: bool,
+    operator_generation: Option<u64>,
+    operator_rejected: bool,
     account: Json,
     usage: Json,
     rejected_until: u64,
@@ -151,14 +153,15 @@ struct Entry {
 impl Entry {
     fn project(&self, now: u64, gates: &windows::Gates) -> Json {
         let mut status = Json::new();
-        if self.unknown && now >= self.rejected_until {
+        let rejected = self.operator_rejected || now < self.rejected_until;
+        if self.unknown && !rejected {
             status.set("signed_in", Json::Null);
             status.set("authenticated", Json::string("unknown"));
             return status;
         }
-        let signed = self.signed && now >= self.rejected_until;
+        let signed = self.signed && !rejected;
         status.set("signed_in", Json::Flag(signed));
-        let state = if now < self.rejected_until { "rejected" } else if self.signed { "ready" } else { "missing" };
+        let state = if rejected { "rejected" } else if self.signed { "ready" } else { "missing" };
         status.set("authenticated", Json::string(state));
         if signed {
             if !matches!(self.account, Json::Null) { status.set("account", self.account.clone()); }
@@ -200,6 +203,7 @@ impl Accounts {
         if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
         self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,
             signed: false, signed_out: false, unknown: false,
+            operator_generation: None, operator_rejected: false,
             account: Json::Null, usage: Json::Null, rejected_until: 0 });
         self.rows.len() - 1
     }
@@ -410,6 +414,44 @@ impl Accounts {
             .map(|(name, _)| name.clone()).collect();
     }
 
+    // A shared profile names the computer's login. Sign-in and account
+    // status follow that login while usage remains scoped to the profile.
+    fn shared_status(&mut self, now: u64) {
+        for kind in ["codex", "claude", "antigravity", "pi"] {
+            let Some(owner) = self.rows.iter().find(|r| r.runtime == kind && r.profile.is_empty()) else {
+                continue;
+            };
+            let generation = owner.generation;
+            let rejected = now < owner.rejected_until;
+            let account = owner.account.clone();
+            let signed = owner.signed;
+            let signed_out = owner.signed_out;
+            for row in &mut self.rows {
+                if row.runtime != kind || row.profile.is_empty() || row.removed { continue; }
+                let shared = self.shared.contains(&row.profile);
+                let next = if shared { Some(generation) } else { None };
+                if next != row.operator_generation {
+                    row.generation += 1;
+                    row.operator_generation = next;
+                    row.operator_rejected = false;
+                    row.rejected_until = 0;
+                    row.signed = false;
+                    row.signed_out = false;
+                    row.unknown = false;
+                    row.account = Json::Null;
+                    row.usage = Json::Null;
+                    self.changed = true;
+                }
+                if shared {
+                    row.signed = signed;
+                    row.signed_out = signed_out;
+                    row.operator_rejected = rejected;
+                    row.account = account.clone();
+                }
+            }
+        }
+    }
+
     pub fn project(&mut self, config: &mut Json, now: u64) {
         self.initialize(config);
         if !self.enabled { return; }
@@ -446,6 +488,7 @@ impl Accounts {
             self.configured = names;
             self.changed = true;
         }
+        self.shared_status(now);
         let mut runtimes = object(config.get("runtimes"));
         let mut profiles = Json::new();
         for row in &self.rows {
@@ -493,6 +536,29 @@ impl Accounts {
         if let Some(named) = &mut self.named { named.shutdown(actions); }
         for row in &self.jobs { if row.live() { actions.push(kill(&row.id)); } }
     }
+}
+
+#[test]
+fn changing_profile_sharing_discards_the_old_account() {
+    let mut accounts = Accounts::default();
+    let mut cfg = Json::parse(r#"{"synthetic_accounts":true,"profiles":{"sample":{"dir":"profiles/sample"}},"runtimes":{"claude":{"synthetic":true,"authenticated":"ready","loggedIn":true,"email":"operator@example.test","profiles":{"sample":{"synthetic":true,"authenticated":"ready","loggedIn":true,"email":"local@example.test"}}}}}"#).unwrap();
+    let address = |config: &Json| config.get("runtimes").get("claude").get("profiles")
+        .get("sample").get("account").get("email").text().to_string();
+    accounts.project(&mut cfg, 0);
+    assert_eq!(address(&cfg), "local@example.test");
+    let before = accounts.generation("claude", "sample");
+    cfg.set("profiles", Json::parse(r#"{"sample":{"dir":"profiles/sample","share_operator":true}}"#).unwrap());
+    accounts.project(&mut cfg, 1);
+    assert_eq!(address(&cfg), "operator@example.test");
+    let shared = accounts.generation("claude", "sample");
+    assert!(shared > before);
+    accounts.project(&mut cfg, 2);
+    assert_eq!(accounts.generation("claude", "sample"), shared);
+    cfg.set("profiles", Json::parse(r#"{"sample":{"dir":"profiles/sample","share_operator":false}}"#).unwrap());
+    accounts.project(&mut cfg, 3);
+    assert!(address(&cfg).is_empty());
+    assert!(accounts.generation("claude", "sample") > shared);
+    assert!(!cfg.get("runtimes").get("claude").get("profiles").get("sample").get("signed_in").flag());
 }
 
 pub fn request(input: &Json) -> Json {

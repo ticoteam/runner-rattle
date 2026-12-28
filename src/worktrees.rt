@@ -27,6 +27,7 @@ pub(crate) use rooms::Receipt;
 pub(crate) use git::rebuildable;
 pub(crate) use git::verify_tracked;
 pub(crate) use git::head as checkout_head;
+pub(crate) use storage::exists as checkout_exists;
 
 use crate::json::Json;
 

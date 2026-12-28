@@ -2,6 +2,7 @@
 //! shutdown and upload handling for every waiter on the ordinary path.
 use super::{Hub, Json, Pending, Worker, admission, schedule};
 use std::os::unix::fs::MetadataExt;
+mod waiting;
 
 #[derive(Default)]
 pub(super) struct Checkout {
@@ -10,6 +11,7 @@ pub(super) struct Checkout {
     revision: String,
     unversioned: bool,
     waited: bool,
+    reservation: Option<waiting::Reservation>,
 }
 
 const CHANGED: &str = "The selected checkout changed before startup";
@@ -26,6 +28,15 @@ fn observe(cwd: &str) -> Result<String, String> {
 }
 
 impl Checkout {
+    pub(super) fn pending(&self) -> bool { self.reservation.is_some() }
+
+    pub(super) fn reserve(&mut self, config: &Json, attempt: &Json) -> Option<String> {
+        let request = waiting::reserve(config, attempt)?;
+        let path = request.target.clone();
+        self.reservation = Some(request);
+        Some(path)
+    }
+
     pub(super) fn capture(config: &Json, attempt: &Json, cwd: &str) -> Result<Checkout, String> {
         let root = config.get("projects_dir").text();
         let projects = if root.is_empty() { "projects" } else { root };
@@ -53,6 +64,7 @@ impl Checkout {
     }
 
     pub(super) fn verify(&mut self, cwd: &str) -> Result<(), String> {
+        if self.pending() { return Err(CHANGED.to_string()); }
         if let Some(receipt) = &self.private { return receipt.verify(cwd); }
         if self.stamp.is_empty() { return Ok(()); }
         if self.unversioned {
@@ -77,6 +89,27 @@ impl Checkout {
     pub(super) fn owns_copy(&self, cwd: &str) -> bool {
         self.private.as_ref().is_some_and(|receipt| receipt.verify(cwd).is_ok())
     }
+}
+
+pub(super) fn progress(w: &mut Worker, config: &Json, hub: &Hub, queue: &mut Vec<Pending>,
+    now: u64, blocked: bool) -> Result<(), String> {
+    if blocked || queue.iter().any(|req| req.aid == w.aid &&
+        matches!(req.purpose, "waiting" | "waiting_legacy")) {
+        wait(w, hub, queue, now);
+        return Ok(());
+    }
+    let Some(reservation) = w.checkout.reservation.as_ref() else { return Ok(()) };
+    match reservation.poll(config, &w.attempt) {
+        Ok(None) => wait(w, hub, queue, now),
+        Ok(Some(mut checkout)) => {
+            checkout.waited = true;
+            w.checkout = checkout;
+            crate::worktrees::attach_rules(config, &mut w.attempt);
+        }
+        Err(reason) if reason == "TimeoutExpired" => waiting::timeout(w, now)?,
+        Err(reason) => w.fail(&reason),
+    }
+    Ok(())
 }
 
 fn already_holds(w: &Worker) -> bool {

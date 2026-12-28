@@ -328,6 +328,8 @@ import personal
 personal.exercise(BINARY, HOST)
 import checkout_wait
 checkout_wait.exercise(BINARY)
+import checkout_locks
+checkout_locks.exercise(BINARY)
 import copy_owners
 copy_owners.exercise(BINARY, HOST)
 import notes

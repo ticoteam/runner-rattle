@@ -18,6 +18,16 @@ pub(super) struct Echo {
 }
 
 impl Host {
+    // A generated helper left behind by one turn must not receive a later
+    // turn's label. Unknown child ownership is a reason to resume cold.
+    pub(crate) fn quiet_child(&self, child: &str) -> bool {
+        if self.provider != "claude" { return true; }
+        if !self.config.get("supervised").flag() || !child.starts_with("turn-") { return false; }
+        let mut check = Json::op("fixture_claude_quiet");
+        check.set("id", s(child));
+        crate::process::exchange(&check).is_ok_and(|row| row.get("quiet").flag())
+    }
+
     pub fn parkable(&self) -> bool {
         self.provider != "claude" ||
             (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted)

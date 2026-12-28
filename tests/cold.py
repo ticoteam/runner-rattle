@@ -22,7 +22,7 @@ class Hub(Endpoint):
         who = self.path.split("/")[-2]
         if self.path.endswith("/heartbeat"):
             return self.answer(dict(turns_at_once=3, start_places=True))
-        if self.path.endswith("/jobs/claim") and len(h.given) < 3:
+        if self.path.endswith("/jobs/claim") and len(h.given) < (2 if h.early else 3):
             if h.given and "owner" not in h.starts:
                 return self.answer({})
             who = ids[len(h.given)]
@@ -42,16 +42,21 @@ class Hub(Endpoint):
                 h.pressure.set()
             return self.answer(dict(reserved="waiting" not in body))
         if self.path.endswith("/started"):
+            if h.early and who == "owner":
+                (h.root / "state-cold/watch-owner.status").write_text("retain existing record")
             h.starts.append(who)
             h.before_spawn.append(bool(body.get("thread_id")) and "harness_allocated" not in body)
         if self.path.endswith("/events"):
+            if who == "owner":
+                h.errors.extend(e["payload"] for e in body["events"] if e["kind"] == "error")
             return self.answer(dict(ack_seq=body["events"][-1]["seq"]))
         if self.path.endswith("/complete"):
             h.done[who] = body["outcome"]
         return self.answer({})
 
 
-def run(root, h):
+def run(root, h, early):
+    h.root, h.early, h.errors = root, early, []
     h.places = {key: [] for key in ids}
     h.given, h.starts, h.before_spawn, h.done = [], [], [], {}
     h.pressure, h.waiting = Event(), Event()
@@ -76,11 +81,23 @@ for line in sys.stdin:
     cfg = dict(url=f"http://127.0.0.1:{h.server_port}", runner_id="cold", token="synthetic",
                projects_dir="projects", capacity=3, fixture_epoch_s=1700000000,
                runtimes=dict(claude=dict(synthetic_expiry_ms=1700000000000)),
-               synthetic_health=dict(samples=samples))
+               synthetic_afterwatch=early, synthetic_health=dict(samples=samples[:1] if early else samples))
     (root / "runner.json").write_text(json.dumps(cfg))
     proc = subprocess.Popen([sys.executable, adapter, "--root", root, "--binary", binary, "run"],
                             stdout=subprocess.DEVNULL)
     try:
+        if early:
+            end = time.monotonic() + 10
+            while len(h.done) < 2:
+                assert proc.poll() is None and time.monotonic() < end, (h.starts, h.done, h.errors)
+                time.sleep(.02)
+            assert h.done == dict(owner="failed", queued="completed") and h.starts == ["owner", "queued"]
+            assert not (root / "owner").exists() and (root / "queued").exists()
+            assert (root / "state-cold/watch-owner.status").read_text() == "retain existing record"
+            reason, = [e["error"] for e in h.errors if e.get("process_exit")]
+            assert reason.startswith("tico-runner --reap: could not open status file ") and str(root) not in reason
+            print("PASS status file collision before launch releases cold login hold and preserves existing file")
+            return
         assert h.waiting.wait(6), (h.given, h.places, h.starts, h.done, (root / "owner").exists())
         assert h.pressure.wait(6)
         assert h.starts == ["owner", "plan"] and h.done == {"plan": "completed"}
@@ -105,6 +122,7 @@ for line in sys.stdin:
     print("Shared cold start released its place. Plan bypass, pressure and recovery passed")
 
 
-with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as path, \
-        ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
-    run(Path(path), server)
+for early in (False, True):
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as path, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
+        run(Path(path), server, early)

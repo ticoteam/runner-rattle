@@ -516,6 +516,22 @@ impl Worker {
                     let response = match process::exchange(&action) {
                         Ok(row) => row,
                         Err(reason) => {
+                            if spawn && action.get("provider").text() == "claude" && self.watch &&
+                                self.started && self.exited && reason == "fixture process record unavailable" {
+                                // Failed before the reaper could start. Nothing
+                                // is running to send us an exit or release a hold.
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                                let message = "tico-runner --reap: could not open status file for this process";
+                                self.fail(message);
+                                let mut row = Json::new();
+                                row.set("error", Json::string(message));
+                                row.set("process_exit", Json::Flag(true));
+                                if !self.outbox.append("error", &row, now.saturating_mul(1000)) {
+                                    return Err("Cannot record process setup failure".to_string());
+                                }
+                                return Ok(());
+                            }
                             if action.get("op").text() == "spawn" && action.get("provider").text() == "claude" &&
                                 reason == "provider file absent before allocation" && self.started && self.exited &&
                                 !self.interrupted && !self.voice.enabled() && !self.recovery.progressed &&

@@ -38,6 +38,7 @@ class Hub(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             bots = data["readiness"]["bots"]
+            self.server.profiles.append({row["name"]: row["runtimes"] for row in data.get("profiles", [])})
             self.server.keys.append({kind: row["key"] for kind, row in data["readiness"]["runtimes"].items()
                                      if "key" in row})
             self.server.history.append(sorted(name for name in runtimes if not bots[name]["ready"]))
@@ -49,7 +50,7 @@ class Hub(BaseHTTPRequestHandler):
 def run(root, hub, initial, expected, kind="sign_out"):
     hub.jobs = [dict(id=f"op-{name}", kind=kind, synthetic=True, runtime=name)
                 for name in runtimes if (name in initial) != (name in expected)]
-    hub.history, hub.results, hub.keys = [], {}, []
+    hub.history, hub.results, hub.keys, hub.profiles = [], {}, [], []
     worker = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                               stdout=subprocess.DEVNULL)
     try:
@@ -114,6 +115,28 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     mark.symlink_to(target)
     run(root, hub, [], [])
     assert target.read_text() == '["pi"]'
+    mark.unlink()
+
+    # The same generated name follows the operator's sign-out mark over
+    # restart. A non-shared profile remains independent.
+    args = [sys.executable, supervisor, "--root", root, "--binary", binary, "profile", "add"]
+    subprocess.run([*args, "--share-operator", "common"], capture_output=True, timeout=10, check=True)
+    subprocess.run([*args, "separate"], capture_output=True, timeout=10, check=True)
+    config = json.loads((root / "runner.json").read_text())
+    config.pop("default_profile")
+    config["bot_profiles"] = {"codex": "common", "claude": "common"}
+    for kind in ("codex", "claude"):
+        config["runtimes"][kind]["profiles"] = dict(separate=dict(authenticated="ready"))
+    (root / "runner.json").write_text(json.dumps(config))
+    run(root, hub, [], ["codex"])
+    assert hub.profiles[0]["common"]["codex"]["signed_in"]
+    assert not hub.profiles[-1]["common"]["codex"]["signed_in"]
+    run(root, hub, ["codex"], [], "sign_in")
+    assert not hub.profiles[0]["common"]["codex"]["signed_in"]
+    assert hub.profiles[-1]["common"]["codex"]["signed_in"]
+    for group in hub.profiles:
+        assert group["common"]["claude"]["signed_in"]
+        assert group["separate"]["codex"]["signed_in"]
 
 
 def refused():

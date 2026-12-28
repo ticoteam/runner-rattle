@@ -314,15 +314,23 @@ impl Engine {
             worktrees::memory::create(&self.config, &attempt)
         } else if attempt.get("personal").flag() {
             worktrees::personal_for_turn(&self.config, &attempt)
+        } else if let Some(target) = checkout.reserve(&self.config, &attempt) {
+            // Only a lane reservation. The scheduler captures and verifies
+            // the actual checkout before attempting to obtain a start.
+            Ok(target)
         } else {
             worktrees::for_attempt(&self.config, &attempt, self.workers.is_empty() && self.parked.is_empty())
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
             .and_then(|path| {
-                if !relationship { checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?; }
+                if !relationship && !checkout.pending() {
+                    checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?;
+                }
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
-        if !disposable && workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
+        if !disposable && !checkout.pending() && workspace.is_ok() {
+            worktrees::attach_rules(&self.config, &mut attempt);
+        }
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
@@ -387,7 +395,8 @@ impl Engine {
         if keep {
             let mut index = 0;
             while index < self.parked.len() {
-                if self.parked[index].host.transcript_current() { index += 1; }
+                if self.parked[index].host.transcript_current() &&
+                    self.parked[index].host.quiet_child(&self.parked[index].child) { index += 1; }
                 else {
                     let old = self.parked.remove(index);
                     old.stop();
@@ -690,7 +699,8 @@ impl Engine {
             }
             self.services.pushed(self.events.pushed());
             if self.parked.is_empty() && self.claim.is_none() {
-                if self.worktree_maintenance.due(&self.config, now, self.workers.is_empty()) {
+                if !self.workers.iter().any(|w| w.checkout.pending()) &&
+                    self.worktree_maintenance.due(&self.config, now, self.workers.is_empty()) {
                     let active: Vec<(&Json, &str)> = self.workers.iter()
                         .map(|w| (&w.attempt, w.cwd.as_str())).collect();
                     if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
@@ -867,6 +877,12 @@ impl Engine {
                 }
                 let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
                     self.stopping, state.get("draining").flag());
+                if permitted && !w.interrupted && !w.completion.has("outcome") && w.checkout.pending() {
+                    checkouts::progress(w, &self.config, &self.hub, &mut self.requests, now,
+                        blocked.get(slot).copied().unwrap_or(false))?;
+                    // Recheck cancellation and the lease after synchronous Git.
+                    continue;
+                }
                 let serve = permitted && w.started && !release && !w.completion.has("outcome") &&
                     w.fallback.is_none() && now < s.get("deadline_ms").number();
                 w.host.poll_gateway(if serve { Some(&self.hub) } else { None });
@@ -951,7 +967,8 @@ impl Engine {
                         permitted && !w.interrupted, &mut w.completion);
                     let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
                         !s.get("stopped").flag() && !self.stopping &&
-                        !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
+                        !state.get("draining").flag() && w.completion.get("outcome").text() == "completed" &&
+                        w.host.quiet_child(&w.child);
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
                     self.services.limits(&w.attempt, &mut w.completion, now);

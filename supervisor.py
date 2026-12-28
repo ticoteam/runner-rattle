@@ -351,13 +351,20 @@ def stop(proc):
         proc.wait(timeout=2)
 
 
+class StatusOpenFailed(OSError):
+    """The per-process record could not be created before launch."""
+
+
 def launch(root, cwd, script, args, env, record, scope_pid=False):
     # Keep children of separate attempts in separate subreaper trees. The
     # temporary signal mask belongs only to this thread across spawn.
     status = -1
     if record:
-        status = os.open(record,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            status = os.open(record,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise StatusOpenFailed() from exc
     read, notify = os.pipe() if script.name == "job.py" or scope_pid else (-1, -1)
     old = signal.pthread_sigmask(signal.SIG_BLOCK, REAPER_SIGNALS)
     try:
@@ -384,6 +391,36 @@ def launch(root, cwd, script, args, env, record, scope_pid=False):
             if fd >= 0:
                 os.close(fd)
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def quiet_claude(proc):
+    """Inspect only the generated worker and the reaper that launched it."""
+    if not getattr(proc, "fixture_claude", False) or proc.returncode is not None:
+        return False
+    owner, worker = str(proc.pid), str(proc.worker_pid)
+    parent = Path("/proc") / owner / "task" / owner / "children"
+    task = Path("/proc") / worker
+
+    def owns_worker():
+        with parent.open("rb") as source:
+            names = source.read(64)
+        return proc.returncode is None and len(names) < 64 and names.split() == [worker.encode("ascii")]
+
+    try:
+        if not owns_worker():
+            return False
+        # A thread can have children of its own. Decline reuse if the
+        # generated worker has more than one thread or is going away.
+        with (task / "status").open("rb") as source:
+            status = source.read(4096)
+            if b"Threads:\t1\n" not in status or b"State:\tZ" in status:
+                return False
+        with (task / "task" / worker / "children").open("rb") as source:
+            if source.read(1):
+                return False
+        return owns_worker()
+    except OSError:
+        return False
 
 
 class Pipes:
@@ -508,6 +545,8 @@ class Processes:
 
     def action(self, req):
         op, key = req["op"], req.get("id", "")
+        if op == "fixture_claude_quiet":
+            return dict(quiet=quiet_claude(self.live.get(key)))
         if op == "sqlite":
             return sqlite_bridge.action(self.root, req, self.writer)
         if op == "fixture_acp_steps":
@@ -686,10 +725,15 @@ class Processes:
                 record = self.root / folder / ("watch-" + key[5:] + ".status")
                 env.update(TICO_FIXTURE_WATCH_DIR=folder, TICO_FIXTURE_WATCH_ID=key[5:])
             scope_pid = req.get("scope_pid") is True and req["provider"] in ("pi", "codex", "claude", "antigravity")
-            proc = launch(self.root, cwd, script, req["args"], env, record, scope_pid)
+            observe = req["provider"] == "claude" and req.get("observe_eof") is True
+            owned = observe and key.startswith("turn-")
+            try:
+                proc = launch(self.root, cwd, script, req["args"], env, record, scope_pid or owned)
+            except StatusOpenFailed:
+                return dict(error="fixture process record unavailable")
+            proc.fixture_claude = owned
             self.live[key] = proc
             self.pipes[key] = Pipes(proc)
-            observe = req["provider"] == "claude" and req.get("observe_eof") is True
             threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key], observe), daemon=True).start()
             if req["provider"] == "job" or scope_pid:
                 return dict(pid=proc.worker_pid)

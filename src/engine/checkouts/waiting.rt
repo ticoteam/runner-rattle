@@ -1,0 +1,84 @@
+//! Private synthetic session placement. The shared copy permit and the
+//! repository gate are never held while waiting across scheduler polls.
+use super::{Checkout, Json, Worker, CHANGED};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+pub(super) struct Reservation {
+    base: String,
+    identity: Result<String, String>,
+    pub(super) target: String,
+}
+
+fn component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 50 && value.as_bytes()[0].is_ascii_lowercase() &&
+        value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+pub(super) fn reserve(config: &Json, attempt: &Json) -> Option<Reservation> {
+    if !config.get("synthetic_session_waits").flag() || !config.get("synthetic_session_checkouts").flag() ||
+        config.get("projects_dir").text() != "projects" || config.get("keep_warm").flag() ||
+        config.has("synthetic_task_fallbacks") || config.has("synthetic_session_cap") ||
+        config.get("synthetic_branch_catchup").flag() || attempt.get("personal").flag() ||
+        attempt.get("config").get("memory_pass").flag() || attempt.has("make_page") ||
+        !attempt.get("config").get("shared_from").text().is_empty() ||
+        attempt.has("burst_repository") || !attempt.get("worktrees").list().is_empty() ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return None;
+    }
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let lane = crate::worktrees::lane(attempt);
+    let task = lane.strip_prefix("task:")?;
+    if !component(bot) || !component(task) { return None; }
+    let base = format!("projects/bot-{bot}");
+    if config.get("repos").get(bot).text() != base { return None; }
+    let identity = crate::repositories::turn_stamp(&base);
+    Some(Reservation { base, identity, target: format!("projects/sessions/bot-{bot}/{task}") })
+}
+
+fn gate(path: &str) -> Result<Option<File>, String> {
+    let file = OpenOptions::new().write(true).create(true).custom_flags(0x20800).mode(0o600)
+        .open(path).map_err(|_| CHANGED.to_string())?;
+    let info = file.metadata().map_err(|_| CHANGED.to_string())?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 65536 { return Err(CHANGED.to_string()); }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(_) => Err(CHANGED.to_string()),
+    }
+}
+
+impl Reservation {
+    pub(super) fn poll(&self, config: &Json, attempt: &Json) -> Result<Option<Checkout>, String> {
+        let initial = self.identity.as_ref().map_err(|_| CHANGED.to_string())?;
+        if crate::repositories::turn_stamp(&self.base)? != *initial ||
+            !fs::symlink_metadata(format!("{}/.git", self.base)).is_ok_and(|meta| meta.is_dir()) {
+            return Err(CHANGED.to_string());
+        }
+        let cold = !crate::worktrees::checkout_exists(&self.target)?;
+        let _copy = if cold {
+            let Some(permit) = gate("projects/.rattle-copy-permit")? else { return Ok(None) };
+            Some(permit)
+        } else { None };
+        // Probe before calling the normal guarded implementation. A writer
+        // taking the lock after the probe still cannot bypass that guard.
+        let Some(available) = gate(&format!("{}/.git/tico-lock-recovery", self.base))? else { return Ok(None) };
+        drop(available);
+        let placed = crate::worktrees::for_attempt(config, attempt, false)?;
+        if placed != self.target { return Err(CHANGED.to_string()); }
+        Ok(Some(Checkout::capture(config, attempt, &placed)?))
+    }
+}
+
+pub(super) fn timeout(w: &mut Worker, now: u64) -> Result<(), String> {
+    let message = "the task's checkout did not finish in time";
+    let mut detail = Json::new();
+    detail.set("runner_error", Json::string(message));
+    detail.set("error_type", Json::string("CheckoutTimeout"));
+    if !w.outbox.append("diagnostic", &detail, now.saturating_mul(1000)) {
+        return Err("Cannot journal checkout timeout".to_string());
+    }
+    w.interrupted = true;
+    w.fail(message);
+    Ok(())
+}
