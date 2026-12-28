@@ -1,4 +1,5 @@
 {
+  "src/product_files.rs:216": ["tests/catalog.py", "named template and botops bootstrap, skip unknown non-template, refresh once per start. Unit built_in_or_template_only"],
   "src/backlog.rs:91": ["tests/repositories/backlog.py", "fixture rejection and alias isolation, one local fast-forward per startup. Unit synthetic_denial_with_and_without_detail covers shape"],
   "src/cloud_machine.rs:100": ["tests/integrations/check.py", "machine marker name, expected fixture owner UID, default user and mismatching identity. Synthetic screen and loopback gateway only"],
   "src/cloud_machine.rs:117": ["tests/integrations/check.py", "reject missing, writable, linked and malformed simulated machine markers"],

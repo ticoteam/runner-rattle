@@ -39,6 +39,8 @@ CASES = {
     "heldmanaged": ("pi", "new", None, None, "fallback_side"),
     "heldrefused": ("pi", "reserved", None, None, "fallback_side"),
     "shortlimit": ("pi", None, None, None, None),
+    "mirror": ("claude", "reserved", "mirror-id", None, "none_saved"),
+    "mirroragain": ("claude", "mirror-id", None, None, None),
 }
 
 FIXTURE = r'''
@@ -60,7 +62,16 @@ def rpc(method):
     assert req["method"] == method
     return None if method == "initialized" else req["id"]
 
-if case == "heldmanaged":
+if case in ("mirror", "mirroragain"):
+    assert Path(__file__).stem == "claude"
+    if case == "mirroragain":
+        assert sys.argv[sys.argv.index("--resume") + 1] == "mirror-id"
+    else:
+        assert "--resume" not in sys.argv
+    assert read()["message"]["content"][0]["text"] == case
+    emit(type="system", subtype="init", session_id="mirror-id")
+    emit(type="result", result="completed once")
+elif case == "heldmanaged":
     emit(id=rpc("initialize"), result={})
     rpc("initialized")
     emit(id=rpc("thread/start"), result=dict(thread=dict(id="new")))
@@ -148,7 +159,7 @@ sys.stdin.read()
 
 
 def agent(case):
-    return "agent-" + {"afterdecline": "decline", "supported": "unsupported"}.get(case, case)
+    return "agent-" + {"afterdecline": "decline", "supported": "unsupported", "mirroragain": "mirror"}.get(case, case)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -188,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
                 attempt.update(compact_first=True, message=dict(body=text, refs=dict(command=case)))
             if case in ("unsupported", "supported", "managed"):
                 attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])), run_failure=True)
+            if case in ("mirror", "mirroragain"):
+                attempt["config"].update(fallback=dict(harness="pi", model="fixture"))
             if case.startswith("held") or case in ("expired", "shortlimit"):
                 config = attempt["config"]
                 config.update(model="fixture-primary", max_run_minutes=2880)
@@ -239,6 +252,8 @@ def run(root, binary, hub):
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("CREATE TABLE sessions(bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL, "
                    "thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime))")
+        db.execute("CREATE TRIGGER unavailable BEFORE INSERT ON sessions WHEN NEW.thread='mirror-id' "
+                   "BEGIN SELECT RAISE(FAIL, 'fixture-only failure'); END")
         for case in ("freshonce", "forkonce", "replace", "unconfirmed", "review", "compact"):
             db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (agent(case), "bot", CASES[case][0], "old"))
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="test", projects_dir="projects",
@@ -320,6 +335,12 @@ def run(root, binary, hub):
             assert row["limited"] and row["primary_held"] and "fallback" not in row
             assert "login held" in row["text"] and "approval policy `Granular`" in row["text"]
             assert "detail" not in row["text"]
+        if case in ("mirror", "mirroragain"):
+            assert row["text"] == "completed once" and "fallback" not in row
+            assert (root / "fake" / (case + ".launch")).read_text().splitlines() == ["launch"]
+            warnings = [e["payload"]["text"] for e in hub.events[case] if e["kind"] == "diagnostic"]
+            assert len(warnings) == 1 and "Completed turn kept" in warnings[0]
+            assert "fixture-only failure" not in warnings[0]
         assert row["session"]["why"] == reason, "session " + case
         assert saved.get(agent(case)) == kept, "persistence " + case
         print("PASS provider thread", case)

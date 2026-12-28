@@ -116,6 +116,7 @@ struct Entry {
     removed: bool,
     generation: u64,
     signed: bool,
+    signed_out: bool,
     account: Json,
     usage: Json,
     rejected_until: u64,
@@ -146,6 +147,7 @@ pub struct Accounts {
     now: u64,
     epoch: u64,
     changed: bool,
+    probe_requested: bool,
     rows: Vec<Entry>,
     serial: u64,
     jobs: Vec<Work>,
@@ -157,13 +159,15 @@ pub struct Accounts {
     rejected: Vec<(String, u64, u64)>,
     primary: String,
     configured: Vec<String>,
+    shared: Vec<String>,
+    computer_login: bool,
 }
 
 impl Accounts {
     fn ensure(&mut self, kind: &str, name: &str) -> usize {
         if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
         self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,
-            signed: false, account: Json::Null, usage: Json::Null, rejected_until: 0 });
+            signed: false, signed_out: false, account: Json::Null, usage: Json::Null, rejected_until: 0 });
         self.rows.len() - 1
     }
 
@@ -173,6 +177,8 @@ impl Accounts {
         self.marks.open(config);
         self.epoch = config.get("fixture_epoch_s").number();
         self.primary = config.get("default_profile").text().to_string();
+        self.computer_login = config.get("features").get("computer_logins_v1").flag();
+        self.sharing(config);
         for (kind, probe) in config.get("runtimes").fields() {
             if !runtime(kind) { continue; }
             self.observe(kind, "", probe);
@@ -188,12 +194,15 @@ impl Accounts {
         let row = &mut self.rows[i];
         row.signed = (!name.is_empty() || !self.marks.has(kind)) &&
             (fixture.get("authenticated").text() == "ready" || fixture.get("verified").flag());
+        row.signed_out = !row.signed && (fixture.get("authenticated").text() == "missing" ||
+            matches!(fixture.get("signed_in"), Json::Flag(false)));
         row.account = report::account(kind, fixture);
         row.usage = report::windows(fixture, self.epoch.saturating_add(self.now / 1000));
         self.changed = true;
     }
 
     pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+    pub fn take_probe(&mut self) -> bool { std::mem::take(&mut self.probe_requested) }
 
     fn generation(&self, kind: &str, name: &str) -> u64 {
         self.rows.iter().find(|r| r.runtime == kind && r.profile == name)
@@ -229,6 +238,7 @@ impl Accounts {
         }
         row.account = account;
         row.signed = signed;
+        row.signed_out = !signed;
         self.changed = true;
     }
 
@@ -284,6 +294,7 @@ impl Accounts {
                 row.account = Json::Null;
                 row.usage = Json::Null;
                 row.signed = false;
+                row.signed_out = true;
             }
         }
         let rejected = self.now < row.rejected_until || (scoped && self.rejected.iter().any(|(name, _, _)| name == bot));
@@ -356,6 +367,12 @@ impl Accounts {
         }
     }
 
+    fn sharing(&mut self, config: &Json) {
+        self.shared = config.get("profiles").fields().iter()
+            .filter(|(name, spec)| label(name) && spec.get("share_operator").flag())
+            .map(|(name, _)| name.clone()).collect();
+    }
+
     pub fn project(&mut self, config: &mut Json, now: u64) {
         self.initialize(config);
         if !self.enabled { return; }
@@ -364,6 +381,7 @@ impl Accounts {
         for (bot, _, _) in &self.rejected { rejected.set(bot, Json::Flag(true)); }
         config.set("account_rejections", rejected);
         self.primary = config.get("default_profile").text().to_string();
+        self.sharing(config);
         let names: Vec<String> = config.get("profiles").fields().iter()
             .filter(|(name, spec)| label(name) && spec.get("dir").text() == format!("profiles/{name}"))
             .map(|(name, _)| name.clone()).collect();
@@ -373,6 +391,7 @@ impl Accounts {
                     entry.generation += 1;
                     entry.removed = true;
                     entry.signed = false;
+                    entry.signed_out = false;
                     entry.usage = Json::Null;
                     entry.account = Json::Null;
                 }
@@ -489,6 +508,7 @@ pub fn request(input: &Json) -> Json {
         row.set("actions", Json::List(actions));
         row.set("live", accounts.plans.report());
         row.set("busy", Json::Flag(accounts.busy()));
+        row.set("probe", Json::Flag(accounts.take_probe()));
         states.push(row);
     }
     let mut result = Json::new();

@@ -35,6 +35,7 @@ phase core afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
 phase admission isolation python3 tests/isolation/run.py "$bin" || fail=1
 phase admission health python3 tests/health.py "$bin" || fail=1
 phase admission cold python3 tests/cold.py "$bin" || fail=1
+phase admission catalog python3 tests/catalog.py "$bin" || fail=1
 for case in fast slow refusal stop expired; do
     phase admission "preparation-$case" python3 tests/lifecycle/grace.py "$bin" "$case" || fail=1
 done

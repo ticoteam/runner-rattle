@@ -12,7 +12,7 @@ const EXPIRED: &str = "Tico Gateway run time limit reached";
 #[derive(Default)]
 pub struct Gate {
     warned: bool,
-    announced: bool,
+    announced: String,
 }
 
 fn window(minutes: &Json) -> (u64, String) {
@@ -44,8 +44,11 @@ impl Worker {
         let fallback = a.get("fallback_side").flag();
         let enabled = a.get("integrations").get("gateway").flag() ||
             a.has("synthetic_gateway_age_ms") || a.has("synthetic_gateway_fallback_elapsed_ms");
-        if !held && !enabled { return Ok(()); }
         let gate = &mut self.material.gateway;
+        let runtime = a.get("config").get("runtime").text();
+        let announce = fallback && gate.announced != runtime &&
+            matches!(runtime, "pi" | "codex" | "claude" | "antigravity");
+        if !held && !enabled && !announce { return Ok(()); }
         let mut batch = Vec::new();
         let (requested, minutes) = window(a.get("config").get("max_run_minutes"));
         let clamped = enabled && requested > DAY;
@@ -61,10 +64,12 @@ impl Worker {
         } else if held && !fallback {
             error = "Primary login held. No available fallback.";
         } else if fallback {
-            if held && !gate.announced {
-                let runtime = a.get("config").get("runtime").text();
-                batch.push(notice("fallback", runtime));
-                gate.announced = true;
+            if announce {
+                let mut event = notice("fallback", runtime);
+                let reason = if held { "Primary login held" } else { "Provider unavailable" };
+                event.1.set("text", Json::Text(format!("{reason}, running this turn on {runtime}.")));
+                batch.push(event);
+                gate.announced = runtime.to_string();
             }
             let extra = a.get("synthetic_gateway_fallback_elapsed_ms").number();
             if enabled && expired(age, elapsed, extra, requested) { error = EXPIRED; }
@@ -90,13 +95,20 @@ impl Worker {
     }
 
     pub fn finish_hold(&mut self) {
+        // A failed pre-start switch preserves the original refusal unless
+        // the new host itself reported a refused sign-in.
+        if !self.started && !self.recovery.refused_login && self.completion.get("outcome").text() == "failed" {
+            if let Some(original) = self.recovery.before_fallback.take() {
+                self.completion = original;
+            }
+        }
         if !self.attempt.get("_held_login").flag() { return; }
         self.completion.set("primary_held", Json::Flag(true));
         let policy = self.completion.get("outcome").text() == "failed" &&
             self.attempt.get("config").get("runtime").text() == "codex" &&
             self.completion.get("error").text() == self.completion.get("text").text() &&
             self.completion.get("text").text().starts_with("Codex managed requirements prohibit the ");
-        if self.started && !policy {
+        if (self.started && !policy) || self.recovery.refused_login {
             self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
         } else {
             self.completion.remove("fallback");

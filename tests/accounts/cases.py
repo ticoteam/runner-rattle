@@ -149,6 +149,7 @@ def session():
     assert not rows[5]["profiles"][0]["runtimes"]["codex"]["signed_in"]
     assert rows[7]["profiles"][0]["runtimes"]["codex"]["signed_in"]
     assert rows[7]["actions"][0]["body"]["state"] == "done"
+    assert rows[7]["probe"] and not rows[10]["probe"]
     assert not rows[9]["actions"] and rows[10]["actions"][-1] == rows[7]["actions"][0]
     denied = run(*ready, answer("result", dict(state="cancelled"), child=child), tick)
     assert not denied[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
@@ -156,13 +157,59 @@ def session():
     assert cancel[-1]["actions"][0]["signal"] == "KILL"
     failure = run(*opening, dict(op="exit", id=child, code=0), tick)
     assert failure[-1]["actions"][0]["body"]["state"] == "failed"
+    assert failure[-1]["probe"]
     limited = run(tick, answer("refresh", dict(refreshes=[login])), tick, dict(tick, at_ms=15_000))
     assert any(a.get("signal") == "KILL" for a in limited[-1]["actions"])
     remove = dict(login, kind="remove", profile="other")
-    rows = run(tick, answer("logins", dict(logins=[remove])), tick, *finish,
-               answer("result", dict(state="finishing"), child=child), tick)
+    approval = answer("result", dict(state="finishing"), child=child)
+    rows = run(tick, answer("logins", dict(logins=[remove])), tick, approval, tick, *finish)
+    assert rows[2]["actions"][0]["body"]["state"] == "finishing"
+    assert rows[4]["actions"][0]["args"] == ["remove", "codex", "other"]
     assert [p["name"] for p in rows[5]["profiles"]] == ["demo", "other"]
     assert [p["name"] for p in rows[7]["profiles"]] == ["demo"]
+
+
+def removal():
+    child = "svc-auth-1"
+    remove = dict(login, kind="remove", profile="other")
+    second = dict(remove, runtime="claude", id="other-attempt", kind="sign_out")
+    offered = answer("logins", dict(logins=[remove, second]))
+    approval = answer("result", dict(state="finishing"), child=child)
+    finish = [dict(op="in", id=child, line=json.dumps(account)), dict(op="exit", id=child, code=0), tick]
+    for status in ["ready", "unknown", "missing"]:
+        other = dict(profiles=dict(other=dict(authenticated=status)))
+        settings = dict(config, runtimes=dict(config["runtimes"], claude=other))
+        # A second login request on another runtime must not overlap a removal.
+        # Once confirmed the operation survives a late server cancellation.
+        rows = run(tick, offered, tick, approval, tick, answer("logins", dict(logins=[])), *finish,
+                   settings=settings)
+        assert [a["body"]["state"] for a in rows[2]["actions"]] == ["finishing", "failed"]
+        assert rows[4]["actions"][0]["args"] == ["remove", "codex", "other"]
+        assert rows[-1]["actions"][0]["body"]["state"] == "done"
+        profiles = {p["name"]: p["runtimes"] for p in rows[-1]["profiles"]}
+        if status == "missing":
+            assert "other" not in profiles
+        else:
+            assert not profiles["other"]["codex"]["signed_in"]
+            assert profiles["other"]["claude"]["signed_in"] == (status == "ready")
+        reversed_jobs = answer("logins", dict(logins=[second, remove]))
+        rows = run(tick, reversed_jobs, tick, settings=settings)
+        assert rows[-1]["actions"][0]["args"] == ["sign_out", "claude", "other"]
+        assert rows[-1]["actions"][1]["body"]["state"] == "failed"
+    offered = answer("logins", dict(logins=[remove]))
+    denied = run(tick, offered, tick, dict(approval, status=409), tick)
+    assert not any(a.get("op") == "spawn" for s in denied for a in s["actions"])
+    assert denied[-1]["profiles"][1]["runtimes"]["codex"]["signed_in"]
+    unverified = run(tick, offered, tick, approval, tick, dict(op="exit", id=child, code=0), tick)
+    assert unverified[-1]["actions"][0]["body"]["state"] == "failed"
+    assert unverified[-1]["profiles"][1]["runtimes"]["codex"]["signed_in"]
+    shared = dict(config, profiles=dict(other=dict(dir="profiles/other", share_operator=True)))
+    for settings in [shared, dict(config, default_profile="other")]:
+        assert run(tick, offered, tick, settings=settings)[-1]["actions"][0]["body"]["state"] == "failed"
+    for kind in ["sign_in", "switch", "connect"]:
+        request = answer("logins", dict(logins=[dict(login, kind=kind)]))
+        denied = run(tick, dict(op="beat", computer_logins_v1=True), request, tick)
+        assert denied[-1]["actions"][0]["body"]["state"] == "failed"
 
 
 def selections():
@@ -572,6 +619,7 @@ identity()
 claude_usage()
 usage_catalog()
 session()
+removal()
 plan_pages()
 acknowledgments()
 warm_identity()

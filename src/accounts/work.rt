@@ -17,6 +17,7 @@ pub struct Work {
     account: Json,
     verified: bool,
     committed: bool,
+    confirmed: bool,
     received: u64,
     models: bool,
     version: Option<String>,
@@ -51,8 +52,7 @@ impl Work {
             "exit" if self.live() => {
                 let ok = self.stage == "running" && now < self.until && event.get("code").stringify() == "0";
                 self.verified &= ok;
-                self.stage = if self.stage == "cancel" { "done" } else if self.verified &&
-                    matches!(self.kind.as_str(), "switch" | "remove") {
+                self.stage = if self.stage == "cancel" { "done" } else if self.verified && self.kind == "switch" {
                     self.until = now.saturating_add(30_000);
                     "confirm"
                 } else { "report" };
@@ -66,7 +66,8 @@ impl Work {
                     self.retry = now.saturating_add(2000);
                 } else if confirm {
                     if (200..300).contains(&status) && verdict == "finishing" && now < self.until {
-                        self.stage = "report";
+                        self.confirmed = true;
+                        self.stage = if self.kind == "remove" { "new" } else { "report" };
                     } else {
                         self.stage = "done";
                         self.verified = false;
@@ -94,7 +95,7 @@ impl Work {
         if self.login() {
             let state = if confirmation { "finishing" } else if self.verified { "done" } else { "failed" };
             body.set("state", Json::string(state));
-            body.set("message", Json::string(if self.verified { "" } else { "Fixture verification failed" }));
+            body.set("message", Json::string(if confirmation || self.verified { "" } else { "Fixture verification failed" }));
             body.set("url", Json::string(""));
             body.set("code", Json::string(""));
             body.set("lines", Json::List(Vec::new()));
@@ -168,19 +169,28 @@ impl Accounts {
                 (matches!(job.kind.as_str(), "usage" | "recheck") && matches!(kind, "usage" | "recheck")))) { return; }
         let present = self.rows.iter().any(|r| r.profile == name && !r.removed);
         let owner = self.ensure(rt, name);
-        if self.jobs.iter().any(|j| j.owner == owner && !j.finished() && j.login()) { return; }
+        let login = !matches!(kind, "usage" | "recheck" | "refresh");
+        let conflict = self.jobs.iter().any(|j| j.login() && !j.finished() && !j.committed &&
+            (j.owner == owner || (!name.is_empty() && j.profile == name &&
+                (kind == "remove" || j.kind == "remove"))));
+        if conflict && !login { return; }
         self.serial += 1;
         let generation = self.rows[owner].generation;
-        let denied = (kind == "refresh" && sub.is_empty() && (name.is_empty() || !present)) ||
-            (kind == "remove" && (name.is_empty() || self.primary == name || !present));
+        let denied = conflict || (kind == "refresh" && sub.is_empty() && (name.is_empty() || !present)) ||
+            (login && self.shared.iter().any(|item| item == name)) ||
+            (self.computer_login && !name.is_empty() && matches!(kind, "sign_in" | "switch" | "connect")) ||
+            (kind == "sign_out" && !name.is_empty() && !present) ||
+            (kind == "switch" && rt == "antigravity") ||
+            (kind == "remove" && (name.is_empty() || self.primary == name || !present || rt == "antigravity"));
         if !present && !name.is_empty() { self.rows[owner].removed = true; }
         self.jobs.push(Work {
             id: format!("svc-auth-{}", self.serial), request: request.to_string(), kind: kind.to_string(),
             profile: name.to_string(), runtime: rt.to_string(), subscription: sub.to_string(),
             revision: row.get("revision").number(),
-            owner, generation, stage: if denied { "report" } else { "new" },
-            until: 0, retry: 0, result: Json::Null, account: Json::Null,
-            verified: false, committed: false,
+            owner, generation,
+            stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
+            until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
+            verified: false, committed: false, confirmed: false,
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
             version: None,
@@ -215,7 +225,8 @@ impl Accounts {
             if index == 0 {
                 let wanted = body.get("logins").list();
                 for job in &mut self.jobs {
-                    if job.login() && !job.committed && !wanted.iter().any(|j| j.get("id").text() == job.request) {
+                    if job.login() && !job.committed && !job.confirmed &&
+                        !wanted.iter().any(|j| j.get("id").text() == job.request) {
                         job.stage = if job.live() { "cancel" } else { "done" };
                     }
                 }
@@ -315,6 +326,7 @@ impl Accounts {
                     row.generation += 1;
                     job.generation = row.generation;
                     row.signed = false;
+                    row.signed_out = true;
                     row.account = Json::Null;
                     row.usage = Json::Null;
                     row.rejected_until = 0;
@@ -322,7 +334,7 @@ impl Accounts {
                 }
                 available -= 1;
                 let limit = match job.kind.as_str() {
-                    "sign_out" | "recheck" => 60_000,
+                    "sign_out" | "remove" | "recheck" => 60_000,
                     "usage" => 20_000,
                     _ if job.login() => 900_000,
                     _ => 15_000,
@@ -341,6 +353,10 @@ impl Accounts {
                 job.stage = "confirming";
             }
             if job.stage == "report" {
+                if !job.committed && job.login() {
+                    self.probe_requested = true;
+                    self.changed = true;
+                }
                 if !job.committed && job.kind == "recheck" {
                     if job.verified && !self.receipts.update(&job.request, Some(job.receipt())) {
                         job.retry = now.saturating_add(2000);
@@ -352,11 +368,16 @@ impl Accounts {
                     } else if let Some(version) = &job.version {
                         self.catalog.commit(&mut job.result, &job.subscription, version, now);
                     } else if job.kind == "remove" {
+                        // A sibling whose status could not be checked keeps the
+                        // profile, just as a sibling known to be signed in does.
+                        let keep = self.rows.iter().any(|entry| entry.profile == job.profile &&
+                            !entry.removed && entry.runtime != job.runtime && !entry.signed_out);
                         for entry in &mut self.rows {
-                            if entry.profile != job.profile { continue; }
+                            if entry.profile != job.profile || (keep && entry.runtime != job.runtime) { continue; }
                             entry.generation += 1;
                             entry.signed = false;
-                            entry.removed = true;
+                            entry.signed_out = true;
+                            entry.removed = !keep;
                             entry.account = Json::Null;
                             entry.usage = Json::Null;
                         }
@@ -368,6 +389,7 @@ impl Accounts {
                         let entry = &mut self.rows[job.owner];
                         entry.generation += 1;
                         entry.signed = job.kind != "sign_out";
+                        entry.signed_out = !entry.signed;
                         entry.removed = false;
                         entry.account = if entry.signed { job.account.clone() } else { Json::Null };
                         entry.usage = Json::Null;

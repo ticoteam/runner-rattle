@@ -76,6 +76,7 @@ pub fn window(attempt: &Json, event: &Json) -> Option<Window> {
 
 impl Accounts {
     pub fn gates(&mut self, beat: &Json) {
+        self.computer_login = beat.get("computer_logins_v1").flag();
         let next = Gates {
             sources: beat.get("subscription_usage_sources").flag(),
             attempts: beat.get("subscription_usage_attempts").flag(),

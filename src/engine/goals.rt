@@ -111,7 +111,16 @@ impl Worker {
         Ok(())
     }
 
-    pub fn finish_session(&mut self) -> Result<(), String> {
+    // A confirmed primary has an independently synced session receipt.
+    // Preserve completed work when only the optional SQLite mirror fails.
+    pub(super) fn primary_mirror_failure(&self, reason: &str) -> bool {
+        reason == "SQLite storage operation failed" && self.started && self.completion.has("thread_id") &&
+            !self.attempt.get("fallback_side").flag() && !self.attempt.has("_source_scope") &&
+            !self.attempt.get("continuing").flag() && self.attempt.get("continue_thread").text().is_empty() &&
+            !crate::turn::sessions::side(&self.attempt)
+    }
+
+    pub fn finish_session(&mut self, now: u64) -> Result<(), String> {
         self.finish_hold();
         if self.host.acp_replaced() && self.completion.has("session") {
             let mut session = self.completion.get("session").clone();
@@ -152,7 +161,20 @@ impl Worker {
                     }
                 }
             }
-            crate::state::continuity::save(&self.attempt, &self.directory)?;
+            if let Err(reason) = crate::state::continuity::save(&self.attempt, &self.directory) {
+                if !self.primary_mirror_failure(&reason) { return Err(reason); }
+                self.recovery.mirror_failed = true;
+            }
+            if self.recovery.mirror_failed {
+                let mut note = Json::new();
+                let outcome = if self.completion.get("outcome").text() == "completed" {
+                    "Completed turn kept"
+                } else { "Turn outcome kept" };
+                note.set("text", Json::Text(format!("{outcome}. A local SQLite session update failed.")));
+                if !self.outbox.append_batch(&[("diagnostic".to_string(), note)], now.saturating_mul(1000)) {
+                    return Err("cannot journal session status".to_string());
+                }
+            }
         }
         Ok(())
     }

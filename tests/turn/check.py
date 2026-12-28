@@ -109,6 +109,17 @@ def continuity(call):
     check(call("session", dict(claim, config=dict(claim["config"], runtime="pi"))) == "", "runtime isolation")
     private = dict(claim, conversation=dict(claim["conversation"], audience_class="private"))
     check(call("key", private) == "root:r:private" and not call("session", private), "private root")
+    check(call("remember", private, session_id="before"), "private root save")
+    sub = dict(private, conversation=dict(private["conversation"], id="sub", parent_message_id="m1"))
+    check(call("parent", sub) == "m1" and call("session", sub) == "before", "subthread root and parent")
+    check(call("parent", claim) == "" and call("parent", dict(claim, conversation=dict(parent_message_id=""))) == "",
+          "no parent for a main thread")
+    moved = dict(sub, session_epoch=1, bot_session_epoch=0)
+    check(not call("session", moved), "private root reset")
+    check(call("remember", moved, session_id="after"), "cleared private root save")
+    check(call("session", dict(private, session_epoch=1)) == "after" and not call("session", private),
+          "cleared subthread updates its root")
+    check(call("session", dict(claim, session_epoch=1, bot_session_epoch=0)) == "s0", "public thread preserved")
     check(call("key", dict(private, task=dict(id="job"))) == "task:job", "private task")
     check(call("key", dict(claim, task=dict(id="job", private=1))) == "task:job", "private flag")
     cleared = dict(claim, bot_session_epoch=1)

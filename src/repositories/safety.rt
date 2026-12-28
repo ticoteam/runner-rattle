@@ -88,6 +88,9 @@ fn metadata(root: &str) -> R<String> {
 // syntax before invoking Git, including includes and local execution settings.
 fn fixture_config(config: &str) -> bool {
     let mut allowed: &[&str] = &[];
+    let mut version = None;
+    let mut hash = false;
+    let mut refs = false;
     for line in config.lines() {
         let item = line.trim().to_ascii_lowercase();
         if item.is_empty() || item.starts_with('#') || item.starts_with(';') { continue; }
@@ -104,14 +107,29 @@ fn fixture_config(config: &str) -> bool {
                 _ => return false,
             };
         } else {
-            let Some((key, _)) = item.split_once('=') else { return false };
+            let Some((key, value)) = item.split_once('=') else { return false };
             if !allowed.contains(&key.trim()) { return false; }
+            match key.trim() {
+                "repositoryformatversion" => {
+                    if version.is_some() || !matches!(value.trim(), "0" | "1") { return false; }
+                    version = Some(value.trim() == "1");
+                }
+                "objectformat" => {
+                    if hash || !matches!(value.trim(), "sha1" | "sha256") { return false; }
+                    hash = true;
+                }
+                "refstorage" => {
+                    if refs || !matches!(value.trim(), "files" | "reftable") { return false; }
+                    refs = true;
+                }
+                _ => {}
+            }
             // Git mirror clones can record the no-tags fetch policy.
             if key.trim() == "tagopt" &&
                 !line.split_once('=').is_some_and(|(_, value)| value.trim() == "--no-tags") { return false; }
         }
     }
-    true
+    (!hash && !refs) || version == Some(true)
 }
 
 fn inspect(common: &str) -> R<()> {

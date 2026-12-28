@@ -1,0 +1,103 @@
+//! Resolve local placement for a turn. Only private generated repositories
+//! configured by the fixture may supply a new task checkout.
+use super::{Answer, Json, assigned, command, storage};
+
+fn plain(name: &str) -> bool {
+    storage::component(name) && name.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn lane(attempt: &Json) -> String {
+    let given = attempt.get("lane").text();
+    if !given.is_empty() { return given.to_string(); }
+    let scope = crate::turn::key(attempt);
+    if scope.starts_with("task:") { scope } else { "main".to_string() }
+}
+
+fn safe(path: &str) -> Answer<bool> {
+    storage::relative(path)?;
+    if path == "repository-fixture/protected" || path.starts_with("repository-fixture/protected/") {
+        return Err("Protected checkout refused".to_string());
+    }
+    storage::exists(path)
+}
+
+fn leaf<'a>(settings: &'a Json, shared: bool) -> &'a str {
+    if shared {
+        let item = settings.get("repo").text().trim().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        return item.strip_suffix(".git").unwrap_or(item);
+    }
+    let name = settings.get("folder").text();
+    if plain(name) { name } else { "" }
+}
+
+pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let root = storage::workspace(config)?;
+    let settings = attempt.get("config");
+    let enabled = config.get("synthetic_session_checkouts").flag();
+    let source = settings.get("shared_from").text().trim_start_matches("bot:");
+    let owner = if source.is_empty() { bot } else { source };
+    let explicit = config.get("repos").get(owner).text();
+    let folder = leaf(settings, !source.is_empty());
+    for link in attempt.get("worktrees").list() {
+        let path = link.get("path").text();
+        if !path.is_empty() { safe(&format!("{root}/{path}"))?; }
+    }
+    let lane = lane(attempt);
+    let task = lane.strip_prefix("task:").unwrap_or("");
+    if lane.starts_with("task:") && (!plain(task) || task.contains("..")) {
+        return Err("Invalid task lane".to_string());
+    }
+    if !task.is_empty() { safe(&format!("{root}/sessions/bot-{bot}/{task}"))?; }
+    if explicit.is_empty() && folder.is_empty() && source.is_empty() && !enabled {
+        return assigned(config, bot, task);
+    }
+    if !plain(owner) || !plain(bot) || (!folder.is_empty() && !plain(folder)) {
+        return Err("Invalid checkout name".to_string());
+    }
+    let base = if !explicit.is_empty() { explicit.to_string() }
+        else if folder.is_empty() { format!("{root}/bot-{owner}") }
+        else { format!("{root}/{folder}") };
+    if !safe(&base)? {
+        return Err("Requested fixture checkout unavailable".to_string());
+    }
+    let mut local = config.clone();
+    if explicit.is_empty() {
+        let mut repos = config.get("repos").clone();
+        if !matches!(repos, Json::Object(_)) { repos = Json::new(); }
+        repos.set(owner, Json::string(&base));
+        local.set("repos", repos);
+    }
+    let checkout = assigned(&local, owner, task)?;
+    if !enabled || task.is_empty() || checkout != base {
+        if checkout == base && settings.get("memory_pass").flag() {
+            return Err("A memory pass needs a separate task checkout".to_string());
+        }
+        return Ok(checkout);
+    }
+    let mut spec = Json::new();
+    spec.set("path", Json::Text(format!("sessions/bot-{bot}/{task}")));
+    spec.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    let mut worktrees = Json::new();
+    worktrees.set(owner, spec);
+    local.set("worktrees", worktrees);
+    local.set("task", Json::string(task));
+    local.set("bot", Json::string(bot));
+    // Never run in the main checkout when creation or verification failed.
+    command(&local, &["add".to_string(), owner.to_string()])?;
+    assigned(&local, owner, task)
+}
+
+#[test]
+fn session_lane_precedence() {
+    let mut attempt = Json::new();
+    let mut task = Json::new();
+    task.set("id", Json::string("nested"));
+    task.set("session_task_id", Json::string("root"));
+    attempt.set("task", task);
+    assert_eq!(lane(&attempt), "task:root");
+    attempt.set("lane", Json::string("main"));
+    assert_eq!(lane(&attempt), "main");
+    assert!(!plain("a/b") && !plain("..") && plain("bot-first-12345678"));
+}

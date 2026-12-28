@@ -66,6 +66,10 @@ An exact copy of the target can be restored to a link. The step keeps a second n
 
 [The generated fixture](../tests/repositories/instructions.py) checks these cases and a FIFO, an oversized file, and a deliberate staged file-type change. Nested template links, interrupted replacement repair and concurrent hostile path changes remain uncovered. An interrupted write can leave a backup or a temporary entry that prevents further automatic repairs.
 
+## Format refusal
+
+The [configuration guard](../src/repositories/safety.rt) rejects ambiguous format declarations, unsupported versions, unknown hash or ref storage settings, and unsupported extension keys before launching Git in the affected checkout. [The format fixture](../tests/repositories/formats.py) compares the index bytes, local refs, stash, linked checkout and loose files around rejected sync attempts. [The adoption fixture](../tests/repositories/run.py) checks the original local origin survives a syntax error. These cases cover refusal and preservation. They do not implement the reference's configuration reconstruction, concurrent repair writer protocol, mirror rebuild or actual reftable migration.
+
 ### Startup backlog
 
 The first successful assignment read also drives local catch-up for explicit synthetic_backlog entries. A disposable bare copy can fast-forward to a paired source's current main commit. Uncommitted files stay in the working tree. The [startup test](../tests/repositories/backlog.py) changes the source during a failed heartbeat and requires the next assignment read to leave the new commit alone. It also exercises divergence, denial, guest aliases and an unassigned source. Failure descriptions are inert strings. No command from the assignment or configuration is run. The fixture performs this pass synchronously before the first heartbeat, sharing the initial assignment retry schedule. The original's independent delayed read, real remote and login paths remain outside this test.

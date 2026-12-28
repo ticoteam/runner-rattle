@@ -248,7 +248,9 @@ fn report(config: &Json, assignment: &Json) -> Json {
     let instructions = files::instructions(&repo);
     let present = bot != "relationship-worker" && instructions.is_some();
     if !present && bot != "relationship-worker" {
-        if config.get("fetch_problems").has(bot) {
+        if config.get("_catalog_problems").has(bot) {
+            problems.push(config.get("_catalog_problems").get(bot).clone());
+        } else if config.get("fetch_problems").has(bot) {
             problems.push(config.get("fetch_problems").get(bot).clone());
         } else {
             problems.push(Json::string("Missing bot repository or AGENTS.md"));

@@ -1,4 +1,7 @@
 {
+  "src/repositories.rs:3499": ["tests/repositories/formats.py", "invalid format and existing config.lock preserve local refs, stash, staged and unstaged bytes, loose file and linked checkout"],
+  "src/repositories.rs:3670": ["tests/repositories/formats.py", "rejects unknown version, include and unknown hash or ref storage without staging a replacement config"],
+  "src/repositories.rs:3886": ["tests/repositories/run.py", "adopt preserves original local origin and index under malformed configuration"],
   "src/repositories.rs:3959": ["tests/repositories/instructions.py", "managed fixture restores a flattened root link and preserves an edited or deliberately staged regular file"],
   "src/repositories.rs:4268": ["tests/repositories/instructions.py", "legacy backup gains digest by rename while a writer remains open"],
   "src/repositories.rs:4306": ["tests/repositories/instructions.py", "changed and removed targets leave accepted backup intact and a later edit is named"],

@@ -181,7 +181,9 @@ fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
     }
     if !choices.is_empty() { asked.push_str(&format!(" (choices: {})", choices)); }
     let mut text = String::new();
-    if !h.answer.is_empty() || !h.questions.is_empty() { text.push_str("\n\n"); }
+    // A tool clears the answer buffer, while earlier text remains visible
+    // in the stream. Both this question and the next answer start paragraphs.
+    if h.acp_history.boundary || !h.answer.is_empty() || !h.questions.is_empty() { text.push_str("\n\n"); }
     text.push_str("Antigravity asked a question during the run that no one could answer, so it was cancelled: ");
     text.push_str(&asked);
     text.push_str(". Ask it on the task to get an answer.");

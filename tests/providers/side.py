@@ -17,14 +17,16 @@ UNAVAILABLE = {
     "signedout": ("other", "codex", "Subscription is signed out"),
 }
 FAILURES = ("preauth", "managed", "managed_hop", "twospent")
+SIGN_IN = ("prehop", "unknownhop", "heldrefusal", "spentrefusal")
 CASES = ("initial", "first", "again", "other", "back", "compact", "current", "primary", "final",
-         "failed", "legacy", *UNAVAILABLE, *FAILURES)
+         "failed", "legacy", *UNAVAILABLE, *FAILURES, *SIGN_IN)
 DOUBLES = r'''
 import os, sys, json
 from pathlib import Path
 case = os.environ["TICO_FIXTURE_CASE"]
 provider = Path(__file__).stem
-if case in ("preauth", "managed", "managed_hop", "twospent"):
+auth = case in ("prehop", "unknownhop", "heldrefusal", "spentrefusal")
+if auth or case in ("preauth", "managed", "managed_hop", "twospent"):
     with Path(__file__).with_name(case + ".log").open("a") as trace:
         print(provider, file=trace)
 
@@ -38,9 +40,9 @@ if provider == "codex":
     send(id=receive()["id"], result={})
     assert receive()["method"] == "initialized"
     thread = receive()
-    cold = case in ("initial", "preauth", "managed", "managed_hop", "twospent")
+    cold = auth or case in ("initial", "preauth", "managed", "managed_hop", "twospent")
     assert thread["method"] == ("thread/start" if cold else "thread/resume")
-    if case == "preauth":
+    if case == "preauth" or auth:
         send(id=thread["id"], error=dict(message="Signed out", codexErrorInfo="unauthorized"))
         sys.stdin.read()
         sys.exit(0)
@@ -77,7 +79,15 @@ elif provider == "pi":
     thread = sys.argv[sys.argv.index("--session-id") + 1]
     assert thread != "original"
     text = receive()["message"]
-    if case in ("managed_hop", "twospent"):
+    if case == "prehop":
+        assert Path(__file__).with_name("prehop-started").exists()
+        assert "message-prehop" in text
+        send(type="session", id=thread)
+        send(type="message_end", message=dict(role="assistant", content="ok"))
+        send(type="agent_settled")
+        sys.stdin.read()
+        sys.exit(0)
+    if case in ("managed_hop", "twospent", "spentrefusal"):
         send(type="session", id=thread)
         send(type="message_end", message=dict(role="assistant", content="", stopReason="error",
              errorMessage="Usage limit", usage=dict(input=2, output=1)))
@@ -147,9 +157,19 @@ class Handler(BaseHTTPRequestHandler):
                     job.update(fixture_keys=["OPENROUTER_API_KEY"], fallback_models=[
                         dict(runtime="pi", model="choice", ready=True),
                         dict(runtime="claude", model="extra", ready=True)])
+            if case in SIGN_IN:
+                job.update(bot=case, run_failure=True)
+                if case == "unknownhop":
+                    config["fallback"]["harness"] = "unknown"
+                if case in ("spentrefusal", "heldrefusal"):
+                    config.update(runtime="pi", fallback=dict(harness="codex", model="other"))
+                if case == "heldrefusal":
+                    config.update(primary_held="2099-01-01T00:00:00Z")
             self.reply(dict(attempt=job))
         elif self.path.endswith("/started"):
             hub.starts.append((self.path.split("/")[-2], data))
+            if self.path.endswith("/prehop/started"):
+                hub.marker.touch()
             self.reply({})
         elif self.path.endswith("/events"):
             hub.batches.append((self.path.split("/")[-2], data))
@@ -167,6 +187,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def run(root, binary, hub):
     (root / "fake").mkdir()
+    hub.marker = root / "fake" / "prehop-started"
     for provider in ("codex", "pi", "claude"):
         (root / "fake" / (provider + ".py")).write_text(DOUBLES)
     account = dict(verified=True, synthetic=True, authenticated="ready", account=dict(type="chatgpt"))
@@ -191,7 +212,8 @@ def run(root, binary, hub):
                 child.wait()
     saved = {}
     state = root / "state-side"
-    assert [aid for aid, _ in hub.starts] == [c for c in CASES if c not in UNAVAILABLE and c != "preauth"]
+    assert [aid for aid, _ in hub.starts] == [
+        c for c in CASES if c not in UNAVAILABLE and c not in ("preauth", "unknownhop", "heldrefusal")]
     for _, start in hub.starts:
         validate_start(start)
     for _, batch in hub.batches:
@@ -201,6 +223,26 @@ def run(root, binary, hub):
         validate_completion(row)
         events = [e for aid, batch in hub.batches if aid == case for e in batch["events"]]
         assert [e["seq"] for e in events] == list(range(1, row["last_seq"] + 1))
+        if case in SIGN_IN:
+            trace = (root / "fake" / (case + ".log")).read_text().splitlines()
+            expected = {"prehop": ["codex", "pi"], "spentrefusal": ["pi", "codex"]}.get(case, ["codex"])
+            assert trace == expected, "login launches " + case
+            refused, = [e["seq"] for e in events if e["payload"].get("code") == "api_error_401"]
+            hops = [e for e in events if e["kind"] == "diagnostic" and e["payload"].get("fallback")]
+            if case == "prehop":
+                assert row["outcome"] == "completed" and row["fallback"] == "pi" and row["text"] == "ok"
+                assert len(hops) == 1 and refused < hops[0]["seq"]
+            else:
+                assert row["outcome"] == "failed" and row["failure"]["code"] == "api_error_401"
+                if case == "unknownhop":
+                    assert not hops and "fallback" not in row
+                else:
+                    assert row["fallback"] == "codex" and not row.get("limited")
+                    assert row.get("primary_held", False) == (case == "heldrefusal")
+                    assert len(hops) == 1 and hops[0]["seq"] < refused
+                    assert "running this turn on codex" in hops[0]["payload"]["text"]
+            print("PASS sign-in fallback", case)
+            continue
         if case in FAILURES:
             assert row["outcome"] == "failed" and not row.get("retryable"), case
             trace = (root / "fake" / (case + ".log")).read_text().splitlines()
@@ -257,8 +299,9 @@ def run(root, binary, hub):
             assert usage["billing"] == parts[1]["billing"] == "api"
             assert parts[1]["model"] == ("model-b" if case == "other" else "model-a")
             assert usage["input_tokens"] == 13 and usage["cached_tokens"] == 1 and usage["output_tokens"] == 2
-            assert [e["kind"] for e in events] == ["status", "tokens", "error", "status",
+            assert [e["kind"] for e in events] == ["status", "tokens", "error", "diagnostic", "status",
                                                    "tokens", "message", "message", "status"]
+            assert events[3]["payload"]["fallback"] == "pi"
             assert events[2]["payload"]["kind"] == "turn_failed"
             fresh = case in ("first", "other", "compact")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), case

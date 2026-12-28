@@ -84,11 +84,7 @@ impl Worker {
             return Err("attempt already closed or unavailable".to_string());
         }
         let bot = attempt.get("bot").text().trim_start_matches("bot:").to_string();
-        let mut lane = attempt.get("lane").text().to_string();
-        if lane.is_empty() {
-            let task = attempt.get("task").get("id").text();
-            lane = if task.is_empty() { "main".to_string() } else { format!("task:{task}") };
-        }
+        let lane = crate::worktrees::lane(&attempt);
         let child = format!("turn-{aid}");
         let inputs = super::inputs::Inputs::open(directory, &aid)?;
         let goal = super::goals::Goal::new(&attempt);
@@ -367,12 +363,14 @@ impl Worker {
                                 continue;
                             }
                             if self.repair(&payload) { continue; }
+                            self.recovery.refused_login = payload.get("code").text() == "api_error_401";
                             // A structured failure alone cannot park a login.
                             // A fixture flag stands in for a verification step.
                             self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
                                 (self.attempt.get("synthetic_verification").flag() &&
                                     payload.get("auth_rejected").flag());
-                            if !self.interrupted && !self.tools_ran && !self.capacity.message {
+                            if !self.interrupted && !self.tools_ran && !self.capacity.message &&
+                                !self.recovery.mirror_failed {
                                 self.fallback = turn::fallback(&self.attempt, &payload);
                             }
                             self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
@@ -466,7 +464,10 @@ impl Worker {
                 return Err("session state unavailable".to_string());
             }
             self.completion.set("thread_id", Json::string(session));
-            crate::state::continuity::save(&self.attempt, &self.directory)?;
+            if let Err(reason) = crate::state::continuity::save(&self.attempt, &self.directory) {
+                if !self.primary_mirror_failure(&reason) { return Err(reason); }
+                self.recovery.mirror_failed = true;
+            }
             self.threads.confirmed(session, &self.admission.thread);
         }
         if self.exited && exit && !self.completion.has("outcome") {
@@ -556,8 +557,12 @@ impl Worker {
             }
         } else {
             let prior = self.recovery.cache.reported();
+            let previous = if !self.started && self.recovery.refused_login {
+                Some(self.completion.clone())
+            } else { None };
             self.recovery = super::resume::Recovery::default();
             self.recovery.prior_report = prior;
+            self.recovery.before_fallback = previous;
             self.recovery.meter.carry(usage);
             completion.set("fallback", self.attempt.get("config").get("runtime").clone());
         }
@@ -593,7 +598,7 @@ impl Worker {
             self.completion.set("yielded", Json::Flag(true));
             self.completion.remove("text");
         }
-        if !self.voice.enabled() { self.finish_session()?; }
+        if !self.voice.enabled() { self.finish_session(now)?; }
         self.finish_source();
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);

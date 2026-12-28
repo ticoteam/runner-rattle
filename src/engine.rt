@@ -2,6 +2,7 @@
 //! progress independently of the child stream and of other attempts.
 mod worker;
 mod admission;
+mod checkouts;
 mod capture;
 mod thread;
 mod timings;
@@ -107,6 +108,7 @@ impl Engine {
     }
 
     fn heartbeat(&mut self, now: u64) {
+        self.repositories.catalog.bootstrap(&mut self.config, &self.assignments, now);
         self.repositories.backlog(&self.config, &self.assignments);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         self.services.prepare(&mut self.config, &self.assignments, now);
@@ -230,6 +232,9 @@ impl Engine {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         crate::state::claim(&self.directory, &attempt)?;
+        if self.workers.is_empty() && self.parked.is_empty() {
+            self.repositories.catalog.refresh(&self.config, &self.assignments, &attempt, &self.hub);
+        }
         if self.workers.is_empty() && self.parked.is_empty() &&
             self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
             self.beat = now;
@@ -243,11 +248,10 @@ impl Engine {
         }
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
-        let task = attempt.get("task").get("id").text();
         let workspace = if attempt.get("personal").flag() {
             worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
-            worktrees::assigned(&self.config, bot, task)
+            worktrees::for_turn(&self.config, &attempt)
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path));
         let mut reg = event("prepared", aid, now);
         let extra = crate::integrations::prepare(&self.config, &attempt);
@@ -569,7 +573,8 @@ impl Engine {
         let mut places = self.workers.iter().filter(|w| !w.sealed && (w.started || w.admission.local)).count() as u64;
         let mut login_busy = self.workers.iter_mut().any(|w|
             w.admission.owns_login(now, w.started, w.exited, w.sealed || w.interrupted || w.fallback.is_some()));
-        for w in &mut self.workers {
+        let blocked = checkouts::blocked(&self.workers, &self.config);
+        for (slot, w) in self.workers.iter_mut().enumerate() {
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
                 let release = s.get("lost").flag() || s.get("stopped").flag() ||
@@ -681,6 +686,8 @@ impl Engine {
                         w.exited = true;
                     }
                     self.next_claim = now;
+                } else if permitted && !w.interrupted && blocked.get(slot).copied().unwrap_or(false) {
+                    checkouts::wait(w, &self.hub, &mut self.requests, now);
                 } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
                     if wake { w.next_input = now; }
                     let limit = if admission::person(w.attempt.get("message")) { state.get("capacity").number() }

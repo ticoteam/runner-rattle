@@ -1,0 +1,188 @@
+//! Synthetic catalog. Only explicit, generated repositories participate.
+//! The prior release snapshot lives outside the index. A refresh writes a
+//! path only when its bytes still agree with that snapshot.
+use super::{Json, R, fs, git, names, safety};
+use crate::hub::Hub;
+use crate::services::files;
+
+const BAD: &str = "Invalid synthetic catalog";
+const BASE: &str = "repository-fixture/sources";
+
+#[derive(Default)]
+pub struct Catalog {
+    tried: Vec<(String, String, u64, bool)>,
+    refreshed: Vec<String>,
+}
+
+fn template<'a>(bot: &str, spec: &'a Json, cards: &Json) -> &'a str {
+    let name = spec.get("template").text();
+    if name == "botops" && !cards.has(name) { return "agent-ops"; }
+    if !name.is_empty() { return name; }
+    match bot {
+        "botops" => "agent-ops",
+        "assistant" => "assistant",
+        "librarian" => "librarian",
+        _ => "",
+    }
+}
+
+fn selected(config: &Json, row: &Json) -> bool {
+    let bot = row.get("bot").text();
+    let spec = row.get("config");
+    names::component(bot) && !bot.starts_with('.') && !row.get("burst_guest").flag() &&
+        !config.get("runner_id").text().is_empty() && row.get("runner_id").text() == config.get("runner_id").text() &&
+        row.get("state").text() != "archived" && spec.get("shared_from").text().is_empty() &&
+        !config.get("synthetic_burst_checkouts").has(bot) &&
+        config.get("repos").get(bot).text() == format!("{BASE}/catalog-{bot}") &&
+        config.get("synthetic_catalog").has("cards") &&
+        std::env::var("TICO_SYNTHETIC").ok().as_deref() == Some("1")
+}
+
+fn valid(value: &Json) -> bool {
+    matches!(value, Json::Object(_)) && value.fields().len() <= 250 &&
+        value.stringify().len() <= 262144 && value.fields().iter().all(|(key, item)|
+            names::component(key) && !key.starts_with('.') && key.len() <= 120 &&
+            matches!(item, Json::Text(_)) && !item.text().contains('\0'))
+}
+
+fn commit(dir: &str, changed: &[String]) -> R<()> {
+    if changed.is_empty() { return Ok(()); }
+    let mut add = vec!["add", "--"];
+    let mut save = vec!["commit", "-qm", "Refresh synthetic catalog", "--only", "--"];
+    for path in changed {
+        add.push(path.as_str());
+        save.push(path.as_str());
+    }
+    git(dir, &add)?;
+    git(dir, &save)?;
+    Ok(())
+}
+
+fn materialize(parent: &str, target: &str, card: &Json) -> R<()> {
+    if !valid(card) || card.get("AGENTS.md").text().trim().is_empty() || !files::safe(parent, true) {
+        return Err(BAD.to_string());
+    }
+    let dir = format!("{parent}/catalog-new-{}", crate::engine::id()?);
+    fs::create_dir(&dir).map_err(|_| BAD.to_string())?;
+    // A failed build stays separate from the requested checkout.
+    git(&dir, &["init", "-q", "-b", "main"])?;
+    let _held = safety::guard(&dir)?;
+    let mut paths = Vec::new();
+    for (key, item) in card.fields() {
+        safety::write(&format!("{dir}/{key}"), item.text())?;
+        paths.push(key.clone());
+    }
+    commit(&dir, &paths)?;
+    safety::write(&format!("{dir}/.git/rattle-template.json"), &card.stringify())?;
+    if safety::exists(target)? { return Err(BAD.to_string()); }
+    fs::rename(&dir, target).map_err(|_| BAD.to_string())
+}
+
+fn update(dir: &str, next: &Json) -> R<Json> {
+    if !valid(next) || next.get("AGENTS.md").text().trim().is_empty() { return Err(BAD.to_string()); }
+    let _held = safety::guard(dir)?;
+    let marker = format!("{dir}/.git/rattle-template.json");
+    let old = Json::parse(&safety::read(&marker)?).ok_or(BAD.to_string())?;
+    if !valid(&old) || git(dir, &["symbolic-ref", "HEAD"])?.trim() != "refs/heads/main" {
+        return Err(BAD.to_string());
+    }
+    git(dir, &["diff", "--cached", "--quiet", "--"])?;
+    let mut report = Json::new();
+    let mut changed = Vec::new();
+    let mut keys: Vec<String> = next.fields().iter().map(|(key, _)| key.clone()).collect();
+    for (key, _) in old.fields() {
+        if !next.has(key) { keys.push(key.clone()); }
+    }
+    let mut saved = next.clone();
+    for key in keys {
+        let path = format!("{dir}/{key}");
+        let present = safety::exists(&path)?;
+        let content = if present { Json::Text(safety::read(&path)?) } else { Json::Null };
+        if content.stringify() == next.get(&key).stringify() { continue; }
+        let kind = if content.stringify() != old.get(&key).stringify() {
+            if old.has(&key) { saved.set(&key, old.get(&key).clone()); } else { saved.remove(&key); }
+            "kept"
+        } else if !next.has(&key) { "removed" }
+        else if present { "updated" } else { "added" };
+        if kind != "kept" { changed.push(key.clone()); }
+        let mut group = report.get(kind).list().to_vec();
+        group.push(Json::Text(key));
+        report.set(kind, Json::List(group));
+    }
+    if !valid(&saved) { return Err(BAD.to_string()); }
+    for name in &changed {
+        let path = format!("{dir}/{name}");
+        if next.has(name) { safety::write(&path, next.get(name).text())?; }
+        else { fs::remove_file(path).map_err(|_| BAD.to_string())?; }
+    }
+    commit(dir, &changed)?;
+    if !changed.is_empty() { safety::write(&marker, &saved.stringify())?; }
+    Ok(report)
+}
+
+impl Catalog {
+    pub fn bootstrap(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        let catalog = config.get("synthetic_catalog");
+        if !catalog.has("cards") { return; }
+        let cards = catalog.get("cards");
+        let mut errors = Json::new();
+        for row in assignments.list() {
+            let bot = row.get("bot").text();
+            let path = config.get("repos").get(bot).text();
+            if !selected(config, row) || files::instructions(path).is_some() {
+                self.tried.retain(|(key, _, _, _)| key != bot);
+                continue;
+            }
+            let name = template(bot, row.get("config"), cards);
+            if name.is_empty() || !cards.has(name) || config.get("bot_sources").has(bot) { continue; }
+            let history = catalog.get("history").get(bot).text();
+            if history == "present" || (history != "empty" && row.get("generation").number() > 1) { continue; }
+            let generation = row.get("generation").stringify();
+            let failed = if let Some(entry) = self.tried.iter().find(|(key, gen, until, _)|
+                key == bot && *gen == generation && now < *until) { entry.3 }
+            else {
+                self.tried.retain(|(key, _, _, _)| key != bot);
+                let bad = !matches!(safety::exists(path), Ok(false)) || materialize(BASE, path, cards.get(name)).is_err();
+                self.tried.push((bot.to_string(), generation, now.saturating_add(120_000), bad));
+                bad
+            };
+            if failed { errors.set(bot, Json::string("Catalog setup could not create a complete local bot checkout")); }
+        }
+        config.set("_catalog_problems", errors);
+    }
+
+    pub fn refresh(&mut self, config: &Json, assignments: &Json, attempt: &Json, hub: &Hub) {
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if self.refreshed.iter().any(|key| key == bot) || attempt.has("burst_repository") { return; }
+        let Some(row) = assignments.list().iter().find(|r| r.get("bot").text() == bot && selected(config, r))
+            else { return };
+        let spec = row.get("config");
+        let cards = config.get("synthetic_catalog").get("cards");
+        let name = template(bot, spec, cards);
+        if !names::component(name) { return; }
+        self.refreshed.push(bot.to_string());
+        let mut report = if !cards.has(name) {
+            if spec.get("template_missing").text() == name { return; }
+            let mut missing = Json::new();
+            missing.set("missing", Json::Flag(true));
+            missing
+        } else {
+            let Ok(mut value) = update(config.get("repos").get(bot).text(), cards.get(name)) else { return };
+            if value.fields().is_empty() && !spec.has("template_missing") { return; }
+            value.set("to_version", Json::string(""));
+            value
+        };
+        report.set("template", Json::string(name));
+        let _ = hub.blocking(&format!("bots/{bot}/template/refresh"), &report.stringify());
+    }
+}
+
+#[test]
+fn built_in_or_template_only() {
+    let mut card = Json::new();
+    for (bot, name) in [("assistant", "assistant"), ("librarian", "librarian"), ("botops", "agent-ops"), ("ops", "")] {
+        assert_eq!(template(bot, &card, &Json::Null), name);
+    }
+    card.set("template", Json::string("inbound-sales-owner"));
+    assert_eq!(template("sales-1", &card, &Json::Null), "inbound-sales-owner");
+}

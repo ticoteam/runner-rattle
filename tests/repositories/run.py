@@ -21,6 +21,7 @@ import backlog
 import files
 import gitrun
 import instructions
+import formats
 
 
 def boundaries(root, work):
@@ -37,6 +38,10 @@ def catch_up(root, work):
 
 def instruction_links(root, work):
     instructions.exercise(root, work, create, git, fixture)
+
+
+def format_guard(root, work):
+    formats.exercise(root, work, create, git, fixture)
 
 
 def policy(**row):
@@ -323,6 +328,18 @@ def adopt(root, work):
     recorded = json.loads(marker.read_text())
     assert recorded["adopted"]
     assert marker.read_text() == json.dumps(recorded, sort_keys=True, separators=(",", ":"))
+    destination = base / ".git/config"
+    original = destination.read_bytes()
+    broken = original + b"\n[broken\n"
+    before = (base / ".git/index").read_bytes()
+    destination.write_bytes(broken)
+    failed = fixture(root, op="sync", now=2, repositories=[repo], force=True)
+    assert "configuration" in failed["rows"][0]["error"]
+    assert destination.read_bytes() == broken and str(source).encode() in broken
+    assert (base / ".git/index").read_bytes() == before
+    assert not (base / ".git/config.lock").exists()
+    destination.write_bytes(original)
+    assert fixture(root, op="sync", now=2, repositories=[repo], force=True)["rows"][0]["state"] == "ready"
     fixture(root, op="sync", now=3, repositories=[])
     fixture(root, op="sync", now=3+30*86400, repositories=[])
     assert not marker.exists() and (base / "data.txt").read_text() == "first"
@@ -411,7 +428,7 @@ def managed_runner(root, work):
 names()
 groups()
 for test in (gates, synchronize, adopt, independent, managed_runner, gitrun.exercise, identities,
-             boundaries, placement, catch_up, instruction_links):
+             boundaries, placement, catch_up, instruction_links, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

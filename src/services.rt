@@ -221,6 +221,7 @@ impl Services {
             self.harness.tick(self.now, &mut actions);
         }
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
+        if self.accounts.take_probe() { self.runtime.request(); }
         self.inbox.tick(config, self.now, self.jobs.closing, &mut actions);
         self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
         self.side.tick(config, self.now, &mut actions);

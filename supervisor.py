@@ -96,6 +96,17 @@ def fixture_git(root, cwd, args):
     _, role, name = parts
     if role not in ("sources", "mirrors", "bases") or not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
         return False
+    if role == "sources" and re.fullmatch(r"catalog-[a-zA-Z0-9_][a-zA-Z0-9._-]*", name):
+        if args == ["init", "-q", "-b", "main"]:
+            return not any(cwd.iterdir())
+        if args == ["diff", "--cached", "--quiet", "--"]:
+            return True
+        for prefix in (["add", "--"], ["commit", "-qm", "Refresh synthetic catalog", "--only", "--"]):
+            if args[:len(prefix)] == prefix:
+                paths = args[len(prefix):]
+                return 1 <= len(paths) <= 500 and all(
+                    re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,119}", path) and
+                    below(root, cwd / path) == cwd / path for path in paths)
     if args in INSTRUCTION_READS:
         return role == "bases"
     if args == ["remote", "get-url", "origin"]:
@@ -380,9 +391,13 @@ class Processes:
                 raise ValueError("unknown git operation")
             if args[:2] in (["worktree", "add"], ["worktree", "remove"]):
                 below(self.root, cwd / args[args.index("--") + 1])
+            git_env = self.env
+            if args[0] == "commit":
+                git_env = dict(self.env, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
+                               GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_EMAIL="fixture@example.invalid")
             proc = subprocess.Popen(
                 ["/usr/bin/git", *args],
-                cwd=cwd, env=self.env,
+                cwd=cwd, env=git_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True)
             code, data, _ = git_capture(proc, cancelled, cap=4096 if args in INSTRUCTION_READS else 256 << 20)

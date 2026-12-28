@@ -1,0 +1,55 @@
+//! Choose a checkout holder for one poll. The scheduler continues lease,
+//! shutdown and upload handling for every waiter on the ordinary path.
+use super::{Hub, Json, Pending, Worker, admission, schedule};
+
+fn already_holds(w: &Worker) -> bool {
+    w.started || !w.exited || w.admission.local || w.admission.unconfirmed() ||
+        w.prepared_handle.is_some() || w.host.allocated()
+}
+
+fn overlaps(first: &str, next: &str) -> bool {
+    first == next || first.strip_prefix(next).is_some_and(|rest| rest.starts_with('/')) ||
+        next.strip_prefix(first).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn blocked(workers: &[Worker], config: &Json) -> Vec<bool> {
+    if workers.len() < 2 { return Vec::new(); }
+    let projects = config.get("projects_dir").text();
+    let projects = if projects.is_empty() { "projects" } else { projects };
+    let scoped = |w: &Worker| !w.cwd.is_empty() && w.cwd != projects && !(w.sealed && w.exited);
+    let mut held = Vec::new();
+    for (index, w) in workers.iter().enumerate() {
+        if !scoped(w) || already_holds(w) { held.push(false); continue; }
+        let person = admission::person(w.attempt.get("message"));
+        let waiting = workers.iter().enumerate().any(|(position, other)| {
+            if position == index || !scoped(other) ||
+                !((w.bot == other.bot && w.lane == other.lane) || overlaps(&w.cwd, &other.cwd)) {
+                return false;
+            }
+            if already_holds(other) { return true; }
+            if other.interrupted || other.completion.has("outcome") { return false; }
+            let their_priority = admission::person(other.attempt.get("message"));
+            if person == their_priority { position < index } else { their_priority }
+        });
+        held.push(waiting);
+    }
+    held
+}
+
+pub(super) fn wait(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+    if !w.attempt.has("start_reservation_seconds") || w.admission.grant.is_none() ||
+        now.saturating_sub(w.claimed) < 1500 ||
+        queue.iter().any(|r| r.aid == w.aid && matches!(r.purpose,
+            "started" | "place" | "waiting" | "waiting_legacy")) { return; }
+    w.admission.release();
+    let call = hub.send(&format!("attempts/{}/start-place", w.aid), "",
+        r#"{"waiting":"pre-start requirements"}"#);
+    schedule(queue, "waiting", &w.aid, call, now);
+}
+
+#[test]
+fn compare_checkout_components() {
+    assert!(overlaps("projects/repo", "projects/repo"));
+    assert!(overlaps("projects/repo", "projects/repo/nested"));
+    assert!(!overlaps("projects/repo", "projects/repo-2"));
+}
