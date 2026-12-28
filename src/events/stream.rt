@@ -1,0 +1,159 @@
+// Bounded nonblocking HTTP/1.1 reader for the synthetic event stream.
+// The socket remains owned by the engine. Each poll yields complete SSE
+// frames without waiting for a body terminator or a server disconnect.
+use crate::json::Json;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+
+#[derive(Default)]
+pub struct Frame {
+    pub name: String,
+    pub id: Option<u64>,
+    pub data: String,
+}
+
+impl Frame {
+    pub fn value(&self) -> Json { Json::parse(&self.data).unwrap_or(Json::Null) }
+}
+
+#[derive(Default)]
+struct Decoder {
+    bytes: Vec<u8>,
+    header: bool,
+    chunked: bool,
+    remaining: usize,
+    eof: bool,
+    frame: Frame,
+    line: Vec<u8>,
+}
+
+impl Decoder {
+    fn event_line(&mut self, frames: &mut Vec<Frame>) -> Result<(), ()> {
+        let line = std::str::from_utf8(&self.line).map_err(|_| ())?.trim_end_matches('\r');
+        if line.is_empty() {
+            let frame = std::mem::take(&mut self.frame);
+            if !frame.name.is_empty() { frames.push(frame); }
+        } else if line.starts_with(':') {
+            frames.push(Frame::default());
+        } else if let Some((key, raw)) = line.split_once(':') {
+            let value = raw.strip_prefix(' ').unwrap_or(raw);
+            match key {
+                "data" => self.frame.data = value.to_string(),
+                "event" => self.frame.name = value.to_string(),
+                "id" => self.frame.id = value.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        self.line.clear();
+        Ok(())
+    }
+
+    fn feed(&mut self, input: &[u8], frames: &mut Vec<Frame>) -> Result<(), ()> {
+        self.bytes.extend_from_slice(input);
+        let mut i = 0;
+        if !self.header {
+            let Some(end) = self.bytes.windows(4).position(|s| s == b"\r\n\r\n") else {
+                if self.bytes.len() > 16_384 { return Err(()); }
+                return Ok(());
+            };
+            let headers = std::str::from_utf8(&self.bytes[..end]).map_err(|_| ())?;
+            let mut lines = headers.lines();
+            let code = lines.next().and_then(|s| s.split_whitespace().nth(1));
+            if code != Some("200") { return Err(()); }
+            for field in lines {
+                if let Some((name, value)) = field.split_once(':') {
+                    if name.eq_ignore_ascii_case("transfer-encoding") {
+                        if !value.trim().eq_ignore_ascii_case("chunked") { return Err(()); }
+                        self.chunked = true;
+                    }
+                }
+            }
+            i = end + 4;
+            self.header = true;
+        }
+        while i < self.bytes.len() {
+            if self.chunked && self.remaining == 0 {
+                let Some(len) = self.bytes[i..].iter().position(|b| *b == b'\n') else {
+                    if self.bytes.len() - i > 128 { return Err(()); }
+                    break;
+                };
+                let head = std::str::from_utf8(&self.bytes[i..i + len]).map_err(|_| ())?.trim();
+                i += len + 1;
+                if head.is_empty() { continue; }
+                let digits = head.split(';').next().ok_or(())?;
+                self.remaining = usize::from_str_radix(digits, 16).map_err(|_| ())?;
+                if self.remaining == 0 { self.eof = true; break; }
+            }
+            if i >= self.bytes.len() { break; }
+            let byte = self.bytes[i];
+            i += 1;
+            if self.chunked { self.remaining -= 1; }
+            if byte == b'\n' { self.event_line(frames)?; } else { self.line.push(byte); }
+            if self.line.len() > 262_144 || frames.len() > 2048 { return Err(()); }
+        }
+        self.bytes.drain(..i);
+        Ok(())
+    }
+}
+
+pub struct Stream {
+    socket: TcpStream,
+    request: Vec<u8>,
+    sent: usize,
+    decoder: Decoder,
+    pub last: u64,
+}
+
+impl Stream {
+    pub fn new(port: u16, docker: bool, after: Option<u64>, now: u64) -> Option<Self> {
+        if port < 1024 { return None; }
+        let address = format!("127.0.0.1:{}", port);
+        let socket = TcpStream::connect(address.as_str()).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        let mut query = String::new();
+        let mut cursor = String::new();
+        if let Some(n) = after {
+            query = format!("after={}&", n);
+            cursor = format!("Last-Event-ID: {}\r\n", n);
+        }
+        let kind = if docker { "docker" } else { "linux" };
+        let msg = format!("GET /api/v2/runners/me/events?{}kind={} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nAuthorization: Bearer synthetic\r\n{}Connection: close\r\n\r\n", query, kind, address, cursor);
+        Some(Self { socket, request: msg.into_bytes(), sent: 0, decoder: Decoder::default(), last: now })
+    }
+
+    pub fn read(&mut self, now: u64, frames: &mut Vec<Frame>) -> bool {
+        if now.saturating_sub(self.last) >= 90_000 { return false; }
+        if self.sent < self.request.len() {
+            match self.socket.write(&self.request[self.sent..]) {
+                Ok(0) => return false,
+                Ok(n) => self.sent += n,
+                Err(e) => return e.kind() == ErrorKind::WouldBlock,
+            }
+            if self.sent < self.request.len() { return true; }
+        }
+        let mut chunk = [0u8; 8192];
+        for _ in 0..16 {
+            match self.socket.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.last = now;
+                    if self.decoder.feed(&chunk[..n], frames).is_err() || self.decoder.eof {
+                        return false;
+                    }
+                }
+                Err(e) => return e.kind() == ErrorKind::WouldBlock,
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn fragmented_event_frames_and_chunks() {
+    let mut decoder = Decoder::default();
+    let mut frames = Vec::new();
+    let text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nid:\r\n3\r\n 7\n\r\ne\r\nevent: runner\n\r\na\r\ndata: {}\n\n\r\n0\r\n\r\n";
+    for b in text.bytes() { assert!(decoder.feed(&[b], &mut frames).is_ok()); }
+    assert!(decoder.eof && frames.len() == 1);
+    assert!(frames[0].name == "runner" && frames[0].id == Some(7) && frames[0].data == "{}");
+}

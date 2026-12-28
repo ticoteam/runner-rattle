@@ -170,8 +170,9 @@ def imported(root, hub):
         """)
         for aid, state in (("active", "running"), ("waiting", "claimed"), ("saved", "uploading"),
                            ("done", "synced"), ("old", "historical"), ("partial", "running")):
+            receipt = dict(id=aid, burst_repository="fixture") if aid in ("active", "waiting") else dict(id=aid)
             db.execute("INSERT INTO attempts VALUES(?,?,?,?,?)",
-                       (aid, json.dumps(dict(id=aid)), state, json.dumps(done) if aid == "saved" else None,
+                       (aid, json.dumps(receipt), state, json.dumps(done) if aid == "saved" else None,
                         1 if aid in ("active", "saved") else 0))
         for aid in ("active", "saved"):
             for seq in (1, 2):
@@ -193,6 +194,8 @@ def imported(root, hub):
     assert not hub.launches and not (root / "starts").exists()
     assert set(hub.completed) == {"active", "saved", "waiting", "partial"}
     assert hub.completed["saved"] == [done]
+    assert hub.completed["active"][0]["burst_checkout"] == "unpublished"
+    assert "burst_checkout" not in hub.completed["waiting"][0]
     assert hub.completed["waiting"][0]["last_seq"] == 0
     for aid in ("active", "waiting", "partial"):
         assert hub.completed[aid][0]["outcome"] == "interrupted"

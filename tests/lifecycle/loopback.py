@@ -110,6 +110,14 @@ def exercise(hub, root, kind):
             hub.verdict = dict(state="failed", to=desired)
             wait(lambda: hub.claims)
             assert not hold.exists()
+        hold.write_text("unreadable")
+        hub.claims.clear()
+        hub.answers.clear()
+        with run(root):
+            wait(lambda: len(hub.answers) >= 2)
+            assert not hub.claims
+            hold.unlink()
+            wait(lambda: hub.claims)
     else:
         status = state / "update-status.json"
         with run(root):

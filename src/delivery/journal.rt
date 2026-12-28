@@ -87,7 +87,7 @@ impl Outbox {
     // The real runner has a supervisor. Standalone journal tests and the
     // in-memory timing model exercise delivery without any supervisor calls.
     pub fn attach_state(&mut self) -> Result<(), String> {
-        crate::state::validate(&self.directory, &self.aid)?;
+        self.unreported_burst = crate::state::validate(&self.directory, &self.aid)?;
         self.sqlite = true;
         Ok(())
     }

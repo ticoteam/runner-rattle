@@ -1,8 +1,10 @@
-"""Two cold process launches on each fake CLI through supervisor.py and the hub."""
+"""Supervised synthetic provider startup, controls, continuity and usage."""
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -12,6 +14,8 @@ TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
 TURNS += [(p, "steer") for p in PROVIDERS]
 TURNS += [("codex", case) for case in ("drop", "refused", "carry")]
 TURNS += [("codex", "goal"), ("codex", "stale-goal")]
+TURNS += [("codex", "imported"), ("codex", "fenced"), ("codex", "after-drop"),
+          ("codex", "goal-repeat"), ("codex", "cursor")]
 GOAL = dict(id="sample-goal", status="active", updated_at="r1", objective="sample objective")
 SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
 
@@ -38,7 +42,12 @@ def rpc(method, **fields):
     return request["params"]
 
 def checked(prompt, resumed):
-    if prompt in ("first", "second"):
+    if prompt.endswith("after-drop"):
+        assert resumed and "previous turn in this session was interrupted" in prompt
+        return "after-drop"
+    if prompt in ("imported", "fenced", "cursor", "goal-repeat"):
+        assert resumed == (prompt in ("imported", "goal-repeat"))
+    elif prompt in ("first", "second"):
         assert prompt == ("second" if resumed else "first")
     else:
         assert prompt in ("steer", "drop", "refused", "carry", "goal") and not resumed
@@ -81,11 +90,16 @@ elif provider == "codex":
     request = json.loads(sys.stdin.readline())
     assert request["method"] in ("thread/start", "thread/resume")
     resumed = request["method"] == "thread/resume"
+    if request["params"].get("model") == "fixture-goal":
+        session = "session-goal"
     if resumed:
+        if request["params"]["threadId"] == "session-imported":
+            session = "session-imported"
         assert request["params"]["threadId"] == session
     emit(id=request["id"], result=dict(thread=dict(id=session)))
     first = json.loads(sys.stdin.readline())
-    if first["method"] == "thread/goal/set":
+    set_goal = first["method"] == "thread/goal/set"
+    if set_goal:
         assert first["params"]["objective"].startswith("sample objective ")
         assert first["params"]["status"] == "active"
         emit(id=first["id"], result=dict(goal=dict(status="active")))
@@ -95,6 +109,7 @@ elif provider == "codex":
     params = first["params"]
     assert params["threadId"] == session and params["summary"] == "auto"
     prompt = checked(params["input"][0]["text"], resumed)
+    assert set_goal == (prompt == "goal")
     common = dict(threadId=session, turnId="sample-turn")
     emit(method="turn/started", params=dict(threadId=session, turn=dict(id="sample-turn")))
     if prompt == "goal":
@@ -103,7 +118,10 @@ elif provider == "codex":
         emit(method="turn/started", params=dict(threadId=session, turn=dict(id="continued")))
         emit(method="thread/goal/updated", params=dict(threadId=session, goal=dict(
             status="complete", note="done", objective="sample objective")))
-    elif prompt not in ("first", "second"):
+    elif prompt == "goal-repeat":
+        emit(method="thread/goal/updated", params=dict(threadId=session, goal=dict(
+            status="complete", note="already set", objective="sample objective")))
+    elif prompt in ("steer", "drop", "carry", "refused"):
         steer = receive("turn/steer")
         assert steer["params"]["clientUserMessageId"] == "m1"
         assert steer["params"]["expectedTurnId"] == "sample-turn"
@@ -193,13 +211,22 @@ class FakeHub(BaseHTTPRequestHandler):
             provider, prompt = TURNS[i]
             hub.started += 1
             suffix = "" if prompt in ("first", "second") else "-" + prompt
+            if prompt == "after-drop":
+                suffix = "-drop"
+            if prompt == "goal-repeat":
+                suffix = "-goal"
             attempt = dict(id=f"p{i}", bot="fixture-" + provider + suffix,
                 prompt=prompt, config=dict(runtime=provider), lease_seconds=90, run_session=True)
-            if prompt == "goal":
+            if prompt in ("goal", "goal-repeat"):
                 attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])))
+                attempt["config"]["model"] = "fixture-goal"
+            if prompt == "cursor":
+                attempt.update(message=dict(id="message-cursor", body=prompt, refs=dict(command="fixture")))
             if prompt == "stale-goal":
                 attempt.update(message=dict(refs=dict(goal_action="clear",
                                goal_id=GOAL["id"], goal_revision="r0")))
+            if prompt == "fenced":
+                attempt["session_fence"] = 4
             self.answer(dict(attempt=attempt))
         elif self.path.endswith("/started"):
             hub.begun.add(self.path.split("/")[-2])
@@ -248,6 +275,15 @@ def check(value, label):
 
 
 def run(root, binary, hub):
+    state = root / "state-fixture"
+    state.mkdir(mode=0o700)
+    database = state / "runner.sqlite"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE sessions(bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL, "
+                   "thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime))")
+        db.executemany("INSERT INTO sessions VALUES(?,?,?,?)", [
+            ("fixture-codex-imported", "bot", "codex", "session-imported"),
+            ("fixture-codex-fenced", "bot", "codex", "session-moved")])
     (root / "fake").mkdir()
     for provider in PROVIDERS:
         (root / "fake" / (provider + ".py")).write_text(CHILD)
@@ -280,7 +316,8 @@ def run(root, binary, hub):
             continue
         events = hub.events[aid]
         label = f"{provider} {prompt}"
-        check(completion["session"]["kind"] == ("resumed" if prompt == "second" else "new"), label + " report")
+        resumed = prompt in ("second", "imported", "after-drop", "goal-repeat")
+        check(completion["session"]["kind"] == ("resumed" if resumed else "new"), label + " report")
         if prompt == "goal":
             statuses = [e for e in events.values() if e["kind"] == "goal"]
             check(len(statuses) == 1 and statuses[0]["payload"]["status"] == "met", "native goal")
@@ -297,7 +334,10 @@ def run(root, binary, hub):
             continue
         check(completion.get("outcome") == "completed", label + " outcome")
         check(completion.get("text") == prompt, label + " text")
-        check(completion.get("thread_id") == "session-" + provider, label + " session")
+        expected_thread = "session-imported" if prompt == "imported" else "session-" + provider
+        if prompt in ("goal", "goal-repeat"):
+            expected_thread = "session-goal"
+        check(completion.get("thread_id") == expected_thread, label + " session")
         check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
         check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
         kinds = [row["kind"] for row in events.values()]
@@ -305,6 +345,25 @@ def run(root, binary, hub):
         check(kinds.count("turn_completed") == count and kinds.index("delta") < kinds.index("message"),
               label + " terminal order")
         print("PASS supervisor", label)
+    with closing(sqlite3.connect(database)) as db:
+        phases = {(a, m): p for a, m, p in db.execute("SELECT attempt_id,message_id,phase FROM inputs")}
+        for i, (_, case) in enumerate(TURNS):
+            if case in ("steer", "drop", "refused", "carry"):
+                phase = "carried" if case == "drop" else "acked"
+                check(phases.get((f"p{i}", "m1")) == phase, case + " input mirror")
+            if case in ("refused", "carry"):
+                check(phases.get((f"p{i}", "m2")) == "acked", case + " second input")
+        row = db.execute("SELECT epoch FROM session_epochs WHERE bot=? AND conversation_id=?",
+                         ("fixture-codex-fenced", "\0computer")).fetchone()
+        check(row == (4,), "computer fence mirror")
+        row = db.execute("SELECT thread FROM sessions WHERE bot=?", ("fixture-codex-imported",)).fetchone()
+        check(row == ("session-imported",), "imported thread")
+        row = db.execute("SELECT digest FROM session_repo_rules WHERE thread=?", ("goal:session-goal",)).fetchone()
+        check(row == ("sample-goal@r1",), "goal mirror")
+        row = db.execute("SELECT message FROM session_cursors WHERE thread=?", ("session-codex",)).fetchone()
+        check(row == ("message-cursor",), "cursor mirror")
+        check((state / "sessions.ndjson").stat().st_mode & 0o077 == 0, "session journal permissions")
+        print("PASS SQLite session and input mirrors")
 
 
 if __name__ == "__main__":

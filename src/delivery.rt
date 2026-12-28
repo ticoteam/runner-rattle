@@ -101,6 +101,7 @@ pub struct Outbox {
     directory: String,
     file: Option<File>,
     sqlite: bool,
+    unreported_burst: bool,
     broken: bool,
     rows: VecDeque<Row>,
     ack: u64,
@@ -128,6 +129,7 @@ impl Outbox {
             directory: String::new(),
             file: None,
             sqlite: false,
+            unreported_burst: false,
             broken: false,
             rows: VecDeque::new(),
             ack: 0,
@@ -235,7 +237,7 @@ impl Outbox {
         let mut result = Json::new();
         result.set("outcome", Json::string("interrupted"));
         result.set("text", Json::string("Runner restarted during execution"));
-        if burst_unpublished {
+        if burst_unpublished || self.unreported_burst {
             result.set("burst_checkout", Json::string("unpublished"));
         }
         self.finish(&result)

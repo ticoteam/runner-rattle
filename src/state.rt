@@ -44,11 +44,17 @@ pub fn running(directory: &str, aid: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate(directory: &str, aid: &str) -> Result<(), String> {
+// A started burst may have local changes. This offline harness cannot publish
+// a checkout during recovery, so report the outstanding work to the test hub.
+pub fn validate(directory: &str, aid: &str) -> Result<bool, String> {
     let rows = query(directory, "attempt", vec![Json::string(aid)])?;
     if let Some(row) = rows.first() {
         if !matches!(row.get("phase").text(), "synced" | "historical" | "") {
-            return Ok(());
+            if row.get("phase").text() == "running" {
+                let receipt = Json::parse(row.get("payload").text()).ok_or("invalid receipt".to_string())?;
+                return Ok(matches!(receipt.get("burst_repository"), Json::Text(_)));
+            }
+            return Ok(false);
         }
     }
     Err("missing or closed attempt".to_string())

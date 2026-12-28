@@ -75,17 +75,22 @@ impl Remote {
 
     pub fn waiting(&self) -> bool { self.enabled && self.initial }
 
+    fn load_hold(&self, f: &mut Follower) {
+        if !f.docker { return; }
+        let path = format!("{}/docker-update-hold.json", self.directory);
+        f.saved = match load(&path) {
+            Ok(Some(v)) => Some(v.get("to").text().to_string()),
+            Err(_) => Some(String::new()),
+            Ok(None) => None,
+        };
+    }
+
     fn initialize(&mut self, f: &mut Follower, now: u64) {
         self.loaded = true;
         f.external = true;
         f.unavailable |= self.sidecar.is_none();
         if f.docker {
-            let path = format!("{}/docker-update-hold.json", self.directory);
-            f.saved = match load(&path) {
-                Ok(Some(v)) => Some(v.get("to").text().to_string()),
-                Err(_) => Some(String::new()),
-                Ok(None) => None,
-            };
+            self.load_hold(f);
             if f.saved.is_some() { f.state = "updating"; }
         } else {
             let path = format!("{}/update-status.json", self.directory);
@@ -142,6 +147,7 @@ impl Remote {
 
     fn status_answer(&mut self, f: &mut Follower, reply: Reply, now: u64) {
         let stale = self.status_epoch != f.epoch || self.launch.is_some() || f.queued.is_some();
+        self.load_hold(f);
         let before = f.saved.clone();
         if reply.ok() {
             f.endpoint.answer(&reply.body);
@@ -195,6 +201,7 @@ impl Remote {
                     self.status_epoch = f.epoch;
                     self.status = Some(api.sidecar("/status", ""));
                 } else {
+                    self.load_hold(f);
                     if f.begin(now) { f.commit(now); }
                     self.initial = false;
                 }

@@ -17,6 +17,7 @@ mod flight;
 mod integrations;
 mod disk;
 mod state;
+pub mod events;
 
 use json::Json;
 use std::io::{self, BufRead, Write};

@@ -61,6 +61,7 @@ struct Engine {
     negotiation: negotiation::Negotiation,
     page: Json,
     services: services::Services,
+    events: crate::events::Events,
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
     parked: Vec<Parked>,
@@ -188,6 +189,7 @@ impl Engine {
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         w.keep = keep;
+        w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
         w.claimed = now;
         w.mark("claimed", now);
         if let Err(reason) = workspace { w.fail(&reason); }
@@ -200,6 +202,12 @@ impl Engine {
         let body = &reply.body;
         match r.purpose {
             "heartbeat" if reply.ok() => {
+                let mut grants = Json::new();
+                for key in ["voice_inputs_v1", "relay_hints_v1"] {
+                    let sent = self.negotiation.body.get("capabilities").list().iter().any(|v| v.text() == key);
+                    grants.set(key, Json::Flag(sent && (!body.has(key) || body.get(key).flag())));
+                }
+                self.events.accepted(&grants);
                 services::publish(&mut self.published, &self.page);
                 if self.page.get("more").flag() && !self.page.get("agent_instructions").fields().is_empty() {
                     self.beat = now;
@@ -296,7 +304,14 @@ impl Engine {
                 self.receive(req, reply, now)?;
             } else { i += 1; }
         }
-        if !self.stopping { self.lifecycle.poll_update(&self.hub, now); }
+        if !self.stopping {
+            self.lifecycle.poll_update(&self.hub, now);
+            self.events.poll(now);
+            if self.events.take("claim") { self.next_claim = now; }
+            if self.events.take("heartbeat") | self.events.take("sync") { self.beat = now; }
+            if self.events.take("importers") { self.services.hint(); }
+            self.services.relays(self.events.relays());
+        }
         if !self.stopping && now >= self.beat && !self.has("heartbeat", "") {
             if !self.has("assignments", "") {
                 let call = self.hub.send("runners/assignments", "", "");
@@ -362,7 +377,10 @@ impl Engine {
                     }
                     self.next_claim = now;
                 } else if !s.get("lost").flag() {
-                    drive(w, &self.hub, &mut self.requests, now);
+                    let call_id = crate::events::voice_call(&w.attempt);
+                    if self.events.inputs(&w.aid, &w.bot, call_id, now) { w.next_input = now; }
+                    let interval = self.events.interval(&w.aid, call_id);
+                    drive(w, &self.hub, &mut self.requests, now, interval);
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
@@ -375,7 +393,10 @@ impl Engine {
         }
         let before = self.workers.len();
         for w in &self.workers {
-            if w.exited && w.outbox.closed() { w.mark("complete", now); }
+            if w.exited && w.outbox.closed() {
+                self.events.forget(&w.aid);
+                w.mark("complete", now);
+            }
         }
         self.workers.retain(|w| !w.exited || !w.outbox.closed());
         self.finished += (before - self.workers.len()) as u64;
@@ -412,7 +433,7 @@ impl Engine {
     }
 }
 
-fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64) {
     if !w.goal.ready() { return; }
     let aid = w.aid.as_str();
     if !w.started && now >= w.next_start &&
@@ -431,7 +452,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
         !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {
         let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
         schedule(queue, "inputs", aid, call, now);
-        w.next_input = now + 1000;
+        w.next_input = now + interval;
     }
 }
 
@@ -454,6 +475,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         workers.push(Worker::new(job, &directory, String::new(), true)?);
     }
     let mut runner = Engine {
+        events: crate::events::Events::new(&config),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),
