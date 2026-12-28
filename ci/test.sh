@@ -70,6 +70,7 @@ phase admission capacity python3 tests/providers/capacity.py "$bin" || fail=1
 phase core turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 phase storage worktrees python3 tests/worktrees/run.py "$bin" || fail=1
 phase storage standing python3 tests/worktrees/standing.py "$bin" || fail=1
+phase storage standing-migration python3 tests/worktrees/standing_migration.py "$bin" || fail=1
 phase storage repositories python3 tests/repositories/run.py "$bin" || fail=1
 phase services accounts bash tests/accounts/run.sh "$bin" || fail=1
 phase services material python3 tests/material/check.py "$bin" || fail=1

@@ -20,7 +20,8 @@ pub(super) fn pointer(input: &str) -> bool {
 }
 
 // Match consecutive words while retaining all other whitespace, including
-// line endings, outside the replaced span.
+// line endings, outside the replaced span. A source ending in a space needs
+// whitespace after its last word, which also stays in place.
 fn phrase(input: &str, source: &str, replacement: &str) -> String {
     let mut out = String::new();
     let mut start = 0;
@@ -38,6 +39,7 @@ fn phrase(input: &str, source: &str, replacement: &str) -> String {
             tail = after;
             true
         }) { continue; }
+        if source.ends_with(' ') && tail.trim_start().len() == tail.len() { continue; }
         out.push_str(&input[start..at]);
         out.push_str(replacement);
         start = input.len() - tail.len();
@@ -52,7 +54,8 @@ fn retire(input: &str) -> String {
     for line in input.split_inclusive('\n') {
         let step = line.trim_start().split_once('.');
         if line.ends_with('\n') && step.is_some_and(|(n, rest)| !n.is_empty() &&
-            n.bytes().all(|c| c.is_ascii_digit()) && rest.split_whitespace().eq(["Read", "`state.md`."])) {
+            n.bytes().all(|c| c.is_ascii_digit()) && rest.trim_start().len() < rest.len() &&
+            rest.split_whitespace().eq(["Read", "`state.md`."])) {
             continue;
         }
         body.push_str(line);
@@ -65,7 +68,7 @@ fn retire(input: &str) -> String {
         body = phrase(&body, &format!("{action} in `state.md`"), &format!("{action} in `knowledge/`"));
     }
     for action in ["Read", "read"] {
-        for end in [", then", " and", ","] {
+        for end in [", then ", " and ", ", "] {
             body = phrase(&body, &format!("{action} `state.md`{end}"), action);
         }
     }
@@ -76,11 +79,11 @@ fn retire(input: &str) -> String {
         ("rewrite `state.md`", "note progress on the task"),
         ("Update `state.md`: current focus, open threads, next step.", "Note progress and the next step on the task."),
         ("If the owner pauses, `state.md` says", "If the owner pauses, the task says"),
-        ("Keep state.md,", "Keep"),
+        ("Keep state.md, ", "Keep"),
     ] { body = phrase(&body, old, new); }
     for verb in ["mention", "name"] {
         for leaf in ["state.md", "`state.md`"] {
-            body = phrase(&body, &format!("Never {verb} {leaf},"), &format!("Never {verb}"));
+            body = phrase(&body, &format!("Never {verb} {leaf}, "), &format!("Never {verb}"));
         }
     }
     for who in ["named human", "named person", "broker", "person", "owners", "approvers",
@@ -112,6 +115,16 @@ fn template_spans_preserve_unrelated_lines() {
     assert_eq!(retire(&result), result);
     assert_eq!(retire("Record every answer in `state.md`."), "Record every answer in `knowledge/`.");
     assert_eq!(retire("The broker in `state.md`"), "The broker in `memory/archive/`");
+}
+
+#[test]
+fn partial_template_words_stay_as_written() {
+    for own in ["Read `state.md` android notes.\n", "Read `state.md`,\u{2014}or skip it.\n",
+                "Keep state.md,v in the archive.\n", "Never name state.md,v files.\n",
+                "2.Read `state.md`.\n", "- Look in `state.md` of the old export.\n"] {
+        assert_eq!(retire(own), own);
+    }
+    assert_eq!(retire("Read `state.md` and\n   the task.\n"), "Read\n   the task.\n");
 }
 
 #[test]

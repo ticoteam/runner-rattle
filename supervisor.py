@@ -231,9 +231,12 @@ def initial_copy(root, cwd, args):
     return bool(re.fullmatch("[0-9a-f]{40}", head) and args[7] == head + ":refs/heads/main")
 
 
+ALIAS_PROBE = ["ls-files", "--stage", "--", "AGENTS.md", "CLAUDE.md"]
+
+
 def marked_git(root, cwd, args):
     """Bind write arguments to one opted-in generated repository and its registration."""
-    standing = (args == ["ls-tree", "--name-only", "HEAD", "--", *STANDING] or
+    standing = (args == ALIAS_PROBE or args == ["ls-tree", "--name-only", "HEAD", "--", *STANDING] or
                 args == ["diff", "--cached", "--quiet", "HEAD", "--", *STANDING] or
                 args in (["cat-file", "-p", "HEAD:" + name] for name in STANDING) or
                 args[:6] == STANDING_COMMIT or args[:3] == ["add", "--", "AGENTS.md"])
@@ -315,6 +318,11 @@ def marked_git(root, cwd, args):
             return False
         for name in STANDING:
             path = cwd / name
+            if args == ALIAS_PROBE and name in ("AGENTS.md", "CLAUDE.md") and path.is_symlink():
+                info = path.lstat()
+                if os.readlink(path) != "AGENT.md" or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    return False
+                continue
             if below(root, path) != path or (os.path.lexists(path) and (
                     not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 1048576)):
                 return False
@@ -698,7 +706,7 @@ class Processes:
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
             if fixture_git(self.root, cwd, args) or marked_git(self.root, cwd, args) or initial_copy(self.root, cwd, args):
                 pass
-            elif args in INSTRUCTION_READS:
+            elif args in INSTRUCTION_READS or args == ALIAS_PROBE:
                 raise ValueError("expected generated base for instruction probe")
             elif len(args) == 4 and args[0] == "update-ref":
                 location = cwd.relative_to(self.root).parts

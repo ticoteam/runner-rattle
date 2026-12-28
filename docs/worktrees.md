@@ -253,3 +253,12 @@ interrupted refresh and large-repository performance remain open.
 Synthetic turn fetches now include personal chats. Flight records distinguish
 an initial fetch from reuse with background staging. The fixture ends the
 freshness window by changing generation. Five-minute expiry is a unit case.
+
+The standing instructions migration recognizes tracked template aliases
+whose literal link is AGENT.md. A read-only index probe requires the
+synthetic ownership marker and checks link type and target before any
+removal. Staged or local edits, untracked links and other targets stop
+the migration. Preparation failures attempt to restore removed aliases.
+An interruption after writing the destination can still require manual
+reconciliation. The regression checks a single local commit and repeat
+runs, without publishing anything.
