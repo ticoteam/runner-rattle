@@ -228,3 +228,5 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directo
 
 import maintenance
 maintenance.exercise(BINARY, HOST)
+import session_sizes
+session_sizes.exercise(BINARY, HOST)

@@ -1,0 +1,159 @@
+//! Read-only session checkout accounting for private development roots.
+//! A failed or incomplete traversal never replaces a complete report.
+use crate::json::Json;
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PERIOD: u64 = 1_800_000;
+
+#[derive(Default)]
+pub struct Sizes {
+    pending: Option<Receiver<Option<Json>>>,
+    next: u64,
+    last: Option<Json>,
+    root: String,
+}
+
+impl Sizes {
+    pub fn check(&mut self, config: &Json, now: u64) {
+        if !config.get("synthetic_session_sizes").flag() { return; }
+        let mut base = config.get("projects_dir").text();
+        if base.is_empty() { base = "projects"; }
+        if base != self.root.as_str() {
+            self.last = None;
+            self.pending = None;
+            self.root = base.to_string();
+            self.next = 0;
+        }
+        if self.pending.is_some() || now < self.next { return; }
+        let period = if config.has("synthetic_session_interval_ms") {
+            config.get("synthetic_session_interval_ms").number().clamp(500, PERIOD)
+        } else { PERIOD };
+        self.next = now.saturating_add(period);
+        let (sender, receiver) = sync_channel(1);
+        let name = self.root.clone();
+        if std::thread::Builder::new().spawn(move || {
+            let _ = sender.send(measure(&name).ok());
+        }).is_ok() {
+            self.pending = Some(receiver);
+        }
+    }
+
+    pub fn collect(&mut self) -> bool {
+        let Some(receiver) = &self.pending else { return false };
+        let result = match receiver.try_recv() {
+            Ok(value) => value,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.pending = None;
+        if result.is_some() { self.last = result; }
+        self.last.is_some()
+    }
+
+    pub fn project(&self, config: &mut Json) {
+        config.remove("_session_worktrees");
+        if let Some(report) = &self.last { config.set("_session_worktrees", report.clone()); }
+    }
+}
+
+fn stat(path: &Path) -> Result<Option<Metadata>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn children(path: &Path, budget: &mut u64) -> Result<Vec<PathBuf>, ()> {
+    let mut paths = Vec::new();
+    let entries = match fs::read_dir(path) {
+        Ok(rows) => rows,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(paths),
+        Err(_) => return Err(()),
+    };
+    for row in entries {
+        if *budget == 0 { return Err(()); }
+        *budget -= 1;
+        paths.push(row.map_err(|_| ())?.path());
+    }
+    Ok(paths)
+}
+
+fn valid(bot: &str) -> bool {
+    bot.len() <= 100 && bot.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) &&
+        bot.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn bot_usage(folder: &Path, device: u64, budget: &mut u64) -> Result<(u64, u64), ()> {
+    let mut trees = Vec::new();
+    for entry in children(folder, budget)? {
+        if stat(&entry)?.is_some_and(|m| m.is_dir() && m.dev() == device) { trees.push(entry); }
+    }
+    let count = trees.len() as u64;
+    let mut bytes = 0u64;
+    let mut linked = Vec::new();
+    while let Some(path) = trees.pop() {
+        let Some(meta) = stat(&path)? else { continue };
+        if meta.dev() != device { continue; }
+        let allocated = meta.blocks().saturating_mul(512);
+        if !meta.is_dir() && meta.nlink() > 1 {
+            linked.push((meta.ino(), allocated));
+        } else {
+            bytes = bytes.saturating_add(allocated);
+        }
+        if meta.is_dir() {
+            if meta.mode() & 0o444 == 0 { return Err(()); }
+            trees.extend(children(&path, budget)?);
+        }
+    }
+    linked.sort();
+    let mut seen = None;
+    for (inode, size) in linked {
+        if seen != Some(inode) { bytes = bytes.saturating_add(size); }
+        seen = Some(inode);
+    }
+    Ok((count, bytes))
+}
+
+fn measure(base: &str) -> Result<Json, ()> {
+    let cwd = std::env::current_dir().map_err(|_| ())?;
+    if cwd.parent() != Some(Path::new("/tmp")) ||
+        !cwd.to_string_lossy().starts_with("/tmp/runner-rattle-") ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !super::files::relative(base) { return Err(()); }
+    let mut root = PathBuf::new();
+    for part in base.split('/') {
+        root.push(part);
+        if stat(&root)?.is_some_and(|m| !m.is_dir()) { return Err(()); }
+    }
+    root.push("sessions");
+    let mut ordered = Vec::new();
+    let mut budget = 200_000;
+    if let Some(info) = stat(&root)?.filter(|meta| meta.is_dir()) {
+        for path in children(&root, &mut budget)? {
+            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue };
+            let Some(bot) = name.strip_prefix("bot-") else { continue };
+            if !valid(bot) || !stat(&path)?.is_some_and(|m| m.is_dir() && m.dev() == info.dev()) { continue; }
+            let (count, bytes) = bot_usage(&path, info.dev(), &mut budget)?;
+            if count > 0 { ordered.push((u64::MAX - bytes, bot.to_string(), count)); }
+        }
+    }
+    ordered.sort();
+    let mut bots = Json::new();
+    for (remaining, bot, count) in ordered.into_iter().take(200) {
+        let mut row = Json::new();
+        row.set("count", Json::uint(count));
+        row.set("bytes", Json::uint(u64::MAX - remaining));
+        bots.set(&bot, row);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| ())?;
+    let mut result = Json::new();
+    result.set("bots", bots);
+    result.set("at", Json::Text(crate::accounts::stamp(now.as_secs()).ok_or(())?));
+    Ok(result)
+}

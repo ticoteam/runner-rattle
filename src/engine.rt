@@ -212,6 +212,10 @@ impl Engine {
             return Err("invalid or duplicate attempt".to_string());
         }
         crate::state::claim(&self.directory, &attempt)?;
+        if self.workers.is_empty() && self.parked.is_empty() &&
+            self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
+            self.beat = now;
+        }
         self.services.display(&self.config, &mut attempt);
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");

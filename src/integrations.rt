@@ -3,6 +3,8 @@
 use crate::json::Json;
 
 mod browser;
+mod display;
+pub(crate) use display::occupied;
 pub(crate) use browser::Browser;
 mod searches;
 mod relays;
@@ -52,9 +54,20 @@ pub(crate) fn screen(config: &Json, session: &Json) -> Json {
         return reply;
     }
     let display = text(session, "display");
-    let id = if display.is_empty() { 99 }
-        else { display.strip_prefix(':').unwrap_or("").parse::<u64>().unwrap_or(0) };
-    if id < 99 || id > 199 { return error("invalid_display"); }
+    let id = if display.is_empty() {
+        match display::main_screen(config) {
+            Ok(n) => n,
+            Err(reason) => {
+                reply.set("available", Json::Flag(false));
+                reply.set("reason", Json::Text(reason));
+                return reply;
+            }
+        }
+    } else {
+        let n = display.strip_prefix(':').unwrap_or("").parse::<u64>().unwrap_or(0);
+        if n < 99 || n > 199 { return error("invalid_display"); }
+        n
+    };
     reply.set("width", Json::uint(1440));
     reply.set("height", Json::uint(900));
     reply.set("display", s(&format!(":{}", id)));

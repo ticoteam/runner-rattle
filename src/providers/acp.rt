@@ -2,6 +2,10 @@
 use super::*;
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    if let Err(reason) = acp_store::load(h) {
+        failed(h, out, &reason);
+        return;
+    }
     if h.running {
         if changed { h.acp_step = 1; }
         configure(h, out);
@@ -177,6 +181,15 @@ fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     send(out, reply);
 }
 
+fn confirm(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    if !acp_store::save(h) {
+        failed(h, out, "ACP conversation receipt unavailable");
+        return false;
+    }
+    h.confirmed = true;
+    true
+}
+
 fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     if h.waiting != "session/prompt" || p.get("sessionId").text() != h.session.as_str() { return; }
     let u = p.get("update");
@@ -184,7 +197,7 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     match u.get("sessionUpdate").text() {
         "agent_thought_chunk" if !text.is_empty() => delta(out, "thought", text),
         "agent_message_chunk" if !text.is_empty() => {
-            h.confirmed = true;
+            if !confirm(h, out) { return; }
             let id = u.get("messageId").text();
             let split = !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
             if split { h.answer.clear(); }
@@ -194,7 +207,7 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
             else { delta(out, "text", text); }
         }
         "tool_call" => {
-            h.confirmed = true;
+            if !confirm(h, out) { return; }
             let id = u.get("toolCallId").text();
             if h.first(id.to_string()) {
                 emit(out, obj(vec![("kind", s("tool")), ("tool", u.get("kind").clone()),
@@ -228,7 +241,7 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
         _ => "",
     };
     if !error.is_empty() { failed(h, out, error); return; }
-    if !h.interrupted { h.confirmed = true; }
+    if !h.interrupted && !confirm(h, out) { return; }
     if !h.questions.is_empty() {
         if !h.answer.is_empty() { h.answer.push_str("\n\n"); }
         h.answer.push_str(&h.questions);
@@ -315,6 +328,10 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
             }
             if !result.get("sessionId").text().is_empty() { h.session = result.get("sessionId").text().to_string(); }
             if h.session.is_empty() { failed(h, out, "Missing ACP session identifier"); return; }
+            if h.config.get("supervised").flag() && !acp_store::conversation(&h.session) {
+                failed(h, out, "Invalid ACP session identifier");
+                return;
+            }
             h.acp_options = result.get("configOptions").clone();
             h.acp_bare = h.waiting != "session/new" && h.acp_options.list().is_empty();
             h.acp_step = 0;

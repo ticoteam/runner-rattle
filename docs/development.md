@@ -94,4 +94,7 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D6 13:10 | Usage checkpoint | Aggregate goal counter 4,654,289 tokens after 6,994 seconds. No cost or component split available here. |
 | D6 13:15 | Child concurrency | Measure actual Pi processes with a shared barrier and verify the provider and reaper process sets on both sides of a Linux memory sample. Record RSS and PSS per role and verify every row against the synthetic hub and SQLite. Keep this separate from upload pacing. |
 
+| D6 13:15–13:17 | [23e35e3](https://github.com/ticoteam/runner-rattle/actions/runs/52302766109/job/161753455905) | All three barrier loads passed. At 30 simultaneous children, per-attempt Python reapers account for 85.8% of non-provider runner and adapter PSS. [Frozen performance evidence](performance.md) retains this host overhead. Plan a smaller Linux process helper as an independent iteration. |
+| D7 13:17 | Continuity and placement | Add private ACP thread receipts, missing Claude session recovery, refused-transcript handling, per-turn fetch freshness, session worktree sizes and 3,000-event restart coverage. Keep the previous runner for the D6 measurement. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.

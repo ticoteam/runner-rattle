@@ -13,8 +13,12 @@ pub fn revision(a: &Json, dir: &str, session: &str) -> Json {
 }
 
 pub fn notice(a: &Json, dir: &str, session: &str) -> String {
-    if session.is_empty() { return String::new(); }
     let saved = sessions::record(a, dir);
+    if session.is_empty() {
+        return if text(&saved, "refused") == "resume_failed" {
+            "New session: your previous session here could not be resumed because the provider refused its transcript. Review the replies below before continuing.".to_string()
+        } else { String::new() };
+    }
     if session != text(&saved, "session") { return String::new(); }
     let mut notices = Vec::new();
     if saved.get("interrupted").flag() { notices.push(INTERRUPTED); }
@@ -48,7 +52,7 @@ pub fn refusal(error: &str) -> &str {
         return "resume_failed";
     }
     for marker in ["no rollout found", "no conversation found", "thread not found", "session not found",
-        "no such session", "no such thread", "unknown thread", "invalid session identifier"] {
+        "no such session", "no such thread", "unknown thread", "invalid session identifier", "does not exist"] {
         if lower.contains(marker) { return "not_found"; }
     }
     ""
@@ -60,7 +64,7 @@ pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
     let mut changes = Json::new();
     let outcome = text(result, "outcome");
     if outcome == "interrupted" { changes.set("interrupted", Json::Flag(true)); }
-    if outcome == "failed" && yes(a.get("resumed")) && text(a, "continue_thread").is_empty() {
+    if outcome == "failed" && yes(a.get("resumed")) && !yes(a.get("_acted")) && text(a, "continue_thread").is_empty() {
         let reason = refusal(text(result, "error"));
         if !reason.is_empty() { changes.set("refused", Json::string(reason)); }
     }

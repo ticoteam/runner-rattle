@@ -19,6 +19,11 @@ pub fn unavailable(a: &Json, reason: &str, completion: &mut Json) {
 
 pub fn project(a: &Json, event: &Json, completion: &mut Json) {
     if completion.get("outcome").text() != "failed" { return; }
+    if event.get("code").text() == "codex_requirements" &&
+        event.get("error").text().starts_with("Codex managed requirements prohibit the ") {
+        completion.set("text", event.get("error").clone());
+        if completion.get("primary_limited").flag() { completion.set("limited", Json::Flag(true)); }
+    }
     let limited = completion.get("limited").flag();
     if limited && active(a, "limit_resets_at") {
         let reset = event.get("resets_at").text();
@@ -171,4 +176,25 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
             }
         }
     }
+}
+
+pub(super) fn managed(detail: &str) -> Option<Json> {
+    for (key, title) in [("approval_policy", "approval policy"), ("sandbox_mode", "sandbox mode")] {
+        let marker = format!("invalid value for `{key}`: `");
+        let Some((_, tail)) = detail.split_once(marker.as_str()) else { continue };
+        let (raw, _) = tail.split_once("` is not in the allowed set ")?;
+        let end = raw.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(raw.len());
+        if end == 0 || end > 32 { return None; }
+        let args = &raw[end..];
+        if !args.is_empty() && !(args.starts_with('(') && args.ends_with(')') ||
+            args.starts_with(" {") && args.ends_with('}')) { return None; }
+        // Paths can occur in the provider's arguments. Only a setting and a
+        // short ASCII type are safe to include in a shared error row.
+        let value = &raw[..end];
+        let mut row = super::failure(&format!(
+            "Codex managed requirements prohibit the {title} `{value}`. Check requirements.toml or the workspace policy."));
+        rejected(&mut row, "codex_requirements");
+        return Some(row);
+    }
+    None
 }

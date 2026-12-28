@@ -151,6 +151,11 @@ class Hub(Endpoint):
             if operation == "events":
                 if aid == "gap":
                     return self.refusal(409, "event_gap")
+                if aid == "pressure" and body["events"][0]["seq"] == 1301 and not hub.received.is_set():
+                    hub.received.set()
+                    hub.disconnect.wait(12)
+                    self.close_connection = True
+                    return
                 if hub.stall:
                     kinds = {event["kind"] for event in body["events"]}
                     if "delta" in kinds and not hub.first.is_set():
@@ -213,6 +218,9 @@ def running(root):
 
 def active(root, hub, case):
     directory = root / "state-test"
+    if case == "aborted":
+        (root / "fake/pi.py").write_text(PI.replace("emit(type='agent_settled')",
+                                                    "emit(type='agent_settled', aborted=True)"))
     with running(root) as proc:
         wait_for(hub.starting.is_set, proc)
         assert phase(directory) == "claimed" and in_flight(directory) == 1
@@ -252,6 +260,10 @@ def active(root, hub, case):
     assert hub.launches == ["active"] and (root / "starts").read_text().count("started") == 1
     completion, = hub.completed["active"]
     assert completion["outcome"] == ("completed" if case == "complete" else "interrupted")
+    if case in ("complete", "aborted", "crash"):
+        notices = [event for event in hub.rows["active"] if event["kind"] == "diagnostic"
+                   and event["payload"].get("interruption_complete") is True]
+        assert len(notices) == int(case == "aborted")
     ack, result = select(directory, "SELECT ack,completion FROM attempts")[0]
     stored = json.loads(result)
     for key in ("thread_id", "error"):
@@ -575,6 +587,44 @@ def session_changes(root, hub):
     assert select(state, "SELECT epoch FROM session_epochs WHERE session='bot' AND bot='pi' AND conversation_id=''") == [(1,)]
 
 
+def queued_recovery(root, hub):
+    import sqlite_bridge
+    state = root / "state-test"
+    state.mkdir(mode=0o700)
+    assert sqlite_bridge.action(root, dict(directory="state-test", statements=[["schema", []]])) == {"rows": []}
+    hub.claimed = True
+    hub.received, hub.disconnect = threading.Event(), threading.Event()
+    rows = [dict(seq=i, kind="delta", payload=dict(text=f"synthetic delta {i}")) for i in range(1, 3001)]
+    done = dict(outcome="completed", text="synthetic result", last_seq=len(rows))
+    with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        db.execute("INSERT INTO attempts(id,payload,phase,completion) VALUES('pressure','{}','uploading',?)",
+                   (json.dumps(done),))
+        db.executemany("INSERT INTO events VALUES('pressure',?,?,?)",
+                       [(e["seq"], e["kind"], json.dumps(e["payload"])) for e in rows])
+        db.commit()
+    try:
+        with running(root) as proc:
+            wait_for(hub.received.is_set, proc, 25)
+            assert not hub.completed and len(hub.rows["pressure"]) == 1300
+            assert select(state, "SELECT ack FROM attempts") == [(0,)]
+            crash(proc, BINARY)
+    finally:
+        hub.disconnect.set()
+    hub.startup.clear()
+    hub.resume.clear()
+    with running(root) as proc:
+        wait_for(hub.startup.is_set, proc, 25)
+        assert select(state, "SELECT ack FROM attempts") == [(1300,)]
+        hub.resume.set()
+        wait_for(lambda: select(state, "SELECT phase FROM attempts") == [("synced",)], proc, 25)
+    requests = [(key, body) for key, _, op, body in hub.transfers if op == "events"]
+    assert len(requests) == 31 and requests[13] == requests[14]
+    assert all(len(body["events"]) == 100 for _, body in requests)
+    assert hub.rows["pressure"] == rows and hub.completed["pressure"] == [done]
+    assert select(state, "SELECT ack FROM attempts") == [(len(rows),)]
+    assert not hub.launches and not (root / "starts").exists()
+
+
 def storage_guards(root):
     sys.path.insert(0, str(TESTS.parent))
     import sqlite_bridge
@@ -642,6 +692,8 @@ def exercise(root, hub, case):
             stalled_ack(root, hub)
         elif case == "sessions":
             session_changes(root, hub)
+        elif case == "pressure":
+            queued_recovery(root, hub)
         else:
             active(root, hub, case)
         wire_checks(hub)
@@ -656,7 +708,8 @@ sqlite_release()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 
-for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash", "sessions"):
+for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash",
+                 "sessions", "aborted", "pressure"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

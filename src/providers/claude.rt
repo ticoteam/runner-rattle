@@ -71,6 +71,11 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
             }
         }
     }
+    let pending = h.config.get("_restore_prompts").clone();
+    h.config.remove("_restore_prompts");
+    for request in pending.list() {
+        send_user(out, request.get("uuid").text(), request.get("prompt").text(), true);
+    }
     let mut active = status("active");
     active.set("tool_events", Json::Flag(true));
     active.set("warm", Json::Flag(warm));
@@ -82,6 +87,9 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let uuid = id(h, req);
     if req.get("op").text() == "steer" {
         send_user(out, &uuid, req.get("prompt").text(), true);
+        if !h.session.is_empty() && h.config.get("supervised").flag() {
+            h.steer_ids.set(&uuid, obj(vec![("uuid", s(&uuid)), ("prompt", req.get("prompt").clone())]));
+        }
         return;
     }
     let request = if h.interrupted {
@@ -248,19 +256,23 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     if background_running(h) || f.get("queued_turn_count").number() > 0 { return; }
     if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {
-        exited(h, out);
+        exited(h, out, false);
     } else { h.stop(out, false); }
 }
 
-pub fn exited(h: &mut Host, out: &mut Vec<Json>) {
+pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
     usage::settle(h, out);
     if h.interrupted { complete(h, out); return; }
     if !h.error.is_empty() {
         let mut event = failure(&h.error);
         event.set("auth_retry", Json::Flag(false));
         failure::claude(h, &mut event);
+        if nonzero && !h.pending.is_empty() && h.error.starts_with("No conversation found with session ID") {
+            event.set("missing_session", Json::Flag(true));
+        }
         finish(h, out, event);
     } else if let Some(last) = h.pending.last() {
+        h.steer_ids = Json::new();
         if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }
         let event = obj(vec![("kind", s("turn_completed")), ("status", s("completed")),
             ("stop_reason", last.get("stop_reason").clone())]);

@@ -3,6 +3,7 @@
 use crate::json::Json;
 
 mod acp;
+mod acp_store;
 mod claude;
 mod codex;
 mod context;
@@ -50,6 +51,7 @@ pub struct Host {
     acp_wait: Vec<u64>,
     acp_answer: Json,
     acp_usage: Json,
+    acp_loaded: bool,
     pi_queue: Vec<String>,
     pi_clear: Option<u64>,
     waiting: String,
@@ -85,6 +87,12 @@ impl Host {
     pub fn allocated(&self) -> bool { self.running && !self.closing }
 
     pub fn session_id(&self) -> &str {
+        if self.provider == "antigravity" && self.config.get("supervised").flag() {
+            if self.confirmed || (self.acp_loaded && !self.config.get("session_id").text().is_empty()) {
+                return self.thread.as_str();
+            }
+            return "";
+        }
         if self.provider == "antigravity" && !self.confirmed && self.config.get("session_id").text().is_empty() {
             return "";
         }
@@ -108,6 +116,17 @@ impl Host {
         all
     }
     pub fn is_active(&self) -> bool { self.active }
+
+    pub fn missing_prompts(&self) -> Vec<Json> {
+        if self.provider != "claude" { return Vec::new(); }
+        self.steer_ids.fields().iter().map(|(_, request)| request.clone()).collect()
+    }
+
+    pub fn restore_prompts(&mut self, requests: Vec<Json>) {
+        if self.provider == "claude" && !requests.is_empty() {
+            self.config.set("_restore_prompts", Json::List(requests));
+        }
+    }
 
     pub fn supports_steer(&self) -> bool {
         if !self.active || self.closing || self.interrupted || self.prompt == "/compact" { return false; }
@@ -142,7 +161,7 @@ impl Host {
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
-            acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(),
+            acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
             pi_queue: Vec::new(), pi_clear: None,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
@@ -318,6 +337,7 @@ fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     *h = Host::new();
     h.provider = if name == "claude-code" { "claude".to_string() } else { name.to_string() };
     h.config = req.clone();
+    h.config.remove("_restore_prompts");
     h.session = req.get("session_id").text().to_string();
     if h.provider == "claude" {
         if h.session.is_empty() && req.get("fork_from").text().is_empty() {
@@ -355,6 +375,11 @@ fn prepare_thread(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         if h.waiting.is_empty() {
             if req.has("elapsed_ms") { h.setup_since = Some(h.elapsed_ms); }
             codex::setup(h, out);
+        }
+    } else if h.provider == "antigravity" && h.config.get("supervised").flag() {
+        match acp_store::load(h) {
+            Ok(()) => h.prepared = true,
+            Err(reason) => emit(out, failure(&reason)),
         }
     } else if !h.thread.trim().is_empty() && h.thread.chars().count() <= 200 {
         // A fresh ACP conversation and a provider-confirmed id arrive after admission.
@@ -428,7 +453,7 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         return;
     }
     if !h.active { return; }
-    if h.provider == "claude" { claude::exited(h, out); }
+    if h.provider == "claude" { claude::exited(h, out, req.get("code").number() != 0); }
     if !h.active { return; }
     if h.interrupted { complete(h, out); return; }
     let code = req.get("code");

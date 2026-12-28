@@ -1,5 +1,12 @@
 {
+  "src/session_sizes.rs:189": ["tests/worktrees/session_sizes.py", "exercise measures actual allocated blocks per bot through heartbeat and excludes symlinked checkouts"],
+  "src/session_sizes.rs:226": ["tests/worktrees/session_sizes.py", "exercise counts a single inode once across sibling trees, again under a different bot"],
+  "src/session_sizes.rs:244": ["tests/worktrees/session_sizes.py", "exercise rejects invalid and oversized bot slugs and limits reports to 200 bots"],
+  "src/session_sizes.rs:256": ["tests/worktrees/session_sizes.py", "exercise verifies a temporarily unreadable subtree preserves the previous complete report and timestamp"],
+  "src/session_sizes.rs:284": ["tests/worktrees/session_sizes.py", "exercise checks an absent sessions folder reports an empty bots map"],
   "src/upload_pace/streamed.rs:669": ["tests/state/run.py", "stalled_ack holds a SQLite writer past first acknowledgement and requires the committed tool upload before release, then repeats across SIGKILL"],
+  "src/drive.rs:1620": ["tests/state/run.py", "active checks terminal interruption receipt only for acknowledged provider abort, excluding normal completion and SIGKILL"],
+  "src/drive.rs:3077": ["tests/state/run.py", "queued_recovery replays 3000 durable deltas with a crash during the fourteenth upload, excludes the ignored drive timing benchmark"],
   "src/afterwatch.rs:457": ["tests/afterwatch/run.py", "limit kills both retained synthetic processes and reports both exit statuses"],
   "src/afterwatch.rs:627": ["tests/afterwatch/run.py", "late posts redacted text and questions for a parked fake Pi attempt, without observing wake outcome"],
   "src/afterwatch.rs:652": ["tests/afterwatch/run.py", "crash restores persisted metadata after SIGKILL and retries the same withheld notification"],

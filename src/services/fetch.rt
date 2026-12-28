@@ -14,16 +14,70 @@ struct Failure {
 }
 
 #[derive(Default)]
+struct Placement {
+    bot: String,
+    folder: String,
+    source: String,
+    generation: String,
+    turns: Vec<(String, u64)>,
+    synced: Option<u64>,
+    staged: String,
+    requested: bool,
+}
+
+impl Placement {
+    fn invalidate(&mut self) {
+        self.synced = None;
+        self.staged.clear();
+        self.requested = false;
+    }
+
+    fn reuse(&mut self, aid: &str, now: u64) -> bool {
+        self.turns.retain(|(_, began)| now.saturating_sub(*began) < 15_000);
+        !aid.is_empty() && self.turns.iter().any(|(id, _)| id == aid)
+    }
+
+    fn fresh(&self, now: u64, chat: bool) -> bool {
+        chat && self.synced.is_some_and(|at| now.saturating_sub(at) < 300_000)
+    }
+
+    fn note(&mut self, aid: &str, began: u64) {
+        if !aid.is_empty() { self.turns.push((aid.to_string(), began)); }
+        self.synced = Some(self.synced.unwrap_or(0).max(began));
+    }
+}
+
+#[derive(Default)]
 pub struct Fetches {
     failed: Vec<Failure>,
     serial: u64,
     pending: Vec<(String, u64)>,
+    placements: Vec<Placement>,
 }
 
 fn path_ok(path: &str) -> bool {
     files::relative(path) && path.len() <= 1024 &&
         path.split('/').all(|part| !part.starts_with('.') && part.bytes().all(|b|
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+#[test]
+fn turn_and_chat_fetch_windows() {
+    let mut place = Placement::default();
+    assert!(!place.reuse("a", 1));
+    place.note("a", 1);
+    assert!(place.reuse("a", 15_000));
+    assert!(!place.reuse("b", 15_000));
+    assert!(!place.reuse("a", 15_001));
+    assert!(!place.fresh(15_001, false));
+    assert!(place.fresh(300_000, true));
+    assert!(!place.fresh(300_001, true));
+    place.note("b", 310_000);
+    place.invalidate();
+    assert!(!place.fresh(310_001, true));
+    place.note("", 320_000);
+    assert!(!place.reuse("", 320_001));
+    assert!(place.fresh(320_001, true));
 }
 
 fn stamp(folder: &str, source: &str, revision: &str) -> bool {
@@ -40,7 +94,7 @@ fn clean(folder: &str) -> bool {
         .is_some_and(|output| output.is_empty())
 }
 
-fn fast_forward(source: &str, folder: &str) -> Option<String> {
+fn update(source: &str, folder: &str, stage: bool, expected: &str) -> Option<String> {
     let marker = format!("{}/.git/rattle-managed", folder);
     if !path_ok(folder) || !path_ok(source) || !files::file(&marker) ||
         !files::safe(&format!("{}/.git", source), false) ||
@@ -52,11 +106,14 @@ fn fast_forward(source: &str, folder: &str) -> Option<String> {
     if fs::read_to_string(marker.as_str()).ok()? != format!("{}\n{}\n", source, base) ||
         !matches!(git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim(), "main" | "master") ||
         !clean(folder) { return None; }
-    let relative = format!("{}{}", "../".repeat(folder.split('/').count()), source);
-    git(folder, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", &relative,
-        "HEAD:refs/rattle/fetched"])?;
+    if expected.is_empty() {
+        let relative = format!("{}{}", "../".repeat(folder.split('/').count()), source);
+        git(folder, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", &relative,
+            "HEAD:refs/rattle/fetched"])?;
+    }
     let fetched = git(folder, &["rev-parse", "--verify", "refs/rattle/fetched"])?;
     let head = fetched.trim();
+    if !expected.is_empty() && head != expected { return None; }
     if head == base { return Some(head.to_string()); }
     if git(folder, &["rev-list", "--count", "refs/rattle/fetched..HEAD"])?.trim() != "0" ||
         git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != base || !clean(folder) {
@@ -66,6 +123,7 @@ fn fast_forward(source: &str, folder: &str) -> Option<String> {
         git(folder, &["rev-parse", "--verify", "refs/rattle/fetched:AGENT.md"]).is_none() {
         return None;
     }
+    if stage { return Some(head.to_string()); }
     git(folder, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
     if git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() == head && stamp(folder, source, head) {
         return Some(head.to_string());
@@ -117,10 +175,78 @@ impl Fetches {
 
     pub fn pushed(&mut self, bots: Vec<String>) {
         for bot in bots {
+            for placement in &mut self.placements {
+                if placement.bot == bot { placement.invalidate(); }
+            }
             if self.pending.len() < 256 && !self.pending.iter().any(|(name, _)| name == &bot) {
                 self.pending.push((bot, 0));
             }
         }
+    }
+
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64) -> bool {
+        if !config.get("sync_bots").flag() || !config.get("synthetic_turn_fetch").flag() ||
+            attempt.get("personal").flag() || attempt.get("make_page").has("task") ||
+            !attempt.get("config").get("shared_from").text().is_empty() { return false; }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
+            row.get("state").text() != "archived" &&
+            row.get("runner_id").text() == config.get("runner_id").text() &&
+            row.get("config").get("shared_from").text().is_empty()) { return false; }
+        let source = config.get("bot_sources").get(bot).text().to_string();
+        let root = files::repo(config, bot);
+        let folder = root.strip_prefix("./").unwrap_or(&root);
+        if !path_ok(&source) || !path_ok(folder) ||
+            !files::file(&format!("{folder}/.git/rattle-managed")) || super::pending_under(config, folder) {
+            return false;
+        }
+        let aid = attempt.get("id").text();
+        let generation = attempt.get("generation").stringify();
+        let chat = attempt.get("task").get("id").text().is_empty() &&
+            attempt.get("message").get("from_actor").text().starts_with("human:") &&
+            !attempt.get("disposable").flag() && !attempt.get("config").get("memory_pass").flag();
+        let index = match self.placements.iter().position(|p| p.bot == bot) {
+            Some(i) => i,
+            None => {
+                self.placements.push(Placement::default());
+                self.placements.len() - 1
+            }
+        };
+        let place = &mut self.placements[index];
+        if place.generation != generation || place.folder != folder || place.source != source {
+            *place = Placement { bot: bot.to_string(), folder: folder.to_string(), source: source.clone(),
+                generation, ..Placement::default() };
+        }
+        if place.reuse(aid, now) { return false; }
+        let recent = place.fresh(now, chat);
+        if recent && place.staged.is_empty() {
+            place.requested = true;
+            return false;
+        }
+        let mut result = None;
+        if recent { result = update(&source, folder, false, &place.staged); }
+        if result.is_none() {
+            place.invalidate();
+            result = update(&source, folder, false, "");
+            if result.is_some() { place.note(aid, now); }
+        } else {
+            place.staged.clear();
+            place.requested = true;
+        }
+        let mut warnings = config.get("sync_problems").clone();
+        if !matches!(warnings, Json::Object(_)) { warnings = Json::new(); }
+        if let Some(head) = result {
+            self.pending.retain(|(name, _)| name != bot);
+            let mut revisions = config.get("revisions").clone();
+            if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+            revisions.set(bot, Json::Text(head));
+            config.set("revisions", revisions);
+            warnings.remove(bot);
+        } else {
+            warnings.set(bot, Json::string("Local checkout kept. Could not safely fast-forward to its source."));
+        }
+        config.set("sync_problems", warnings);
+        true
     }
 
     pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
@@ -128,7 +254,23 @@ impl Fetches {
             self.pending.clear();
             return false;
         }
-        let Some(index) = self.pending.iter().position(|(_, due)| now >= *due) else { return false; };
+        let Some(index) = self.pending.iter().position(|(_, due)| now >= *due) else {
+            // A chat start used a recent revision. Stage the next one in
+            // a private ref at idle without changing HEAD or FETCH_HEAD.
+            if let Some(p) = self.placements.iter_mut().find(|p| p.requested) {
+                p.requested = false;
+                if !assignments.list().iter().any(|r| r.get("bot").text() == p.bot &&
+                    r.get("runner_id").text() == config.get("runner_id").text() &&
+                    r.get("state").text() != "archived" && r.get("config").get("shared_from").text().is_empty()) ||
+                    super::pending_under(config, &p.folder) {
+                    p.invalidate();
+                } else if let Some(head) = update(&p.source, &p.folder, true, "") {
+                    p.staged = head;
+                    p.note("", now);
+                } else { p.invalidate(); }
+            }
+            return false;
+        };
         let (bot, _) = self.pending.remove(index);
         if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
             row.get("state").text() != "archived" &&
@@ -145,7 +287,10 @@ impl Fetches {
             Json::Object(_) => config.get("sync_problems").clone(),
             _ => Json::new(),
         };
-        if let Some(head) = fast_forward(source, folder) {
+        if let Some(head) = update(source, folder, false, "") {
+            for p in &mut self.placements {
+                if p.bot == bot && p.source == source && p.folder == folder { p.note("", now); }
+            }
             let mut revisions = config.get("revisions").clone();
             if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
             revisions.set(&bot, Json::Text(head));

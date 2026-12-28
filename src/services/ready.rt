@@ -1,5 +1,7 @@
 use crate::json::Json;
 use super::{access, files};
+mod sizes;
+pub(super) use sizes::Sizes;
 
 fn runtime_valid(runtime: &str) -> bool {
     matches!(runtime, "codex" | "claude" | "antigravity" | "pi")
@@ -368,6 +370,11 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     if config.has("harness_versions") { doc.set("harnesses", super::releases::report(config)); }
     doc.set("bots", bots);
     doc.set("isolated", Json::Flag(false));
+    if config.get("synthetic_session_sizes").flag() {
+        if let Json::Object(_) = config.get("_session_worktrees") {
+            doc.set("session_worktrees", config.get("_session_worktrees").clone());
+        }
+    }
     if config.get("synthetic_screen").flag() && config.has("screen_report") {
         doc.set("screen", config.get("screen_report").clone());
     }

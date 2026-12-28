@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from uuid import UUID
 from wire import validate_completion, validate_events, validate_start
 
 PROVIDERS = ("codex", "claude", "antigravity", "pi")
@@ -260,6 +261,7 @@ class FakeHub(BaseHTTPRequestHandler):
             self.answer(dict(attempt=attempt))
         elif self.path.endswith("/started"):
             hub.starts.append(data)
+            hub.thread_ids[self.path.split("/")[-2]] = data["thread_id"]
             hub.begun.add(self.path.split("/")[-2])
             self.answer({})
         elif self.path.endswith("/inputs"):
@@ -359,6 +361,7 @@ def run(root, binary, hub):
         validate_start(request)
     for batch in hub.batches:
         validate_events(batch)
+    acp_thread = None
     for i, (provider, prompt) in enumerate(TURNS):
         aid = f"p{i}"
         completion = hub.done[aid]
@@ -397,6 +400,19 @@ def run(root, binary, hub):
             expected_thread = "session-goal"
         local, = [row["data"] for row in map(json.loads, (state / (aid + ".outbox")).read_text().splitlines())
                   if row["op"] == "completion"]
+        if provider == "antigravity":
+            expected_thread = hub.thread_ids[aid]
+            check(str(UUID(expected_thread)) == expected_thread, "local ACP identifier")
+            if prompt == "first":
+                acp_thread = expected_thread
+            else:
+                check((expected_thread == acp_thread) == resumed, "local ACP resumption")
+            folder = state / "acp-threads"
+            receipt = folder / (expected_thread + ".json")
+            check(folder.stat().st_mode & 0o777 == 0o700, "private ACP directory")
+            check(receipt.stat().st_mode & 0o777 == 0o600, "private ACP receipt")
+            check(json.loads(receipt.read_text()) == dict(conversation_id="session-antigravity"),
+                  "remote ACP conversation")
         check(local.get("thread_id") == expected_thread, label + " session")
         check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
         usage = completion["usage"]
@@ -435,7 +451,7 @@ def run(root, binary, hub):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), FakeHub) as hub:
         hub.done, hub.events, hub.end, hub.acks = {}, {}, Event(), {}
-        hub.starts, hub.batches = [], []
+        hub.starts, hub.batches, hub.thread_ids = [], [], {}
         hub.goals, hub.begun = set(), set()
         hub.started, hub.inconsistent = 0, False
         Thread(target=hub.serve_forever, daemon=True).start()

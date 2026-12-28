@@ -73,6 +73,13 @@ impl Worker {
     pub fn prepare_session(&mut self, session: &str) -> Result<(), String> {
         let a = &mut self.attempt;
         let prior = continuity::revision(a, &self.directory, session);
+        if session.is_empty() {
+            let saved = crate::turn::sessions::record(a, &self.directory);
+            if saved.get("refused").text() == "resume_failed" {
+                a.set("_replaced", Json::Flag(true));
+                if !saved.get("cursor").text().is_empty() { a.set("after", saved.get("cursor").clone()); }
+            }
+        }
         if !session.is_empty() {
             let saved = crate::turn::sessions::record(a, &self.directory);
             if saved.get("session").text() == session {
@@ -112,6 +119,7 @@ impl Worker {
             "codex" | "" | "claude" | "claude-code") {
             self.goal.row.get("stamp").clone()
         } else { Json::Null };
+        self.attempt.set("_acted", Json::Flag(self.tools_ran || self.capacity.message));
         if !continuity::finish(&self.attempt, &self.directory, &self.completion, &stamp) {
             return Err("session metadata unavailable".to_string());
         }

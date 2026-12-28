@@ -96,7 +96,8 @@ def fake(program, provider, **kwargs):
         )
         try:
             host = Fake(child, provider)
-            host.send("open", provider=provider, thread_id=str(uuid4()), home=work,
+            host.folder = Path(work)
+            host.send("open", provider=provider, thread_id=kwargs.pop("thread_id", str(uuid4())), home=work,
                       cwd=kwargs.pop("cwd", work), **kwargs)
             yield host
             child.stdin.close()
@@ -782,7 +783,7 @@ def preparation(program, case):
                 option = "--resume" if case == "claude" else "--session-id"
                 compare(host.args[0][host.args[0].index(option) + 1], "reserved", "prepared local session")
         return
-    opts = dict(session_id="saved") if case in ("resume", "mismatch", "refused", "compact") else {}
+    opts = dict(session_id="saved") if case in ("resume", "mismatch", "refused", "compact", "archived") else {}
     if case == "goal":
         opts["goal"] = dict(action="set", objective="held until admission")
     if case == "skills":
@@ -806,10 +807,19 @@ def preparation(program, case):
         if method == "thread/resume":
             check(host.frames[-1]["params"]["excludeTurns"] is True and
                   host.frames[-1]["params"]["threadId"] == "saved", "resume parameters")
+        if case == "archived":
+            attempt = host.frames[-1]
+            host.incoming(dict(id=attempt["id"], error=dict(message="Session saved is archived")))
+            compare(host.frames[-1]["params"], dict(threadId="saved"), "unarchive session")
+            host.ack("thread/unarchive")
+            compare(host.frames[-1]["method"], "thread/resume", "resume after unarchive")
+            compare(host.frames[-1]["params"], attempt["params"], "resume parameters after unarchive")
         rpc = host.frames[-1]["id"]
         offered = "different" if case == "mismatch" else opts.get("session_id", "new")
         before = len(host.frames)
-        if case == "timeout":
+        if case == "archived":
+            host.incoming(dict(id=rpc, result={}))
+        elif case == "timeout":
             compare(host.send("tick", elapsed_ms=149999), [], "early timeout")
             host.send("tick", elapsed_ms=150000)
         elif case == "refused":
@@ -835,6 +845,65 @@ def preparation(program, case):
         compare(host.frames[-1]["method"], method, "admitted request")
         compare(host.frames[-1]["params"]["threadId"], offered, "admitted thread")
         check(len(host.frames) == before + 1 and len(host.args) == 1, "allocated twice")
+        if case == "fresh":
+            host.ack("turn/start", turn=dict(id="accepted"))
+            compare(host.events, [], "RPC response is not confirmation")
+            host.incoming(dict(method="turn/started", params=dict(threadId=offered, turn=dict(id="accepted"))))
+            compare([e["session_id"] for e in host.events if e["kind"] == "thread_confirmed"],
+                    [offered], "provider confirmed thread")
+
+
+def acp_records(program, case):
+    thread = str(uuid4())
+    resume = case in ("missing", "malformed", "symlink", "resumed", "mismatch", "denied")
+    with fake(program, "antigravity", supervised=True, thread_id=thread,
+              session_id=thread if resume else "") as host:
+        root = host.folder / "acp-threads"
+        receipt = root / (thread + ".json")
+        body = json.dumps(dict(conversation_id="remote"))
+        if resume and case != "missing":
+            root.mkdir(mode=0o700)
+            if case == "symlink":
+                target = host.folder / "other"
+                target.write_text(body)
+                target.chmod(0o600)
+                receipt.symlink_to(target)
+            else:
+                receipt.write_text("{" if case == "malformed" else body)
+                receipt.chmod(0o600)
+        host.send("prepare")
+        host.send("prepare_thread")
+        check(not host.args and not host.frames, "ACP allocation before grant")
+        if case in ("missing", "malformed", "symlink"):
+            compare([e["kind"] for e in host.events], ["turn_failed"], "unusable local ACP receipt")
+            return
+        host.send("turn", prompt="authorized")
+        host.ack("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+        host.ack("authenticate")
+        if resume:
+            compare(host.frames[-1]["params"]["sessionId"], "remote", "saved conversation")
+            host.ack("session/resume", sessionId="other" if case == "mismatch" else "remote")
+        else:
+            host.ack("session/new", sessionId="invalid/identifier" if case == "invalid" else "remote")
+        if case in ("mismatch", "invalid"):
+            check(not any(row["method"] == "session/prompt" for row in host.frames), "unconfirmed ACP prompt")
+            check(receipt.read_text() == body if resume else not receipt.exists(), "refusal changed mapping")
+            return
+        compare(host.frames[-1]["method"], "session/prompt", "active ACP prompt")
+        if not resume:
+            check(not receipt.exists(), "new receipt without work")
+        if case in ("text", "tool"):
+            update = dict(sessionUpdate="tool_call", toolCallId="fixture") if case == "tool" else dict(
+                sessionUpdate="agent_message_chunk", content=dict(type="text", text="ok"))
+            host.incoming(dict(method="session/update", params=dict(sessionId="remote", update=update)))
+            host.incoming(dict(id=host.frames[-1]["id"], error=dict(message="declined")))
+        elif case in ("refused", "denied"):
+            host.incoming(dict(id=host.frames[-1]["id"], error=dict(message="declined")))
+            check(receipt.read_text() == body if resume else not receipt.exists(), "refusal changed conversation")
+            return
+        else:
+            host.ack("session/prompt", stopReason="end_turn")
+        compare(json.loads(receipt.read_text()), dict(conversation_id="remote"), "confirmed receipt")
 
 
 def main(program, fixtures=None):
@@ -856,7 +925,9 @@ def main(program, fixtures=None):
                "rejected", "empty", "errors", "status", "valid", "past", "distant", "unordered")]
     cases += [("prepare/" + k, preparation, k) for k in
               ("pi", "claude", "antigravity", "fresh", "resume", "goal", "compact", "skills", "queued",
-               "mismatch", "refused", "lost", "timeout", "closed")]
+               "mismatch", "refused", "lost", "timeout", "closed", "archived")]
+    cases += [("acp/receipt/" + k, acp_records, k) for k in
+              ("text", "tool", "success", "refused", "resumed", "invalid", "mismatch", "missing", "malformed", "symlink", "denied")]
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]

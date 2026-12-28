@@ -23,6 +23,11 @@ CASES = {
     "cannotstart": ("codex", 1, "not_found"),
     "continued": ("codex", 1, None),
     "mismatch": ("codex", 1, None),
+    "requirements": ("codex", 1, None),
+    "restore": ("claude", 1, "not_found"),
+    "required": ("claude", 1, None),
+    "transcript": ("codex", 1, None),
+    "replacement": ("codex", 0, "resume_failed"),
 }
 
 FIXTURE = r'''
@@ -62,6 +67,27 @@ if case == "pi":
     record("prompt")
     emit(type="message_end", message=dict(role="assistant", content="done"))
     emit(type="agent_settled")
+elif case in ("restore", "required"):
+    resumed = "--resume" in sys.argv
+    option = "--resume" if resumed else "--session-id"
+    assert sys.argv[sys.argv.index(option)+1] == "original"
+    record("resume" if resumed else "new")
+    prompt = incoming()["message"]["content"][0]["text"]
+    assert prompt.endswith(case)
+    if not resumed:
+        assert "New session: your previous session here was not on this computer" in prompt
+    record("prompt")
+    if case == "restore":
+        for name in ("first", "second"):
+            steer = incoming()
+            assert steer["uuid"] == name and steer["priority"] == "next"
+            assert "fixture " + name in steer["message"]["content"][0]["text"]
+            record(name)
+    if resumed:
+        emit(type="result", is_error=True, errors=["No conversation found with session ID: original"])
+        sys.exit(1)
+    emit(type="system", subtype="init", session_id="original")
+    emit(type="result", result="done")
 elif case == "claude":
     assert sys.argv[sys.argv.index("--resume")+1] == "original"
     record("resume")
@@ -79,6 +105,8 @@ else:
     if start["method"] == "thread/resume":
         record("resume")
         assert start["params"]["threadId"] == "original"
+        if case == "requirements":
+            refused(start, "invalid value for `sandbox_mode`: `WorkspaceWrite { roots: [fixture-marker] }` is not in the allowed set [ReadOnly]")
         if case == "mismatch":
             emit(id=start["id"], result=dict(thread=dict(id="different")))
             if sys.stdin.readline():
@@ -109,7 +137,10 @@ else:
     record("prompt")
     emit(id=first["id"], result=dict(turn=dict(id="request")))
     emit(method="turn/started", params=dict(threadId=thread, turn=dict(id="request")))
-    emit(method="turn/completed", params=dict(threadId=thread, turn=dict(id="request", status="completed")))
+    result = dict(id="request", status="completed")
+    if case == "transcript":
+        result.update(status="failed", error=dict(message="invalid_encrypted_content"))
+    emit(method="turn/completed", params=dict(threadId=thread, turn=result))
 sys.stdin.read()
 '''
 
@@ -143,9 +174,19 @@ class Handler(BaseHTTPRequestHandler):
                        fixture_environment=dict(TICO_FIXTURE_CASE=case), run_session=True,
                        lease_seconds=90, prompt=case,
                        compact_first=case in ("compact", "compactfail", "claude", "pi", "continued"))
-            if case in ("continued", "mismatch"):
+            if case in ("continued", "mismatch", "required"):
                 job.update(continue_thread="original")
+            if case == "requirements":
+                job.update(run_failure=True)
+            if case == "replacement":
+                job["bot"] = "agent-transcript"
             self.reply(dict(attempt=job))
+        elif self.path.endswith("/inputs") and aid == "restore":
+            self.reply(dict(messages=[dict(id=name, from_actor="human:demo", body="fixture " + name)
+                                      for name in ("first", "second")]))
+        elif self.path.endswith("/ack"):
+            hub.receipts.append(self.path.split("/")[-2])
+            self.reply({})
         elif self.path.endswith("/events"):
             hub.events.setdefault(aid, []).extend(data["events"])
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
@@ -204,16 +245,30 @@ def run(root, binary, server):
         fresh = why in ("not_found", "compact_failed", "resume_failed")
         if fresh:
             expected.append("new")
-        if case not in ("cannotstart", "continued", "mismatch"):
+        if case not in ("cannotstart", "continued", "mismatch", "requirements"):
             expected.append("prompt")
+        if case == "restore":
+            expected = ["resume", "prompt", "first", "second", "new", "prompt", "first", "second"]
+            check(server.receipts == ["first", "second"], "follow-up receipts")
         trace = root / "fake" / (case + ".actions")
         check(trace.exists() and trace.read_text().splitlines() == expected, "session actions " + case)
-        status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted"}.get(case, "completed")
+        status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted",
+                  "requirements": "failed", "required": "interrupted", "transcript": "failed"}.get(case, "completed")
         check(row["outcome"] == status, "session outcome " + case)
         check(row["session"]["why"] == why, "session reason " + case)
-        replacement = fresh and case != "cannotstart"
-        check(saved["agent-" + case] == ("replacement" if replacement else "original"), "saved thread " + case)
-        if fresh:
+        replacement = (fresh and case not in ("cannotstart", "restore")) or case == "transcript"
+        key = "agent-transcript" if case == "replacement" else "agent-" + case
+        check(saved[key] == ("replacement" if replacement else "original"), "saved thread " + case)
+        if case == "requirements":
+            check("fixture-marker" not in json.dumps(server.events[case]), "managed path exposed")
+            check("sandbox mode `WorkspaceWrite`" in row["text"] and "fixture-marker" not in row["text"],
+                  "unsafe managed policy explanation")
+            check(row["failure"]["code"] == "codex_requirements" and not row["failure"]["retryable"],
+                  "managed setting not classified")
+        if case == "transcript":
+            check(any(e["kind"] == "diagnostic" and "refused this session" in e["payload"]["text"]
+                      for e in server.events[case]), "missing refusal diagnostic")
+        if fresh and case != "replacement":
             check(any(x["kind"] == "diagnostic" for x in server.events[case]), "missing recovery notice")
         if case == "claude":
             check("compaction-only" not in json.dumps([row, server.events[case]]), "compaction response escaped")
@@ -223,6 +278,7 @@ def run(root, binary, server):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.done, hub.events, hub.index, hub.end = {}, {}, 0, Event()
+        hub.receipts = []
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)

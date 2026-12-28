@@ -165,7 +165,9 @@ impl Worker {
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
         let supplied = self.attempt.get("thread_id").text();
-        let thread = if !self.recovery.replacement.is_empty() || self.completion.has("fallback") {
+        let thread = if !self.recovery.claude_thread.is_empty() {
+            self.recovery.claude_thread.clone()
+        } else if !self.recovery.replacement.is_empty() || self.completion.has("fallback") {
             id()?
         } else if !self.admission.thread.is_empty() { self.admission.thread.clone() }
         else if !supplied.trim().is_empty() { supplied.to_string() }
@@ -175,7 +177,9 @@ impl Worker {
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
         self.prepare_material(&mut open)?;
-        self.handle(&open, now)
+        self.handle(&open, now)?;
+        self.host.restore_prompts(std::mem::take(&mut self.recovery.claude_steers));
+        Ok(())
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
@@ -305,6 +309,13 @@ impl Worker {
                             self.completion.set("error", payload.get("error").clone());
                             self.completion.set("limited", payload.get("limit").clone());
                             providers::failure::project(&self.attempt, &payload, &mut self.completion);
+                            if self.refused_transcript(&payload) {
+                                rows.push((kind, payload));
+                                let mut note = Json::new();
+                                note.set("text", Json::string("The provider refused this session's transcript. The next turn will start a new session with the recent conversation."));
+                                rows.push(("diagnostic".to_string(), note));
+                                continue;
+                            }
                         }
                         "message" => {
                             self.capacity.message = true;

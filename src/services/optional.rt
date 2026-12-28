@@ -45,8 +45,11 @@ impl Optional {
     }
 
     pub fn display(&mut self, config: &Json, attempt: &mut Json) {
-        if !config.get("synthetic_screen").flag() || !attempt.get("integrations").get("screen").flag() ||
-            !integrations::screen(config, &Json::Null).get("available").flag() { return; }
+        if !config.get("synthetic_screen").flag() || !attempt.get("integrations").get("screen").flag() {
+            return;
+        }
+        let screen = integrations::screen(config, &Json::Null);
+        if !screen.get("available").flag() { return; }
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         if !id(aid) || !id(bot) || bot.len() > 128 { return; }
@@ -62,7 +65,8 @@ impl Optional {
         let previous = self.turns.iter().find(|t| t.0 == aid).map(|t| t.2);
         let chosen = if disabled { None } else { previous.or_else(|| (121u64..=199).find(|n| {
             let display = format!(":{n}");
-            !self.turns.iter().any(|turn| turn.2 == *n) &&
+            screen.get("display").text() != display && !integrations::occupied(config, *n) &&
+                !self.turns.iter().any(|turn| turn.2 == *n) &&
                 !settings.get("displays").list().iter().any(|r| r.get("display").text() == display)
         })) };
         if let Some(number) = chosen {

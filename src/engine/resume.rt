@@ -13,6 +13,8 @@ pub struct Recovery {
     pub progressed: bool,
     pub retried: bool,
     pub replacement: String,
+    pub claude_thread: String,
+    pub claude_steers: Vec<Json>,
     detail: String,
     deadline: u64,
 }
@@ -108,7 +110,10 @@ impl Worker {
         let mut message = format!("The previous session could not be {why_text}");
         if !detail.is_empty() { message.push_str(" ("); message.push_str(detail); message.push(')'); }
         message.push_str(". Starting a new session.");
-        self.attempt.set("session_notice", Json::Text(format!("New session: {message}")));
+        let notice = if !self.recovery.claude_thread.is_empty() {
+            "New session: your previous session here was not on this computer. Review the recent conversation below.".to_string()
+        } else { format!("New session: {message}") };
+        self.attempt.set("session_notice", Json::Text(notice));
         let mut diagnostic = Json::new();
         diagnostic.set("text", Json::Text(message));
         if !self.outbox.append_batch(&[("diagnostic".to_string(), diagnostic)], now * 1000) {
@@ -134,7 +139,17 @@ impl Worker {
         if failure.get("mismatch").flag() || failure.get("limit").flag() || failure.get("auth_rejected").flag() ||
             failure.get("class").text() == "permission_error" || lower.contains("managed requirement") ||
             lower.contains("unauthorized") || lower.contains("authentication") { return false; }
+        // A provider rejecting the transcript after the prompt ends this
+        // attempt. Its successor will receive the handoff and a new thread.
+        if !resume && reason == "resume_failed" { return false; }
+        if !resume && reason == "not_found" && !matches!(self.attempt.get("config").get("runtime").text(),
+            "claude" | "claude-code" | "claude_code" | "antigravity") { return false; }
         if reason == "not_found" {
+            if matches!(self.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code") {
+                if !failure.get("missing_session").flag() || self.host.session_id().is_empty() { return false; }
+                self.recovery.claude_thread = self.host.session_id().to_string();
+                self.recovery.claude_steers = self.host.missing_prompts();
+            }
             self.replace("not_found", "");
         } else if resume || !reason.is_empty() {
             // Report only fixed labels. Raw provider errors can contain private data.
@@ -152,5 +167,11 @@ impl Worker {
             } else { "the provider could not compact the session" });
         } else { return false; }
         true
+    }
+
+    pub fn refused_transcript(&self, event: &Json) -> bool {
+        self.attempt.get("resumed").flag() && !self.interrupted && !self.tools_ran &&
+            !self.capacity.message && !self.host.resume_rpc() &&
+            continuity::refusal(event.get("error").text()) == "resume_failed"
     }
 }

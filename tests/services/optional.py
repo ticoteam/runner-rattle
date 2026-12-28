@@ -79,6 +79,30 @@ def timing(root):
     assert replay(root, disabled, [display("a")]) == [[None]]
 
 
+def display_slots(root):
+    slots = [dict(display=":99", live_lock=True, fixture_owner="demo"),
+             dict(display=":100", listening=True, fixture_owner="unknown"),
+             dict(display=":101", live_lock=False, listening=False)]
+    def screen(**settings):
+        req = dict(op="screen", config=dict(config, synthetic_integrations=settings))
+        reply = subprocess.run([binary, "--integrations"], cwd=root, input=json.dumps(req) + "\n",
+                               text=True, capture_output=True, timeout=10, check=True,
+                               env={"TICO_SYNTHETIC": "1", "HOME": str(root)})
+        return json.loads(reply.stdout)
+    assert screen(display_slots=slots)["display"] == ":101"
+    assert screen(display_slots=slots, display_override=" :0 ")["display"] == ":0"
+    for invalid in ("101", ":-1", "localhost:101", ":123456"):
+        assert not screen(display_override=invalid)["available"]
+    assert "demo" in screen(display_override=":99", display_slots=slots)["reason"]
+    assert "unknown" not in screen(display_override=":100", display_slots=slots)["reason"]
+    all_used = [dict(display=f":{n}", listening=True) for n in range(99, 121)]
+    assert not screen(display_slots=all_used)["available"]
+    launch = dict(fixture_owner="one", locked_by="one", display=":99", listening=True)
+    assert screen(display_start=launch)["available"]
+    assert not screen(display_start=dict(launch, listening=False))["available"]
+    assert not screen(display_start=dict(launch, locked_by="another"))["available"]
+
+
 class Hub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -182,6 +206,7 @@ for line in sys.stdin:
 with tempfile.TemporaryDirectory(prefix="runner-rattle-optional-", dir="/tmp") as tmp:
     folder = Path(tmp)
     timing(folder)
+    display_slots(folder)
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()

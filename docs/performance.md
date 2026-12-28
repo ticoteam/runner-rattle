@@ -35,3 +35,23 @@ Outer wait4 includes validation, waited children and shutdown. Each phase stands
 The trusted branch push that changes ci/study.baseline selects a frozen source revision. The study workflow requires a completed exact fixed-point compiler cache. It measures five cold workers with empty Bazel application caches and five warm workers seeded by the first unedited cold disk caches in the same run. Compiler construction is separate. Fresh input checkout, swap provisioning, Bazel launcher and compiler cache restoration are repeated. The proof target includes dependencies. The compiler fuses some checking with ordinary builds. A checked no-op and an executable behavior change from dev to dev-probe run after the debug build. A fingerprint and changed output prove the edit took effect. The edited variant never enters the shared disk cache. Tests rerun with result caching disabled.
 
 An independent worker checks the optimized executable, records startup and runs five rounds of simulation, wall-clock modeled transport, loopback HTTP and idle. Fixed pacing is a measurement control only. The report uses within-round nearest-rank percentiles and the median and range over five rounds. Raw JSON retains resource counters, statuses, source and compiler fingerprints. The report rejects skipped jobs, diagnostic binaries, mixed revisions, duplicate rounds and failed phases. Failed workers keep their raw artifacts. The report itself runs before its own billing record is final. Job creation to start is the observed queue interval. Workflow creation to job completion approximates push to result and includes dependency waits. Unknown billed durations remain absent. No Rust baseline is pooled with the rewrite.
+
+## D6 held-child memory, 2026-12-28
+
+[23e35e3 diagnostic job](https://github.com/ticoteam/runner-rattle/actions/runs/52302766109/job/161753455905) on a four-core GitHub-hosted x86-64 Ubuntu 24.04 worker. One round at each size using the same runner source as 8c20ea7. [Raw counters](results/d6-overlap.jsonl) and [workload](../ci/overlap.py). Each cell below is the sum of RSS / PSS in KiB across the indicated role. RSS double counts shared pages. PSS apportions shared pages among mapping processes. The reapers are Python interpreters. The supervisor includes SQLite. The hub shares a process with the test driver.
+
+| Concurrent fake Pi CLIs | Runner | CLIs | Reapers | Supervisor | Hub | Scan ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5,732 / 3,944 | 12,040 / 5,774 | 11,068 / 4,832 | 21,576 / 11,400 | 22,232 / 12,078 | 1.73 |
+| 10 | 5,900 / 4,097 | 119,324 / 53,475 | 110,752 / 43,557 | 23,428 / 12,884 | 22,320 / 11,764 | 6.65 |
+| 30 | 6,192 / 4,376 | 358,328 / 156,542 | 332,136 / 126,515 | 27,336 / 16,645 | 22,380 / 11,673 | 16.58 |
+
+The 30 reapers used 126,515 of 147,536 KiB of runner plus adapter PSS (85.8%). This is an implementation cost. Each holds an independent process group and adopts descendants for just one attempt. Preserve those protections when evaluating smaller helpers.
+
+| Turns | Barrier s | Completion s | Outer wall s | User + system s | Average cores | Max single RSS KiB | Input / output blocks | Voluntary / involuntary switches |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.142 | 0.163 | 0.713 | 0.110 + 0.041 | 0.213 | 22,532 | 0 / 1,184 | 360 / 3 |
+| 10 | 0.299 | 0.457 | 1.008 | 0.455 + 0.190 | 0.641 | 23,136 | 0 / 5,976 | 2,310 / 402 |
+| 30 | 1.061 | 1.680 | 2.220 | 1.312 + 0.532 | 0.830 | 26,972 | 0 / 17,728 | 8,398 / 1,144 |
+
+Capacity and turns_at_once equal the requested load. Distinct human-origin turns used normal admission and a reserved claim. Each received two explicit place checks, one unique start and one completed reply. Each fake CLI acknowledged its assigned session and waited for a shared release file. The process tree was checked before and after the smaps_rollup scan. Reads are sequential while all children are held. No child is counted by merely observing an HTTP request. Each turn sent one text delta. All five events per turn arrived in order and matched SQLite with final phase synced. Outer wall and process counters include startup, validation and teardown. This experiment is separate from the 2,000-delta workload and checked measurements.

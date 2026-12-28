@@ -5,6 +5,8 @@ The runner's `--provider` entry point owns one isolated host for the life of its
 | Request op | Additional fields |
 | --- | --- |
 | open | `provider` (codex, claude, antigravity or pi), optional `session_id`, `cwd`, `model`, `effort`, `home`, `keep` for warm Claude reuse. Supply a fresh synthetic UUID in `thread_id` when starting a Pi session. |
+| prepare | allocate the cold host after the first admission check, optional monotonic `elapsed_ms` |
+| prepare_thread | select the provisional thread after the second admission check, optional monotonic `elapsed_ms` |
 | turn | `prompt`, optional `uuid`, `effort` |
 | in | `frame` from stdout or `line` for non-JSON output, optional monotonic `elapsed_ms` |
 | tick | monotonic `elapsed_ms` for a retry deadline |
@@ -15,7 +17,7 @@ The runner's `--provider` entry point owns one isolated host for the life of its
 | background | Claude `tool_use_id`, optional `uuid` |
 | close | end the session |
 
-The supervisor sends `open` then `turn` before reading the child. It must use a separate host per process allocation and wait for the old child's exit before restarting. For a warm second turn send only `turn`. The test driver supplies predictable request identifiers. Production-grade UUID generation is outside this boundary.
+The supervised admission path sends `open`, `prepare`, then `prepare_thread`. Codex initializes a process before selecting a thread. A thread request that arrives during initialization waits for its reply. Claude, Pi and Antigravity reserve a local ID and defer allocation until the turn. The engine polls `Host::prepared_id` and reports `Host::allocated` when seeking a reservation. Only `turn` authorizes the prompt, goal or compaction. Replayed single turns and switches under an existing acknowledgment can still use `open` followed by `turn`. For a warm second turn send only `turn`. Use a separate host per allocation and wait for the old child's exit before restarting.
 
 Use optional `turn_number` on `in`, `exit`, `timeout` and `tick` to reject callbacks belonging to a different turn. Numbering begins at 1. A negotiated Codex turn rejects mismatched root thread IDs, stale turn IDs and duplicate RPC replies. Claude checks a supplied session ID on warm turns. Antigravity checks its pending RPC ID. Pi's generic end-of-turn signal needs a supervisor-supplied generation for disambiguation. Supplying `redact_values` on open masks matching synthetic grants in outgoing event content. The filter works on individual frames and cannot join strings split across deltas.
 
@@ -76,6 +78,12 @@ At 12:47 UTC I aligned completion usage with `contracts/runner/requests.json`. T
 At 12:55 UTC I added per-provider usage segments. A failed provider's charged segment is preserved through a switch. The next provider's report gives its own model, runtime, harness, billing class, effort and verified synthetic profile. Only charged segments count toward the limit of two. The totals sum the input, cached and output counters. Request tuples belong to their segment. The selected account is resolved once per attempt from synthetic fixtures. A synthetic runtime-specific plan overrides the selected account for that runtime. The nine jobs in `tests/providers/side.py` check this on a Codex-to-Pi handoff with one start per attempt. No real account or plan is read.
 
 [Diagnostic run 52298611040](https://github.com/ticoteam/runner-rattle/actions/runs/52298611040) exposed two test assumptions about event delivery. A successful adapter termination ends a turn and the hub receives a separate completion. An acknowledged interruption also produces an `interruption_complete` diagnostic. The last failure after five busy waits is a sixth error event. At 12:57 UTC I separated the exact hub sequence checks in `children.py` and `capacity.py` from the internal terminal events in `replay.py`. The hub tests now validate event kinds, sequence numbers, start receipts, completion fields and provider-specific enums and nullability.
+
+[Diagnostic run 52299881107](https://github.com/ticoteam/runner-rattle/actions/runs/52299881107) passed the supervised child and capacity cases. At 13:03 UTC I added typed failures, 17 synthetic Claude replays, and five supervised profile or quota cases. A structured 413 takes precedence over quota wording, a 529 identifies capacity, and a bounded reset interval can come from either the result or its error collection. Provider failure summaries and reset timestamps have independent feature gates. The tests reject a missing or signed-out profile and an explicitly requested profile that cannot run on the selected provider.
+
+At 13:08 UTC I split cold preparation into two operations. The synthetic provider tests exercise both initialization orderings, a refused or mismatched resume, application exit, the 60-second setup timeout, a held thread, goals, skills, compaction and an archived thread. A provider's response to thread creation is provisional until the first accepted turn has begun. No prompt may be written while preparing. A production lookup of provider plans and forks on model-route changes remains outside this implementation.
+
+At 13:11 UTC I changed supervised Antigravity storage to use a private local receipt under `acp-threads`. The local ID remains the task's thread reference. A provider conversation is recorded at first work or successful completion, and the next process reads the receipt to resume the conversation. The supervised test checks identity across processes and the 0700 directory and 0600 file modes. Host tests cover absent, malformed and linked files, a refused prompt and confirmed work followed by refusal. A failed write ends the turn. An incomplete receipt is rejected on a subsequent load. Replacement after transcript rejection and history reconstruction from older formats remain incomplete.
 
 ### Remaining gaps
 

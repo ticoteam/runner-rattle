@@ -59,6 +59,7 @@ struct Pending {
 }
 
 pub struct Services {
+    sizes: ready::Sizes,
     artifacts: artifacts::Outbox,
     optional: optional::Optional,
     accounts: crate::accounts::Accounts,
@@ -74,6 +75,7 @@ pub struct Services {
 impl Services {
     pub fn new() -> Self {
         Self {
+            sizes: ready::Sizes::default(),
             artifacts: artifacts::Outbox::default(),
             optional: optional::Optional::default(),
             accounts: crate::accounts::Accounts::default(),
@@ -93,7 +95,9 @@ impl Services {
     pub fn completed(&mut self, config: &Json, attempt: &Json) {
         self.artifacts.completed(config, attempt);
     }
-    pub fn readiness_changed(&mut self) -> bool { self.accounts.changed() | self.optional.changed() }
+    pub fn readiness_changed(&mut self) -> bool {
+        self.accounts.changed() | self.optional.changed() | self.sizes.collect()
+    }
     pub fn screen_wake(&mut self, hint: bool, pushed: bool) { self.optional.wake(hint, pushed); }
     pub fn display(&mut self, config: &Json, attempt: &mut Json) { self.optional.display(config, attempt); }
     pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
@@ -105,6 +109,10 @@ impl Services {
     pub fn account_keepers(&mut self, parked: &Json) { self.accounts.keepers(parked); }
     pub fn hint(&mut self) { self.side.hinted = true; }
     pub fn pushed(&mut self, bots: Vec<String>) { self.fetches.pushed(bots); }
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64) -> bool {
+        if self.jobs.closing || self.busy() || self.resident() != 0 { return false; }
+        self.fetches.before_turn(config, assignments, attempt, now)
+    }
     pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
         if self.jobs.closing || self.busy() || self.resident() != 0 { return false; }
         self.fetches.refresh(config, assignments, now)
@@ -114,6 +122,8 @@ impl Services {
         self.side.pushed = active;
     }
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        self.sizes.check(config, now);
+        self.sizes.project(config);
         self.accounts.project(config, now);
         self.optional.project(config);
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
@@ -165,6 +175,7 @@ impl Services {
     }
 
     pub fn tick(&mut self, config: &Json, assignments: &Json, hub: &Hub, now_ms: u64) {
+        self.sizes.check(config, now_ms);
         self.now = now_ms;
         self.artifacts.tick(config, hub, self.now);
         self.side.preserve(config);
