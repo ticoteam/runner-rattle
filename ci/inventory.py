@@ -91,7 +91,7 @@ NAMES = {
     "turn": "prompt instructions sessions continuity turn_limits fallback goals playbook",
     "storage": "state",
     "wire": "wire client device_id",
-    "engine": "runner execute drive lanes lock",
+    "engine": "runner execute drive lanes lock reap lines capture",
     "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access job_probes fetchrepo inbox_rewrites job_repo fetch_fresh placement relays",
     "flight": "flight",
     "redaction": "redact",

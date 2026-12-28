@@ -1,6 +1,8 @@
 //! Durable scan requests. The reader thread handles bounded filesystem
 //! work. All supervisor I/O and publication state remain on the main loop.
 use super::*;
+use crate::state::artifacts;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
 const LIMIT: u64 = 8_388_608;
 
@@ -27,4 +29,192 @@ pub fn pending(directory: &str, root: &str) -> bool {
         let saved = row.get("root").text();
         contains(root, saved) || contains(saved, root)
     })
+}
+
+fn save(directory: &str, entries: &[Json]) -> bool {
+    if !files::safe(directory, false) { return false; }
+    let data = Json::List(entries.to_vec()).stringify();
+    if data.len() as u64 >= LIMIT { return false; }
+    let tmp = format!("{directory}/artifact-intake-{}.tmp", std::process::id());
+    let path = format!("{directory}/artifact-intake.json");
+    let Ok(mut file) = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp) else { return false };
+    file.write_all(data.as_bytes()).is_ok() && file.sync_all().is_ok() &&
+        fs::rename(tmp, path).is_ok() && File::open(directory).and_then(|f| f.sync_all()).is_ok()
+}
+
+fn request(root: &str, attempt: &Json) -> Json {
+    let mut row = Json::new();
+    row.set("root", Json::string(root));
+    for field in ["id", "bot"] { row.set(field, attempt.get(field).clone()); }
+    if attempt.get("synthetic_pushed").flag() { row.set("synthetic_pushed", Json::Flag(true)); }
+    let skip = attempt.get("skip_files").list().iter().filter(|p| document(p.text())).cloned().collect();
+    row.set("skip_files", Json::List(skip));
+    if let Json::List(names) = attempt.get("config").get("files").get("publish") {
+        let mut files = Json::new();
+        let folders = names.iter().take(100).map(|n| n.text().trim().trim_matches('/'))
+            .filter(|p| p.split('/').all(component)).map(Json::string).collect();
+        files.set("publish", Json::List(folders));
+        let mut config = Json::new();
+        config.set("files", files);
+        row.set("config", config);
+    }
+    row
+}
+
+struct Item {
+    path: String,
+    content: Result<(String, u64), &'static str>,
+}
+
+enum Packet {
+    Batch(Vec<Item>),
+    Finished,
+}
+
+// Only a single batch may be in flight. Losing the receiver or its
+// acknowledgement interrupts the worker, leaving the journal intact.
+fn scan(job: Json, previous: Vec<String>, tx: Sender<Packet>, ack: Receiver<()>) {
+    let root = job.get("root").text();
+    if !files::safe(root, false) || fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_ok() {
+        let _ = tx.send(Packet::Finished);
+        return;
+    }
+    let mut batch = Vec::new();
+    let mut size = 0;
+    for path in ordered(root, &job, &previous) {
+        let allowed = !job.get("skip_files").list().iter().any(|p| p.text() == path);
+        let content = if allowed { read(root, &path) } else { Err("excluded by turn") };
+        let content = content.map(|(data, modified)| {
+            size += data.len();
+            (archive::encode(&data), modified)
+        });
+        batch.push(Item { path, content });
+        if batch.len() == 16 || size >= 1_048_576 {
+            if tx.send(Packet::Batch(batch)).is_err() || ack.recv().is_err() { return; }
+            size = 0;
+            batch = Vec::new();
+        }
+    }
+    if !batch.is_empty() && (tx.send(Packet::Batch(batch)).is_err() || ack.recv().is_err()) { return; }
+    let _ = tx.send(Packet::Finished);
+}
+
+struct Reader {
+    rx: Receiver<Packet>,
+    ack: Sender<()>,
+    rows: Vec<Json>,
+}
+
+impl Reader {
+    fn start(job: &Json, records: &[Json]) -> Option<Self> {
+        let job = job.clone();
+        let bot = job.get("bot").text();
+        let previous = records.iter().filter(|r| r.get("bot").text() == bot &&
+            matches!(r.get("phase").text(), "done" | "failed"))
+            .map(|r| r.get("path").text().to_string()).collect();
+        let (tx, rx) = channel();
+        let (ack, input) = channel();
+        std::thread::Builder::new().spawn(move || scan(job, previous, tx, input)).ok()?;
+        Some(Self { rx, ack, rows: Vec::new() })
+    }
+
+    fn process(&mut self, directory: &str, job: &Json, batch: Vec<Item>, records: &[Json]) -> Option<()> {
+        let root = job.get("root").text();
+        let bot = job.get("bot").text();
+        let sql = artifacts::available(directory);
+        // Scope the repository guard to this batch. A suspended reader
+        // cannot hold up a checkout update or another turn.
+        let history = History::open(root);
+        let mut pushed = None;
+        for Item { path, content } in batch {
+            let (encoded, modified) = match content {
+                Ok(item) => item,
+                Err(reason) => {
+                    if sql { artifacts::refused(directory, bot, &path, reason).ok()?; }
+                    continue;
+                }
+            };
+            let hash = digest_encoded(encoded)?;
+            let name = digest(path.as_bytes())?;
+            let key = format!("file:{bot}:{}:{}:t", &name[..16], &hash[..32]);
+            if sql && artifacts::seen(directory, bot, &path, &hash, &key).ok()? { continue; }
+            if records.iter().any(|r| r.get("bot").text() == bot && r.get("path").text() == path &&
+                r.get("digest").text() == hash && r.get("phase").text() != "stale") { continue; }
+            let committed = history.as_ref().and_then(|git| git.date(root, &path));
+            let time = committed.unwrap_or(modified);
+            let mut row = Json::new();
+            if committed.is_some() && job.get("synthetic_pushed").flag() {
+                if pushed.is_none() { pushed = Some(history.as_ref().and_then(|git| git.pushed(root))); }
+                if let Some(Some(commit)) = &pushed { row.set("commit_sha", Json::string(commit)); }
+            }
+            row.set("bot", Json::string(bot));
+            row.set("root", Json::string(root));
+            row.set("attempt", job.get("id").clone());
+            row.set("key", Json::Text(key));
+            row.set("digest", Json::Text(hash));
+            row.set("modified", if time > 0 { Json::uint(time) } else { Json::Null });
+            row.set("phase", Json::string("date"));
+            row.set("path", Json::Text(path));
+            self.rows.push(row);
+        }
+        self.ack.send(()).ok()
+    }
+}
+
+#[derive(Default)]
+pub struct Intake {
+    loaded: bool,
+    blocked: bool,
+    entries: Vec<Json>,
+    reader: Option<Reader>,
+}
+
+impl Intake {
+    fn open(&mut self, directory: &str) -> bool {
+        if !self.loaded {
+            self.loaded = true;
+            match requests(directory) {
+                Some(list) => self.entries = list,
+                None => self.blocked = true,
+            }
+        }
+        !self.blocked
+    }
+
+    pub fn enqueue(&mut self, directory: &str, root: &str, attempt: &Json) {
+        if !self.open(directory) || self.entries.iter().any(|r| r.get("root").text() == root &&
+            r.get("bot").text() == attempt.get("bot").text() && r.get("id").text() == attempt.get("id").text()) { return; }
+        self.entries.push(request(root, attempt));
+        self.blocked = !save(directory, &self.entries);
+    }
+
+    pub fn advance(&mut self, directory: &str, records: &[Json]) -> Option<Vec<Json>> {
+        if !self.open(directory) { return None; }
+        let job = self.entries.first()?;
+        if self.reader.is_none() { self.reader = Reader::start(job, records); }
+        let reader = self.reader.as_mut()?;
+        match reader.rx.try_recv() {
+            Ok(Packet::Finished) => return self.reader.take().map(|r| r.rows),
+            Ok(Packet::Batch(batch)) => {
+                if reader.process(directory, job, batch, records).is_none() { self.reader = None; }
+            }
+            Err(TryRecvError::Disconnected) => self.reader = None,
+            Err(TryRecvError::Empty) => {}
+        }
+        None
+    }
+
+    pub fn commit(&mut self, directory: &str) {
+        self.entries.remove(0);
+        self.blocked = !save(directory, &self.entries);
+    }
+}
+
+#[test]
+fn only_scan_inputs_are_journaled() {
+    let attempt = Json::parse(r#"{"id":"one","bot":"test","prompt":"private","config":{"label":"private","files":{"publish":["notes/","../private"]}},"skip_files":["notes/a.txt","../private"]}"#).unwrap();
+    let row = request("bots/test", &attempt);
+    assert!(!row.stringify().contains("private"));
+    assert_eq!(row.get("config").get("files").get("publish").list()[0].text(), "notes");
+    assert_eq!(row.get("skip_files").list()[0].text(), "notes/a.txt");
 }

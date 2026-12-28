@@ -24,7 +24,37 @@ TABLES = {
     "imports": "source TEXT NOT NULL,external_id TEXT NOT NULL,phase TEXT NOT NULL,meeting_id TEXT,PRIMARY KEY(source,external_id)",
     "close_transcript_pending": "resource_type TEXT NOT NULL,external_id TEXT NOT NULL,created TEXT NOT NULL,last_checked TEXT NOT NULL,PRIMARY KEY(resource_type,external_id)",
 }
+FILE_TABLES = {
+    "file_outbox": ("key TEXT PRIMARY KEY,bot TEXT NOT NULL,attempt_id TEXT NOT NULL,root TEXT NOT NULL,"
+                    "rel TEXT NOT NULL,digest TEXT NOT NULL,commit_sha TEXT NOT NULL DEFAULT '',"
+                    "phase TEXT NOT NULL DEFAULT 'pending',tries INTEGER NOT NULL DEFAULT 0,"
+                    "error TEXT NOT NULL DEFAULT '',created REAL NOT NULL"),
+    "file_published": "bot TEXT NOT NULL,rel TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(bot,rel)",
+    "file_times": "key TEXT PRIMARY KEY,modified REAL NOT NULL",
+    "file_dated": "bot TEXT NOT NULL,rel TEXT NOT NULL,PRIMARY KEY(bot,rel)",
+    "file_refused": "bot TEXT NOT NULL,rel TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(bot,rel,reason)",
+}
 SQL = {
+    "file-present": "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_outbox'",
+    "file-refuse": "INSERT OR IGNORE INTO file_refused(bot,rel,reason) VALUES(?,?,?)",
+    "file-new": "SELECT changes() AS inserted",
+    "file-clear": "DELETE FROM file_refused WHERE bot=? AND rel=?",
+    "file-seen": ("SELECT 1 FROM file_published p JOIN file_dated d USING(bot,rel) "
+                  "WHERE p.bot=? AND p.rel=? AND p.digest=? UNION SELECT 1 FROM file_outbox WHERE key=?"),
+    "file-queued": ("SELECT o.key,o.bot,o.attempt_id AS attempt,o.root,o.rel AS path,o.digest,"
+                    "o.commit_sha,o.tries,CAST(coalesce(t.modified,0) AS INTEGER) AS modified,"
+                    "CAST(round(coalesce(t.modified,0)*1000) AS INTEGER) AS modified_ms "
+                    "FROM file_outbox o LEFT JOIN file_times t USING(key) "
+                    "WHERE o.phase='pending' ORDER BY o.created,o.rowid LIMIT 2001"),
+    "file-add": ("INSERT OR IGNORE INTO file_outbox(key,bot,attempt_id,root,rel,digest,commit_sha,created) "
+                 "VALUES(?,?,?,?,?,?,?,?)"),
+    "file-time": "INSERT OR IGNORE INTO file_times(key,modified) VALUES(?,?)",
+    "file-phase": ("UPDATE file_outbox SET phase=?1,tries=max(tries,?2),"
+                   "error=CASE WHEN ?1='pending' AND tries>=?2 THEN error ELSE ?3 END "
+                   "WHERE key=?4 AND bot=?5 AND rel=?6 AND digest=?7 AND phase='pending'"),
+    "file-replaced": "UPDATE file_outbox SET phase='stale',error='superseded' WHERE key=? AND phase='pending'",
+    "file-published": "INSERT OR REPLACE INTO file_published(bot,rel,digest) VALUES(?,?,?)",
+    "file-dated": "INSERT OR IGNORE INTO file_dated(bot,rel) VALUES(?,?)",
     "stderr-store": ("INSERT INTO attempt_stderr(attempt_id,tail) VALUES(?,?) "
                      "ON CONFLICT(attempt_id) DO UPDATE SET revision=revision+1,tail=excluded.tail,"
                      "updated=CURRENT_TIMESTAMP WHERE attempt_stderr.tail!=excluded.tail"),
@@ -144,14 +174,17 @@ def action(root, req, writer=None):
             if statements == [["compact", []]]:
                 db.execute("VACUUM")
                 return {"rows": []}
-            if statements == [["schema", []]]:
-                db.execute("PRAGMA journal_mode=WAL")
+            if statements in ([["schema", []]], [["file-schema", []]]):
+                files = statements[0][0] == "file-schema"
+                if not files:
+                    db.execute("PRAGMA journal_mode=WAL")
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    for name, columns in TABLES.items():
+                    for name, columns in (FILE_TABLES if files else TABLES).items():
                         db.execute(f"CREATE TABLE IF NOT EXISTS {name}({columns})")
-                    db.execute("CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1) "
-                               "WHERE phase NOT IN ('synced','historical')")
+                    if not files:
+                        db.execute("CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1) "
+                                   "WHERE phase NOT IN ('synced','historical')")
                 return {"rows": []}
             with db:
                 for name, params in statements:

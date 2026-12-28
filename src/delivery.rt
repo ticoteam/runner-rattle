@@ -191,6 +191,7 @@ impl Outbox {
     }
 
     pub fn shown(&self) -> bool { self.shown }
+    pub fn events_drained(&self) -> bool { self.rows.is_empty() }
 
     pub fn last_seq(&self) -> u64 {
         self.ack + self.rows.len() as u64

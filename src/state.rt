@@ -2,6 +2,7 @@
 //! to a closed set of statements and returns rows from the last statement.
 pub mod continuity;
 pub mod diagnostics;
+pub mod artifacts;
 mod imports;
 mod recovery;
 pub use imports::{close_pending, import_cursor, import_phase};

@@ -170,10 +170,10 @@ fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let task = f.get("task_id").text();
     match f.get("subtype").text() {
         "init" => {
+            if h.confirmed || f.get("session_id").text().trim().is_empty() { return; }
             h.session = f.get("session_id").text().to_string();
-            if !h.session.is_empty() {
-                emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
-            }
+            h.confirmed = true;
+            emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
         }
         "task_started" => {
             h.children.set(task, s(id));

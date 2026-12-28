@@ -4,6 +4,7 @@ import hashlib
 from http.server import ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -209,6 +210,19 @@ def synchronize(root, work):
     before = fixture(root, op="inspect", repositories=[repo])
     assert before["rows"][0]["state"] == "cloning" and not (work/"bases").exists()
     synced = check(100)
+    if synced["rows"][0]["state"] != "ready":
+        # Generated repositories only. Keep values, subsections and paths
+        # out of the diagnostic even if a Git release changes its defaults.
+        for role, path in (("source", source / ".git/config"),
+                           ("mirror", work / "mirrors/demo__runner/config"),
+                           ("base", work / "bases/demo__runner/.git/config")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            keys = []
+            for line in path.read_text().splitlines():
+                match = re.match(r"^\s*(\[?[a-zA-Z][a-zA-Z0-9-]{0,40})(?:\s|\]|=)", line)
+                keys.append(match[1] if match else "?")
+            print("generated git config", role, oct(path.stat().st_mode & 0o777), keys, flush=True)
     assert synced["selected"] == "demo/runner" and synced["rows"][0]["state"] == "ready", synced
     assert set(synced["rows"][0]) == {"state", "full_name", "size_mb", "last_fetch"}
     base, mirror = work/"bases/demo__runner", work/"mirrors/demo__runner"

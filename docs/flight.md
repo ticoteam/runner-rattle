@@ -20,3 +20,9 @@ At 12:25 UTC I added a separate writer for engine telemetry, limited to 4096 pen
 ## Remaining limits
 
 [Diagnostic run 52294826736](https://github.com/ticoteam/runner-rattle/actions/runs/52294826736) passed shutdown and process counter checks. Checked Rattle verification remains open. A failed writer start falls back to synchronous writes. Saturation, abrupt crash recovery, resource figures for children of the external supervisor, all per-turn facts, richer git and heartbeat diagnostics and exact CLI wording remain open. Masking handles supplied values, selected encodings and a conservative set of private line patterns. Dynamic codes, UTF-16 byte streams, workspace rewrites and comprehensive recognition of unknown values are unverified or absent. Keep all examples synthetic.
+
+## Provider stream capture
+
+A synthetic claim may opt in with `config.capture_stream` set to `on`. The worker creates a private file for that attempt and records provider attachment, incoming and outgoing frames with elapsed milliseconds. The capture redacts configured synthetic masks in the raw text and decoded JSON. It reserves 100,000 bytes for omission notices beyond a 5,000,000 byte budget. A lost lease discards the trace. An ordinary finish submits it to the loopback capture endpoint once and removes the file. There is no durable retry for this diagnostic. On another opt-in attempt, ordinary single-link trace files older than seven days are eligible for removal.
+
+[Stream fixtures](../tests/flight/stream.py) cover opt-in, redaction, the byte boundary and an endpoint refusal. [Pipe fixtures](../tests/pipes.py) check the separate provider record bound. Pipe decoding and the synthetic HTTP receiver are outside the proof boundary.

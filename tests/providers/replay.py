@@ -442,6 +442,62 @@ def native_goals(program, provider):
         compare(host.events[-1]["kind"], "turn_completed", "clear fallback")
 
 
+def native_controls(program, case):
+    if case in ("antigravity", "pi"):
+        with fake(program, case) as host:
+            host.send("turn", prompt="not sent", goal=dict(action="set", objective="demo"))
+            check(not host.frames and not host.args, "unsupported goal spawned")
+            compare(host.events[0]["kind"], "turn_failed", "unsupported goal")
+            host.send("turn", prompt="task prompt", goal=dict(action="task", objective="demo"))
+            check(len(host.args) == 1, "ordinary task omitted")
+        return
+    if case == "pi_command":
+        with fake(program, "pi") as host:
+            host.send("turn", prompt=" /compact  ", command=True)
+            compare(host.frames[-1]["type"], "compact", "Pi native compact")
+        return
+    commands = {"custom": "/review only staged files", "compact": " /compact keep notes ",
+                "ordinary": "/review", "unknown": "/model test"}
+    with fake(program, "codex") as host:
+        if case in ("unsupported", "managed"):
+            host.send("turn", prompt="ordinary task", goal=dict(action="task", objective="demo"))
+        else:
+            host.send("turn", prompt=commands.get(case, "/review"), command=case != "ordinary")
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="demo"))
+        frame = host.frames[-1]
+        if case in ("unsupported", "managed"):
+            compare(frame["method"], "thread/goal/set", "task objective")
+            error = "unsupported operation" if case == "unsupported" else (
+                "invalid value for `sandbox_mode`: `WorkspaceWrite { roots: [marker] }` is not in the allowed set [ReadOnly]")
+            host.incoming(dict(id=frame["id"], error=dict(message=error)))
+            if case == "managed":
+                check(not any(r["method"] == "turn/start" for r in host.frames), "policy retried")
+                compare(host.events[-1]["code"], "codex_requirements", "managed task refusal")
+            else:
+                compare(host.frames[-1]["method"], "turn/start", "unsupported goal fallback")
+                compare(host.frames[-1]["params"]["input"][0]["text"], "ordinary task", "task body")
+            return
+        if case in ("ordinary", "unknown"):
+            compare(frame["method"], "turn/start", "ordinary command text")
+            compare(frame["params"]["input"][0]["text"], commands[case], "prompt unchanged")
+            return
+        if case == "compact":
+            host.ack("thread/compact/start")
+            compare(host.events[-1]["kind"], "turn_completed", "command waits only for RPC")
+            return
+        target = dict(type="custom", instructions="only staged files") if case == "custom" else dict(
+            type="uncommittedChanges")
+        compare(frame["params"], dict(threadId="demo", target=target), "review target")
+        host.ack("review/start", turn={} if case == "missing" else dict(id="review"))
+        if case == "missing":
+            compare(host.events[-1]["kind"], "turn_failed", "review without id")
+            return
+        host.incoming(dict(method="turn/completed", params=dict(
+            threadId="demo", turn=dict(id="review", status="completed"))))
+        compare(host.events[-1]["kind"], "turn_completed", "review completion")
+
+
 def skill_root(program, provider):
     stage = "state-test/skill-sessions/bot-sample"
     with fake(program, provider, skills_dir=stage) as host:
@@ -913,6 +969,9 @@ def main(program, fixtures=None):
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
+    cases += [("native_controls/" + k, native_controls, k) for k in
+              ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
+               "managed", "review", "missing")]
     cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
     cases += [("codex/compact/" + k, codex_compact, k) for k in
               ("early", "item", "interrupted", "timeout", "exit")]

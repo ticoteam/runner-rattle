@@ -1,0 +1,108 @@
+//! A fresh thread can be provisional at /started. Keep the old receipt
+//! until its replacement is confirmed. At most one advisory update follows
+//! the local commit, independent of the stream's terminal outcome.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::sessions;
+
+#[derive(Default)]
+pub struct Threads {
+    previous: String,
+    fresh: bool,
+    confirmed: bool,
+    notify: String,
+    pending: Option<Call>,
+}
+
+impl Threads {
+    pub fn told<'a>(&'a self, candidate: &'a str) -> &'a str {
+        if self.fresh && !self.previous.is_empty() { &self.previous } else { candidate }
+    }
+
+    pub fn confirmed(&mut self, session: &str, announced: &str) {
+        if self.confirmed || !self.fresh || session.is_empty() { return; }
+        self.confirmed = true;
+        if !announced.is_empty() && announced != session && session.chars().count() <= 200 {
+            self.notify = session.to_string();
+        }
+    }
+}
+
+impl Worker {
+    pub fn prepare_thread(&mut self, provider: &str, open: &mut Json) -> Result<(), String> {
+        open.remove("fork_from");
+        let a = &mut self.attempt;
+        a.remove("_save_release");
+        let release = sessions::release(a);
+        if release {
+            let mut inspect = a.clone();
+            inspect.remove("fork_thread");
+            inspect.remove("fresh_session");
+            crate::state::continuity::restore(&inspect, &self.directory)?;
+            if sessions::record(&inspect, &self.directory).get("session").text().is_empty() {
+                // The task has no thread to displace. Its first released
+                // turn becomes the task's own conversation on confirmation.
+                a.set("_save_release", Json::Flag(true));
+            }
+            let fork = a.get("fork_thread").text();
+            if !fork.is_empty() && provider == "claude" {
+                if fork.starts_with('-') || fork.len() > 200 || !fork.bytes().all(|c|
+                    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':')) {
+                    return Err("invalid fork thread".to_string());
+                }
+                open.set("fork_from", Json::string(fork));
+            }
+        } else {
+            crate::state::continuity::restore(a, &self.directory)?;
+        }
+        self.threads.fresh = a.get("attempt_thread").flag() &&
+            matches!(provider, "claude" | "codex" | "pi") && !self.voice.enabled() &&
+            !a.get("fallback_side").flag() && !sessions::side(a) &&
+            a.get("continue_thread").text().is_empty() && sessions::reusable(a) &&
+            (sessions::session(a, &self.directory).is_empty() || !self.recovery.replacement.is_empty());
+        if self.threads.fresh {
+            self.threads.previous = sessions::record(a, &self.directory).get("session").text().to_string();
+        }
+        Ok(())
+    }
+
+    // This request only informs the task of an already-saved id. A failure
+    // is harmless since the next start names the saved thread again.
+    pub fn poll_thread(&mut self, hub: &Hub, permitted: bool) -> bool {
+        let state = &mut self.threads;
+        if !permitted || self.sealed {
+            state.pending = None;
+            state.notify.clear();
+            return false;
+        }
+        if !state.notify.is_empty() {
+            let mut body = Json::new();
+            body.set("thread_id", Json::Text(std::mem::take(&mut state.notify)));
+            let aid = &self.aid;
+            state.pending = Some(hub.send(&format!("attempts/{aid}/thread"),
+                &format!("thread:{aid}"), &body.stringify()));
+        }
+        if let Some(request) = &mut state.pending {
+            if request.poll().is_none() { return true; }
+            state.pending = None;
+        }
+        false
+    }
+}
+
+#[test]
+fn thread_confirmation_is_once_and_only_for_a_change() {
+    let mut state = Threads::default();
+    state.previous = "previous".to_string();
+    assert_eq!(state.told("reserved"), "reserved");
+    state.fresh = true;
+    assert_eq!(state.told("reserved"), "previous");
+    state.confirmed("", "previous");
+    state.confirmed("new", "previous");
+    state.confirmed("late", "previous");
+    assert_eq!(state.notify, "new");
+    let mut same = Threads::default();
+    same.fresh = true;
+    same.confirmed("first", "first");
+    same.confirmed("late", "first");
+    assert!(same.notify.is_empty());
+}

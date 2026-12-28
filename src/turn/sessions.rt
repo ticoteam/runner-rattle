@@ -43,10 +43,16 @@ pub fn compact_first(a: &Json) -> bool {
     yes(a.get("compact_first")) || yes(a.get("config").get("compact_first"))
 }
 
+pub fn release(a: &Json) -> bool {
+    (yes(a.get("fresh_session")) || !text(a, "fork_thread").is_empty()) &&
+        text(a, "continue_thread").is_empty() && !side(a) && !yes(a.get("fallback_side")) &&
+        !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
+}
+
 pub fn reusable(a: &Json) -> bool {
     if personal(a) && owner(a).is_empty() { return false; }
-    !relationship(a) && !page(a) && !yes(a.get("fresh_session")) &&
-        !yes(a.get("fork_thread")) && (!yes(a.get("fallback_side")) || side(a)) &&
+    !relationship(a) && !page(a) && (!release(a) || a.get("_save_release").flag()) &&
+        (!yes(a.get("fallback_side")) || side(a)) &&
         !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
 }
 
@@ -144,6 +150,7 @@ pub fn can_import(a: &Json, dir: &str) -> Result<bool, String> {
 }
 
 pub fn session(a: &Json, dir: &str) -> String {
+    if release(a) { return String::new(); }
     if side(a) && compact_first(a) && text(a, "continue_thread").is_empty() { return String::new(); }
     let saved = record(a, dir);
     if !text(&saved, "refused").is_empty() { return String::new(); }

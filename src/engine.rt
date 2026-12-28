@@ -2,6 +2,8 @@
 //! progress independently of the child stream and of other attempts.
 mod worker;
 mod admission;
+mod capture;
+mod thread;
 mod timings;
 mod resume;
 mod capacity;
@@ -204,7 +206,8 @@ impl Engine {
         }
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
         for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
-            "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at"] {
+            "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at",
+            "attempt_thread"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         let aid = attempt.get("id").text();
@@ -553,7 +556,8 @@ impl Engine {
                     w.poll_goal(now, &self.hub, permitted && !w.interrupted);
                 }
                 let input_pending = w.settle_inputs(now, &self.hub, permitted);
-                if input_pending {
+                let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted);
+                if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
                     // Continue lease and upload work until control delivery settles.
                 } else if w.fallback.is_some() && permitted && !w.interrupted {
                     // A fallback retains the acknowledged server place. Only
@@ -572,6 +576,7 @@ impl Engine {
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     let finished = w.finish(now, park)?;
+                    w.stream.submit(&self.hub, &w.aid, s.get("lost").flag());
                     if w.completion.get("outcome").text() == "completed" &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
                         self.services.completed(&self.config, &w.attempt);

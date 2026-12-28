@@ -9,6 +9,7 @@ The Rattle scheduler in [src/engine.rt](src/engine.rt) owns admission, lease ren
 | Question | Where to look |
 | --- | --- |
 | What has run and what remains unknown? | [Development log](docs/development.md) and [inventory methodology](docs/coverage.md) |
+| What did the external process helpers cost? | [Resource accounting and concurrent child measurements](docs/performance.md) |
 | Which contracts and tests define parity? | [Comparison](COMPARISON.md), [wire evidence](docs/wire.md), [lifecycle models](docs/lifecycle.md) and [delivery](docs/delivery.md) |
 | Where are the proof obligations and fixture boundaries? | [Proofs](docs/proofs.md), [Linux process control](docs/processes.md), [health](docs/health.md), [isolation](docs/isolation.md) and [background work](docs/afterwatch.md) |
 | What is supported in this environment? | [Manifests](docs/manifest.md), [turns](docs/turn.md), [worktrees](docs/worktrees.md), [services](docs/services.md) and [flight diagnostics](docs/flight.md) |

@@ -2,6 +2,7 @@
 //! metadata only. Read and hash a candidate again before sending its bytes.
 use crate::{engine::safe, hub::{Call, Hub, Reply}, json::Json, process};
 use super::{archive, files};
+use crate::state::artifacts as storage;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -19,9 +20,8 @@ fn contains(root: &str, location: &str) -> bool {
     root.split('/').filter(|s| *s != ".").all(|part| parts.next() == Some(part))
 }
 
-// Cleanup cannot assume an unreadable outbox is empty. Only the private
-// synthetic ledger is consulted, and relative names are compared by path
-// components so "bot-a" and "bot-abc" cannot block one another.
+// Keep an unreadable queue. Compare relative path components so "bot-a"
+// and "bot-abc" cannot block one another.
 pub fn pending_under(config: &Json, root: &str) -> bool {
     if !config.get("synthetic_files").flag() { return false; }
     let id = config.get("runner_id").text();
@@ -31,17 +31,29 @@ pub fn pending_under(config: &Json, root: &str) -> bool {
     }
     if intake::pending(&format!("state-{id}"), root) { return true; }
     let mut outbox = Outbox::default();
-    if !outbox.load(config) { return true; }
+    if !outbox.read(config) { return true; }
+    let directory = &outbox.directory;
+    if storage::available(directory) {
+        let Ok(rows) = storage::pending(directory, false) else { return true };
+        outbox.records.extend(rows);
+    } else if fs::symlink_metadata(format!("{directory}/runner.sqlite")).is_ok() {
+        return true;
+    }
     outbox.records.iter().any(|row| {
         if !matches!(row.get("phase").text(), "date" | "upload" | "report") { return false; }
         let saved = checkout(config, row);
-        !files::relative(&saved) || contains(root, &format!("{saved}/{}", row.get("path").text()))
+        !files::relative(&saved) || !document(row.get("path").text()) ||
+            contains(root, &format!("{saved}/{}", row.get("path").text()))
     })
 }
 
 fn digest(data: &[u8]) -> Option<String> {
+    digest_encoded(archive::encode(data))
+}
+
+fn digest_encoded(encoded: String) -> Option<String> {
     let mut request = Json::op("sha256");
-    request.set("base64", Json::Text(archive::encode(data)));
+    request.set("base64", Json::Text(encoded));
     let reply = process::exchange(&request).ok()?;
     let value = reply.get("hex").text();
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
@@ -49,39 +61,70 @@ fn digest(data: &[u8]) -> Option<String> {
 }
 
 fn component(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 200 && !name.starts_with('.') && !name.ends_with('.')
+    leaf(name) && !name.starts_with('.') && !name.ends_with('.')
+}
+
+fn leaf(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 200 && name != "." && name != ".DS_Store"
         && name == name.trim() && !name.contains("..")
         && name.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
 }
 
 fn document(path: &str) -> bool {
-    if !path.split('/').all(component) { return false; }
-    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    let suffix = name.rsplit('.').next().unwrap_or("");
-    if !matches!(suffix, "pdf" | "md" | "txt" | "csv" | "json" | "jpg" | "jpeg" | "png" |
-        "svg" | "webp" | "html" | "docx" | "pptx" | "mp4") { return false; }
-    let compact: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    !["secret", "credential", "passwd", "password", "apikey", "privatekey",
-      "idrsa", "ided25519", "netrc", "kubeconfig"].iter().any(|s| compact.contains(*s))
+    eligible(path).is_ok()
 }
 
-fn read(root: &str, path: &str) -> Option<(Vec<u8>, u64)> {
-    if !document(path) { return None; }
+fn eligible(path: &str) -> Result<(), &'static str> {
+    let mut parts = path.rsplit('/');
+    let base = parts.next().unwrap_or("");
+    if !leaf(base) || !parts.all(component) { return Err("unsafe path"); }
+    let name = base.trim_end_matches('.').to_ascii_lowercase();
+    let suffix = name.trim_start_matches('.').rsplit_once('.').map(|p| p.1).unwrap_or("");
+    let compact: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if name.starts_with(".env") || matches!(suffix, "pem" | "key" | "p12" | "pfx" | "keystore" | "jks") ||
+        ["secret", "credential", "passwd", "password", "apikey", "privatekey",
+         "idrsa", "ided25519", "netrc", "npmrc", "pypirc", "kubeconfig"].iter().any(|s| compact.contains(*s)) {
+        return Err("credential-like name");
+    }
+    if matches!(suffix, "pdf" | "md" | "txt" | "csv" | "json" | "jpg" | "jpeg" | "png" |
+        "svg" | "webp" | "html" | "docx" | "pptx" | "mp4" | "py" | "srt" | "bin" | "xlsx" |
+        "tsv" | "xml" | "rtf" | "gif" | "wav" | "mp3" | "webm" | "mov" | "odt" | "ods" |
+        "parquet" | "log" | "tex" | "sql" | "ipynb" | "jsonl") ||
+        matches!(name.as_str(), ".gitignore" | ".editorconfig" | "makefile" | "readme" | "license") {
+        return Ok(());
+    }
+    if suffix.is_empty() && !name.starts_with('.') { return Ok(()); }
+    Err("program or unsupported type")
+}
+
+fn read(root: &str, path: &str) -> Result<(Vec<u8>, u64), &'static str> {
+    eligible(path)?;
     let file = format!("{root}/{path}");
-    if !files::file(&file) { return None; }
-    let handle = OpenOptions::new().read(true).custom_flags(0x20000 | 0x800).open(&file).ok()?;
-    let meta = handle.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() == 0 || meta.len() > MAX { return None; }
+    if !files::safe(root, false) ||
+        path.rfind('/').is_some_and(|i| !files::safe(&format!("{root}/{}", &path[..i]), false)) {
+        return Err("unsafe parent directory");
+    }
+    let kind = fs::symlink_metadata(&file).map_err(|_| "unavailable file")?.file_type();
+    if kind.is_symlink() { return Err("symbolic link"); }
+    if !kind.is_file() { return Err("not a regular file"); }
+    let handle = OpenOptions::new().read(true).custom_flags(0x20000 | 0x800).open(&file).map_err(|_| "unreadable file")?;
+    let meta = handle.metadata().map_err(|_| "unavailable metadata")?;
+    if !meta.is_file() { return Err("not a regular file"); }
+    if meta.nlink() != 1 { return Err("multiple hard links"); }
+    if meta.len() == 0 { return Err("empty file"); }
+    if meta.len() > MAX { return Err("larger than 25 MiB"); }
     let mut data = Vec::new();
-    handle.take(MAX + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 != meta.len() || data.starts_with(b"#!") || data.starts_with(b"MZ") ||
-        data.starts_with(b"\x7fELF") { return None; }
+    handle.take(MAX + 1).read_to_end(&mut data).map_err(|_| "read failed")?;
+    if data.len() as u64 != meta.len() { return Err("size changed"); }
+    let name = path.rsplit('/').next().unwrap_or("").trim_end_matches('.');
+    if data.starts_with(b"#!") && !name.trim_start_matches('.').contains('.') { return Err("script"); }
+    if data.starts_with(b"\x7fELF") { return Err("executable signature"); }
     if data.len() >= 4 {
         let magic = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         if matches!(magic, 0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe |
-            0xcafebabe | 0xcafebabf | 0xbfbafeca) { return None; }
+            0xcafebabe | 0xcafebabf | 0xbfbafeca) { return Err("executable signature"); }
     }
-    Some((data, meta.mtime().max(0) as u64))
+    Ok((data, meta.mtime().max(0) as u64))
 }
 
 fn walk(root: &str, path: &str, left: &mut usize, found: &mut Vec<String>) {
@@ -95,7 +138,7 @@ fn walk(root: &str, path: &str, left: &mut usize, found: &mut Vec<String>) {
         let Ok(file) = item else { continue };
         let name = file.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !component(name) { continue; }
+        if !leaf(name) { continue; }
         let rel = format!("{path}/{name}");
         if files::safe(&format!("{root}/{rel}"), false) { walk(root, &rel, left, found); }
         else { found.push(rel); }
@@ -118,15 +161,11 @@ fn candidates(root: &str, attempt: &Json) -> Vec<String> {
     found
 }
 
-fn ordered(root: &str, attempt: &Json, records: &[Json]) -> Vec<String> {
+fn ordered(root: &str, attempt: &Json, previous: &[String]) -> Vec<String> {
     let mut ranked = Vec::new();
-    let bot = attempt.get("bot").text();
     for path in candidates(root, attempt) {
-        if !document(&path) { continue; }
         let Ok(meta) = fs::symlink_metadata(format!("{root}/{path}")) else { continue };
-        if !meta.is_file() || meta.nlink() != 1 { continue; }
-        let seen = records.iter().any(|r| r.get("bot").text() == bot &&
-            r.get("path").text() == path && matches!(r.get("phase").text(), "done" | "failed"));
+        let seen = previous.contains(&path);
         ranked.push((seen, meta.mtime().saturating_neg(), meta.mtime_nsec().saturating_neg(), path));
     }
     ranked.sort();
@@ -163,6 +202,16 @@ impl History {
         let info = git(root, &["rev-list", "-1", "--timestamp", "HEAD", "--", &literal])?;
         info.split_whitespace().next()?.parse::<u64>().ok()
     }
+
+    // The fixture hint only permits a local history check. Require a
+    // configured upstream that actually contains HEAD.
+    fn pushed(&self, root: &str) -> Option<String> {
+        if git(root, &["rev-list", "--count", "@{u}..HEAD"])?.trim() != "0" { return None; }
+        let sha = git(root, &["rev-parse", "HEAD"])?;
+        let sha = sha.trim();
+        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        Some(sha.to_string())
+    }
 }
 
 fn escape(text: &str) -> String {
@@ -180,14 +229,19 @@ fn endpoint(row: &Json) -> String {
     let base = path.rsplit('/').next().unwrap_or("");
     let mut route = format!("files/uploads?bot={}&attempt={}&path={}&name={}",
         escape(row.get("bot").text()), escape(row.get("attempt").text()), escape(path), escape(base));
-    let time = row.get("modified").number();
-    if time > 0 { route.push_str(&format!("&modified={time}.000")); }
+    let commit = row.get("commit_sha").text();
+    if !commit.is_empty() { route.push_str(&format!("&commit={}", escape(commit))); }
+    let time = if row.has("modified_ms") { row.get("modified_ms").number() }
+        else { row.get("modified").number().saturating_mul(1000) };
+    if time > 0 { route.push_str(&format!("&modified={}.{:03}", time / 1000, time % 1000)); }
     route
 }
 
 #[derive(Default)]
 pub struct Outbox {
+    intake: intake::Intake,
     directory: String,
+    mirror: Option<storage::Mirror>,
     blocked: bool,
     records: Vec<Json>,
     call: Option<Call>,
@@ -197,6 +251,40 @@ pub struct Outbox {
 
 impl Outbox {
     fn load(&mut self, config: &Json) -> bool {
+        if !self.directory.is_empty() { return !self.blocked && config.get("synthetic_files").flag(); }
+        if !self.read(config) { return false; }
+        if !storage::available(&self.directory) { return true; }
+        self.blocked = true;
+        let Ok(rows) = storage::pending(&self.directory, true) else { return false };
+        for row in rows {
+            let root = row.get("root").text();
+            let path = row.get("path").text();
+            let bot = row.get("bot").text();
+            let hash = row.get("digest").text();
+            let commit = row.get("commit_sha").text();
+            if !safe(bot) || !safe(row.get("attempt").text()) || !files::relative(root) ||
+                root == "." || !document(path) || hash.len() != 64 ||
+                !hash.bytes().all(|b| b.is_ascii_hexdigit()) ||
+                !(commit.is_empty() || (matches!(commit.len(), 40 | 64) &&
+                    commit.bytes().all(|b| b.is_ascii_hexdigit()))) { return false; }
+            let Some(name) = digest(path.as_bytes()) else { return false };
+            let expected = format!("file:{bot}:{}:{}", &name[..16], &hash[..32]);
+            let key = row.get("key").text();
+            if key != expected && key != format!("{expected}:t") { return false; }
+            if let Some(other) = self.records.iter_mut().find(|r| r.get("key").text() == key) {
+                if other.get("bot").text() != bot || other.get("path").text() != path ||
+                    other.get("digest").text() != hash { return false; }
+                if other.get("phase").text() == "date" { *other = row; }
+                else { other.set("queued", Json::Flag(true)); }
+            } else { self.records.push(row); }
+        }
+        self.mirror = Some(storage::Mirror::default());
+        self.blocked = false;
+        if !self.records.is_empty() { self.save(); }
+        !self.blocked
+    }
+
+    fn read(&mut self, config: &Json) -> bool {
         if self.blocked || !config.get("synthetic_files").flag() { return false; }
         if !self.directory.is_empty() { return true; }
         let id = config.get("runner_id").text();
@@ -226,6 +314,13 @@ impl Outbox {
     fn save(&mut self) {
         self.blocked = true;
         if !files::safe(&self.directory, false) { return; }
+        if self.mirror.is_some() {
+            for row in &mut self.records {
+                if matches!(row.get("phase").text(), "upload" | "failed" | "report") {
+                    row.set("queued", Json::Flag(true));
+                }
+            }
+        }
         let tmp = format!("{}/artifacts-{}.tmp", self.directory, std::process::id());
         let path = format!("{}/artifacts.json", self.directory);
         let content = Json::List(self.records.clone()).stringify();
@@ -233,6 +328,9 @@ impl Outbox {
         let Ok(mut file) = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp) else { return };
         if file.write_all(content.as_bytes()).is_ok() && file.sync_all().is_ok() &&
             fs::rename(&tmp, path).is_ok() && File::open(&self.directory).and_then(|f| f.sync_all()).is_ok() {
+            if let Some(mirror) = &mut self.mirror {
+                if mirror.save(&self.directory, &self.records).is_err() { return; }
+            }
             self.blocked = false;
         }
     }
@@ -245,30 +343,7 @@ impl Outbox {
         let root = files::repo(config, bot);
         if root == "." || !files::safe(&root, false) ||
             fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_ok() { return; }
-        let mut changes = 0;
-        let history = History::open(&root);
-        for path in ordered(&root, attempt, &self.records) {
-            if attempt.get("skip_files").list().iter().any(|p| p.text() == path) { continue; }
-            let Some((data, modified)) = read(&root, &path) else { continue };
-            let Some(hash) = digest(&data) else { continue };
-            if self.records.iter().any(|r| r.get("bot").text() == bot && r.get("path").text() == path &&
-                r.get("digest").text() == hash && r.get("phase").text() != "stale") { continue; }
-            let Some(name) = digest(path.as_bytes()) else { continue };
-            let time = history.as_ref().and_then(|git| git.date(&root, &path)).unwrap_or(modified);
-            let mut row = Json::new();
-            row.set("bot", Json::string(bot));
-            row.set("root", Json::string(&root));
-            row.set("attempt", Json::string(aid));
-            row.set("key", Json::Text(format!("file:{bot}:{}:{}:t", &name[..16], &hash[..32])));
-            row.set("digest", Json::Text(hash));
-            row.set("modified", if time > 0 { Json::uint(time) } else { Json::Null });
-            row.set("phase", Json::string("date"));
-            self.records.retain(|r| r.get("bot").text() != bot || r.get("path").text() != path);
-            row.set("path", Json::Text(path));
-            self.records.push(row);
-            changes += 1;
-        }
-        if changes > 0 { self.save(); }
+        self.intake.enqueue(&self.directory, &root, attempt);
     }
 
     fn answer(&mut self, reply: Reply, now: u64) {
@@ -305,13 +380,24 @@ impl Outbox {
     }
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64) {
-        if !self.load(config) || now < self.next { return; }
+        if !self.load(config) { return; }
         if let Some(call) = &mut self.call {
             let Some(reply) = call.poll() else { return };
             self.call = None;
             self.answer(reply, now);
             return;
         }
+        if let Some(rows) = self.intake.advance(&self.directory, &self.records) {
+            if !rows.is_empty() {
+                self.records.retain(|r| !rows.iter().any(|row| row.get("bot").text() == r.get("bot").text() &&
+                    row.get("path").text() == r.get("path").text()));
+                self.records.extend(rows);
+                self.save();
+                if self.blocked { return; }
+            }
+            self.intake.commit(&self.directory);
+        }
+        if now < self.next { return; }
         // Finish every date batch before transferring bytes. This keeps
         // the per-turn cap independent of the number of requests.
         let Some(index) = self.records.iter().position(|r| r.get("phase").text() == "date")
@@ -347,7 +433,7 @@ impl Outbox {
             let root = checkout(config, row);
             if root != "." && files::safe(&root, false) &&
                 fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_err() {
-                if let Some((bytes, _)) = read(&root, row.get("path").text()) {
+                if let Ok((bytes, _)) = read(&root, row.get("path").text()) {
                     if digest(&bytes).as_deref() == Some(row.get("digest").text()) {
                         self.active.push(key.to_string());
                         self.call = Some(hub.raw(&endpoint(row), key, &bytes));
@@ -370,5 +456,11 @@ fn artifact_names() {
         assert!(!document(invalid));
     }
     assert!(document("artifacts/page one.html"));
+    for name in [".gitignore", ".editorconfig", ".launch.srt", "notes.bin", "prod.env.md", "Makefile", "fit.py"] {
+        assert!(document(name));
+    }
+    for name in ["tool.exe.", "api_keys.csv", "id_ed25519.txt", "certificate.pem", "private.key", ".env.md", ".cache/report.pdf"] {
+        assert!(!document(name));
+    }
     assert_eq!(escape("reports/a+b #4"), "reports%2Fa%2Bb+%234");
 }

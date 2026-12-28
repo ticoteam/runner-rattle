@@ -37,6 +37,7 @@ pub struct Worker {
     pub next_start: u64,
     pub prepared_handle: Option<u64>,
     pub admission: super::admission::Admission,
+    pub threads: super::thread::Threads,
     pub next_input: u64,
     pub outbox: Outbox,
     pub upload: Option<Call>,
@@ -48,6 +49,7 @@ pub struct Worker {
     pub voice: super::voice::Voice,
     pub material: super::material::Material,
     pub diagnostic: super::diagnostics::Capture,
+    pub stream: super::capture::Stream,
     pub recovery: super::resume::Recovery,
     pub capacity: super::capacity::Capacity,
     pub fallback: Option<Json>,
@@ -79,11 +81,13 @@ impl Worker {
         let material = super::material::Material::new(&attempt);
         let diagnostic = super::diagnostics::Capture::new(&attempt);
         Ok(Worker {
+            stream: super::capture::Stream::new(&attempt, directory, recovering),
             timings: super::timings::Timings::new(),
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             prepared_handle: None,
             admission: super::admission::Admission::default(),
+            threads: super::thread::Threads::default(),
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
             recovery: super::resume::Recovery::default(),
@@ -104,6 +108,7 @@ impl Worker {
     }
 
     pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {
+        let tracing = self.stream.pending();
         if let Some(call) = &mut self.upload {
             let Some(reply) = call.poll() else { return };
             let shown = self.outbox.shown();
@@ -111,6 +116,7 @@ impl Worker {
             self.upload = None;
             if !shown && self.outbox.shown() { self.mark("first_delta_posted", now / 1000); }
         }
+        if tracing && self.outbox.events_drained() { return; }
         if let Some(req) = self.outbox.next(now, load, self.sealed) {
             self.upload = Some(hub.send(&req.path, &req.key, &req.body));
         }
@@ -140,7 +146,7 @@ impl Worker {
             "claude-code" | "claude_code" => "claude", "agy" => "antigravity",
             "" => "codex", other => other,
         };
-        crate::state::continuity::restore(&self.attempt, &self.directory)?;
+        self.prepare_thread(provider, &mut open)?;
         let session = if self.recovery.replacement.is_empty() { turn::session(&self.attempt, &self.directory) }
             else {
                 self.attempt.remove("after");
@@ -178,12 +184,14 @@ impl Worker {
         open.set("cwd", Json::string(&self.cwd));
         open.set("effort", open.get("reasoning_effort").clone());
         self.prepare_material(&mut open)?;
+        self.stream.attached(provider);
         self.handle(&open, now)?;
         self.host.restore_prompts(std::mem::take(&mut self.recovery.claude_steers));
         Ok(())
     }
 
     pub fn resume(&mut self, parked: Parked, now: u64) -> Result<(), String> {
+        self.stream.attached(self.attempt.get("config").get("runtime").text());
         crate::state::running(&self.directory, &self.aid)?;
         self.mark("started", now);
         self.timings.harness(true);
@@ -347,6 +355,10 @@ impl Worker {
                 }
                 "error" => return Err(action.get("error").text().to_string()),
                 _ => {
+                    if self.stream.enabled() && action.get("op").text() == "out" {
+                        let values = self.trace_masks();
+                        self.stream.frame("out", &action.get("frame").stringify(), &values);
+                    }
                     action.set("id", Json::string(&self.child));
                     action.set("cwd", Json::string(&self.cwd));
                     if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
@@ -394,6 +406,7 @@ impl Worker {
             }
             self.completion.set("thread_id", Json::string(session));
             crate::state::continuity::save(&self.attempt, &self.directory)?;
+            self.threads.confirmed(session, &self.admission.thread);
         }
         if self.exited && exit && !self.completion.has("outcome") {
             self.fail("child ended without a terminal event");

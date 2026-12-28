@@ -15,6 +15,7 @@ fn model(name: &str) -> &str {
 }
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    if h.command && h.prompt.trim() == "/compact" { h.prompt = "/compact".to_string(); }
     let level = match h.effort.as_str() {
         "high" => "high",
         "max" | "xhigh" => "max",

@@ -1,4 +1,8 @@
 {
+  "src/capture.rs:194": ["tests/flight/stream.py", "both sides of synthetic Pi IPC, JSON and text masking, refusal before completion"],
+  "src/capture.rs:241": ["tests/flight/stream.py", "one 5000001-byte provider line skipped, marker counted, later settlement retained"],
+  "src/lines.rs:89": ["tests/pipes.py", "adapter framing at CRLF, UTF-8 and upper bound with invalid stream termination"],
+  "src/reap.rs:294": ["tests/reap/run.py", "per-attempt Linux subreaper, adoption, recorded status, escalation and signal forwarding"],
   "src/playbook.rs:177": ["tests/turn/check.py", "Unicode ratios, ties and autojunk boundaries against Python SequenceMatcher"],
   "src/playbook.rs:195": ["tests/turn/check.py", "routine copies, automation migration, pointers and updated files"],
   "src/drive.rs:1413": ["tests/providers/capacity.py", "busy after tool use"],

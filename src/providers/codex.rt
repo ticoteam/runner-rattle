@@ -39,6 +39,22 @@ fn prompt(h: &mut Host, out: &mut Vec<Json>) {
 }
 
 fn begin_prompt(h: &mut Host, out: &mut Vec<Json>) {
+    if h.command {
+        let input = h.prompt.trim();
+        let (name, args) = input.split_once(' ').unwrap_or((input, ""));
+        let mut params = tag("threadId", &h.thread);
+        if name == "/compact" {
+            h.call(out, "thread/compact/start", params);
+            return;
+        }
+        if name == "/review" {
+            let target = if args.is_empty() { tag("type", "uncommittedChanges") }
+                else { obj(vec![("type", s("custom")), ("instructions", s(args))]) };
+            params.set("target", target);
+            h.call(out, "review/start", params);
+            return;
+        }
+    }
     if h.prompt == "/compact" {
         let params = tag("threadId", &h.thread);
         h.call(out, "thread/compact/start", params);
@@ -140,7 +156,18 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.call(out, "thread/goal/clear", params);
             return;
         }
-        publish(out, &h.thread, &h.turn, error(frame.get("error"), false));
+        let failed = error(frame.get("error"), false);
+        // The objective is also in the task prompt. Only a refused
+        // goal RPC can degrade to the plain turn. A managed policy
+        // refusal applies to every start and must not be tried twice.
+        if h.waiting == "thread/goal/set" && h.goal.get("action").text() == "task" &&
+            failed.get("code").text() != "codex_requirements" && !h.interrupted {
+            h.task_declined = true;
+            h.goal_active = false;
+            begin_prompt(h, out);
+            return;
+        }
+        publish(out, &h.thread, &h.turn, failed);
         h.active = false;
         h.stop(out, true);
         return;
@@ -176,12 +203,23 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
                 } else { prompt(h, out); }
             }
         }
-        "turn/start" => {
+        "turn/start" | "review/start" => {
             let id = result.get("turn").get("id").text();
+            if h.waiting == "review/start" && id.is_empty() {
+                publish(out, &h.thread, &h.turn, failure("review/start returned no turn id"));
+                h.active = false;
+                h.stop(out, true);
+                return;
+            }
             if !id.is_empty() { h.turn = id.to_string(); h.accepted_turn = true; }
             h.waiting.clear();
         }
-        "thread/goal/set" if h.goal_active => begin_prompt(h, out),
+        "thread/goal/set" if !matches!(h.goal.get("action").text(), "clear" | "pause") => begin_prompt(h, out),
+        "thread/compact/start" if h.command => {
+            h.waiting.clear();
+            h.active = false;
+            publish(out, &h.thread, &h.turn, obj(vec![("kind", s("turn_completed")), ("status", s("completed"))]));
+        }
         "thread/compact/start" => {
             h.waiting.clear();
             h.compact_since = Some(h.elapsed_ms);
@@ -530,7 +568,8 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.seen.clear();
             h.retry_since = None;
             h.answer.clear();
-        } else if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
+        } else if !id.is_empty() && (!h.active ||
+            (!matches!(h.waiting.as_str(), "turn/start" | "review/start") && id != h.turn.as_str())) { return; }
     }
     if !h.children.has(thread) && h.turn.as_str() == turn && progress {
         h.retry_since = None;

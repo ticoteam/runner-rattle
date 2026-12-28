@@ -1,0 +1,112 @@
+//! Optional publication tables in the disposable registration database.
+use super::{Json, query, statement, transaction};
+
+pub fn available(directory: &str) -> bool {
+    matches!(std::env::args().nth(1).as_deref(), Some("run" | "worktree" | "--disk-git")) &&
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() == "1" &&
+        std::fs::symlink_metadata(format!("{directory}/runner.sqlite")).is_ok()
+}
+
+fn local() -> Result<String, String> {
+    let base = std::env::current_dir().map_err(|_| "unknown fixture directory".to_string())?;
+    let name = base.to_str().ok_or("invalid fixture path".to_string())?;
+    if !name.starts_with("/tmp/runner-rattle-") || base.parent() != Some(std::path::Path::new("/tmp")) {
+        return Err("not a disposable fixture".to_string());
+    }
+    Ok(format!("{name}/"))
+}
+
+pub fn refused(directory: &str, bot: &str, path: &str, reason: &str) -> Result<bool, String> {
+    let answer = transaction(directory, vec![
+        statement("file-refuse", vec![Json::string(bot), Json::string(path), Json::string(reason)]),
+        statement("file-new", Vec::new()),
+    ])?;
+    Ok(answer.first().is_some_and(|r| r.get("inserted").number() == 1))
+}
+
+pub fn seen(directory: &str, bot: &str, path: &str, digest: &str, key: &str) -> Result<bool, String> {
+    let answer = transaction(directory, vec![
+        statement("file-clear", vec![Json::string(bot), Json::string(path)]),
+        statement("file-seen", vec![Json::string(bot), Json::string(path), Json::string(digest), Json::string(key)]),
+    ])?;
+    Ok(!answer.is_empty())
+}
+
+pub fn pending(directory: &str, initialize: bool) -> Result<Vec<Json>, String> {
+    let base = local()?;
+    if initialize {
+        query(directory, "file-schema", Vec::new())?;
+    } else if query(directory, "file-present", Vec::new())?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = query(directory, "file-queued", Vec::new())?;
+    if rows.len() > 2000 { return Err("too many queued artifacts".to_string()); }
+    for row in &mut rows {
+        let root = row.get("root").text();
+        let relative = root.strip_prefix(base.as_str()).unwrap_or(root);
+        if relative.starts_with('/') || relative.is_empty() {
+            return Err("artifact outside fixture".to_string());
+        }
+        let root = Json::string(relative);
+        row.set("root", root);
+        row.set("phase", Json::string("upload"));
+        row.set("queued", Json::Flag(true));
+    }
+    Ok(rows)
+}
+
+#[derive(Default)]
+pub struct Mirror {
+    written: Vec<(String, String, u64)>,
+}
+
+impl Mirror {
+    // The JSON stage is synced first. On restart the first pass repeats each
+    // transaction, filling any missing SQL rows without changing creation time.
+    pub fn save(&mut self, directory: &str, records: &[Json]) -> Result<(), String> {
+        let base = local()?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid clock".to_string())?.as_secs();
+        let mut changed = Vec::new();
+        let mut fresh = Vec::new();
+        for row in records {
+            let key = row.get("key").text();
+            let phase = row.get("phase").text();
+            let tries = row.get("tries").number();
+            if phase == "date" || (phase == "stale" && !row.get("queued").flag()) { continue; }
+            fresh.push((key.to_string(), phase.to_string(), tries));
+            if self.written.iter().any(|(k,p,t)| k == key && p == phase && *t == tries) { continue; }
+            let bot = row.get("bot").clone();
+            let path = row.get("path").clone();
+            let hash = row.get("digest").clone();
+            if row.get("queued").flag() {
+                let absolute = format!("{base}{}", row.get("root").text().trim_start_matches("./"));
+                changed.push(statement("file-add", vec![Json::string(key), bot.clone(), row.get("attempt").clone(),
+                    Json::Text(absolute), path.clone(), hash.clone(), Json::string(row.get("commit_sha").text()),
+                    Json::uint(now)]));
+                changed.push(statement("file-time", vec![Json::string(key), Json::uint(row.get("modified").number())]));
+                let (state, reason) = match phase {
+                    "upload" => ("pending", if tries == 0 { "" } else { "retry scheduled" }),
+                    "done" => ("done", ""),
+                    "failed" | "report" => ("failed", "upload refused"),
+                    "stale" => ("stale", "content changed or unavailable"),
+                    _ => return Err("invalid artifact phase".to_string()),
+                };
+                changed.push(statement("file-phase", vec![Json::string(state), Json::uint(tries),
+                    Json::string(reason), Json::string(key), bot.clone(), path.clone(), hash.clone()]));
+            }
+            if phase == "done" {
+                changed.push(statement("file-published", vec![bot.clone(), path.clone(), hash]));
+                changed.push(statement("file-dated", vec![bot, path]));
+            }
+        }
+        for (k, phase, _) in &self.written {
+            if phase == "upload" && !fresh.iter().any(|(key,_,_)| key == k) {
+                changed.push(statement("file-replaced", vec![Json::string(k)]));
+            }
+        }
+        if !changed.is_empty() { transaction(directory, changed)?; }
+        self.written = fresh;
+        Ok(())
+    }
+}

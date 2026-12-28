@@ -9,6 +9,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import supervisor
 
 assert __debug__ and os.environ["GITHUB_ACTIONS"] == "true"
+assert list(supervisor.records([b"a\r", b"\nb\n\nc\r\r\n", b"\xc3", b"\xa9"])) == ["a","b","","c\r","é"]
+assert list(supervisor.records([b"a"*50000, b"a"*50000, b"\n"], 100000)) == ["a"*100000]
+for bad in ([b"x"*100000, b"y\n"], [b"\xff\n"], [b"y"*100001]):
+    stream = supervisor.records([b"ok\n", *bad, b"extra\n"], 100000)
+    assert next(stream) == "ok"
+    try:
+        next(stream)
+        raise AssertionError("invalid fixture record accepted")
+    except ValueError:
+        assert not list(stream)
 with tempfile.TemporaryDirectory(prefix="runner-rattle-pipes-", dir="/tmp") as tmp:
     root = Path(tmp)
     fake = root / "fake"

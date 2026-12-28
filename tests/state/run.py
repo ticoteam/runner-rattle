@@ -15,6 +15,7 @@ import time
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
 from restart import PI, Endpoint, crash
+import artifacts
 
 assert __debug__
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
@@ -705,6 +706,7 @@ def exercise(root, hub, case):
 
 
 sqlite_release()
+artifacts.exercise(BINARY)
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 

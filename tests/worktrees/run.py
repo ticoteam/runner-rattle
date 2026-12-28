@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -123,6 +124,27 @@ def run(root):
         call("remove", "bot", ok=False)
         assert tree.is_dir()
     ledger.write_text(json.dumps([dict(pending, root=pending["root"] + "-other")]))
+    # Protect legacy SQL records even when the new ledger mentions a different
+    # checkout. A table with a missing column cannot prove cleanup is safe.
+    db = sqlite3.connect(ledger.parent / "runner.sqlite")
+    try:
+        db.execute("CREATE TABLE file_outbox(root TEXT)")
+        call("remove", "bot", ok=False)
+        assert tree.is_dir()
+        with db:
+            db.execute("DROP TABLE file_outbox")
+            db.execute("CREATE TABLE file_outbox(key TEXT PRIMARY KEY,bot,attempt_id,root,rel,"
+                       "digest,commit_sha,phase,tries,error,created)")
+            db.execute("CREATE TABLE file_times(key TEXT PRIMARY KEY,modified REAL)")
+            db.execute("INSERT INTO file_outbox VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (pending["key"], "bot", "original", str(root / pending["root"]), pending["path"],
+                        "0"*64, "", "pending", 1, "", 12))
+        call("remove", "bot", ok=False)
+        assert tree.is_dir()
+        with db:
+            db.execute("UPDATE file_outbox SET phase='done'")
+    finally:
+        db.close()
     git(tree, "update-index", "--assume-unchanged", "--", "tracked")
     (tree / "tracked").write_text("hidden edit")
     call("remove", "bot", ok=False)

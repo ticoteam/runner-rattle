@@ -38,6 +38,8 @@ pub struct Host {
     accepted_turn: bool,
     goal: Json,
     goal_active: bool,
+    command: bool,
+    task_declined: bool,
     codex_totals: Json,
     keeps_context: bool,
     instructions: String,
@@ -80,6 +82,7 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn task_declined(&self) -> bool { self.task_declined }
     pub fn prestart(&self) -> bool { self.prestart }
     pub fn prepared_id(&self) -> &str {
         if self.prestart && self.prepared && !self.closing { self.thread.as_str() } else { "" }
@@ -157,7 +160,7 @@ impl Host {
             closing: false, interrupted: false, active: false, confirmed: false,
             prestart: false, thread_requested: false, prepared: false, setup_since: None,
             steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
-            goal: Json::Null, goal_active: false, codex_totals: Json::new(),
+            goal: Json::Null, goal_active: false, command: false, task_declined: false, codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
@@ -184,6 +187,8 @@ impl Host {
         self.accepted_turn = false;
         self.goal = if req.has("goal") { req.get("goal").clone() }
             else if self.turns == 0 { self.config.get("goal").clone() } else { Json::Null };
+        self.command = req.get("command").flag();
+        self.task_declined = false;
         self.goal_active = self.goal.has("action") && !matches!(self.goal.get("action").text(), "pause" | "clear");
         self.acp_wait.clear();
         self.acp_answer = Json::Null;
@@ -394,6 +399,19 @@ fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     h.prepared = false;
     h.setup_since = None;
     h.begin(req);
+    if !matches!(h.provider.as_str(), "codex" | "claude") {
+        match h.goal.get("action").text() {
+            "task" => {
+                h.task_declined = true;
+                h.goal_active = false;
+            }
+            "" | "continue" => {}
+            _ => {
+                finish(h, out, failure("this harness has no native goals"));
+                return;
+            }
+        }
+    }
     let requested = req.get("effort").text();
     let changed = !requested.is_empty() && requested != h.effort.as_str();
     if changed { h.effort = requested.to_string(); }

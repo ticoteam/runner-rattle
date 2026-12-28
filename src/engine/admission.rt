@@ -136,7 +136,7 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
                     else if w.voice.enabled() { w.attempt.get("thread_id").text() }
                     else if let Some(p) = parked { p.host.session_id() }
                     else { w.host.prepared_id() };
-                w.admission.prepare(thread, actual, snapshot)?;
+                w.admission.prepare(w.threads.told(thread), actual, snapshot)?;
                 w.admission.gate = Gate::Sent;
             }
             Gate::Sent => {

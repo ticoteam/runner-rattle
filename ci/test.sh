@@ -17,6 +17,7 @@ python3 ci/resources.py models bash tests/lifecycle/run.sh "$bin" "$ref" || fail
 python3 ci/resources.py providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 python3 ci/resources.py children python3 tests/providers/children.py "$bin" || fail=1
 python3 ci/resources.py resume python3 tests/providers/restart.py "$bin" || fail=1
+python3 ci/resources.py threads python3 tests/providers/threads.py "$bin" || fail=1
 python3 ci/resources.py prompts python3 tests/providers/prompts.py "$bin" || fail=1
 python3 ci/resources.py side python3 tests/providers/side.py "$bin" || fail=1
 python3 ci/resources.py afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
@@ -33,6 +34,7 @@ python3 ci/resources.py negotiation python3 tests/negotiation.py "$bin" || fail=
 python3 ci/resources.py services bash tests/services/run.sh "$bin" || fail=1
 python3 ci/resources.py flight python3 tests/flight/check.py "$bin" || fail=1
 python3 ci/resources.py diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1
+python3 ci/resources.py capture python3 tests/flight/stream.py "$bin" || fail=1
 python3 ci/resources.py integrations python3 tests/integrations/check.py "$bin" || fail=1
 python3 ci/resources.py scenarios python3 tests/scenarios.py "$bin" || fail=1
 python3 ci/resources.py restart python3 tests/restart.py "$bin" || fail=1

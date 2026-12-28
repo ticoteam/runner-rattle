@@ -36,7 +36,9 @@ pub fn report(a: &Json, dir: &str, session: &str) -> Json {
     let resumed = !session.is_empty();
     row.set("kind", Json::string(if resumed { "resumed" } else { "new" }));
     let reason = if resumed { "" } else if a.get("fallback_side").flag() || sessions::side(a) { "fallback_side" }
-        else if yes(a.get("fork_thread")) { "forked" } else if yes(a.get("fresh_session")) { "fresh" }
+        else if sessions::release(a) && !text(a, "fork_thread").is_empty() &&
+            matches!(text(a.get("config"), "runtime"), "claude" | "claude-code" | "claude_code") { "forked" }
+        else if sessions::release(a) { "fresh" }
         else { present(text(&saved, "refused"), "none_saved") };
     row.set("why", if reason.is_empty() { Json::Null } else { Json::Text(reason.chars().take(60).collect()) });
     row.set("detail", if reason == "resume_failed" {

@@ -231,6 +231,21 @@ class Pipes:
             raise BlockingIOError("fixture stopped reading")
 
 
+def records(chunks, limit=64*1024*1024):
+    """Decode complete fixture records only. Bound even a missing newline."""
+    pending = bytearray()
+    for block in chunks:
+        for i, part in enumerate(block.split(b"\n")):
+            if i:
+                yield pending.removesuffix(b"\r").decode("utf8")
+                pending.clear()
+            if len(pending) + len(part) > limit:
+                raise ValueError("provider line exceeds limit")
+            pending.extend(part)
+    if pending:
+        yield pending.removesuffix(b"\r").decode("utf8")
+
+
 class Processes:
     def __init__(self, root, reaping=False):
         self.root = root
@@ -248,15 +263,12 @@ class Processes:
                         TICO_SYNTHETIC="1")
 
     def output(self, key, proc, pipes):
-        buf = bytearray()
-        for block in pipes.chunks(proc.stdout):
-            lines = block.split(b"\n")
-            buf.extend(lines[0])
-            for end in lines[1:]:
-                self.events.put(dict(op="in", id=key, line=buf.rstrip(b"\r").decode("utf8", "replace")))
-                buf = bytearray(end)
-        if buf:
-            self.events.put(dict(op="in", id=key, line=buf.rstrip(b"\r").decode("utf8", "replace")))
+        try:
+            for line in records(pipes.chunks(proc.stdout)):
+                self.events.put(dict(op="in", id=key, line=line))
+        except ValueError:
+            # A failed stream is unusable. End only this child's process tree.
+            proc.send_signal(signal.SIGUSR2)
 
     def monitor(self, key, proc, pipes):
         output = threading.Thread(target=self.output, args=(key, proc, pipes), daemon=True)
