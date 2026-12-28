@@ -329,6 +329,20 @@ The following are distinct revisions, with the checked standard library action c
 | [f058aed](https://github.com/ticoteam/runner-rattle/actions/runs/52372383243) | 278.636 | 295.046 | 1090.236 | 319.376 | 592.137 | 1072.426 | 13,567,152 |
 | [0c862b5](https://github.com/ticoteam/runner-rattle/actions/runs/52372851981) | 269.221 | 275.054 | 1089.716 | 314.445 | 581.818 | 1087.518 | 13,484,260 |
 
+### Repeat verification at 359be6f
+
+Both native workflows used the same commit, tests and driver. All six
+phases exited zero in both runs. The timings below include the model and
+negative-control checks inside both application suites. The source predates
+the next study's moved-checkout and push attribution changes.
+
+| Run | Proof build | Debug | Checked suite | Unit | Optimized | Optimized suite | Max RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [First](https://github.com/ticoteam/runner-rattle/actions/runs/52379512857) | 282.374 | 299.398 | 1141.141 | 385.180 | 645.926 | 1140.849 | 14,131,492 |
+| [Repeat](https://github.com/ticoteam/runner-rattle/actions/runs/52380158529) | 266.642 | 279.056 | 1131.837 | 320.066 | 558.190 | 1127.866 | 13,917,252 |
+
+### Proof action diagnosis
+
 [Combining the targets](https://github.com/ticoteam/runner-rattle/actions/runs/52372852089/job/161993270559) with one Bazel job still ran two distinct theorem actions for runner.tests, at 72/87 and 75/87. Running the unit binary took 0.6 s. The single build job does not explain the older host disconnects. No proof target was removed.
 
 ### Managed Pi pilot

@@ -108,4 +108,16 @@ The worktree suite now records entries and returns for nested exercises separate
 | Platform and external processes | GitHub-hosted Linux x86-64, generated provider children, loopback hub, process locks and helper exits | Native macOS, non-x86 platforms, system service enforcement, real browsers and operator account flows remain unsupported. Live external effects are outside this experiment. |
 | Checked builds and models | Proof, debug, full application, unit and optimized phases have passed together on earlier revisions. Both functional modes include models and negative controls. | Recent diagnostic jobs do not replace checked builds. Repeat the complete native workflow on unchanged source and tests before selecting a comparison candidate. |
 
-The [359be6f inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52379512850) extracted 1,561 reference tests without extraction gaps. It records 1,416 partial fixture links, 136 individual gaps, six unmapped gaps and three fresh-install exclusions. The 33 ignored reference tests are a separate attribute. The six unmapped tests cover credential migration, reference resolution, TLS trust-store fallback, Docker user cleanup, a shared checkout benchmark and worker panic propagation. Native outcomes require the two separate verification runs.
+The [359be6f inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52379512850) extracted 1,561 reference tests without extraction gaps. It records 1,416 partial fixture links, 136 individual gaps, six unmapped gaps and three fresh-install exclusions. The 33 ignored reference tests are a separate attribute. The six unmapped tests cover credential migration, reference resolution, TLS trust-store fallback, Docker user cleanup, a shared checkout benchmark and worker panic propagation.
+
+Both the [first run](https://github.com/ticoteam/runner-rattle/actions/runs/52379512857)
+and [repeat](https://github.com/ticoteam/runner-rattle/actions/runs/52380158529)
+passed at 359be6f. In each run, both checked and optimized fixture summaries
+linked 1,206 reference rows to successful invocations. The other 210
+partial links lack direct invocation records. The 142 gaps and three
+exclusions remain separate. One passing fixture can be linked to several
+reference rows. These are counts of evidence links, with equivalence unknown.
+
+The [28ceb1f inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52387324121)
+has 1,420 partial links, 132 individual gaps, six unmapped and three
+exclusions. Its results belong to a separate candidate.
