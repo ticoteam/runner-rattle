@@ -34,7 +34,17 @@ without resetting startup choices. The CLI also projects display, headless,
 pipe and loopback proxy arguments and parses generated version text.
 Profiles and paths remain local to a generated test directory. No browser
 starts or connects. Automation suppression, disabling the sandbox, desktop
-profile discovery and orphan recovery are outside this fixture.
+profile discovery and adoption of external processes are outside this fixture.
+
+Before preparing Preferences, the [launch fixture](../tests/integrations/launch.py)
+checks the generated profile's SingletonLock. Only `host-PID` and
+`fixture-PID` links naming this non-browser process or a PID missing
+from the worker's procfs are eligible. The runner never signals a PID
+read from disk. It refuses ambiguous owners or ordinary files and checks
+the link identities before unlinking the socket, cookie and finally the
+lock. This assumes a private cooperating fixture directory. The checks
+and unlinks are separate operations. Unlike the reference, a live browser
+holding an old profile is left alone.
 
 ### Managed browser process lifetime
 

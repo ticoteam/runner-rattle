@@ -37,6 +37,23 @@ download cache moves locally. This is a same-worker transfer measurement.
 It cannot estimate cache service latency or cold-start effects on a second
 VM. The A1 study used a different method and remains a separate series.
 
+### First transfer observation
+
+[Pair 3](https://github.com/ticoteam/runner-rattle/actions/runs/52389152318/job/162048979515)
+published the cold transfer and warm debug checkpoints. Verifying and
+moving the seed took 89.410 s. Creating the new source checkout took
+0.059 s. The warm leg required an absent output tree. Its fetch explicitly
+selected the repository cache moved to `warm/repo`. Fetch exited zero
+in 43.991 s cold and 8.875 s warm. The original debug builds took
+1,099.631 and 5.995 s. Both originals and no-ops gave `dev`, source ID
+`a9d4b85e197c50db` and a 5,542,032-byte executable with SHA-256
+`1ac8e64aae9905c511010e3b01a6351616fae9645a5f8b6de6569db8dff6a890`.
+
+This single checkpoint comparison establishes the selected path and
+matching binaries. The fetch could still access the network. It does
+not report which repository downloads hit the cache. The separate
+action counts in Bazel summaries cannot answer that question.
+
 The [candidate study](https://github.com/ticoteam/runner-rattle/actions/runs/52389152318)
 uses driver fa97879 and the frozen application above. The
 [report reader](../pair_report.py) checks five job identities, source and

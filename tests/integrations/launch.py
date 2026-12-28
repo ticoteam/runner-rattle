@@ -1,5 +1,6 @@
 """Synthetic browser launch settings and Preferences files. No browser is started."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -109,6 +110,58 @@ def preferences():
     print("PASS synthetic session preferences")
 
 
+def stale_lock():
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        profile = root / PROFILE
+        profile.mkdir(parents=True)
+        lock = profile / "SingletonLock"
+        socket = profile / "SingletonSocket"
+        cookie = profile / "SingletonCookie"
+        outside = root / "untouched"
+        outside.write_bytes(b"fixture draft")
+        socket.symlink_to(outside)
+        cookie.symlink_to(outside)
+
+        # Establish the pin's non-browser owner without inspecting other processes.
+        with subprocess.Popen([binary, "--integrations"], cwd=root, text=True,
+                              env=dict(HOME=str(root), TICO_SYNTHETIC="1"),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            lock.symlink_to(f"host-{proc.pid}")
+            query = dict(op="browser", pages=PAGES, launch=LINUX, commands=[opening()])
+            reply, _ = proc.communicate(json.dumps(query) + "\n", timeout=15)
+        check(proc.returncode == 0 and json.loads(reply)["results"][0]["ok"], "runner lock not cleared")
+        check(not any(p.is_symlink() for p in (lock, socket, cookie)), "stale link retained")
+        check(outside.read_bytes() == b"fixture draft", "followed a singleton link")
+
+        def refused():
+            row = request(root, LINUX, [opening()])["results"][0]
+            check(row.get("code") == "profile_busy", "ambiguous lock accepted")
+
+        for target in [f"fixture-{os.getpid()}", "host-1", "host-a", "../host-2", "foreign-23"]:
+            lock.symlink_to(target)
+            refused()
+            check(str(lock.readlink()) == target, "ambiguous lock removed")
+            lock.unlink()
+        lock.write_bytes(b"not a link")
+        refused()
+        check(lock.read_bytes() == b"not a link", "regular lock replaced")
+        lock.unlink()
+        # Use only the process we just waited for. A regular sibling
+        # blocks the whole group, including a previously checked symlink.
+        lock.symlink_to(f"fixture-{proc.pid}")
+        socket.symlink_to(outside)
+        cookie.write_bytes(b"draft")
+        refused()
+        check(lock.is_symlink() and socket.is_symlink() and cookie.read_bytes() == b"draft",
+              "partially cleared an ambiguous group")
+        cookie.unlink()
+        start(root, LINUX)
+        check(not socket.is_symlink() and not lock.is_symlink(), "gone child lock retained")
+        check(outside.read_bytes() == b"fixture draft", "target changed")
+    print("PASS stale synthetic profile links, live owner and ambiguous sibling controls")
+
+
 def boundaries():
     with TemporaryDirectory() as folder:
         root = Path(folder)
@@ -142,4 +195,5 @@ if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     settings()
     preferences()
+    stale_lock()
     boundaries()

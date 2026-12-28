@@ -6,7 +6,7 @@ use super::{Json, local_url, s, text};
 use crate::bot_files::regular;
 use std::fs::{self, File, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const ROOT: &str = "fixture-browsers";
 
@@ -113,6 +113,8 @@ impl Launch {
             return Err("launch_unavailable".to_string());
         }
         let profile = format!("{ROOT}/{name}/profile");
+        private(&profile)?;
+        clear_stale(&profile)?;
         let mut env = Json::new();
         if self.platform == Platform::Linux {
             if let Some(label) = self.display.as_deref() { env.set("DISPLAY", s(label)); }
@@ -129,6 +131,53 @@ impl Launch {
         row.set("version", self.version.clone().map(Json::Text).unwrap_or(Json::Null));
         Ok(row)
     }
+}
+
+// A link is never authority to signal a process. Only a known non-browser
+// (this runner) or a missing PID in this fixture's namespace can be stale.
+fn clear_stale(profile: &str) -> Result<(), String> {
+    let busy = || "profile_busy".to_string();
+    let path = format!("{profile}/SingletonLock");
+    let original = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.file_type().is_symlink() && m.nlink() == 1 => m,
+        _ => return Err(busy()),
+    };
+    let link = fs::read_link(&path).map_err(|_| busy())?;
+    let (host, digits) = link.to_str().and_then(|s| s.rsplit_once('-')).ok_or_else(busy)?;
+    if !matches!(host, "fixture" | "host") || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(busy());
+    }
+    let pid = digits.parse::<u32>().map_err(|_| busy())?;
+    if pid <= 1 || pid > i32::MAX as u32 { return Err(busy()); }
+    if pid != std::process::id() &&
+        (!fs::metadata("/proc/self").is_ok_and(|m| m.is_dir()) ||
+         !matches!(fs::symlink_metadata(format!("/proc/{pid}")), Err(e) if e.kind() == ErrorKind::NotFound)) {
+        return Err(busy());
+    }
+    // Validate the entire group before removing any links. Preserve
+    // ordinary files and ambiguous entries. Remove the lock last.
+    let mut links = Vec::new();
+    for name in ["SingletonSocket", "SingletonCookie", "SingletonLock"] {
+        let key = format!("{profile}/{name}");
+        match fs::symlink_metadata(&key) {
+            Ok(m) if m.file_type().is_symlink() && m.nlink() == 1 => {
+                if key == path && (m.dev(), m.ino()) != (original.dev(), original.ino()) {
+                    return Err(busy());
+                }
+                links.push((key, m.dev(), m.ino()));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && key != path => {}
+            _ => return Err(busy()),
+        }
+    }
+    for (key, dev, ino) in links {
+        let current = fs::symlink_metadata(&key).map_err(|_| busy())?;
+        if !current.file_type().is_symlink() || current.nlink() != 1 ||
+            (current.dev(), current.ino()) != (dev, ino) { return Err(busy()); }
+        fs::remove_file(&key).map_err(|_| busy())?;
+    }
+    Ok(())
 }
 
 // Make each folder owner-only. A link anywhere on the path is refused.

@@ -1,4 +1,5 @@
 {
+  "src/browser/launch.rs:836": ["tests/integrations/launch.py", "synthetic singleton links naming this process or a gone fixture PID cleared without signals, ambiguous groups retained"],
   "src/browser/launch.rs:851": ["tests/services/profile_process.py", "scheduled fixture process group with same-group descendant, explicit close receipt and relaunch"],
   "src/browser/launch.rs:937": ["tests/services/profile_process.py", "leader loss, failed startup and a detached helper reaped at runner shutdown, no Chromium or DevTools"],
   "src/hosts/codex.rs:5573": ["tests/accounts/kept_codex.py","inert plan marker held across a failed retirement wait and released on exit receipt"],
