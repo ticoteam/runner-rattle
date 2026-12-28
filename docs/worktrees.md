@@ -333,7 +333,8 @@ gate it resolves the branch, HEAD and Git's upstream. Only a fixed phase
 name goes to the local flight record. No repository address or ref name
 leaves the checkout. The [six cases](../tests/worktrees/history.py) use
 a generated bare peer and check refs, branch selections, config and a local
-commit after the turns. These cases await execution.
+commit after the turns. The [9f42e23 storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52394713157/job/162067848689)
+recorded all six cases passing. The diagnostic provides no proof verdict.
 
 | Checkout | Flight phase | Meaning |
 | --- | --- | --- |

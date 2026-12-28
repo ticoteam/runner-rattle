@@ -12,7 +12,23 @@ All times UTC on 2026-12-28. The target is a full development runner. Results st
 
 ## Accounting
 
-Use the thread goal counter as an inclusive observation with unknown breakdown until independently reconciled. No raw sessions, accounts or usage logs belong here. First checked compile, first working turn, complete parity, final elapsed time, cumulative agent hours, wait totals, cold and warm samples, billed time, and change-study costs remain unmeasured. Track original Rust results separately through the comparison coordinator. The retry change stays deferred until the baseline is frozen.
+The first successful checked application build finished at 17:50:59 UTC
+([997fb80](https://github.com/ticoteam/runner-rattle/actions/runs/52348209480/job/161909179768)).
+The first full green [5b4aea1 workflow](https://github.com/ticoteam/runner-rattle/actions/runs/52350396187)
+became the development baseline. [Measured builds and runtime](performance.md)
+keep the replacement hosts and changed measurement methods visible.
+The [retry exercise](retry-edit.md) records its own edit time, model usage,
+first failure and subsequent verification. The comparison coordinator
+tracks the original Rust baseline separately.
+
+The work to D156 included three initial Astra contributors and 64 Opus
+5.6 medium assignments including the isolated retry edit and excerpt
+reviews. These are assignment counts. Do not treat each as a unique
+person or add worker tokens to inclusive goal snapshots. At 21:53 UTC
+the goal counter read 18,005,236 tokens after 38,399 seconds. The
+reconciled breakdown across all contributors, cumulative worker hours,
+model and wait totals, actual charges and final elapsed time remain
+unknown. No raw sessions, accounts or usage logs belong here.
 
 ## Diagnostic milestones on December 28
 
@@ -304,6 +320,7 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D154 21:54–21:56 | [Candidate](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325) and [repeat](https://github.com/ticoteam/runner-rattle/actions/runs/52388513331) | Checked application suites passed in 1,175.849 and 1,152.906 seconds including models, providers and worktrees. Units and optimized results were pending. A follow-up tests the source ID independently on Git inputs and disposable changes. At 21:53 UTC the goal counter recorded 18,005,236 tokens and 38,399 seconds. This is a cumulative snapshot with unknown overlap. |
 | D155 21:57–22:00 | [Clone diagnostics](https://github.com/ticoteam/runner-rattle/actions/runs/52392967322), [inner replacement follow-up](https://github.com/ticoteam/runner-rattle/actions/runs/52393600263) | All five fc1f9c4 lanes passed. The d1bc0ed storage lane was still pending. A separate managed follow-up records initial history states for gittests.rs 4233. An upstream can resolve despite unpushed commits. This state never authorizes cleanup. Six generated checkout cases await execution. |
 | D156 22:01–22:03 | [d1bc0ed storage](https://github.com/ticoteam/runner-rattle/actions/runs/52393600263/job/162064073958), [ab296f2 core](https://github.com/ticoteam/runner-rattle/actions/runs/52393921115/job/162065155154) | The diagnostic logs explicitly record the clone group and independent checkout fingerprint checks passing. The shared checkout follow-up for gittests.rs 1994 rechecks adjacent turns, preserves intervening drafts and names AGENT.md only after comparing both changes. Its tests are pending. |
+| D157 22:03–22:08 | [Role comparison](https://github.com/ticoteam/runner-rattle/actions/runs/52389704982), [history](https://github.com/ticoteam/runner-rattle/actions/runs/52394713157/job/162067848689) | All 72 managed role observations passed. The 30-turn burst saved CPU while the paced result was mixed. Combined PSS rose in every pair under both schedules. All six initial history controls passed the storage diagnostic. The pair report now separates sampled pressure from measured command resources. Its reader awaits execution. |
 
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.
 

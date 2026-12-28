@@ -430,8 +430,7 @@ The hub includes the driver and observation overhead. Timings exclude
 the final provider messages, completion delivery and shutdown. At-rest
 equality and terminal messages are checked after sampling. Interval CPU
 can include time waiting for the last provider and scanning process data.
-Both optional modes omit tools and lost replies. No measurements from
-these new modes are available yet.
+Both optional modes omit tools and lost replies.
 
 | Mode argument | Emission per provider | Output file |
 | --- | --- | --- |
@@ -445,7 +444,7 @@ and fixtures must come from the recorded application revision. The two
 Python measurement files come from the recorded driver.
 
 ```sh
-MEASURE_FLAVOR=managed-burst python3 ci/overlap.py bazel-bin/runner.optimized 30 1 stream
+MEASURE_FLAVOR=managed-stream python3 ci/overlap.py bazel-bin/runner.optimized 30 1 stream
 MEASURE_FLAVOR=managed-paced python3 ci/overlap.py bazel-bin/runner.optimized 30 1 paced
 ```
 
@@ -455,3 +454,41 @@ later deadlines. The record includes emission durations, maximum lateness
 and counts of writes at least one interval late. Both the last send and
 the hub receipt must reach the final deadline before the test can pass.
 The paced second barrier allows 140 seconds including emission.
+
+### Managed Pi observations at 30 turns
+
+The [alternating comparison](https://github.com/ticoteam/runner-rattle/actions/runs/52389704982/job/162050855617)
+ran both optimized applications on one four-CPU AMD EPYC 9V45 worker.
+Workflow e733fb8 used the same 2a6cc18 sampler for six rounds at 1, 10 and
+30 turns on both schedules. All 72 observations passed. The following
+tables cover the 24 observations at 30 turns. Each recorded 60,000
+ordered fragments, exact delivery and exit zero. The [reader](../ci/stream_report.py)
+specifies the file identities, timing checks and paired aggregation.
+
+CPU times below are medians in seconds between barriers. The combined
+column sums runner, supervisor and reapers within each observation before
+taking the median. The zero reaper deltas are at the process clock's
+resolution. The fake peers and the hub are separate.
+
+| Schedule | Revision | Runner | Supervisor | Reapers | Combined (range) | Fake peers | Hub and driver |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| 10 ms | 410aa47 | 3.305 | 3.785 | 0 | 7.030 (6.81–7.68) | 1.165 | 0.480 |
+| 10 ms | 28ceb1f | 3.355 | 3.855 | 0 | 7.210 (6.80–7.65) | 1.210 | 0.480 |
+| Burst | 410aa47 | 0.210 | 0.395 | 0 | 0.605 (0.58–0.63) | 0.285 | 0.045 |
+| Burst | 28ceb1f | 0.170 | 0.380 | 0 | 0.550 (0.54–0.57) | 0.290 | 0.045 |
+
+| Schedule | Paired change in combined CPU, seconds | Earlier combined PSS, KiB | Later combined PSS, KiB | Paired PSS change, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 10 ms | +0.115 | 33,879.5 | 36,224 | +2,336.5 |
+| Burst | −0.055 | 34,473.5 | 36,973.5 | +2,477.5 |
+
+Each change is the median of six within-round differences. Combined PSS
+at the second barrier increased in every pair. Much of that difference was
+already visible before any fragments arrived. At the first paced barrier
+median runner PSS rose from 7,194 to 9,020 KiB and supervisor PSS from
+18,608 to 19,292 KiB. These samples do not isolate the cause or measure peak
+memory. Combined burst CPU fell in all six pairs. Paced CPU increased in
+four pairs and decreased in two. The 10 ms case gives no evidence of a
+consistent CPU saving. Provider stdout handling, event queueing and JSON
+transport remain in the supervisor. The experiment does not break down
+their individual costs.

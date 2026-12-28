@@ -72,6 +72,49 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def pressure(records):
+    """Sampled host counters only. Exclude the unsampled tail of each stage."""
+    *rows, end = records
+    assert type(end["exit_code"]) is int and end["exit_code"] == 0
+    valid = [r for r in rows if "unavailable" not in r]
+    result = dict(samples=len(valid), unavailable=len(rows) - len(valid),
+                  stage_s=end["elapsed_s"], counter_span_s=None, memory_full_us=None,
+                  oom_kills=None, max_swap_kib=None, min_available_kib=None,
+                  max_compilers=None, max_compiler_rss_kib=None)
+    if not valid:
+        return result
+    times = [r["elapsed_s"] for r in valid] + [end["elapsed_s"]]
+    assert all(map(nonnegative, times)) and times == sorted(times)
+    compilers = [r["live"].get("compiler", {}) for r in valid]
+    result["max_compilers"] = max(c.get("count", 0) for c in compilers)
+    result["max_compiler_rss_kib"] = max((c["max_rss_kib"] for c in compilers if c), default=None)
+    ram = [r["host_kib"] for r in valid]
+    result["max_swap_kib"] = max(r["SwapTotal"] - r["SwapFree"] for r in ram)
+    result["min_available_kib"] = min(r["MemAvailable"] for r in ram)
+    if len(valid) > 1:
+        result["counter_span_s"] = round(times[-2] - times[0], 2)
+        for section, field, out in [("host_memory_pressure_us", "full", "memory_full_us"),
+                                    ("host_pages", "oom_kill", "oom_kills")]:
+            first, last = (r.get(section, {}).get(field) for r in (valid[0], valid[-1]))
+            if first is not None and last is not None and last >= first:
+                result[out] = last - first
+    return result
+
+
+def pressure_controls():
+    start = dict(elapsed_s=0, live={}, host_memory_pressure_us={"full": 100},
+                 host_kib=dict(SwapTotal=10, SwapFree=9, MemAvailable=30), host_pages=dict(oom_kill=1))
+    last = dict(start, elapsed_s=15, live={"compiler": dict(count=1, max_rss_kib=15)},
+                host_memory_pressure_us={"full": 350}, host_pages=dict(oom_kill=1),
+                host_kib=dict(SwapTotal=10, SwapFree=6, MemAvailable=20))
+    end = dict(exit_code=0, elapsed_s=19)
+    assert pressure([start, end])["memory_full_us"] is None
+    assert pressure([dict(unavailable="OSError"), end])["max_compilers"] is None
+    p = pressure([start, last, end])
+    assert (p["counter_span_s"], p["memory_full_us"], p["oom_kills"]) == (15, 250, 0)
+    assert (p["max_swap_kib"], p["min_available_kib"], p["max_compilers"]) == (4, 20, 1)
+
+
 def check_binary(folder, item, mode, number, leg, source_id):
     assert item["original"] == item["noop"]
     assert item["original"]["stamp"] == source_id
@@ -123,6 +166,14 @@ def read_leg(folder, number, leg):
             phases[name] = values
     assert set(phases) == set(MEASURED) and len(ram) == 1
     data.update(ram_kib=ram.pop(), phases=phases)
+    data["pressure"] = {}
+    for stage in data["stages"]:
+        path = folder / f"pair-{stage}-pressure.jsonl"
+        try:
+            data["pressure"][stage] = pressure([json.loads(s) for s in path.read_text().splitlines()])
+        except (AssertionError, KeyError, OSError, TypeError, ValueError) as error:
+            # An unavailable host observation must not discard a measured command.
+            data["pressure"][stage] = {"issue": type(error).__name__}
     return data
 
 
@@ -170,6 +221,7 @@ def main():
     if not __debug__ or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Requires a trusted measurement job with assertions enabled")
     counts_controls()
+    pressure_controls()
     run = json.loads(api(f"runs/{RUN}/attempts/1"))
     assert run["head_sha"] == DRIVER and run["head_branch"] == "mchusma/runner-rattle"
     assert run["path"] == ".github/workflows/paired.yml" and run["event"] == "push"
