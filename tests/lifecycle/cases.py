@@ -278,6 +278,11 @@ def boundaries():
     assert states[6]["return_reason"] == "waiting"
     assert not states[7]["return_reason"] and not states[8]["return_reason"]
     assert states[9]["return_reason"] == "capped"
+    shutdown = run([op("check", at_ms=900_000), op("shutdown", at_ms=900_001),
+                    op("check", at_ms=1_740_000, pending_claim=True),
+                    op("check", at_ms=1_740_001, pending_claim=True)])
+    assert [row["stop_deadline"] for row in shutdown] == [False, False, False, True]
+    assert all(row["blocked"] for row in shutdown[1:])
     states = run([*beginning, op("heartbeat"), op("check", at_ms=1_800_000),
                   op("exit", "a"), op("heartbeat", main_busy=True), op("check"),
                   op("heartbeat"), op("check")], **update)

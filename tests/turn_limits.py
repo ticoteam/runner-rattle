@@ -115,7 +115,10 @@ def run(binary, mode):
                 assert [e["seq"] for e in h.events[aid]] == list(range(1, ack + 1))
         if mode == "invalid":
             assert not h.started and not (root / "launches").exists()
-            assert result["outcome"] == "failed" and "TICO_TURN_MEMORY_MAX" in result["text"]
+            assert result["outcome"] == "failed" and "TICO_TURN_MEMORY_MAX" in result["text"], result
+            assert not result.get("retryable") and not h.places["warm-1"]
+            assert any(e["kind"] == "error" and "TICO_TURN_MEMORY_MAX" in json.dumps(e)
+                       for e in h.events["warm-1"])
             return
         assert h.started == ["warm-1", "next-2"] and h.done[0][1]["outcome"] == "completed", (
             h.places, h.started, h.done)

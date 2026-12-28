@@ -46,11 +46,39 @@ fn hex(value: u32, width: usize, upper: bool) -> String {
     out
 }
 
-fn escape(c: char, upper: bool) -> String {
+fn units(c: char) -> (u32, u32) {
     let scalar = c as u32;
-    if scalar < 65536 { return format!("\\u{}", hex(scalar, 4, upper)); }
+    if scalar < 65536 { return (scalar, 0); }
     let n = scalar - 65536;
-    format!("\\u{}\\u{}", hex(0xd800 + (n >> 10), 4, upper), hex(0xdc00 + (n & 1023), 4, upper))
+    (0xd800 + (n >> 10), 0xdc00 + (n & 1023))
+}
+
+fn escape(c: char, upper: bool) -> String {
+    let (first, second) = units(c);
+    if second == 0 { return format!("\\u{}", hex(first, 4, upper)); }
+    format!("\\u{}\\u{}", hex(first, 4, upper), hex(second, 4, upper))
+}
+
+// The fixture supervisor already decoded stderr as lossy UTF-8. Match
+// that representation as well as text retaining one character per byte.
+fn wide(forms: &mut Vec<String>, value: &str) {
+    for little in [true, false] {
+        let mut bytes = Vec::new();
+        for c in value.chars() {
+            let (first, second) = units(c);
+            for word in [first, second] {
+                let lo = word as u8;
+                let hi = (word >> 8) as u8;
+                bytes.push(if little { lo } else { hi });
+                bytes.push(if little { hi } else { lo });
+                if second == 0 { break; }
+            }
+        }
+        let mut literal = String::new();
+        for byte in &bytes { literal.push(*byte as char); }
+        add(forms, literal);
+        add(forms, String::from_utf8_lossy(&bytes).to_string());
+    }
 }
 
 fn add(forms: &mut Vec<String>, value: String) {
@@ -59,6 +87,7 @@ fn add(forms: &mut Vec<String>, value: String) {
 
 fn variants(forms: &mut Vec<String>, value: &str) {
     add(forms, value.to_string());
+    wide(forms, value);
     let mut url = String::new();
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'~' | b'-' | b'_') { url.push(b as char); }

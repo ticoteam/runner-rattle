@@ -6,6 +6,7 @@ mod artifacts;
 pub(crate) mod exits;
 mod fetch;
 mod gzip;
+mod health;
 pub(crate) mod files;
 mod inbox;
 mod jobs;
@@ -74,6 +75,7 @@ pub struct Services {
     harness: releases::Harness,
     reach: reach::Reach,
     runtime: runtime::Probes,
+    health: health::Health,
     accounts: crate::accounts::Accounts,
     now: u64,
     jobs: jobs::Jobs,
@@ -94,6 +96,7 @@ impl Services {
             harness: releases::Harness::default(),
             reach: reach::Reach::default(),
             runtime: runtime::Probes::default(),
+            health: health::Health::default(),
             accounts: crate::accounts::Accounts::default(),
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
             inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
@@ -119,7 +122,7 @@ impl Services {
         self.accounts.changed() | self.optional.changed() | self.sizes.collect() |
             std::mem::take(&mut self.harness.owner.changed) |
             std::mem::take(&mut self.harness.changed) | std::mem::take(&mut self.reach.changed) |
-            std::mem::take(&mut self.runtime.changed)
+            std::mem::take(&mut self.runtime.changed) | std::mem::take(&mut self.health.changed)
     }
     pub fn screen_wake(&mut self, hint: bool, pushed: bool) { self.optional.wake(hint, pushed); }
     pub fn harness_hint(&mut self, live: bool, config: bool) { self.harness.hint(live, config); }
@@ -195,7 +198,9 @@ impl Services {
 
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
-        if id.starts_with("svc-runtime-") {
+        if id.starts_with("svc-health-") {
+            self.health.event(e, self.now);
+        } else if id.starts_with("svc-runtime-") {
             if let Some((kind, generation, read, notify)) = self.runtime.event(e, self.now) {
                 self.accounts.read(&kind, generation, &read, self.now, notify);
             }
@@ -230,6 +235,7 @@ impl Services {
         self.optional.tick(config, self.now, self.jobs.closing, &mut actions);
         self.reach.tick(self.jobs.closing, self.now, &mut actions);
         self.runtime.tick(self.jobs.closing, self.now, &mut actions);
+        self.health.tick(config, self.now, self.jobs.closing, &mut actions);
         if !self.jobs.closing && (config.get("synthetic_harness").flag() || self.runtime.configured()) {
             self.harness.tick(self.now, &mut actions);
             self.harness.owner.tick(config, self.harness.pushed, self.now, &mut actions);
@@ -311,6 +317,7 @@ impl Services {
         self.optional.shutdown(&mut actions);
         self.reach.shutdown(&mut actions);
         self.runtime.shutdown(&mut actions);
+        self.health.tick(&Json::Null, self.now, true, &mut actions);
         self.accounts.shutdown(&mut actions);
         self.inbox.shutdown(&mut actions);
         self.watchers.shutdown(&mut actions);
@@ -409,7 +416,9 @@ pub fn request(input: &Json) -> Json {
                 state.reach.prepare(&mut settings, assignments);
                 state.runtime.prepare(&mut settings, assignments);
                 state.harness.project(&mut settings, state.now);
-                actions.push(readiness(&settings, assignments));
+                let mut report = readiness(&settings, assignments);
+                state.health(&mut report);
+                actions.push(report);
             }
             "probe" => {
                 if e.has("job_probe") { settings.set("job_probe", e.get("job_probe").clone()); }

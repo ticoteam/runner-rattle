@@ -107,10 +107,14 @@ def run(root, h, dynamic):
     try:
         if dynamic:
             wait(lambda: started("one") and h.renewed == {"one", "two"})
-            assert h.count == 2 and h.asked == h.ack == ["one"]
+            # Pi checks its place at entry, host and thread preparation.
+            # The started acknowledgment is sent only once per attempt.
+            assert h.count == 2 and h.asked == ["one"] * 3 and h.ack == ["one"], (
+                h.count, h.asked, h.ack, h.reports)
             h.raise_limit.set()
             wait(lambda: all(started(key) for key in order[:3]))
-            assert not h.done and sorted(h.asked) == sorted(h.ack) == sorted(order[:3])
+            assert not h.done and sorted(h.ack) == sorted(order[:3]), (h.done, h.ack)
+            assert sorted(h.asked) == sorted(order[:3] * 3), h.asked
             assert h.reports[0] == (2, 1) and h.reports[-1] == (2, 3)
             for key in order[:3]:
                 release(key)

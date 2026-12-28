@@ -272,6 +272,8 @@
   "src/readiness_extra.rs:909": ["tests/services/cases.py","extra_checks"],
   "src/readiness_extra.rs:1001": ["tests/accounts/cases.py","exercise suppresses usage only after a scoped 422"],
   "src/readiness_extra.rs:1043": ["tests/accounts/cases.py","exercise suppresses the key source and preserves the account"],
+  "src/readiness_extra.rs:1076": ["tests/services/health.py","synthetic image ID selection, missing command and field-specific refusal"],
+  "src/readiness_extra.rs:1104": ["src/services/health.rt","image_order_and_start_verdict"],
   "src/runner.rs:2744": ["src/services/runtime.rt","inputs_change_while_a_batch_is_running"],
   "src/runner.rs:2778": ["src/services/runtime.rt","timer_and_event_wake_only_on_changed_event_rows"],
   "src/runner.rs:2829": ["src/services/runtime.rt","inputs_change_while_a_batch_is_running"],

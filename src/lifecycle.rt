@@ -96,6 +96,10 @@ impl Lifecycle {
         self.drain.active(self.now)
     }
 
+    pub(crate) fn stop_deadline(&self, now: u64) -> bool {
+        self.drain.stop_deadline(now)
+    }
+
     pub(crate) fn preparing(&self, handle: u64) -> bool {
         self.attempts.iter().any(|a| a.active && a.prepared(&self.keeper) == Some(handle))
     }
@@ -244,6 +248,7 @@ impl Lifecycle {
         out.set("return_due", Json::List(returns));
         out.set("turns_running", Json::uint(running));
         out.set("handed_back", Json::uint(self.drain.handed_back));
+        out.set("stop_deadline", Json::Flag(self.stop_deadline(self.now)));
         // A legacy restart still admits work in the first twenty minutes.
         // Only the modern protocol can return pre-start claims immediately.
         let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);

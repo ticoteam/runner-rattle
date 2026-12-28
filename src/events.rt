@@ -62,6 +62,7 @@ pub struct Events {
     pending: Vec<(&'static str, u64)>,
     scheduled: Vec<(&'static str, u64)>,
     consumed: Vec<(String, u64)>,
+    polled: Vec<(&'static str, u64)>,
     notices: Option<u64>,
     listeners: Vec<Listener>,
     pushed: Vec<String>,
@@ -85,7 +86,7 @@ impl Events {
             now: 0, next: 0, delay: 1000, down: None, live: false, heard: 0,
             hint_until: 0, hint_delay: 2000, grace_until: 0,
             release: None, cursor: None, resume: None, pending: Vec::new(), scheduled: Vec::new(),
-            consumed: Vec::new(),
+            consumed: Vec::new(), polled: Vec::new(),
             notices: None, listeners: Vec::new(), pushed: Vec::new(), voice: false, relay: false,
             sequence: spread(config.get("runner_id").text()) + 1,
         }
@@ -148,6 +149,23 @@ impl Events {
     pub fn forget(&mut self, aid: &str) { self.listeners.retain(|row| row.aid != aid); }
     pub fn pushed(&mut self) -> Vec<String> {
         if self.take("pushed") { std::mem::take(&mut self.pushed) } else { Vec::new() }
+    }
+
+    // Consume each explicit wake once. An unrelated wake must not postpone
+    // the next scheduled read, including while the stream is disconnected.
+    pub fn wants(&mut self, channel: &'static str, every: Option<u64>) -> bool {
+        let asked = self.take(channel);
+        let last = self.polled.iter_mut().find(|(name, _)| *name == channel);
+        if !asked {
+            let Some(period) = every else { return false };
+            let interval = if self.live { 300_000 } else { period };
+            if let Some((_, at)) = last.as_ref() {
+                if self.now.saturating_sub(*at) < interval { return false; }
+            }
+        }
+        if let Some((_, at)) = last { *at = self.now; }
+        else { self.polled.push((channel, self.now)); }
+        true
     }
 
     pub fn take(&mut self, channel: &str) -> bool {
@@ -327,9 +345,9 @@ impl Events {
     }
 
     pub fn poll(&mut self, now: u64) {
-        let Some(port) = self.port else { return };
         let voice = self.pushing_voice();
         self.now = now;
+        let Some(port) = self.port else { return };
         if voice && !self.pushing_voice() { self.wake_voice(); }
         self.listeners.retain(|row| now.saturating_sub(row.seen) < 300_000);
         if self.stream.is_none() && now >= self.next {
@@ -405,6 +423,28 @@ fn resumed_hints_and_staggered_channels() {
     e.now += 30_000;
     for key in ALL { assert!(e.take(key)); }
     assert!(!e.inputs("t", "bot", "", e.now));
+}
+
+#[test]
+fn independent_poll_channels() {
+    let mut events = Events::new(&Json::new());
+    assert!(events.wants("sync", Some(15000)));
+    assert!(!events.wants("sync", Some(15000)));
+    assert!(!events.wants("config", None));
+    events.poll(14999);
+    events.ask("config", 14999);
+    assert!(events.wants("config", None));
+    assert!(!events.wants("config", None));
+    assert!(!events.wants("sync", Some(15000)));
+    events.poll(15000);
+    assert!(events.wants("sync", Some(15000)));
+    events.live = true;
+    events.poll(314999);
+    assert!(!events.wants("sync", Some(15000)));
+    events.poll(315000);
+    assert!(events.wants("sync", Some(15000)));
+    events.ask("sync", 315000);
+    assert!(events.wants("sync", Some(15000)) && !events.wants("sync", Some(15000)));
 }
 
 #[test]

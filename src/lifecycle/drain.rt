@@ -56,6 +56,11 @@ impl Drain {
         self.shutdown.is_some()
     }
 
+    pub fn stop_deadline(&self, now: u64) -> bool {
+        let elapsed = now.saturating_sub(self.shutdown.unwrap_or(now));
+        guards::stop_deadline(self.stopping(), elapsed)
+    }
+
     fn expired(&self, now: u64) -> bool {
         match self.cutoff {
             Some(end) => now >= end,

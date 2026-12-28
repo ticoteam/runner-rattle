@@ -15,7 +15,7 @@ OLD = "synthetic-old-marker"
 NEW = "synthetic-new-marker"
 SHAPE = "fixture-shape"
 FIXTURE = r'''
-import json, sys
+import json, os, signal, sys
 
 def say(**data):
     print(json.dumps(data), flush=True)
@@ -45,8 +45,17 @@ for line in sys.stdin:
     print("Bearer fixture-shape", file=sys.stderr)
     print("source /tmp/private-synthetic", file=sys.stderr)
     sys.stderr.flush()
-    sys.stderr.buffer.write("synthétic-new-marker".encode("utf-16-le") + b"\n")
+    for label, encoding in [("synthétic-old-marker", "utf-16-le"), ("synthétic-new-marker", "utf-16-be")]:
+        sys.stderr.buffer.write(b"left " + label.encode(encoding) + b" right\n")
+    sys.stderr.buffer.write("unlisted-é".encode("utf-16-le") + b"\n")
     print("last line", file=sys.stderr)
+    sys.stderr.flush()
+    # A descendant inherits stderr. The supervisor's per-child reaper
+    # owns this generated process and removes it on the parent's exit.
+    if os.fork() == 0:
+        os.close(1)
+        while True:
+            signal.pause()
     sys.exit(7)
 '''
 
@@ -84,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
             aid, mask = ("before", OLD) if hub.started == 0 else ("after", NEW)
             hub.started += 1
             self.reply(dict(attempt=dict(id=aid, thread_id="stored", prompt=aid, bot="diagnostics",
-                config=dict(runtime="pi"), redact_values=[mask], lease_seconds=90)))
+                config=dict(runtime="pi"), redact_values=[mask, mask.replace("synthetic", "synthétic")],
+                lease_seconds=90)))
         elif path.endswith("/events"):
             if b"failed_tool" in raw or b"stderr_tail" in raw or b"oldline" in raw:
                 hub.leaked = True
@@ -160,7 +170,8 @@ def run(root, binary, hub):
     check(len(hub.tails) == 2 and hub.tails[0] == hub.tails[1], "retry changed snapshot")
     tail = hub.tails[-1]
     check(tail.endswith("last line") and "[oversized stderr line omitted]" in tail, "oversize handling")
-    check(tail.count("••••") == 2 and tail.count("[redacted]") >= 3, "merged masks and shapes")
+    check(tail.count("••••") == 4 and tail.count("[redacted]") >= 3, "merged masks and shapes")
+    check(tail.splitlines().count("left •••• right") == 2, "wide initial and lent mask boundaries")
     check(len(tail.splitlines()) == 200 and len(tail.encode()) <= 65536, "stderr bounds")
     check([row[0] for row in failed] == [f"call-{i:02}" for i in range(4, 24)], "retention order")
     for _, data, _ in failed:

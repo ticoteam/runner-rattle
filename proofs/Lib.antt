@@ -39,6 +39,9 @@ lifecycle-guards-drain_resume = grind_qf
 pub lifecycle-guards-new_claim {𝓁} : needs.lifecycle-guards-new_claim-needs {𝓁}
 lifecycle-guards-new_claim = grind_qf
 
+pub lifecycle-guards-stop_deadline {𝓁} : needs.lifecycle-guards-stop_deadline-needs {𝓁}
+lifecycle-guards-stop_deadline = grind_qf
+
 pub lifecycle-guards-renewal_due {𝓁} : needs.lifecycle-guards-renewal_due-needs {𝓁}
 lifecycle-guards-renewal_due = grind_qf
 

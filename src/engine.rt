@@ -73,6 +73,7 @@ struct Engine {
     config: Json,
     assignments: Json,
     assignment_wait: u64,
+    sync_due: bool,
     published: Json,
     restart_since: Json,
     reports: heartbeat::History,
@@ -147,6 +148,7 @@ impl Engine {
             body.set("profiles", self.config.get("account_profiles").clone());
         }
         let mut readiness = services::readiness(&self.config, &self.assignments);
+        self.services.health(&mut readiness);
         self.faults.report(&mut readiness);
         self.disk_maintenance.report(&self.config, &mut readiness);
         body.set("readiness", readiness);
@@ -164,7 +166,7 @@ impl Engine {
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         self.negotiation.begin(body, now);
         self.post_heartbeat(now);
-        self.beat = now + if self.events.live() { 60_000 } else { 10_000 };
+        self.beat = now + if self.events.live() { 60_000 } else { 15_000 };
     }
 
     fn post_heartbeat(&mut self, now: u64) {
@@ -428,7 +430,16 @@ impl Engine {
         if !w.completion.has("outcome") {
             match crate::isolation::scope::Scope::parse(self.config.get("synthetic_turn_limits")) {
                 Ok(scope) => w.scope = scope,
-                Err(reason) => w.fail(reason),
+                Err(reason) => {
+                    let mut row = Json::new();
+                    row.set("error", Json::string(reason));
+                    if !w.outbox.append("error", &row, now.saturating_mul(1000)) {
+                        return Err("Cannot journal invalid turn limits".to_string());
+                    }
+                    w.fail(reason);
+                    w.completion.set("text", Json::string(reason));
+                    w.completion.set("retryable", Json::Flag(false));
+                }
             }
         }
         self.workers.push(w);
@@ -508,6 +519,7 @@ impl Engine {
                 if !self.stopping { self.heartbeat(now, false); }
             }
             "assignments" => {
+                self.sync_due = true;
                 self.worktree_maintenance.assigned(&self.config, &Json::Null, now);
                 // The first successful read establishes which bots exist.
                 // A transient failure must not look like an empty assignment.
@@ -656,7 +668,7 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
-            self.services.harness_hint(self.events.live(), self.events.take("config"));
+            self.services.harness_hint(self.events.live(), self.events.wants("config", None));
             if self.config.has("harness_versions") {
                 let mut active = Vec::new();
                 for w in &self.workers {
@@ -701,7 +713,13 @@ impl Engine {
             // An outstanding claim can still return empty. Consume any wake
             // only once that response can no longer overwrite the deadline.
             if self.claim.is_none() && self.events.take("claim") { self.next_claim = now; }
-            if self.events.take("heartbeat") | self.events.take("sync") { self.beat = now; }
+            if !self.has("heartbeat", "") && !self.has("assignments", "") {
+                if self.events.wants("sync", Some(15_000)) {
+                    self.sync_due = true;
+                    self.beat = now;
+                }
+                if self.events.wants("heartbeat", None) { self.beat = now; }
+            }
             if self.events.take("importers") { self.services.hint(); }
             self.services.relays(self.events.relays());
         }
@@ -717,7 +735,10 @@ impl Engine {
             if let Some(payload) = self.faults.drain(&self.directory, now) {
                 let call = self.hub.send("runners/errors", "", &payload);
                 schedule(&mut self.requests, "faults", "", call, now);
+            } else if !self.sync_due && matches!(self.assignments, Json::List(_)) {
+                self.heartbeat(now, false);
             } else {
+                self.sync_due = false;
                 let call = self.hub.send("runners/assignments", "", "");
                 schedule(&mut self.requests, "assignments", "", call, now);
             }
@@ -1212,7 +1233,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         worktree_maintenance: worktrees::Maintenance::new(),
         disk_maintenance: crate::disk::Maintenance::new(),
         users: users::Pool::new(&config),
-        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000,
+        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000, sync_due: false,
         page: Json::new(), published: Json::new(), restart_since: Json::Null,
         reports: heartbeat::History::default(),
         negotiation: negotiation::Negotiation::new(),
@@ -1224,11 +1245,20 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     };
     let origin = Instant::now();
     runner.lifecycle.dedicated(&runner.config);
+    runner.events.wants("sync", Some(15_000));
     if matches!(runner.assignments, Json::List(_)) { runner.heartbeat(0, false); }
     else { runner.beat = 1000; }
     let mut flush_since = None;
+    let mut timed_out = false;
     loop {
         let now = origin.elapsed().as_millis() as u64;
+        if runner.lifecycle.stop_deadline(now) {
+            // A closing process must not stay alive forever behind a lost
+            // final reply. Leave the durable prefix for startup recovery.
+            runner.services.shutdown();
+            timed_out = true;
+            break;
+        }
         runner.advance(now)?;
         if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&
             runner.workers.iter().all(|w| w.exited && w.sealed) {
@@ -1241,6 +1271,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         runner.poll(now)?;
     }
     let mut summary = Json::new();
+    if timed_out { summary.set("stop_deadline", Json::Flag(true)); }
     if !runner.workers.is_empty() { summary.set("pending_uploads", Json::uint(runner.workers.len() as u64)); }
     if runner.slept { summary.set("slept", Json::Flag(true)); }
     if !runner.restart_since.text().is_empty() { summary.set("restart_since", runner.restart_since); }

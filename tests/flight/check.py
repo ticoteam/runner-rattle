@@ -72,6 +72,9 @@ def test_record(exe, root):
 def test_redaction(exe, root):
     value = "sample α+/🌲"
     forms = [value, quote(value, safe=""), quote_plus(value), json.dumps(value)[1:-1]]
+    for encoding in ("utf-16-le", "utf-16-be"):
+        raw = value.encode(encoding)
+        forms.extend([raw.decode("latin-1"), raw.decode("utf-8", "replace")])
     for encoder in (base64.b64encode, base64.urlsafe_b64encode):
         encoded = encoder(value.encode()).decode()
         forms.extend([encoded, encoded.rstrip("=")])

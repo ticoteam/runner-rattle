@@ -89,6 +89,18 @@ pub fn new_claim(blocked: bool, stopping: bool, maintaining: bool) -> bool
     !maintaining
 }
 
+// This is the outer runner shutdown deadline, independent of the
+// earlier deadline at which a turn is asked to hand back.
+#[total]
+pub fn stop_deadline(stopping: bool, elapsed: u64) -> bool
+    ensures requested { result ≡ true → stopping ≡ true }
+    ensures enough { result ≡ true → 840000 ≤ elapsed }
+    ensures due { stopping ≡ true → 840000 ≤ elapsed → result ≡ true }
+{
+    if !stopping { return false; }
+    elapsed >= 840000
+}
+
 #[total]
 pub fn renewal_due(registered: bool, lost: bool, now: u64, next: u64) -> bool
     ensures owns { result ≡ true → registered ≡ true }
