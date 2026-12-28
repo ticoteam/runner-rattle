@@ -267,14 +267,22 @@ def git_cases(root):
     (generated / ".next").mkdir()
     for name in ("BUILD_ID", "build-manifest.json"):
         (generated / ".next" / name).write_text("generated")
+    shared = checkout("bot-shared.data/project")
+    (shared / "node_modules").mkdir()
+    (shared / "node_modules" / ".package-lock.json").write_text("{}")
+    consumer = fixture / "home" / "bot-consumer.data"
+    consumer.mkdir(parents=True)
+    (consumer / "dependency").symlink_to(shared / "node_modules", target_is_directory=True)
     stamp = NOW - 3 * DAY
     for entry in (fixture / "workspace").rglob("*"):
         if ".git" not in entry.parts:
             os.utime(entry, (stamp, stamp))
     migrated_report = apply("migrated")
     assert migrated_report["freed_bytes"] > 0 and not (generated / ".next").exists()
+    assert (shared / "node_modules").is_dir()
     report = apply("apply")
     assert report["freed_bytes"] > 0 and not clean.exists()
+    assert (consumer / "dependency" / ".package-lock.json").read_text() == "{}"
     assert (task / "tracked").is_file() and not (task / "node_modules").exists()
     assert (dirty / "node_modules" / "artifact").is_file()
     assert (tracked / "node_modules" / "source").read_text() == "owned"

@@ -101,6 +101,7 @@ impl Scope {
         if (!self.git_enabled && !listed(snapshot.get("checked_projects"), project))
             || !matches!(snapshot.get("shared"), Json::List(_))
             || overlaps(snapshot.get("shared"), path)
+            || !self.no_shared_links(path).unwrap_or(false)
             || self.safe(&format!("{}/.git", project)).is_none()
             || !self.regular(&format!("{}/package.json", project))
             || !self.regular(&format!("{}/package-lock.json", project)) {
@@ -112,6 +113,60 @@ impl Scope {
                 && self.regular(&format!("{}/build-manifest.json", path)),
             _ => false,
         }
+    }
+
+    // Another bot's project can share a generated directory through a
+    // symlink. Compare the lexical destination inside the fixture without
+    // traversing the link. Unknown and chained destinations defer cleanup.
+    fn no_shared_links(&self, candidate: &str) -> Option<bool> {
+        let absolute = fs::canonicalize(ROOT).ok()?;
+        let prefix = format!("{}/", absolute.to_str()?);
+        let mut projects = Vec::new();
+        for base in ["workspace", "home"] {
+            match fs::symlink_metadata(full(base)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+                Ok(_) => {}
+            }
+            for leaf in self.children(base)? {
+                if (leaf.starts_with("bot-") || leaf.starts_with("emp-")) && leaf.ends_with(".data") {
+                    projects.push((format!("{}/{}", base, leaf), 0));
+                }
+            }
+        }
+        while let Some((parent, depth)) = projects.pop() {
+            for name in self.children(&parent)? {
+                let rel = format!("{}/{}", parent, name);
+                let here = full(&rel);
+                let m = fs::symlink_metadata(here.as_str()).ok()?;
+                if m.is_symlink() {
+                    let link = fs::read_link(here.as_str()).ok()?;
+                    let raw = link.to_str()?;
+                    let target = if raw.starts_with('/') {
+                        raw.strip_prefix(prefix.as_str())?.to_string()
+                    } else {
+                        format!("{}/{}", parent, raw)
+                    };
+                    let mut parts = Vec::new();
+                    for part in target.split('/') {
+                        if part == ".." {
+                            parts.pop()?;
+                        } else if !part.is_empty() && part != "." {
+                            parts.push(part);
+                        }
+                    }
+                    let resolved = parts.join("/");
+                    self.safe(&resolved)?;
+                    if resolved == candidate || candidate.starts_with(format!("{}/", resolved).as_str())
+                        || resolved.starts_with(format!("{}/", candidate).as_str()) {
+                        return Some(false);
+                    }
+                } else if m.is_dir() && depth < 2 && !name.starts_with('.') && name != "node_modules" {
+                    projects.push((rel, depth + 1));
+                }
+            }
+        }
+        Some(true)
     }
 
     fn rebuildable(&self, path: &str, leaf: &str) -> bool {
@@ -217,6 +272,9 @@ impl Item {
         }
         if self.class == "migrated_cache" && !scope.generated(&self.path, snapshot) {
             return Err("unsaved_work");
+        }
+        if self.class == "orphaned_bot_data" && !scope.no_shared_links(&self.path).unwrap_or(false) {
+            return Err("linked_worktree");
         }
         let identity = scope.safe(&self.path).ok_or("unreadable")?;
         if self.class == "finished_task_cache" || (self.class == "migrated_cache" && scope.git_enabled) {

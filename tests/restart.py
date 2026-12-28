@@ -79,7 +79,15 @@ class Endpoint(BaseHTTPRequestHandler):
 def crash(supervisor, binary):
     # Only the process started by this fixture, pinned by a Linux pidfd.
     children = Path(f"/proc/{supervisor.pid}/task/{supervisor.pid}/children").read_text().split()
-    pid, = [int(p) for p in children if Path(f"/proc/{p}/exe").resolve() == binary]
+    matches = []
+    for p in children:
+        try:
+            if Path(f"/proc/{p}/exe").samefile(binary):
+                matches.append(int(p))
+        except (FileNotFoundError, ProcessLookupError):
+            # The fake provider can be reaped while reading this list.
+            continue
+    pid, = matches
     fd = os.pidfd_open(pid)
     try:
         assert supervisor.poll() is None and Path(f"/proc/{pid}/exe").resolve() == binary
@@ -124,6 +132,8 @@ def exercise(root, hub, binary):
                 crash(proc, binary)
                 hub.release[path].set()
             finally:
+                if path in hub.release:
+                    hub.release[path].set()
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait(timeout=10)
