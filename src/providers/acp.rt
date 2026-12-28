@@ -5,6 +5,10 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     h.acp_history.cursor = None;
     h.acp_history.continued = false;
     h.acp_history.paragraph = false;
+    if h.effort.len() > 20 || !h.effort.bytes().all(|n| n.is_ascii_lowercase() || n.is_ascii_digit()) {
+        failed(h, out, "Unsupported Antigravity effort");
+        return;
+    }
     if let Err(reason) = acp_store::load(h) {
         failed(h, out, &reason);
         return;
@@ -14,7 +18,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
         return;
     }
     if h.running {
-        if changed { h.acp_step = 1; }
+        if changed { h.acp_step = 0; }
         configure(h, out);
         return;
     }
@@ -89,55 +93,66 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     } else { failed(h, out, "Antigravity did not confirm setup in time"); }
 }
 
+fn target(h: &Host) -> String {
+    let name = h.config.get("model").text();
+    if name.is_empty() { return "gemini-4-neon".to_string(); }
+    if let Some((base, level)) = name.rsplit_once('-') {
+        if matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh" | "max") ||
+            level == h.effort.as_str() { return base.to_string(); }
+    }
+    name.to_string()
+}
+
+fn selection(option: &Json, model: bool) -> bool {
+    option.get("type").text() == "select" &&
+        if model { option.get("id").text() == "model" }
+        else { option.get("category").text() == "thought_level" }
+}
+
+fn offered(option: &Json, name: &str) -> bool {
+    option.get("options").list().iter().any(|row| {
+        if matches!(row.get("options"), Json::List(_)) {
+            row.get("options").list().iter().any(|entry| entry.get("value").text() == name)
+        } else { row.get("value").text() == name }
+    })
+}
+
+const UNCONFIRMED: &str = "Antigravity resumed without its model list and could not confirm the selected model and effort";
+
 fn configure(h: &mut Host, out: &mut Vec<Json>) {
+    let model_name = target(h);
+    let legacy = format!("{}-{}", model_name, h.effort);
     while h.acp_step < 2 {
         let model = h.acp_step == 0;
         h.acp_step += 1;
-        let desired = if model { h.config.get("model").text() } else { h.effort.as_str() };
-        if desired.is_empty() || desired == "default" { continue; }
-        if h.acp_bare && h.acp_options.list().is_empty() {
-            let id = if model { "model" } else { "thinking_level" };
-            h.acp_key = id.to_string();
-            h.acp_choice = desired.to_string();
-            let args = obj(vec![("configId", s(id)), ("sessionId", s(&h.session)), ("value", s(desired))]);
-            h.call(out, "session/set_config_option", args);
+        let desired = if model { model_name.as_str() } else { h.effort.as_str() };
+        let option = h.acp_options.list().iter().find(|o| selection(o, model));
+        let (key, value) = if let Some(opt) = option {
+            let choice = if offered(opt, desired) { desired }
+                else if model && offered(opt, &legacy) { legacy.as_str() }
+                else if model {
+                    let reason = format!("Antigravity model '{}' is unavailable for this Google account. Select an available model.", desired);
+                    failed(h, out, &reason);
+                    return;
+                } else { continue };
+            if choice == opt.get("currentValue").text() { continue; }
+            (opt.get("id").text(), choice)
+        } else if h.acp_bare && model { ("model", desired) } else { continue };
+        h.acp_key = key.to_string();
+        h.acp_choice = value.to_string();
+        let args = obj(vec![("configId", s(key)), ("sessionId", s(&h.session)), ("value", s(value))]);
+        h.call(out, "session/set_config_option", args);
+        return;
+    }
+    if h.acp_bare {
+        let options = h.acp_options.list();
+        let held = |model: bool, wanted: &str| options.iter().any(|o|
+            selection(o, model) && o.get("currentValue").text() == wanted);
+        if !held(true, &legacy) && !(held(true, &model_name) && held(false, &h.effort)) {
+            failed(h, out, UNCONFIRMED);
             return;
         }
-        let mut found = false;
-        for opt in h.acp_options.list() {
-            let id = opt.get("id").text();
-            let relevant = if model { id == "model" }
-                else { opt.get("category").text() == "thought_level" || id == "thinking_level" };
-            if !relevant { continue; }
-            found = true;
-            let legacy = format!("{}-{}", desired, h.effort);
-            let mut choice = String::new();
-            for value in opt.get("options").list() {
-                let name = value.get("value").text();
-                if name == desired { choice = name.to_string(); break; }
-                if model && name == legacy.as_str() { choice = name.to_string(); }
-            }
-            if model && choice.is_empty() {
-                let error = format!("Antigravity model '{}' is unavailable for this Google account. Select an available model.", desired);
-                finish(h, out, failure(&error));
-                h.stop(out, true);
-                return;
-            }
-            if h.acp_bare && choice.is_empty() {
-                failed(h, out, "Antigravity did not offer the requested configuration");
-                return;
-            }
-            if choice.is_empty() || choice == opt.get("currentValue").text() { continue; }
-            h.acp_key = id.to_string();
-            h.acp_choice = choice.clone();
-            let args = obj(vec![("configId", s(id)), ("sessionId", s(&h.session)), ("value", s(&choice))]);
-            h.call(out, "session/set_config_option", args);
-            return;
-        }
-        if h.acp_bare && !found {
-            failed(h, out, "Antigravity did not confirm the requested configuration");
-            return;
-        }
+        h.acp_bare = false;
     }
     emit(out, status("active"));
     acp_steps::before(h);
@@ -551,19 +566,21 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
                 return;
             }
             h.acp_options = result.get("configOptions").clone();
-            h.acp_bare = h.waiting != "session/new" && h.acp_options.list().is_empty();
+            h.acp_bare = h.waiting != "session/new" && !h.acp_options.list().iter().any(|o| selection(o, true));
             h.acp_step = 0;
             configure(h, out);
         }
         "session/set_config_option" => {
             if h.acp_bare {
                 let options = result.get("configOptions").list();
+                let legacy = format!("{}-{}", target(h), h.effort);
                 let confirmed = options.iter().any(|option| {
                     option.get("id").text() == h.acp_key.as_str() &&
-                        option.get("currentValue").text() == h.acp_choice.as_str()
+                        (option.get("currentValue").text() == h.acp_choice.as_str() ||
+                            (h.acp_key == "model" && option.get("currentValue").text() == legacy.as_str()))
                 });
                 if !confirmed {
-                    failed(h, out, "Antigravity did not confirm the requested configuration");
+                    failed(h, out, UNCONFIRMED);
                     return;
                 }
             }

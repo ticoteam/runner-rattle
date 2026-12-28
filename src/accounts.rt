@@ -52,6 +52,22 @@ fn object(value: &Json) -> Json {
     if matches!(value, Json::Object(_)) { value.clone() } else { Json::new() }
 }
 
+// Project the category and variable name only. A shared-source action
+// uses the same label validation as the heartbeat.
+pub(crate) fn key_label(probe: &Json) -> Option<Json> {
+    let key = probe.get("key");
+    let name = key.get("name").text();
+    let source = key.get("source").text();
+    if !probe.get("synthetic").flag() || name.len() > 64 || !name.ends_with("_API_KEY") ||
+        name.as_bytes()[0].is_ascii_digit() ||
+        !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') ||
+        !matches!(source, "computer" | "terminal" | "shared") { return None; }
+    let mut hint = Json::new();
+    hint.set("name", Json::string(name));
+    hint.set("source", Json::string(source));
+    Some(hint)
+}
+
 fn http(id: &str, tag: &str, path: &str, body: Json) -> Json {
     let mut action = Json::op("http");
     action.set("id", Json::string(id));
@@ -425,6 +441,7 @@ impl Accounts {
             let mut values = row.project(now, &self.gates);
             if row.profile.is_empty() {
                 global.set("signed_out", Json::Flag(self.marks.has(&row.runtime)));
+                global.set("key_off", Json::Flag(self.marks.off(&row.runtime)));
                 if global.has("probe") { global.set("_login_generation", Json::uint(row.generation)); }
                 for field in ["account", "weekly", "five_hour", "model_weekly", "authenticated"] { global.remove(field); }
                 for (key, value) in values.fields() { global.set(key, value.clone()); }

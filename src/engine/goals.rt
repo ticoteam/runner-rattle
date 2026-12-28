@@ -63,6 +63,7 @@ pub struct Goal {
     across: bool,
     between: bool,
     paused: bool,
+    controls: bool,
     tries: u64,
     tried: Vec<String>,
     pending: Option<Call>,
@@ -75,7 +76,7 @@ impl Goal {
         let enabled = row.has("action");
         let ready = a.get("message").get("refs").get("goal_action").text().is_empty();
         let across = matches!(a.get("config").get("runtime").text(), "codex" | "");
-        Goal { row, ready, enabled, across, between: false, paused: false,
+        Goal { row, ready, enabled, across, between: false, paused: false, controls: true,
             tries: 0, tried: Vec::new(), pending: None, next: 0 }
     }
 
@@ -111,7 +112,7 @@ impl Goal {
                 event.set("note", Json::Text(waiting));
             }
         }
-        if !self.across && self.tries >= 30 && event.get("status").text() == "active" {
+        if self.controls && !self.across && self.tries >= 30 && event.get("status").text() == "active" {
             event.set("status", Json::string("paused"));
             event.set("note", Json::string("Goal paused after 30 tries without progress"));
             self.paused = true;
@@ -120,7 +121,9 @@ impl Goal {
     }
 
     pub fn continuing(&mut self, result: &Json) -> bool {
-        if !self.enabled || !self.across || result.get("status").text() != "completed" { return false; }
+        if !self.controls || !self.enabled || !self.across || result.get("status").text() != "completed" {
+            return false;
+        }
         self.tries += 1;
         if self.tries >= 100 {
             self.paused = true;
@@ -129,6 +132,28 @@ impl Goal {
         }
         self.between = true;
         true
+    }
+}
+
+#[test]
+fn inferred_pause_requires_control() {
+    for controls in [true, false] {
+        let mut goal = Goal::new(&Json::Null);
+        goal.controls = controls;
+        goal.across = false;
+        for i in 1..=30 {
+            let mut row = Json::new();
+            row.set("tried", Json::Flag(true));
+            row.set("status", Json::string("active"));
+            goal.event(&mut row);
+            assert_eq!(row.get("status").text() == "paused", controls && i == 30);
+        }
+        let mut native = Goal::new(&Json::Null);
+        native.enabled = true;
+        native.controls = controls;
+        let mut result = Json::new();
+        result.set("status", Json::string("completed"));
+        assert_eq!(native.continuing(&result), controls);
     }
 }
 
@@ -249,6 +274,9 @@ impl Worker {
     }
 
     pub fn poll_goal(&mut self, now: u64, hub: &Hub, permitted: bool) {
+        // Remaining provider frames can still contain a reply. Consume them
+        // without manufacturing a pause or requesting an extra goal turn.
+        self.goal.controls = permitted;
         if !permitted || self.sealed || self.completion.has("outcome") {
             self.goal.pending = None;
             return;

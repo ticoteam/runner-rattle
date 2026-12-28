@@ -1,0 +1,64 @@
+//! Relationship turns have no checkout and never share a run directory.
+//! Recovery only removes the inode named by a private owner record.
+use super::Answer;
+use crate::{bot_files::regular, services::files};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const BAD: &str = "Relationship scratch ownership could not be verified";
+
+fn paths(state: &str, aid: &str) -> Answer<(String, String)> {
+    if !crate::engine::safe(aid) || !crate::engine::safe(state) || !state.starts_with("state-") {
+        return Err(BAD.to_string());
+    }
+    Ok((format!("{state}/tmp/relationship-runs/{aid}"), format!("{state}/tmp/relationship-{aid}.owner")))
+}
+
+fn identity(path: &str) -> Answer<String> {
+    if !files::safe(path, false) { return Err(BAD.to_string()); }
+    let info = fs::symlink_metadata(path).map_err(|_| BAD.to_string())?;
+    if !info.is_dir() || info.mode() & 0o077 != 0 { return Err(BAD.to_string()); }
+    Ok(format!("{}-{}", info.dev(), info.ino()))
+}
+
+pub fn create(state: &str, aid: &str) -> Answer<String> {
+    let (path, marker) = paths(state, aid)?;
+    let root = format!("{state}/tmp/relationship-runs");
+    if !files::safe(&root, true) { return Err(BAD.to_string()); }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o711)).map_err(|_| BAD.to_string())?;
+    fs::create_dir(&path).map_err(|_| BAD.to_string())?;
+    let record = fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+        .map_err(|_| BAD.to_string())
+        .and_then(|_| identity(&path))
+        .and_then(|key| regular::write(&marker, key.as_bytes(), 128, true));
+    if record.is_err() {
+        let _ = fs::remove_dir(&path);
+        return Err(BAD.to_string());
+    }
+    Ok(path)
+}
+
+pub fn verify(state: &str, aid: &str) -> Answer<()> {
+    let (path, marker) = paths(state, aid)?;
+    if identity(&path)? == regular::text(&marker, 128)? { Ok(()) } else { Err(BAD.to_string()) }
+}
+
+pub fn clear(state: &str, aid: &str) -> Answer<()> {
+    let (path, marker) = paths(state, aid)?;
+    verify(state, aid)?;
+    fs::remove_dir_all(path).map_err(|_| BAD.to_string())?;
+    fs::remove_file(marker).map_err(|_| BAD.to_string())
+}
+
+pub fn sweep(state: &str) {
+    let tmp = format!("{state}/tmp");
+    if !files::safe(&tmp, false) { return; }
+    let Ok(entries) = fs::read_dir(tmp) else { return };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(aid) = name.to_str().and_then(|s| s.strip_prefix("relationship-"))
+            .and_then(|s| s.strip_suffix(".owner")) else { continue };
+        let _ = clear(state, aid);
+    }
+}

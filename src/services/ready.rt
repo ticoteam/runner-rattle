@@ -385,19 +385,9 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         controls(probe, &mut runtime);
         let own = login_summary(config, assignments, name, probe, &mut runtime);
         if own { super::runtime::project(config, probe, &mut runtime); }
-        if own && config.get("synthetic_accounts").flag() {
-            let key = probe.get("key");
-            let variable = key.get("name").text();
-            let source = key.get("source").text();
-            if probe.get("synthetic").flag() && variable.len() <= 64 && variable.ends_with("_API_KEY") &&
-                !variable.as_bytes()[0].is_ascii_digit() &&
-                variable.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') &&
-                matches!(source, "computer" | "terminal" | "shared") {
-                let mut hint = Json::new();
-                hint.set("name", Json::string(variable));
-                hint.set("source", Json::string(source));
-                runtime.set("key", hint);
-            }
+        if own && config.get("synthetic_accounts").flag() &&
+            !probe.get("signed_out").flag() && !probe.get("key_off").flag() {
+            if let Some(hint) = crate::accounts::key_label(probe) { runtime.set("key", hint); }
         }
         runtime_rows.set(name, runtime);
     }

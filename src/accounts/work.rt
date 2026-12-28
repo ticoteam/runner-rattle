@@ -209,7 +209,8 @@ impl Accounts {
             (!name.is_empty() && !label(name)) || (!sub.is_empty() && !label(sub)) ||
             (matches!(kind, "usage" | "recheck") && sub.is_empty()) ||
             (kind == "recheck" && (!name.is_empty() || !receipts::valid(row))) ||
-            !matches!(kind, "sign_in" | "sign_out" | "switch" | "remove" | "connect" | "refresh" | "usage" | "recheck") ||
+            !matches!(kind, "sign_in" | "sign_out" | "use_shared_key" | "switch" | "remove" |
+                "connect" | "refresh" | "usage" | "recheck") ||
             self.jobs.iter().any(|job| job.request == request && (job.kind == kind ||
                 (matches!(job.kind.as_str(), "usage" | "recheck") && matches!(kind, "usage" | "recheck")))) { return; }
         let present = self.rows.iter().any(|r| r.profile == name && !r.removed);
@@ -228,6 +229,7 @@ impl Accounts {
             (login && self.shared.iter().any(|item| item == name)) ||
             (self.computer_login && !name.is_empty() && matches!(kind, "sign_in" | "switch" | "connect")) ||
             (kind == "sign_out" && !name.is_empty() && !present) ||
+            (kind == "use_shared_key" && !name.is_empty()) ||
             (kind == "switch" && rt == "antigravity") ||
             (kind == "remove" && (name.is_empty() || self.primary == name || !present || rt == "antigravity"));
         if !present && !name.is_empty() { self.rows[owner].removed = true; }
@@ -358,6 +360,12 @@ impl Accounts {
                 else { job.retry = now.saturating_add(2000); }
                 continue;
             }
+            if job.stage == "new" && job.kind == "use_shared_key" {
+                if closed { job.stage = "done"; continue; }
+                job.verified = super::key_label(config.get("runtimes").get(&job.runtime))
+                    .is_some_and(|hint| hint.get("source").text() == "shared");
+                job.stage = "report";
+            }
             if job.stage == "new" {
                 if closed { job.stage = "done"; continue; }
                 if available == 0 { continue; }
@@ -445,6 +453,8 @@ impl Accounts {
                             }
                             self.changed = true;
                         }
+                    } else if job.kind == "use_shared_key" && !self.marks.allow_shared(&job.runtime) {
+                        job.verified = false;
                     } else if job.login() && job.profile.is_empty() && job.kind != "sign_out" &&
                         !self.marks.set(&job.runtime, false) {
                         job.verified = false;

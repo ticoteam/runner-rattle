@@ -80,9 +80,13 @@ The [delivery checks](../src/delivery/checks.rt) reopen mixed-kind batches, comp
 
 ### Stop races
 
+The paired read and stale-lease tests passed in [diagnostic 52317437072](https://github.com/ticoteam/runner-rattle/actions/runs/52317437072). A later case simulates a pending Claude reply after a renewal refusal. It emits thirty goal-status records and a final answer. Once control has been lost, a status reaching the ordinary attempt cap cannot introduce a pause. The fixture gates provider output with a marker. It does not suspend the host or measure wake from sleep. A separate unit case checks the ordinary pause boundary and Codex continuation decision with and without control.
+
 [Four synthetic stop cases](../tests/state/stops.py) exercise an input arriving after a successful answer and a renewal stop, a long message cleared from PI's queue, loss before a steer is confirmed and loss with a previously carried id. The runner keeps ids in delivery order and sends no new steer or acknowledgement after a stop. A completed answer stays intact. A stop reason on a still running turn is a separate ordered diagnostic. PI's queue-clear response supplies the full text of queued messages for the stop diagnostic. The input phase journal itself contains ids and phases only. The tests use an 80 ms synthetic renewal clock. They leave ordinary renewal timing and the behavior of real providers unmeasured.
 
 The same fixture exercises a zero-minute refusal before provider start and a 0.025-minute ordinary run after output has begun. Both require a single diagnostic naming the configured limit. Ordinary attempts default to 1,440 minutes. The implementation measures elapsed time from the claim, including setup. Gateway credential expiry is a separate earlier bound for gateway attempts. A full-day wait, exact deadline alignment with the reference, and timeout during a provider switch remain unmeasured.
+
+A native-goal drain uses a two-second burst cutoff with a synthetic Codex process and a running chat goal. It checks a single interrupt, a yielded result and no goal change on either the provider or the hub. The five-minute shutdown cap and resumption under another registration are outside this fixture.
 
 ## Reply selection, 2026-12-28
 
@@ -91,6 +95,8 @@ The worker keeps the latest ordinary assistant message as a candidate reply. A t
 [The drive fixture](../tests/state/drive.py) exercises six provider streams through the supervisor, runner, outbox and hub. It checks reply content, blank timing, progress visibility on failure and success, an earlier candidate discarded at PI tool start, a Claude child call, and a late completion after a newer reply. [Timing unit cases](../src/engine/timings.rt) cover thought deltas and absent request counts. Interrupted progress and provider-specific variants remain separate cases.
 
 The six reply cases passed in [diagnostic 52316012305](https://github.com/ticoteam/runner-rattle/actions/runs/52316012305/job/161798345435), which also exercised the deferred checkout guards and synthetic Git configuration cases. These are hosted shared-syntax diagnostics. Checked Rattle evidence remains separate.
+
+Two later Claude cases check how structured failure fields reach a completion. A synthetic authentication failure carries a nonretryable code without starting account recovery. A synthetic 429 mentioning an overloaded model retains the provider's reset time and quota classification even after a tool call. The Codex stop fixture asks for a stop after the first retry notice and checks the child command log for a single start and no interrupt RPC to the already ended turn.
 
 At approximately 11:46 UTC on 2026-12-28, review identified that new writes during an unanswered upload could widen the retry range, changing the idempotency key. The journal now records the selected end, snapshot boundary, split limit and negotiated wire variant before handing the request to transport. A definitive size or compatibility refusal permits a new selection. Ordinary failures and restarts reissue the recorded prefix. Terminal rows wait behind it. A crash after the hub accepts a prefix but before local acknowledgement can cause duplicate requests. The synthetic hub rejects changed content and gaps. Idempotent server storage remains a dependency.
 

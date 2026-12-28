@@ -196,6 +196,13 @@ else:
     if resumed:
         assert request["params"]["sessionId"] == session
     emit(id=request["id"], result=dict(sessionId=session))
+    if resumed:
+        setup = receive("session/set_config_option")
+        assert setup["params"] == dict(sessionId=session, configId="model", value="gemini-4-neon")
+        emit(id=setup["id"], result=dict(configOptions=[
+            dict(type="select", id="model", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")]),
+            dict(type="select", id="thinking_level", category="thought_level", currentValue="high",
+                 options=[dict(value="high")])]))
     req = receive("session/prompt")
     prompt = checked(req["params"]["prompt"][0]["text"], resumed)
     assert req["params"]["sessionId"] == session

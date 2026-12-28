@@ -797,7 +797,7 @@ artifacts.exercise(BINARY)
 drive.exercise(BINARY, wire_checks)
 for mode in ("live", "goal", "inputs"):
     steps.exercise(BINARY, mode)
-for mode in ("late", "queue", "loss", "prior", "zero", "timeout"):
+for mode in ("late", "queue", "loss", "prior", "zero", "timeout", "busy", "goals", "drain"):
     stops.exercise(BINARY, mode)
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))

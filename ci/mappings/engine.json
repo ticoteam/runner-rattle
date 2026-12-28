@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:5987": ["tests/relationship.py", "simultaneous entity lanes, separate fake Pi sessions, workspace paths and permissions, ordered cleanup"],
   "src/execute/tests.rs:6042": ["tests/page.py", "managed Make page attempts run in fresh scratch with an origin marker and discard local reports after success and failure"],
   "src/runner.rs:2093": ["tests/negotiation.py", "real 413 halves instruction page, next heartbeat sends the other half once"],
   "src/runner.rs:2145": ["tests/negotiation.py", "remove refused readiness.isolated on the next POST and do not claim until acceptance"],

@@ -95,7 +95,11 @@ impl Worker {
 
     pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
         let mut env = environment::projected(&self.attempt);
-        if matches!(self.attempt.get("make_page").get("task"), Json::Object(_)) {
+        let page = matches!(self.attempt.get("make_page").get("task"), Json::Object(_));
+        if !page && self.lane.starts_with("entity:") {
+            crate::worktrees::relationship::verify(&self.directory, &self.aid)?;
+        }
+        if page || self.lane.starts_with("entity:") {
             env.set("HUB_WORKSPACE", Json::string(&self.cwd));
             env.set("TICO_PROJECTS_DIR", Json::string(&self.cwd));
         }

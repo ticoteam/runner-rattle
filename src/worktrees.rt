@@ -4,6 +4,7 @@
 mod storage;
 mod git;
 mod rooms;
+pub mod relationship;
 mod maintenance;
 mod review;
 mod turns;

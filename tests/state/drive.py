@@ -30,6 +30,15 @@ else:
     def text(value):
         return dict(type="text", text=value)
     call = dict(type="tool_use", id="call", name="Read", input={})
+    if case in ("quota", "signin"):
+        if case == "signin":
+            emit(type="assistant", error="authentication_failed", message=dict(content=[]))
+            emit(type="result", is_error=True, terminal_reason="api_error", result="Session refused")
+        else:
+            assistant("note", text("Checking the report"), call)
+            emit(type="result", is_error=True, terminal_reason="api_error", api_error_status=429,
+                 result="Selected model is at capacity (reset after 1h30m)")
+        sys.exit(1)
     if case in ("progress", "failed"):
         assistant("note", text("Checking details"), call)
     else:
@@ -42,7 +51,8 @@ else:
     emit(type="result", is_error=case == "failed", result="Fixture failed" if case == "failed" else "")
 """
 
-CASES = dict(blank="", tool="", progress="", failed="", latest="Final details", nested="Initial reply")
+CASES = dict(blank="", tool="", progress="", failed="", latest="Final details", nested="Initial reply",
+             signin="", quota="")
 
 
 class Driver(Endpoint):
@@ -50,13 +60,14 @@ class Driver(Endpoint):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
         hub = self.server
         if self.path.endswith("/runners/heartbeat"):
-            return self.answer(dict(turns_at_once=1, features=dict(run_timings=True, run_timings_turn=True)))
+            return self.answer(dict(turns_at_once=1, features=dict(run_timings=True, run_timings_turn=True,
+                                    run_failure=True, capacity_continue=True, limit_resets_at=True)))
         if self.path.endswith("/jobs/claim") and hub.remaining and len(hub.sent) == len(hub.finished):
             aid = hub.remaining.pop(0)
             hub.sent.add(aid)
             runtime = "pi" if aid in ("blank", "tool") else "claude"
             return self.answer(dict(attempt=dict(id=aid, bot=aid, prompt=aid,
-                                                config=dict(runtime=runtime), lease_seconds=90)))
+                                                config=dict(runtime=runtime, now=1798761600), lease_seconds=90)))
         aid, op = self.path.split("/")[-2:]
         if op in ("events", "complete"):
             hub.transfers.append((self.headers.get("Idempotency-Key"), aid, op, data))
@@ -91,9 +102,20 @@ def exercise(binary, wire_checks):
             wire_checks(hub)
             for aid, expected in CASES.items():
                 final = hub.finished[aid]
-                assert final["outcome"] == ("failed" if aid == "failed" else "completed"), aid
+                assert final["outcome"] == ("failed" if aid in ("failed", "signin", "quota")
+                                            else "completed"), aid
                 assert final["text"] == expected, aid
                 assert final["last_seq"] == len(hub.rows[aid])
+                if aid == "signin":
+                    assert final["failure"]["code"] == "authentication_failed"
+                    assert final["failure"]["retryable"] is False
+                    assert not final.get("auth_rejected") and not final.get("limited")
+                    continue
+                if aid == "quota":
+                    assert final["limited"] and final["limit_resets_at"] == "2027-01-01T01:30:00+00:00"
+                    assert final["failure"]["kind"] == "usage_limit"
+                    assert final["failure"]["code"] == "api_error_429"
+                    assert not final["failure"]["capacity"] and not final.get("continues")
                 phases = final["timings"]["phases"]
                 assert "first_output" in phases and ("first_text" in phases) == (aid != "blank"), aid
             assert any(e["kind"] == "message" and e["payload"]["text"] == "Before tool"

@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub struct Marks {
     directory: String,
     labels: Vec<String>,
+    key_off: Vec<String>,
 }
 
 fn parse(text: &str) -> Vec<String> {
@@ -20,8 +21,8 @@ fn parse(text: &str) -> Vec<String> {
     names
 }
 
-fn read(directory: &str) -> Option<Vec<String>> {
-    let path = format!("{directory}/_signed_out.json");
+fn read(directory: &str, name: &str) -> Option<Vec<String>> {
+    let path = format!("{directory}/{name}");
     if !crate::services::files::file(&path) { return None; }
     let file = OpenOptions::new().read(true).custom_flags(0x20000 | 0x800).open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -31,9 +32,9 @@ fn read(directory: &str) -> Option<Vec<String>> {
     Some(parse(&data))
 }
 
-fn save(directory: &str, names: &[String]) -> bool {
+fn save(directory: &str, name: &str, names: &[String]) -> bool {
     if !crate::services::files::safe(directory, false) { return false; }
-    let path = format!("{directory}/_signed_out.json");
+    let path = format!("{directory}/{name}");
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
@@ -55,10 +56,23 @@ impl Marks {
         let id = config.get("runner_id").text();
         if !crate::engine::safe(id) || crate::cli::running_path().is_none() { return; }
         self.directory = format!("state-{id}");
-        self.labels = read(&self.directory).unwrap_or_default();
+        self.labels = read(&self.directory, "_signed_out.json").unwrap_or_default();
+        self.key_off = read(&self.directory, "_key_off.json").unwrap_or_default();
     }
 
     pub fn has(&self, name: &str) -> bool { self.labels.iter().any(|r| r == name) }
+    pub fn off(&self, name: &str) -> bool { self.key_off.iter().any(|r| r == name) }
+
+    pub fn allow_shared(&mut self, name: &str) -> bool {
+        if !runtime(name) { return false; }
+        if self.off(name) {
+            let mut remaining = self.key_off.clone();
+            remaining.retain(|r| r != name);
+            if !self.directory.is_empty() && !save(&self.directory, "_key_off.json", &remaining) { return false; }
+            self.key_off = remaining;
+        }
+        self.set(name, false)
+    }
 
     pub fn set(&mut self, name: &str, signed_out: bool) -> bool {
         if !runtime(name) { return false; }
@@ -70,7 +84,7 @@ impl Marks {
         } else {
             updated.retain(|v| v != name);
         }
-        if !self.directory.is_empty() && !save(&self.directory, &updated) { return false; }
+        if !self.directory.is_empty() && !save(&self.directory, "_signed_out.json", &updated) { return false; }
         self.labels = updated;
         true
     }

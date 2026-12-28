@@ -82,3 +82,7 @@ The [loopback fixture](../tests/worktrees/session_sizes.py) compares heartbeat t
 ## Make page isolation
 
 D27 routes a Make page task into an empty directory with a generated room ID even for a personal Assistant claim. The existing owner record binds cleanup to the registration, bot, attempt, directory and inode. No bot checkout is cloned. The two workspace environment variables point at the scratch directory. The origin marker records the attempt. The managed page test runs successful and failed fake Pi turns and checks for separate sessions, discarded local reports, no automatic file upload and an untouched main directory. The lifecycle is a development fixture. The child still runs under the synthetic test user's identity and the shared test root is not an OS sandbox. Explicit page publication remains outside this test.
+
+## Relationship turns
+
+D29 assigns each entity lane a state-local `tmp/relationship-runs/<attempt>` directory. The shared parent is mode 0711 and a new leaf is 0700. The runner verifies its private owner record against the leaf device and inode before passing both workspace variables to a fake provider. Startup and completion use those records to avoid removing unregistered or replaced directories. The two-child fixture requires simultaneous north and south claims on one bot, two distinct session IDs, both lanes in the busy list and cleanup of one without damage to the other. Generated fixtures run as one OS user. UID separation, external publication and full provider-specific conversation teardown remain incomplete.

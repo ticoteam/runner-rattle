@@ -206,8 +206,10 @@ impl Engine {
         if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
         let preparation = self.lifecycle.register(&lease, attempt.has("start_reservation_seconds"))?;
         let page = matches!(attempt.get("make_page").get("task"), Json::Object(_));
-        if page {
-            attempt.set("_page_room", Json::Text(format!("page-{}", id()?)));
+        let relationship = !page && attempt.get("lane").text().starts_with("entity:");
+        let disposable = page || relationship;
+        if disposable {
+            if page { attempt.set("_page_room", Json::Text(format!("page-{}", id()?))); }
             for key in ["thread_id", "continue_thread", "fork_thread", "worktrees", "_repo_rules",
                 "source_continuation", "burst_repository", "synthetic_lease"] { attempt.remove(key); }
         }
@@ -237,16 +239,16 @@ impl Engine {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         crate::state::claim(&self.directory, &attempt)?;
-        if !page && self.workers.is_empty() && self.parked.is_empty() {
+        if !disposable && self.workers.is_empty() && self.parked.is_empty() {
             self.repositories.catalog.refresh(&self.config, &self.assignments, &attempt, &self.hub);
         }
-        if self.workers.is_empty() && self.parked.is_empty() &&
+        if !disposable && self.workers.is_empty() && self.parked.is_empty() &&
             self.services.before_turn(&mut self.config, &self.assignments, &attempt, now) {
             self.beat = now;
         }
         self.services.display(&self.config, &mut attempt);
         let login = self.services.host_identity(&self.config, &mut attempt);
-        if !page && !matches!(attempt.get("routine"), Json::Null) {
+        if !disposable && !matches!(attempt.get("routine"), Json::Null) {
             let bot = attempt.get("bot").text().trim_start_matches("bot:");
             let repo = services::files::repo(&self.config, bot);
             crate::turn::playbook::annotate(&mut attempt, &repo);
@@ -256,17 +258,19 @@ impl Engine {
         let mut checkout = checkouts::Checkout::default();
         let workspace = if page {
             worktrees::page(&self.config, bot, worktrees::room(&attempt), aid)
+        } else if relationship {
+            worktrees::relationship::create(&self.directory, aid)
         } else if attempt.get("personal").flag() {
             worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
             worktrees::for_turn(&self.config, &attempt)
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
             .and_then(|path| {
-                checkout = checkouts::Checkout::capture(&self.config, &path)?;
+                if !disposable { checkout = checkouts::Checkout::capture(&self.config, &path)?; }
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
-        if !page && workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
+        if !disposable && workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
@@ -320,7 +324,7 @@ impl Engine {
         self.services.account_start(&w.attempt);
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
-        w.watch = !page && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
+        w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
         if w.watch {
             w.watch_note = self.watches.note(&w.bot, w.attempt.get("thread_id").text());
@@ -765,7 +769,7 @@ impl Engine {
                     let mut finished = w.finish(now, park)?;
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
-                    if w.completion.get("outcome").text() == "completed" &&
+                    if w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
                         self.services.completed(&self.config, &w.attempt, &w.cwd)?;
                     }
@@ -804,6 +808,10 @@ impl Engine {
                 self.lifecycle.apply(&event("delivered", &w.aid, now));
             }
             if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+            if w.exited && w.outbox.closed() && w.lane.starts_with("entity:") &&
+                w.cwd == format!("{}/tmp/relationship-runs/{}", self.directory, w.aid) {
+                worktrees::relationship::clear(&self.directory, &w.aid)?;
+            }
             if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
                 let room = worktrees::room(&w.attempt);
                 if crate::services::pending_under(&self.config, &w.cwd) {
@@ -932,6 +940,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
     worktrees::sweep_personal(&config)?;
+    worktrees::relationship::sweep(&directory);
     let _flight = crate::flight::begin(&directory);
     let sized = crate::cli::sizing::machine(&config);
     config.set("capacity", Json::uint(sized));

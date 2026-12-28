@@ -422,9 +422,10 @@ class Processes:
                             raise ValueError("invalid synthetic provider path")
                         env[name] = str(path)
                     elif name in ("HUB_WORKSPACE", "TICO_PROJECTS_DIR"):
-                        if (value != cwd.relative_to(self.root).as_posix() or
-                                not value.startswith(".rattle-personal/") or not cwd.name.startswith("page-")):
-                            raise ValueError("invalid page directory")
+                        if (value != cwd.relative_to(self.root).as_posix() or not (
+                                (value.startswith(".rattle-personal/") and cwd.name.startswith("page-")) or
+                                re.fullmatch(r"state-[a-zA-Z0-9._-]+/tmp/relationship-runs/[a-zA-Z0-9._-]+", value))):
+                            raise ValueError("invalid disposable directory")
                         env[name] = str(cwd)
                     elif name == "HUB_BOT" or re.fullmatch(r"TICO_FIXTURE_[A-Z0-9_]+", name):
                         if not isinstance(value, str) or len(value) > 4096 or "\0" in value:

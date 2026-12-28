@@ -823,6 +823,53 @@ def permissions(program, provider):
             compare(ask(control, **dict(form, **options))["result"], dict(action="cancel"), "unsupported form")
 
 
+def acp_choices():
+    return [dict(type="select", id="model", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")])]
+
+
+def acp_model(program, case):
+    name = "gemini-4-hydrogen-low" if case in ("group", "legacy", "unlisted") else ""
+    effort = "very high" if case == "invalid" else ""
+    if case == "future":
+        name, effort = "gemini-helium-ultra", "ultra"
+    bare = case in ("default", "missing", "combined")
+    with fake(program, "antigravity", model=name, effort=effort, session_id="saved" if bare else "") as host:
+        host.send("turn", prompt="first")
+        if case == "invalid":
+            check(not host.args and sum(e["kind"] == "turn_failed" for e in host.events) == 1, "invalid effort")
+            return
+        host.ack("initialize", agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+        host.ack("authenticate")
+        options = acp_choices()
+        if bare:
+            host.ack("session/resume", sessionId="saved", configOptions=[dict(id="model", type="string")])
+            compare(host.frames[-1]["params"], dict(sessionId="saved", configId="model", value="gemini-4-neon"),
+                    "default model recovery")
+            options.append(dict(id="thinking", category="thought_level", type="select",
+                                options=[dict(value="high")], currentValue="high"))
+            if case == "combined":
+                options = [dict(options[0], currentValue="gemini-4-neon-high")]
+            host.ack("session/set_config_option", configOptions=[] if case == "missing" else options)
+        else:
+            target = "gemini-helium" if case == "future" else "gemini-4-hydrogen"
+            if case == "legacy":
+                target += "-high"
+            if case != "unlisted":
+                options[0]["options"] = [dict(group="gemini", options=[dict(value=target)])]
+            host.ack("session/new", sessionId="saved", configOptions=options)
+            if case != "unlisted":
+                compare(host.frames[-1]["params"], dict(configId="model", sessionId="saved", value=target),
+                        "available model")
+                host.ack("session/set_config_option", configOptions=[dict(options[0], currentValue=target)])
+        if case in ("missing", "unlisted"):
+            check(not any(f.get("method") == "session/prompt" for f in host.frames), "unsafe prompt")
+            failures = [e for e in host.events if e["kind"] == "turn_failed"]
+            reason = "model list" if case == "missing" else "unavailable for this Google account"
+            check(len(failures) == 1 and reason in str(failures[0]), "model refusal")
+        else:
+            compare(host.frames[-1]["method"], "session/prompt", "confirmed model")
+
+
 def acp_config(program, case):
     with fake(program, "antigravity", model="demo", effort="medium", session_id="saved", keep=True) as host:
         host.send("turn", prompt="first")
@@ -833,9 +880,9 @@ def acp_config(program, case):
         if case != "unsupported":
             host.ack("session/load" if case == "load" else "session/resume", sessionId="saved")
             compare(host.frames[-1]["params"]["configId"], "model", "model request")
-            model = dict(id="model", currentValue="other" if case == "wrong" else "demo",
+            model = dict(type="select", id="model", currentValue="other" if case == "wrong" else "demo",
                          options=[dict(value="demo")])
-            effort = dict(id="thinking_level", category="thought_level", currentValue="low",
+            effort = dict(type="select", id="thinking_level", category="thought_level", currentValue="low",
                           options=[dict(value="low"), dict(value="medium")])
             if case == "refused":
                 host.incoming(dict(id=host.frames[-1]["id"], error=dict(message="refused")))
@@ -851,6 +898,14 @@ def acp_config(program, case):
                 before = len(host.frames)
                 host.send("turn", prompt="second")
                 compare([f["method"] for f in host.frames[before:]], ["session/prompt"], "confirmed configuration")
+                host.ack("session/prompt", stopReason="end_turn")
+                host.send("turn", prompt="third", effort="low")
+                compare(host.frames[-1]["params"]["value"], "low", "warm effort override")
+                effort["currentValue"] = "low"
+                host.ack("session/set_config_option", configOptions=options)
+                host.ack("session/prompt", stopReason="end_turn")
+                host.send("turn", prompt="fourth")
+                compare(host.frames[-1]["params"]["value"], "medium", "restore configured effort")
                 return
         check(all(f.get("method") != "session/prompt" for f in host.frames), "unconfirmed settings prompted")
         check(any(e["kind"] == "turn_failed" for e in host.events) and host.signals == ["TERM"],
@@ -1522,7 +1577,7 @@ def acp_timeout(program, case):
             compare(previous["method"], "session/resume", "active setup")
             compare(host.send("tick", elapsed_ms=90009), [], "early resume timeout")
             if case in ("silence", "tool"):
-                host.ack("session/resume", sessionId="remote")
+                host.ack("session/resume", sessionId="remote", configOptions=acp_choices())
                 def update(kind, **values):
                     host.incoming(dict(method="session/update", params=dict(
                         sessionId="remote", update=dict(sessionUpdate=kind, **values))))
@@ -1592,7 +1647,8 @@ def acp_records(program, case):
         host.ack("authenticate")
         if resume:
             compare(host.frames[-1]["params"]["sessionId"], "remote", "saved conversation")
-            host.ack("session/resume", sessionId="other" if case == "mismatch" else "remote")
+            host.ack("session/resume", sessionId="other" if case == "mismatch" else "remote",
+                     configOptions=acp_choices())
         else:
             host.ack("session/new", sessionId="invalid/identifier" if case == "invalid" else "remote")
         if case in ("mismatch", "invalid"):
@@ -1659,6 +1715,8 @@ def main(program, fixtures=None):
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
+    cases += [("acp/model/" + k, acp_model, k) for k in
+              ("group", "legacy", "future", "default", "combined", "missing", "unlisted", "invalid")]
     cases += [("acp/setup/" + k, acp_setup, k) for k in
               ("plan", "browser", "network", "refresh", "transport", "local", "quota", "unauthenticated",
                "counts", "question")]

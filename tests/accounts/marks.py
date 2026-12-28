@@ -38,6 +38,8 @@ class Hub(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/runners/heartbeat"):
             bots = data["readiness"]["bots"]
+            self.server.keys.append({kind: row["key"] for kind, row in data["readiness"]["runtimes"].items()
+                                     if "key" in row})
             self.server.history.append(sorted(name for name in runtimes if not bots[name]["ready"]))
         elif self.path.endswith("/report") and "/runner-logins/" in self.path:
             self.server.results[self.path.split("/")[-2]] = data["state"]
@@ -47,7 +49,7 @@ class Hub(BaseHTTPRequestHandler):
 def run(root, hub, initial, expected, kind="sign_out"):
     hub.jobs = [dict(id=f"op-{name}", kind=kind, synthetic=True, runtime=name)
                 for name in runtimes if (name in initial) != (name in expected)]
-    hub.history, hub.results = [], {}
+    hub.history, hub.results, hub.keys = [], {}, []
     worker = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                               stdout=subprocess.DEVNULL)
     try:
@@ -56,7 +58,8 @@ def run(root, hub, initial, expected, kind="sign_out"):
             assert worker.poll() is None and time.monotonic() < until, "missing synthetic sign-out update"
             time.sleep(.03)
         assert hub.history[0] == initial
-        assert hub.results == {r["id"]: "signed_out" if kind == "sign_out" else "signed_in" for r in hub.jobs}
+        state = {"sign_out": "signed_out", "sign_in": "signed_in", "use_shared_key": "done"}[kind]
+        assert hub.results == {r["id"]: state for r in hub.jobs}
     finally:
         worker.terminate()
         worker.wait(timeout=10)
@@ -72,6 +75,7 @@ def exercise(root, hub):
     (root / "fake/login.py").write_text("""
 from pathlib import Path
 import json, sys
+assert sys.argv[1] in ("sign_in", "sign_out")
 if sys.argv[1] == "sign_out":
     mark = Path("state-sim/_signed_out.json")
     assert sys.argv[2] in json.loads(mark.read_text())
@@ -88,6 +92,20 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     run(root, hub, list(runtimes), ["codex"], "sign_in")
     assert json.loads(mark.read_text()) == ["codex"]
     run(root, hub, ["codex"], ["codex"])
+    # A legacy subscription switch disabled shared access. The explicit
+    # choice restores only one synthetic runtime without a login child.
+    key = dict(name="DEMO_API_KEY", source="shared")
+    for kind in ("codex", "pi"):
+        config["runtimes"][kind].update(synthetic=True, key=key)
+    (root / "runner.json").write_text(json.dumps(config))
+    off = root / "state-sim/_key_off.json"
+    off.write_text(json.dumps(["codex", "pi"]))
+    run(root, hub, ["codex"], [], "use_shared_key")
+    assert hub.keys[0] == {} and hub.keys[-1] == {"codex": key}
+    assert json.loads(mark.read_text()) == [] and json.loads(off.read_text()) == ["pi"]
+    assert off.stat().st_mode & 0o777 == 0o600
+    run(root, hub, [], [])
+    assert hub.keys[0] == {"codex": key}
     mark.write_text("malformed")
     run(root, hub, [], [])
     mark.unlink()
@@ -98,6 +116,24 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     assert target.read_text() == '["pi"]'
 
 
+def refused():
+    job = dict(id="shared", kind="use_shared_key", runtime="codex", synthetic=True)
+    label = dict(name="DEMO_API_KEY", source="shared")
+    for key, profile in [(dict(label, source="terminal"), ""), (dict(label, name="bad"), ""),
+                         (label, "named"), ({}, "")]:
+        probe = dict(synthetic=True, installed=True, authenticated="missing", key=key)
+        config = dict(synthetic_accounts=True, runtimes=dict(codex=probe))
+        events = [dict(op="tick"), dict(op="answer", id="svc-auth-poll", tag="logins", status=200,
+                  body=dict(logins=[dict(job, profile=profile)])), dict(op="tick"), dict(op="readiness")]
+        child = subprocess.run([binary, "--accounts"], check=True, text=True, capture_output=True,
+                               input=json.dumps(dict(config=config, events=events)) + "\n", timeout=10)
+        result = json.loads(child.stdout)["states"]
+        report, = result[2]["actions"]
+        assert report["body"]["state"] == "failed" and result[2]["probe"]
+        assert result[-1]["readiness"]["runtimes"]["codex"]["authenticated"] == "missing"
+
+
+refused()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-marks-", dir="/tmp") as temp:
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)

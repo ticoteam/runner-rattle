@@ -19,6 +19,8 @@ D24 had nine defaults in reverse refusal order. A fixture list could add an offe
 | 0.6.458, indexed | 2 | 25 | Both compute and both inbox values removed together |
 | 0.6.458, bare | 6 | 24 | The same four plus the supported burst lease |
 
+The [D28 admission job](https://github.com/ticoteam/runner-rattle/actions/runs/52318104752/job/161805542985) adds Make page to each array. It observed 14 defaults, 30 expanded offers and 29 when one candidate lacked the shared-login flag. A replaced candidate plus an archived row retained all 30. The floor accepted 26 with indexed errors and 25 with a bare refusal. Forcing arbitrary names still yielded only 14. The page test exercised two turns on a runner that sent the new offer.
+
 ## Development evidence by name
 
 A path below identifies a test or implementation to inspect. Managed means a supervised runner talks to a synthetic hub. Replay means a narrower driver invoked the component. A wire observation alone establishes neither behavior nor a checked verdict. For outcomes see the [cohort log](development.md).
@@ -31,8 +33,8 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 4 capacity_continue_v1 | Default | Managed busy provider retries and continuation in providers/capacity.py. |
 | 5 source_continue_v1 | Default | Managed source replay and continuation in providers/source.py. |
 | 6 model_sign_out_v1 | Synthetic accounts | Managed sign-out and restart in accounts/marks.py. |
-| 7 model_remove_v1 | Synthetic accounts | Profile removal replay in accounts/cases.py. Managed evidence pending. |
-| 8 model_connect_v1 | Synthetic accounts | accounts/progress.py replays typed progress, cancellation and verification without changing operator identity. Managed evidence pending. |
+| 7 model_remove_v1 | Synthetic accounts | [D27 managed](https://github.com/ticoteam/runner-rattle/actions/runs/52317437072/job/161803243727) accounts/offers.py checks confirmation, child invocation and profile removal. |
+| 8 model_connect_v1 | Synthetic accounts | accounts/progress.py replays cancellation. Managed accounts/offers.py checks progress and verification without changing operator identity. |
 | 9 claude_login_v1 | Synthetic accounts | Managed revision reporting in accounts/cases.py. No real credentials or native sign-in. |
 | 10 turns_at_once_v1 | Default | Managed allocation and concurrent child barrier in integration.py and ci/overlap.py. |
 | 11 private_lanes_v1 | Default | Compatibility marker in the pin. No distinct runner-side behavior. |

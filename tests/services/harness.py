@@ -22,9 +22,9 @@ class Hub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, value):
+    def reply(self, value, code=200):
         raw = json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -63,13 +63,14 @@ class Hub(BaseHTTPRequestHandler):
             self.reply(dict(relay_hints_v1=True))
         elif "/runner-harness-actions/" in self.path:
             reports.append((self.path.split("/")[-2], body["state"]))
-            self.reply({})
+            self.reply({}, 503 if self.server.refuse else 200)
         else:
             self.reply({})
 
 
 def exercise(root, hub):
     hub.restarting = False
+    hub.refuse = False
     hub.rows = []
     policy = dict(managed=True, latest="2.1.321")
     cfg = dict(runner_id="sim", url=f"http://127.0.0.1:{hub.server_port}",
@@ -124,12 +125,19 @@ def restarts(root, hub):
         assert proc.returncode == 0
 
     request = dict(id="pin-again", action="pin", harness="claude-code", synthetic=True)
+    hub.refuse = True
     check(lambda row: row["pinned"] and ("pin-again", "done") in reports, [request])
     stored = json.loads(path.read_text())
     assert stored["claude"]["pin"] == "2.1.321"
     config["harness_versions"]["claude"]["latest"] = "2.1.400"
-    check(lambda row: row["pin"] == "2.1.321" and row["version"] == "2.1.321")
+    # The request ID is process-local. The hub offers the same pin again
+    # when the prior process stopped before the hub accepted the report.
+    hub.refuse = False
+    before = len(reports)
+    check(lambda row: row["pin"] == "2.1.321" and row["version"] == "2.1.321" and
+          len(reports) > before, [request])
     assert hub.rows[0]["pinned"]
+    assert reports[before:] == [("pin-again", "done")]
     # An independent restart can resume a pending cold wait using fixture time.
     stored["claude"].update(pin="", warm=1700000000000, target="2.1.400", since=1700000000000)
     path.write_text(json.dumps(stored))

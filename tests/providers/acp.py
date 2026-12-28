@@ -56,7 +56,8 @@ if case not in ("missing", "afterbroken"):
         if case in ("strict", "network"):
             finish()
     else:
-        emit(id=resume["id"], result=dict(sessionId=remote))
+        option = dict(id="model", type="select", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")])
+        emit(id=resume["id"], result=dict(sessionId=remote, configOptions=[option]))
 if renew:
     create = read("session/new")
     if case == "race":
