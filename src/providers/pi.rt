@@ -29,11 +29,12 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     if h.command && h.prompt.trim() == "/compact" { h.prompt = "/compact".to_string(); }
     let level = level(&h.effort);
     h.effort = level.to_string();
+    if (!h.running && pi_agent::prepare(h).is_none()) ||
+        h.pi_agent.as_mut().is_some_and(|agent| agent.grant().is_none()) {
+        finish(h, out, failure("Private Pi fixture settings unavailable"));
+        return;
+    }
     if !h.running {
-        if pi_agent::prepare(h).is_none() {
-            finish(h, out, failure("Private Pi fixture settings unavailable"));
-            return;
-        }
         let name = model(h.config.get("model").text());
         let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
         let mut args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),

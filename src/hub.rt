@@ -40,6 +40,10 @@ impl Hub {
         self.begin(path, key, body.as_bytes(), "/api/v2/", false)
     }
 
+    pub(crate) fn fixture_model(&self) -> Call {
+        self.begin("chat/completions", "", b"{}", "/v1/gateway/", false)
+    }
+
     pub fn raw(&self, path: &str, key: &str, body: &[u8]) -> Call {
         let approved = path.starts_with("files/uploads?") && key.starts_with("file:");
         self.begin(if approved { path } else { "" }, key, body, "/api/v2/", true)
@@ -69,6 +73,9 @@ impl Hub {
         let method = if post { "POST" } else { "GET" };
         let path = path.replace('#', "%23");
         let mut api = String::new();
+        if prefix == "/v1/gateway/" {
+            api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic-fixture\r\nX-Tico-Bot: synthetic-bot\r\n");
+        }
         if prefix == "/api/v2/" {
             api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n");
             if post {

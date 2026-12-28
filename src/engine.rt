@@ -283,10 +283,21 @@ impl Engine {
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
         let mut spec = attempt.get("config").clone();
-        if !servers.is_empty() {
-            spec.set("mcp_servers", Json::List(servers));
-            attempt.set("config", spec);
+        if !servers.is_empty() { spec.set("mcp_servers", Json::List(servers)); }
+        // A claim cannot opt its child into network service or choose
+        // another endpoint. Only the existing synthetic hub can reply.
+        spec.remove("synthetic_pi_relay");
+        if self.config.get("synthetic_pi_relay").flag() && spec.get("runtime").text() == "pi" &&
+            spec.get("synthetic_pi_agent").flag() && spec.get("model").text().trim().starts_with("tico-") {
+            let origin = self.config.get("url").text().trim_end_matches('/');
+            let url = format!("{origin}/v1/gateway");
+            spec.remove("synthetic_gateway_url");
+            if self.config.get("synthetic_integrations").get("isolated").flag() &&
+                extra.get("env").get("TICOAI_GATEWAY_URL").text() == url.as_str() {
+                spec.set("synthetic_pi_relay", Json::Flag(true));
+            }
         }
+        if matches!(spec, Json::Object(_)) { attempt.set("config", spec); }
         let logical = format!("{}|{}", attempt.get("bot").text().trim_start_matches("bot:"), crate::turn::key(&attempt));
         let thread = if attempt.get("thread_id").text().is_empty() &&
             !attempt.get("conversation").get("id").text().is_empty() {
@@ -738,6 +749,9 @@ impl Engine {
                 }
                 let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
                     self.stopping, state.get("draining").flag());
+                let serve = permitted && w.started && !release && !w.completion.has("outcome") &&
+                    w.fallback.is_none() && now < s.get("deadline_ms").number();
+                w.host.poll_gateway(if serve { Some(&self.hub) } else { None });
                 if w.recovery.ready {
                     if permitted && !w.interrupted {
                         if let Err(reason) = w.resume_prompt(now) { w.fail(&reason); }
@@ -770,7 +784,10 @@ impl Engine {
                 let ending_read = w.reads.pending && (w.fallback.is_some() || w.completion.has("outcome")) &&
                     ((permitted && !w.interrupted) ||
                      self.requests.iter().any(|r| r.purpose == "inputs" && r.aid == w.aid));
-                let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted);
+                // A local cutoff closes steering. A read receipt for input
+                // already delivered still belongs to the current lease.
+                let receipts = crate::lifecycle::can_receipt(s.get("lost").flag(), s.get("stopped").flag());
+                let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted, receipts);
                 let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
                 if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
                     // Continue lease and upload work until control delivery settles.
@@ -892,6 +909,9 @@ impl Engine {
             self.lifecycle.apply(&event("shutdown", "", now));
             self.services.shutdown();
         }
+        if poll.get("repeated_stop").flag() {
+            self.lifecycle.apply(&event("shutdown", "", now));
+        }
         for row in poll.get("events").list() {
             let key = row.get("id").text();
             if key.starts_with("svc-") { self.services.event(row); continue; }
@@ -924,6 +944,7 @@ impl Engine {
             }
         }
         for item in &mut self.parked {
+            item.host.poll_gateway(None);
             if item.host.pausing() || (!self.stopping && item.host.wake_due(now)) {
                 item.parked_frame("tick", None, now, &mut self.watches)?;
             }

@@ -20,6 +20,7 @@ pub mod meter;
 mod park;
 mod pi;
 mod pi_agent;
+mod pi_relay;
 mod permissions;
 mod progress;
 mod transcript;

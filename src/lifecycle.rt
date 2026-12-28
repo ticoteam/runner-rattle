@@ -4,7 +4,7 @@ mod attempt;
 mod drain;
 mod follow;
 mod guards;
-pub use guards::{can_control, expired_before_start, new_claim, claim_wait};
+pub use guards::{can_control, can_receipt, expired_before_start, new_claim, claim_wait};
 
 #[test]
 fn claim_backoff_and_admission() {
@@ -43,6 +43,7 @@ fn lease_lifetime_and_expiration() {
 fn control_truth_table() {
     for mask in 0..16 {
         assert_eq!(can_control(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+        assert_eq!(can_receipt(mask & 1 != 0, mask & 2 != 0), mask & 3 == 0);
     }
 }
 mod keeper;

@@ -130,10 +130,10 @@ impl Worker {
 
     // Returns true only while a terminal result waits for a durable delivery
     // decision. During an ordinary turn polling and child output continue.
-    pub fn settle_inputs(&mut self, now: u64, hub: &Hub, permitted: bool) -> bool {
+    pub fn settle_inputs(&mut self, now: u64, hub: &Hub, permitted: bool, receipts: bool) -> bool {
         if self.inputs.failed || !self.started { return false; }
         if self.inputs.messages.fields().is_empty() && self.inputs.phases.fields().is_empty() { return false; }
-        match self.advance_inputs(now, hub, permitted && !self.interrupted) {
+        match self.advance_inputs(now, hub, permitted && !self.interrupted, receipts) {
             Ok(hold) => hold,
             Err(reason) => {
                 self.inputs.failed = true;
@@ -143,8 +143,8 @@ impl Worker {
         }
     }
 
-    fn advance_inputs(&mut self, now: u64, hub: &Hub, permitted: bool) -> Result<bool, String> {
-        if !permitted && !self.interrupted && self.host.is_active() &&
+    fn advance_inputs(&mut self, now: u64, hub: &Hub, permitted: bool, receipts: bool) -> Result<bool, String> {
+        if !receipts && !self.interrupted && self.host.is_active() &&
             self.attempt.get("config").get("runtime").text() == "pi" {
             self.handle(&Json::op("withdraw_inputs"), now)?;
         }
@@ -183,7 +183,7 @@ impl Worker {
             self.inputs.mark(&mid, phase)?;
         }
 
-        let pending = if permitted {
+        let pending = if receipts {
             self.inputs.acknowledge(&self.aid, now, hub)?
         } else {
             self.inputs.ack = None;

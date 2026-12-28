@@ -1,0 +1,173 @@
+//! Disposable loopback listener for the supervised Pi fixture. Only a
+//! fixed model request can reach the existing synthetic Hub. Caller input
+//! never becomes an upstream header, request body, identifier or path.
+use crate::hub::{Hub, Call};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+const MAX_REQUEST: usize = 8192;
+const CAPACITY: usize = 8;
+
+pub(super) struct Relay {
+    listener: TcpListener,
+    label: String,
+    peers: Vec<Peer>,
+}
+
+impl Relay {
+    pub(super) fn start() -> Option<Relay> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.set_nonblocking(true).ok()?;
+        Some(Relay { listener, label: String::new(), peers: Vec::new() })
+    }
+
+    pub(super) fn url(&self) -> Option<String> {
+        let address = self.listener.local_addr().ok()?;
+        Some(format!("http://127.0.0.1:{}/gateway", address.port()))
+    }
+
+    pub(super) fn grant(&mut self) -> Option<&str> {
+        self.pause();
+        self.label = crate::engine::id().ok()?;
+        Some(self.label.as_str())
+    }
+
+    pub(super) fn pause(&mut self) -> bool {
+        if self.label.is_empty() { return false; }
+        self.peers.clear();
+        self.label.clear();
+        true
+    }
+
+    pub(super) fn poll(&mut self, hub: Option<&Hub>) {
+        // Bound the work in each supervisor cycle even under a burst.
+        for _ in 0..CAPACITY {
+            let Ok((mut socket, _)) = self.listener.accept() else { break };
+            if socket.set_nonblocking(true).is_err() { continue; }
+            if self.peers.len() >= CAPACITY {
+                let _ = socket.write(&response(503));
+                continue;
+            }
+            self.peers.push(Peer {
+                socket, opened: Instant::now(), bytes: Vec::new(), upstream: None,
+                reply: Vec::new(), offset: 0, paused: self.label.is_empty() || hub.is_none(),
+            });
+        }
+        let mut i = 0;
+        while i < self.peers.len() {
+            if self.peers[i].keep(hub, &self.label) { i += 1; }
+            else { self.peers.swap_remove(i); }
+        }
+    }
+}
+
+struct Peer {
+    socket: TcpStream,
+    opened: Instant,
+    bytes: Vec<u8>,
+    upstream: Option<Call>,
+    reply: Vec<u8>,
+    offset: usize,
+    paused: bool,
+}
+
+impl Peer {
+    fn keep(&mut self, hub: Option<&Hub>, label: &str) -> bool {
+        if self.opened.elapsed() >= Duration::from_secs(12) { return false; }
+        if self.reply.is_empty() && self.upstream.is_none() {
+            let mut buffer = [0u8; 2048];
+            match self.socket.read(&mut buffer) {
+                Ok(0) => return false,
+                Ok(n) => self.bytes.extend_from_slice(&buffer[..n]),
+                Err(error) => return error.kind() == ErrorKind::WouldBlock,
+            }
+            let Some(status) = request(&self.bytes, label) else { return true };
+            self.bytes.clear();
+            if self.paused || label.is_empty() || hub.is_none() {
+                self.reply = response(503);
+            } else if status != 200 {
+                self.reply = response(status);
+            } else if let Some(hub) = hub {
+                self.upstream = Some(hub.fixture_model());
+            }
+        }
+        if let Some(upstream) = &mut self.upstream {
+            let Some(reply) = upstream.poll() else { return true };
+            self.upstream = None;
+            let ok = reply.status == 200 && reply.body.get("fixture").flag();
+            self.reply = response(if ok { 200 } else { 502 });
+        }
+        match self.socket.write(&self.reply[self.offset..]) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.offset += n;
+                self.offset < self.reply.len()
+            }
+            Err(error) => error.kind() == ErrorKind::WouldBlock,
+        }
+    }
+}
+
+fn response(code: u64) -> Vec<u8> {
+    let (status, body) = match code {
+        200 => ("200 OK", "{\"fixture\":true}"),
+        401 => ("401 Unauthorized", ""),
+        404 => ("404 Not Found", ""),
+        405 => ("405 Method Not Allowed", ""),
+        413 => ("413 Payload Too Large", ""),
+        502 => ("502 Bad Gateway", ""),
+        503 => ("503 Service Unavailable", ""),
+        _ => ("400 Bad Request", ""),
+    };
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+// None asks for a further fragment. The fixture accepts exactly {} and
+// reconstructs it locally. No chunked uploads or pipelining are accepted.
+fn request(bytes: &[u8], label: &str) -> Option<u64> {
+    if bytes.len() > MAX_REQUEST { return Some(413); }
+    let Some(end) = bytes.windows(4).position(|slice| slice == b"\r\n\r\n") else {
+        return if bytes.len() == MAX_REQUEST { Some(413) } else { None };
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..end]) else { return Some(400) };
+    let mut lines = head.split("\r\n");
+    let mut line = lines.next().unwrap_or("").split(' ');
+    if line.next() != Some("POST") { return Some(405); }
+    if line.next() != Some("/gateway/chat/completions") { return Some(404); }
+    if line.next() != Some("HTTP/1.1") || line.next().is_some() { return Some(400); }
+    let mut auth = false;
+    let mut sized = false;
+    let expected = format!("Bearer {label}");
+    for row in lines {
+        let Some((key, value)) = row.split_once(':') else { return Some(400) };
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+            !value.bytes().all(|b| (32..=126).contains(&b)) { return Some(400); }
+        if key.eq_ignore_ascii_case("Authorization") {
+            if auth || label.is_empty() || value.trim() != expected.as_str() { return Some(401); }
+            auth = true;
+        } else if key.eq_ignore_ascii_case("Content-Length") {
+            if sized || value.trim() != "2" { return Some(400); }
+            sized = true;
+        } else if key.eq_ignore_ascii_case("Transfer-Encoding") { return Some(400); }
+    }
+    if !auth { return Some(401); }
+    if !sized { return Some(400); }
+    let body = &bytes[end+4..];
+    if body.len() < 2 { return None; }
+    Some(if body == b"{}" { 200 } else { 400 })
+}
+
+#[test]
+fn partial_head_waits_and_invalid_frames_cannot_reach_hub() {
+    let prefix = "POST /gateway/chat/completions HTTP/1.1\r\nAuthorization: Bearer demo\r\nContent-Length: 2\r\n";
+    let frame = format!("{prefix}\r\n{{}}");
+    for pos in 0..frame.len() { assert_eq!(request(&frame.as_bytes()[..pos], "demo"), None); }
+    assert_eq!(request(frame.as_bytes(), "demo"), Some(200));
+    assert_eq!(request(frame.as_bytes(), "other"), Some(401));
+    for extra in ["Content-Length: 2", "Transfer-Encoding: chunked", " invalid: x"] {
+        let invalid = format!("{prefix}{extra}\r\n\r\n{{}}");
+        assert_eq!(request(invalid.as_bytes(), "demo"), Some(400));
+    }
+    assert_eq!(request(&vec![32; MAX_REQUEST], "demo"), Some(413));
+}

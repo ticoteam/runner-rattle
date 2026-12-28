@@ -5,6 +5,7 @@ use super::{guards, number_or};
 pub struct Drain {
     since: Option<u64>,
     shutdown: Option<u64>,
+    immediate: bool,
     cutoff: Option<u64>,
     confirmed: u64,
     fenced: bool,
@@ -47,6 +48,7 @@ impl Drain {
     }
 
     pub fn stop(&mut self, now: u64) {
+        self.immediate |= self.shutdown.is_some();
         self.shutdown = Some(self.shutdown.unwrap_or(now));
     }
 
@@ -75,6 +77,6 @@ impl Drain {
             Some(at) => now.saturating_sub(at) >= 300_000,
             None => false,
         };
-        stop || update || self.expired(now)
+        self.immediate || stop || update || self.expired(now)
     }
 }

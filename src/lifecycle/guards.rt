@@ -34,6 +34,17 @@ pub fn can_control(lost: bool, stopped: bool, closing: bool, draining: bool) -> 
     !draining
 }
 
+// A receipt reports an observed read, even during local shutdown.
+#[total]
+pub fn can_receipt(lost: bool, stopped: bool) -> bool
+    ensures owns { result ≡ true → lost ≡ false }
+    ensures active { result ≡ true → stopped ≡ false }
+    ensures live { lost ≡ false → stopped ≡ false → result ≡ true }
+{
+    if lost { return false; }
+    !stopped
+}
+
 // A committed local terminal record still needs a lease while the hub
 // decides whether to accept it.
 #[total]

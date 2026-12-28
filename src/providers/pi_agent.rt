@@ -1,7 +1,8 @@
 //! Disposable settings for an explicitly enabled fake Pi child. Model
 //! labels and defaults adapted from runner-rs/src/hosts/pi.rs at c4cf6bd113.
 //! See LICENSE and NOTICE. No real agent directory is inspected.
-use super::{Host, Json, mcp, n, obj, s, tag};
+use super::{Host, Json, mcp, n, obj, pi_relay::Relay, s, tag};
+use crate::hub::Hub;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -108,6 +109,7 @@ pub(super) struct Agent {
     root: File,
     dir: File,
     leaf: String,
+    relay: Option<Relay>,
 }
 
 fn path(dir: &File, name: &str) -> String {
@@ -115,6 +117,19 @@ fn path(dir: &File, name: &str) -> String {
 }
 
 impl Agent {
+    fn revoke(&mut self) {
+        if let Some(relay) = &mut self.relay {
+            if relay.pause() { let _ = fs::remove_file(path(&self.dir, "relay.json")); }
+        }
+    }
+
+    pub(super) fn grant(&mut self) -> Option<()> {
+        self.revoke();
+        let Some(relay) = &mut self.relay else { return Some(()) };
+        let label = relay.grant()?.to_string();
+        self.save("relay.json", tag("label", &label))
+    }
+
     fn save(&self, name: &str, doc: Json) -> Option<()> {
         let data = doc.stringify();
         if data.len() > 262144 { return None; }
@@ -131,10 +146,23 @@ impl Drop for Agent {
         let Ok(saved) = self.dir.metadata() else { return };
         let Ok(current) = fs::symlink_metadata(&target) else { return };
         if !current.is_dir() || current.dev() != saved.dev() || current.ino() != saved.ino() { return; }
-        for name in ["mcp.json", "settings.json", "models.json"] {
+        for name in ["mcp.json", "settings.json", "models.json", "relay.json"] {
             let _ = fs::remove_file(path(&self.dir, name));
         }
         let _ = fs::remove_dir(target);
+    }
+}
+
+impl Host {
+    // Only the engine can supply this hub. A parked, stopped or unowned
+    // process may still have a listener, but never an upstream call.
+    pub(crate) fn poll_gateway(&mut self, hub: Option<&Hub>) {
+        let Some(agent) = &mut self.pi_agent else { return };
+        let permitted = self.active && !self.interrupted && !self.closing && hub.is_some();
+        if !permitted { agent.revoke(); }
+        if let Some(relay) = &mut agent.relay {
+            relay.poll(if permitted { hub } else { None });
+        }
     }
 }
 
@@ -143,13 +171,21 @@ pub(super) fn prepare(h: &mut Host) -> Option<()> {
     let home = h.config.get("home").text();
     if !home.starts_with("state-") || !crate::engine::safe(home) { return None; }
     let model = h.config.get("model").text().trim();
-    let config = if model.starts_with("tico-") { Some(gateway(&h.config, model)?) } else { None };
+    let mut relay = None;
+    let config = if model.starts_with("tico-") && h.config.get("synthetic_pi_relay").flag() {
+        if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") { return None; }
+        let listener = Relay::start()?;
+        let mut spec = h.config.clone();
+        spec.set("synthetic_gateway_url", Json::Text(listener.url()?));
+        relay = Some(listener);
+        Some(gateway(&spec, model)?)
+    } else if model.starts_with("tico-") { Some(gateway(&h.config, model)?) } else { None };
     let root = OpenOptions::new().read(true).custom_flags(0x30000).open(home).ok()?;
     let leaf = format!("pi-agent-{}", crate::engine::id().ok()?);
     let target = path(&root, &leaf);
     fs::create_dir(&target).ok()?;
     let dir = OpenOptions::new().read(true).custom_flags(0x30000).open(&target).ok()?;
-    let agent = Agent { root, dir, leaf };
+    let agent = Agent { root, dir, leaf, relay };
     agent.dir.set_permissions(fs::Permissions::from_mode(0o700)).ok()?;
     agent.save("mcp.json", servers(h))?;
     if let Some((models, settings)) = config {
