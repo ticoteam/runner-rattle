@@ -190,7 +190,7 @@ impl Engine {
         body.set("next_run", Json::Flag(true));
         let mut busy = Vec::new();
         for w in &self.workers {
-            if w.exited && w.sealed && !w.checkout.has_copy() { continue; }
+            if crate::lifecycle::free_lane(w.exited, w.sealed, w.checkout.has_copy()) { continue; }
             busy.push(if lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
         }
         busy.sort();
@@ -1190,7 +1190,7 @@ impl Engine {
             self.stopping = true;
             let signal = poll.get("stop_signal").text();
             let drains = self.config.get("kind").text() == "docker" || self.config.get("stop_drain").flag();
-            let immediate = signal == "INT" || (signal == "TERM" && !drains);
+            let immediate = crate::lifecycle::force_stop(signal == "INT", signal == "TERM", drains);
             let mut request = event("shutdown", "", now);
             request.set("immediate", Json::Flag(immediate));
             self.lifecycle.apply(&request);

@@ -2,6 +2,38 @@
 // releases. A successful check must refer to this exact generation.
 #![dialect(Rattle)]
 
+#[total]
+pub fn free_lane(exited: bool, sealed: bool, private_copy: bool) -> bool
+    ensures settled { result ≡ true → exited ≡ true }
+    ensures durable { result ≡ true → sealed ≡ true }
+    ensures unowned { result ≡ true → private_copy ≡ false }
+    ensures reusable { exited ≡ true → sealed ≡ true → private_copy ≡ false → result ≡ true }
+{
+    if !exited { return false; }
+    if !sealed { return false; }
+    !private_copy
+}
+
+#[total]
+pub fn force_stop(interrupt: bool, terminate: bool, drains: bool) -> bool
+    ensures prompt { interrupt ≡ true → result ≡ true }
+    ensures ordinary { terminate ≡ true → drains ≡ false → result ≡ true }
+    ensures graceful { interrupt ≡ false → drains ≡ true → result ≡ false }
+    ensures quiet { interrupt ≡ false → terminate ≡ false → result ≡ false }
+{
+    if interrupt { return true; }
+    if !terminate { return false; }
+    !drains
+}
+
+#[total]
+pub fn negotiated(managed: bool, latest: bool, admitted: bool) -> bool
+    ensures current { managed ≡ true → result ≡ latest }
+    ensures standalone { managed ≡ false → result ≡ admitted }
+{
+    if managed { latest } else { admitted }
+}
+
 // A pending refresh invalidates local discovery even when the scheduler
 // must wait before it can start the assignment request.
 #[total]

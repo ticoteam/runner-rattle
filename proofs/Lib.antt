@@ -21,6 +21,15 @@ delivery-bounds-accepts = grind_qf
 pub lifecycle-guards-current {𝓁} : needs.lifecycle-guards-current-needs {𝓁}
 lifecycle-guards-current = grind_qf
 
+pub lifecycle-guards-free_lane {𝓁} : needs.lifecycle-guards-free_lane-needs {𝓁}
+lifecycle-guards-free_lane = grind_qf
+
+pub lifecycle-guards-force_stop {𝓁} : needs.lifecycle-guards-force_stop-needs {𝓁}
+lifecycle-guards-force_stop = grind_qf
+
+pub lifecycle-guards-negotiated {𝓁} : needs.lifecycle-guards-negotiated-needs {𝓁}
+lifecycle-guards-negotiated = grind_qf
+
 pub lifecycle-guards-keep_sweep {𝓁} : needs.lifecycle-guards-keep_sweep-needs {𝓁}
 lifecycle-guards-keep_sweep = grind_qf
 

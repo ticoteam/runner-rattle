@@ -5,10 +5,9 @@ use super::{Json, s, tag};
 // Apply the last successful desired response exactly once at the journal
 // boundary. Standalone fixtures without the follower use the claim snapshot.
 pub fn negotiate(a: &Json, desired: Option<&Json>, completion: &mut Json) {
-    let active = |key: &str| match desired {
-        Some(features) => features.get(key).flag(),
-        None => a.get(key).flag() || a.get("features").get(key).flag(),
-    };
+    let active = |key: &str| crate::lifecycle::negotiated(
+        desired.is_some(), desired.is_some_and(|features| features.get(key).flag()),
+        a.get(key).flag() || a.get("features").get(key).flag());
     if !active("run_failure") || completion.get("outcome").text() != "failed" {
         completion.remove("failure");
     }
