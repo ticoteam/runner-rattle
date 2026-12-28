@@ -93,6 +93,7 @@ if case == "boundary":
         send(type="system", subtype="compact_boundary", session_id=session)
         replay = read()
         assert replay["priority"] == "next"
+        send(type="user", isReplay=True, uuid=replay["uuid"])
         again = replay["message"]["content"][0]["text"]
         assert "repo-rules" in again and "pipeline-data" in again and "body-" not in again
 

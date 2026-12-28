@@ -74,6 +74,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
             send_user(out, &uuid, &line, false);
             if action == "task" {
                 let second = id(h, &Json::Null);
+                h.echo.sent(&second);
                 send_user(out, &second, &h.prompt, false);
             }
         }
@@ -81,6 +82,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let pending = h.config.get("_restore_prompts").clone();
     h.config.remove("_restore_prompts");
     for request in pending.list() {
+        h.echo.sent(request.get("uuid").text());
         send_user(out, request.get("uuid").text(), request.get("prompt").text(), true);
     }
     let mut active = status("active");
@@ -106,6 +108,7 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
             let request_id = id(h, &Json::Null);
             send(out, obj(vec![("type", s("control_request")), ("request_id", s(&request_id)), ("request", request)]));
         }
+        h.echo.sent(&uuid);
         send_user(out, &uuid, req.get("prompt").text(), true);
         if !h.session.is_empty() && h.config.get("supervised").flag() {
             h.steer_ids.set(&uuid, obj(vec![("uuid", s(&uuid)), ("prompt", req.get("prompt").clone())]));
@@ -113,6 +116,8 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
         return;
     }
     let request = if h.interrupted {
+        h.echo.stop_id = uuid.clone();
+        h.claude_limit_at = None;
         obj(vec![("subtype", s("interrupt")), ("cancel_queued", Json::Flag(true))])
     } else {
         obj(vec![("subtype", s("background_tasks")), ("tool_use_id", req.get("tool_use_id").clone())])
@@ -361,6 +366,7 @@ fn background_running(h: &Host) -> bool {
 }
 
 fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    h.echo.result(h.elapsed_ms, f.get("is_error").flag());
     if !f.get("is_error").flag() { working(h); }
     h.claude_limit_at = None;
     if f.get("is_error").flag() {
@@ -380,7 +386,8 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 
 fn release(h: &mut Host, out: &mut Vec<Json>) {
     let Some(last) = h.pending.last() else { return };
-    if background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
+    if h.interrupted || last.get("is_error").flag() { h.stop(out, false); return; }
+    if !h.echo.answered() || background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
     if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {
         exited(h, out, false);
@@ -391,6 +398,9 @@ pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
     h.goal_log.poll(h.elapsed_ms, true, out);
     usage::settle(h, out);
     if h.interrupted { complete(h, out); return; }
+    if h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
+        h.error = "Claude exited before reading a follow-up message. It was not applied".to_string();
+    }
     if !h.error.is_empty() {
         let mut event = failure(&h.error);
         event.set("auth_retry", Json::Flag(false));
@@ -433,6 +443,8 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
             }
         }
         "rate_limit_event" => rate(h, out, f.get("rate_limit_info")),
+        "control_response" if h.interrupted && !h.echo.stop_id.is_empty() &&
+            f.get("response").get("request_id").text() == h.echo.stop_id.as_str() => h.stop(out, false),
         "result" => result(h, out, f),
         _ => {}
     }

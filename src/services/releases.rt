@@ -20,6 +20,7 @@ pub struct Harness {
     primary: String,
     gateway: String,
     models: bool,
+    computer_logins: Option<bool>,
     legacy: bool,
     reads: u64,
 }
@@ -55,10 +56,14 @@ impl Harness {
         self.required = wanted;
     }
 
-    pub fn project(&self, config: &mut Json) {
+    pub fn project(&mut self, config: &mut Json, now: u64) {
         config.set("_listed_models", Json::Flag(self.models));
+        if let Some(confirmed) = self.computer_logins {
+            config.set("_server_computer_logins", Json::Flag(confirmed));
+        }
         config.set("_listed_legacy", Json::Flag(self.legacy));
         if !config.get("synthetic_harness").flag() { return; }
+        self.owner.configure(config, now);
         let mut policies = config.get("harness_versions").clone();
         if !matches!(policies, Json::Object(_)) { policies = Json::new(); }
         for name in ["codex", "claude", "pi", "antigravity"] {
@@ -104,6 +109,9 @@ impl Harness {
                 let primary = body.get("default_runtime").text();
                 let gateway = body.get("gateway_runtime").text();
                 let models = body.get("readiness_listed_models").flag();
+                let shared = body.get("computer_logins_v1").flag();
+                self.changed |= self.computer_logins.unwrap_or(false) != shared;
+                self.computer_logins = Some(shared);
                 let legacy = body.get("readiness_listed_legacy").flag();
                 self.changed |= self.models != models || self.legacy != legacy;
                 self.models = models;
@@ -242,8 +250,9 @@ pub fn report(config: &Json) -> Json {
             probe.set("version", policy.get("_fixture_version").clone());
         }
         let Some(check) = evaluation(kind, &probe, policy) else { continue };
-        let present = probe.get("installed").flag();
-        let managed = present && policy.get("managed").flag();
+        let prepared = config.get("synthetic_harness").flag() && policy.get("_fixture_managed").flag();
+        let present = probe.get("installed").flag() || prepared;
+        let managed = prepared || present && policy.get("managed").flag();
         let pinned = policy.get("policy").text() == "pinned";
         let auth = if !present { "missing" } else {
             match probe.get("authenticated").text() {
@@ -263,7 +272,10 @@ pub fn report(config: &Json) -> Json {
         row.set("version", Json::Text(probe.get("version").text().chars().take(100).collect()));
         row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
         row.set("wanted", Json::Flag(policy.get("wanted").flag()));
-        if config.get("synthetic_harness").flag() && policy.get("_waiting").flag() {
+        if config.get("synthetic_harness").flag() && policy.get("_fixture_failed").flag() {
+            row.set("state", Json::string("failed"));
+            row.set("detail", Json::string("The synthetic version check failed"));
+        } else if config.get("synthetic_harness").flag() && policy.get("_waiting").flag() {
             row.set("state", Json::string("updating"));
             row.set("detail", Json::string("Waiting for an idle session"));
         } else {

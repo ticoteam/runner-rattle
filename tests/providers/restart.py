@@ -82,6 +82,8 @@ elif case in ("restore", "required"):
             steer = incoming()
             assert steer["uuid"] == name and steer["priority"] == "next"
             assert "fixture " + name in steer["message"]["content"][0]["text"]
+            if not resumed:
+                emit(type="user", isReplay=True, uuid=steer["uuid"])
             record(name)
     if resumed:
         emit(type="result", is_error=True, errors=["No conversation found with session ID: original"])

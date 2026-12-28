@@ -506,6 +506,7 @@ def claude_held(program, case):
             if case == "follow":
                 host.send("steer", prompt="question")
                 compare(host.frames[-1]["priority"], "next", "followup during hold")
+                host.incoming(dict(type="user", isReplay=True, uuid=host.frames[-1]["uuid"]))
                 host.incoming(dict(type="result", result="two"))
             host.incoming(dict(state, tasks=[]))
         compare([e["text"] for e in host.events if e["kind"] == "message" and e.get("final")],
@@ -539,6 +540,7 @@ def claude_steer(program, case):
         moves = [f["request"]["tool_use_id"] for f in host.frames if f["type"] == "control_request"]
         compare(moves, ["a", "z"], "top-level agents only")
         compare(host.frames[-1]["priority"], "next", "steer last")
+        host.incoming(dict(type="user", isReplay=True, uuid=host.frames[-1]["uuid"]))
         if case == "launch_first":
             done("z", True)
         host.incoming(dict(type="system", subtype="task_updated", task_id="child", patch=dict(is_backgrounded=True)))
@@ -922,6 +924,59 @@ def pi_protocol(program, case):
         check(case in event["error"] and "synthetic-detail" not in event["error"], "gateway message")
         compare(event.get("code"), None if category == "400" else "api_error_" + category, "gateway code")
         compare(event.get("limit"), category == "429", "gateway limit")
+
+
+def claude_receipts(program, case):
+    with fake(program, "claude", keep=True) as host:
+        goal = dict(action="task", objective="notes") if case == "goal" else {}
+        host.send("turn", uuid="initial", prompt="main", goal=goal)
+        host.send("tick", elapsed_ms=100)
+        host.incoming(dict(type="user", isReplay=True, uuid="initial"))
+        if case != "goal":
+            host.send("steer", uuid="more", prompt="notes")
+        mid = host.frames[-1]["uuid"]
+        if case in ("pair", "repeat", "bare"):
+            host.send("steer", uuid="extra", prompt="again")
+        host.incoming(dict(type="result", result="early"))
+        compare(host.closed, 0, "closed before reply")
+        check(not any(e["kind"] == "turn_completed" for e in host.events), "unread result")
+        if case == "stop":
+            host.send("interrupt", uuid="stop-id")
+            reply = dict(type="control_response", response=dict(request_id="another"))
+            compare(host.incoming(reply), [], "unrelated response")
+            host.incoming(dict(reply, response=dict(request_id="stop-id")))
+            compare(host.closed, 1, "closed on interrupt acknowledgement")
+            host.incoming(dict(type="result", is_error=True, result="stopped"))
+            host.send("exit", code=0)
+            done, = [e for e in host.events if e["kind"] == "turn_completed"]
+            compare(done["status"], "interrupted", "interrupt outcome")
+            compare(host.signals, [], "graceful interrupt")
+            return
+        if case in ("timeout", "exit", "repeat"):
+            if case == "repeat":
+                for _ in range(2):
+                    host.incoming(dict(type="user", isReplay=True, uuid=mid))
+                host.incoming(dict(type="user", isReplay=True, uuid="extra", parent_tool_use_id="agent"))
+            if case != "exit":
+                compare(host.send("tick", elapsed_ms=120099), [], "early follow-up timeout")
+                host.send("tick", elapsed_ms=120100)
+            host.send("exit", code=0)
+            failed, = [e for e in host.events if e["kind"] == "turn_failed"]
+            check("follow-up" in failed["error"] and not failed["limit"], "unread failure")
+            compare(host.signals, [] if case == "exit" else ["TERM"], "unread termination")
+            return
+        if case == "pair":
+            host.incoming(dict(type="user", isReplay=True, uuid="extra"))
+        if case == "bare":
+            host.incoming(dict(type="user", isReplay=True))
+            host.incoming(dict(type="user", isReplay=True, uuid="legacy"))
+        else:
+            host.incoming(dict(type="user", isReplay=True, uuid=mid))
+        host.incoming(dict(type="system", subtype="background_tasks_changed", tasks=[]))
+        compare(host.send("tick", elapsed_ms=120101), [], "receipt cancels timer")
+        check(not any(e["kind"] == "turn_completed" for e in host.events), "receipt preceded answer")
+        host.incoming(dict(type="result", result="answer"))
+        compare([e["text"] for e in host.events if e.get("final")], ["answer"], "latest answer")
 
 
 def claude_quota(program, case):
@@ -1480,6 +1535,8 @@ def main(program, fixtures=None):
     cases += [("claude/quota/" + k, claude_quota, k) for k in
               ("active", "using", "allowed", "warning", "rejected", "stream", "resume", "stop",
                "embedded", "synthetic", "nested", "preamble", "quoted")]
+    cases += [("claude/receipt/" + k, claude_receipts, k) for k in
+              ("stop", "timeout", "exit", "repeat", "pair", "bare", "goal", "single")]
     cases += [("native_controls/" + k, native_controls, k) for k in
               ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
                "managed", "review", "missing", "other_refusal")]

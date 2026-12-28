@@ -20,7 +20,7 @@ mod watch;
 use crate::hub::{Call, Hub};
 use crate::json::Json;
 use crate::process;
-pub use ready::{fixture_reports, instructions, publish, readiness};
+pub use ready::{computer_logins, fixture_reports, instructions, publish, readiness};
 pub use access::mcp_for_run;
 pub use artifacts::pending_under;
 pub(crate) use runtime::models::claude as claude_models;
@@ -165,7 +165,7 @@ impl Services {
         self.runtime.prepare(config, assignments);
         if config.get("synthetic_harness").flag() || self.runtime.configured() {
             self.harness.observe(assignments);
-            self.harness.project(config);
+            self.harness.project(config, now);
         }
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
         self.reach.prepare(config, assignments);
@@ -332,7 +332,7 @@ pub fn request(input: &Json) -> Json {
     state.runtime.prepare(&mut settings, assignments);
     if settings.get("synthetic_harness").flag() || state.runtime.configured() {
         state.harness.observe(assignments);
-        state.harness.project(&mut settings);
+        state.harness.project(&mut settings, 0);
     }
     out.set("readiness", readiness(&settings, assignments));
     let mut published = Json::new();
@@ -370,7 +370,7 @@ pub fn request(input: &Json) -> Json {
                 state.optional.project(&mut settings);
                 state.reach.prepare(&mut settings, assignments);
                 state.runtime.prepare(&mut settings, assignments);
-                state.harness.project(&mut settings);
+                state.harness.project(&mut settings, state.now);
                 actions.push(readiness(&settings, assignments));
             }
             "probe" => {

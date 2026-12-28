@@ -41,7 +41,7 @@ const WIRE: &[&str] = &[
     "computer_logins_v1", "compute_jobs_v2", "burst_lease_v1",
 ];
 
-pub fn capabilities(config: &Json) -> Json {
+pub fn capabilities(config: &Json, assignments: &Json) -> Json {
     let mut send = Vec::new();
     let accounts = config.get("synthetic_accounts").flag();
     let stream = config.get("synthetic_events").flag();
@@ -53,7 +53,7 @@ pub fn capabilities(config: &Json) -> Json {
             "capacity_continue_v1" | "source_continue_v1" | "voice_sessions_v1" => true,
             "model_sign_out_v1" | "model_remove_v1" | "model_connect_v1" |
             "claude_login_v1" | "plan_usage_v1" => accounts,
-            "computer_logins_v1" => accounts && config.get("features").get(name).flag(),
+            "computer_logins_v1" => crate::services::computer_logins(config, assignments),
             "compute_jobs_v1" => config.get("fake_docker").flag() &&
                 (!config.has("job_probe") || config.get("compute").get("docker").flag()),
             "compute_jobs_v2" => config.has("job_probe") && config.get("compute").get("plain").flag(),
@@ -341,7 +341,7 @@ mod tests {
         let mut n = Negotiation::new();
         let mut page = Json::new();
         let mut beat = Json::new();
-        beat.set("capabilities", capabilities(&Json::new()));
+        beat.set("capabilities", capabilities(&Json::new(), &Json::Null));
         beat.set("capacity", Json::uint(64));
         n.begin(beat.clone(), 0);
         assert!(!n.retry(422, "body.readiness.bots.capabilities.0: wrong", 0, &mut page));

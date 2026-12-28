@@ -42,6 +42,9 @@ class Hub(BaseHTTPRequestHandler):
                 announced.set()
             stop.wait(12)
         elif self.path.endswith("/runner-harness-actions"):
+            if self.server.restarting:
+                self.reply(dict(actions=self.server.actions))
+                return
             action = "unpin" if release.is_set() else "pin"
             request = dict(id=action, action=action, harness="claude-code", synthetic=True)
             self.reply(dict(actions=[request, request]))
@@ -56,6 +59,7 @@ class Hub(BaseHTTPRequestHandler):
             row = body["readiness"].get("harnesses", {}).get("claude-code", {})
             if row:
                 states.append((row["pinned"], row["pin"], row["version"]))
+                self.server.rows.append(row)
             self.reply(dict(relay_hints_v1=True))
         elif "/runner-harness-actions/" in self.path:
             reports.append((self.path.split("/")[-2], body["state"]))
@@ -65,6 +69,8 @@ class Hub(BaseHTTPRequestHandler):
 
 
 def exercise(root, hub):
+    hub.restarting = False
+    hub.rows = []
     policy = dict(managed=True, latest="2.1.321")
     cfg = dict(runner_id="sim", url=f"http://127.0.0.1:{hub.server_port}",
                synthetic_events=True, synthetic_harness=True,
@@ -94,12 +100,85 @@ def exercise(root, hub):
     assert proc.returncode == 0
 
 
+def restarts(root, hub):
+    hub.restarting = True
+    path = root / "state-sim" / "_harness_labels.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(path.read_text())["claude"]["pin"] == ""
+    config = json.loads((root / "runner.json").read_text())
+    config.update(synthetic_events=False, fixture_epoch_s=1700000000)
+
+    def check(predicate, requests=()):
+        hub.rows, hub.actions = [], requests
+        (root / "runner.json").write_text(json.dumps(config))
+        proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
+                                stdout=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 12
+            while not hub.rows or not predicate(hub.rows[-1]):
+                assert proc.poll() is None and time.monotonic() < end, "missing restored harness label"
+                time.sleep(.02)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        assert proc.returncode == 0
+
+    request = dict(id="pin-again", action="pin", harness="claude-code", synthetic=True)
+    check(lambda row: row["pinned"] and ("pin-again", "done") in reports, [request])
+    stored = json.loads(path.read_text())
+    assert stored["claude"]["pin"] == "2.1.321"
+    config["harness_versions"]["claude"]["latest"] = "2.1.400"
+    check(lambda row: row["pin"] == "2.1.321" and row["version"] == "2.1.321")
+    assert hub.rows[0]["pinned"]
+    # An independent restart can resume a pending cold wait using fixture time.
+    stored["claude"].update(pin="", warm=1700000000000, target="2.1.400", since=1700000000000)
+    path.write_text(json.dumps(stored))
+    check(lambda row: row["state"] == "updating" and row["version"] == "2.1.321")
+    config.update(fixture_epoch_s=1700003601)
+    check(lambda row: row["state"] == "idle" and row["version"] == "2.1.400")
+    assert "target" not in json.loads(path.read_text())["claude"]
+    moved = root / "other.json"
+    path.rename(moved)
+    path.symlink_to(moved)
+    before = moved.read_bytes()
+    check(lambda row: row["state"] == "failed" and row["version"] == "2.1.321")
+    assert path.is_symlink() and moved.read_bytes() == before
+
+
+def retry_schedule(root):
+    policy = dict(managed=False, latest="2.1.321", fixture_probes=[False] * 7 + [True])
+    config = dict(runner_id="sim", synthetic_harness=True, harness_versions=dict(claude=policy),
+                  runtimes=dict(claude=dict(installed=True, version="2.1.300", authenticated="ready")))
+    events = []
+    due = 0
+    for seconds in [60, 120, 240, 480, 960, 1800, 1800]:
+        events += [dict(op="tick", at_ms=due), dict(op="readiness", at_ms=due)]
+        due += seconds * 1000
+        events += [dict(op="tick", at_ms=due - 1), dict(op="readiness", at_ms=due - 1)]
+    events += [dict(op="tick", at_ms=due), dict(op="readiness", at_ms=due)]
+
+    def replay(assignments):
+        request = dict(config=config, events=events, assignments=assignments)
+        proc = subprocess.run([binary, "--services"], cwd=root, env=dict(TICO_SYNTHETIC="1"),
+                              input=json.dumps(request) + "\n", text=True,
+                              capture_output=True, timeout=10, check=True)
+        return [r["actions"][0]["harnesses"]["claude-code"] for r in json.loads(proc.stdout)["states"][1::2]]
+
+    assert all(r["state"] == "idle" and r["source"] == "path" for r in replay([]))
+    rows = replay([dict(bot="demo", state="active", config=dict(runtime="claude"))])
+    assert all(r["state"] == "failed" and r["version"] == "2.1.300" and r["source"] == "path"
+               for r in rows[:-1])
+    assert rows[-1]["version"] == "2.1.321" and rows[-1]["source"] == "tools"
+
+
 with tempfile.TemporaryDirectory(prefix="runner-rattle-harness-", dir="/tmp") as tmp:
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             exercise(Path(tmp), server)
+            restarts(Path(tmp), server)
+            retry_schedule(Path(tmp))
         finally:
             server.shutdown()
             thread.join(timeout=5)

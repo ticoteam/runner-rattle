@@ -117,7 +117,7 @@ impl Engine {
         body.set("version", Json::string("0.5.4"));
         body.set("platform", Json::string("linux"));
         body.set("capacity", self.config.get("capacity").clone());
-        body.set("capabilities", negotiation::capabilities(&self.config));
+        body.set("capabilities", negotiation::capabilities(&self.config, &self.assignments));
         let report = self.config.get("fixture_reports");
         services::fixture_reports(&mut body, report);
         let device = if report.has("device_id") { report.get("device_id") } else { self.config.get("device_id") };

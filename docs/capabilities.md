@@ -1,0 +1,70 @@
+# Heartbeat offers and behavior
+
+The [pinned list](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lanes.rs#L37-L82) has 35 base entries including the Linux jobs offer. The pin adds screen, browser, plan usage, computer logins and plain compute in that order when applicable. [Managed burst](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/runner.rs#L877-L880) appends one more. The table follows this order. Rows marked off remain implementation gaps. Every enabled service uses generated local inputs only.
+
+D24 had nine defaults in reverse refusal order. A fixture list could add an offer without enabling its behavior. D25 removes that override, orders the nine according to the pin and enables four more defaults with supervised paths. The new defaults include harness allocation, capacity and source continuation, and voice calls. The isolated `private_lanes_v1` compatibility name is the pin's own exception. Its source comment says no local logic keys on it.
+
+[The hosted test](../tests/capabilities.py) reads both pinned arrays and resolves their public constants. It checks their exact order against [negotiation.rt](../src/engine/negotiation.rt), then observes complete arrays on outgoing HTTP requests under default, attempted forced, and multi-service configurations. Indexed refusals remove all named entries against the original array. A bare list refusal removes burst first and then the first present entry in NEWEST_FIRST. That can remove a known burst suffix on a rolled-back hub. The pinned release list test in lanes.rs uses the ordinary capabilities without the extra burst suffix. The synthetic test includes it to expose that distinction.
+
+## Observed arrays
+
+[D25 managed HTTP diagnostics](https://github.com/ticoteam/runner-rattle/actions/runs/52316012305/job/161798345516) passed all seven traces. These observations use the diagnostic executable. The multi-service fixture excludes screen, which has its own two-stage test.
+
+| Trace | Posts | Accepted | Effect |
+|---|---:|---:|---|
+| Default | 1 | 13 | Matches the ordered subset below |
+| Force every offer plus an unknown name | 1 | 13 | No extra offers |
+| Bare refusal of two leading rollback entries | 3 | 27 | Burst lease, then plain compute removed |
+| Current, bare and indexed | 1 each | 29 | No refusal |
+| 0.6.458, indexed | 2 | 25 | Both compute and both inbox values removed together |
+| 0.6.458, bare | 6 | 24 | The same four plus the supported burst lease |
+
+## Development evidence by name
+
+A path below identifies a test or implementation to inspect. Managed means a supervised runner talks to a synthetic hub. Replay means a narrower driver invoked the component. A wire observation alone establishes neither behavior nor a checked verdict. For outcomes see the [cohort log](development.md).
+
+| Wire position and name | Offer gate | Evidence and remaining boundary |
+|---|---|---|
+| 1 task_lanes_v2 | Default | Managed busy lanes and legacy fallback in negotiation.py. Lane isolation in integration.py and worktrees/lanes.py. |
+| 2 session_roots_v1 | Default | Managed child task shares the parent's checkout in worktrees/lanes.py. |
+| 3 task_goals_v1 | Default | Provider and goal-log fixtures. Managed goal execution is partial. |
+| 4 capacity_continue_v1 | Default | Managed busy provider retries and continuation in providers/capacity.py. |
+| 5 source_continue_v1 | Default | Managed source replay and continuation in providers/source.py. |
+| 6 model_sign_out_v1 | Synthetic accounts | Managed sign-out and restart in accounts/marks.py. |
+| 7 model_remove_v1 | Synthetic accounts | Profile removal replay in accounts/cases.py. Managed evidence pending. |
+| 8 model_connect_v1 | Synthetic accounts | accounts/progress.py replays typed progress, cancellation and verification without changing operator identity. Managed evidence pending. |
+| 9 claude_login_v1 | Synthetic accounts | Managed revision reporting in accounts/cases.py. No real credentials or native sign-in. |
+| 10 turns_at_once_v1 | Default | Managed allocation and concurrent child barrier in integration.py and ci/overlap.py. |
+| 11 private_lanes_v1 | Default | Compatibility marker in the pin. No distinct runner-side behavior. |
+| 12 model_subscriptions_v1 | Off | Local synthetic plan labels cover a subset of plan selection. |
+| 13 inbox_rewrites_v1 | Synthetic inbox | Managed service in services/cases.py, version-specific behavior needs separate evidence. |
+| 14 inbox_rewrites_v2 | Synthetic inbox | Same service, two independent protocol versions remain to be compared. |
+| 15 attempt_credentials_v1 | Off | No real credential delivery. Synthetic label isolation only. |
+| 16 model_subscription_activation_v1 | Off | No full activation path. |
+| 17 browser_exit_v1 | Off | Synthetic page commands do not implement an exit. |
+| 18 threads_v1 | Default | Managed provider continuity in providers/threads.py and state/run.py. |
+| 19 harness_allocation_v1 | Default | Managed started body differs for prepared and unallocated processes in wire.py. |
+| 20 make_page | Off | Turn-context and thread isolation only. Disposable page execution incomplete. |
+| 21 fork_session_v1 | Default | Managed fork claim in providers/threads.py. |
+| 22 fresh_session_v1 | Default | Managed fresh claim and session restoration in providers/threads.py. |
+| 23 plan_switch_resume_v1 | Off | Cross-plan managed continuation remains open. |
+| 24 voice_sessions_v1 | Default | Managed question and interruption sequences in voice/check.py. |
+| 25 push_hints_v1 | Event stream and sync_bots | Event scheduling and local fetch fixtures. Managed end-to-end stale-push race remains open. |
+| 26 voice_session_resume_v1 | Off | A restarted resident call is unverified. |
+| 27 voice_inputs_v1 | Event stream | Targeted call hints in events.rt, managed polling in voice/check.py. Joint wakeup needs evidence. |
+| 28 relay_hints_v1 | Event stream | Event-driven polling in services/harness.py and relay timing fixtures. |
+| 29 model_exit_v1 | Off | No general exit forwarding. |
+| 30 antigravity_plan_v1 | Off | ACP execution has no complete plan lifecycle. |
+| 31 model_exit_claude_v1 | Off | No Claude exit forwarding. |
+| 32 model_exit_codex_v1 | Off | No Codex exit forwarding. |
+| 33 burst_preparation_v1 | Configured synthetic checkout pair | Managed repositories/burst.py requires local checkout verification to emit a preparation ticket. |
+| 34 antigravity_acp_v1 | Default | Supervised ACP receipts in providers/acp.py and provider replays. Synthetic Connect remains partial. |
+| 35 compute_jobs_v1 | Fake Docker and eligible probe if present | Simulated Docker lifecycle in services/cases.py. No Docker daemon. |
+| 36 screen_v1 | Available synthetic display | Managed commands in services/optional.py, only after screen feature discovery. |
+| 37 browser_v1 | Synthetic page list | Managed page commands in services/optional.py. No live browser. |
+| 38 plan_usage_v1 | Synthetic accounts | Replay of plan-week reporting and managed usage reads in accounts/cases.py. The pin offers this unconditionally. |
+| 39 computer_logins_v1 | Synthetic accounts, server feature and all current candidates opted in | D26 adds mixed and replaced assignments with archived rows in capabilities.py. The fixture feature flag supplies the initial config until a server config response arrives. |
+| 40 compute_jobs_v2 | Successful synthetic plain probe | Probe and job lifecycle in services/cases.py. Resource decisions use fixture observations. |
+| 41 burst_lease_v1 | burst_managed | Managed handback and refusal in handback.py, drain transitions in lifecycle/cases.py. |
+
+No other name is eligible. Conditions are development gates and may be stricter than the reference. The omissions above remain in scope. No live infrastructure is required to test the public contracts.

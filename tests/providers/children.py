@@ -94,6 +94,8 @@ elif provider == "claude":
         steer = json.loads(sys.stdin.readline())
         assert steer["type"] == "user" and steer["priority"] == "next"
         assert "fixture update" in steer["message"]["content"][0]["text"]
+        emit(type="result", result="not-yet")
+        emit(type="user", isReplay=True, uuid=steer["uuid"])
     usage = dict(input_tokens=5, output_tokens=1)
     if prompt in ("first", "second"):
         usage.update(input_tokens=2, cache_read_input_tokens=2, cache_creation_input_tokens=1,

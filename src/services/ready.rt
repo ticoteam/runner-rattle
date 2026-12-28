@@ -336,7 +336,36 @@ fn report(config: &Json, assignment: &Json) -> Json {
     row
 }
 
+pub fn computer_logins(config: &Json, assignments: &Json) -> bool {
+    if !config.get("synthetic_accounts").flag() { return false; }
+    let enabled = if config.has("_server_computer_logins") {
+        config.get("_server_computer_logins").flag()
+    } else { config.get("features").get("computer_logins_v1").flag() };
+    if !enabled { return false; }
+    // The latest non-archived row for each bot is the readiness candidate.
+    let mut seen = Vec::new();
+    for row in assignments.list().iter().rev() {
+        let bot = row.get("bot").text();
+        if row.get("state").text() == "archived" || seen.contains(&bot) { continue; }
+        if !row.get("computer_logins_v1").flag() { return false; }
+        seen.push(bot);
+    }
+    true
+}
+
 pub fn readiness(config: &Json, assignments: &Json) -> Json {
+    let shared = computer_logins(config, assignments);
+    let mut effective;
+    let config = if shared == config.get("features").get("computer_logins_v1").flag() {
+        config
+    } else {
+        effective = config.clone();
+        let mut features = effective.get("features").clone();
+        if !matches!(features, Json::Object(_)) { features = Json::new(); }
+        features.set("computer_logins_v1", Json::Flag(shared));
+        effective.set("features", features);
+        &effective
+    };
     let mut runtime_rows = Json::new();
     for name in ["codex", "claude", "antigravity", "pi"] {
         let probe = config.get("runtimes").get(name);
@@ -381,7 +410,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
     }
     let mut doc = Json::new();
     doc.set("schema_version", Json::uint(1));
-    if config.get("synthetic_accounts").flag() && !config.get("default_profile").text().is_empty() {
+    if shared {
         doc.set("computer_profile", bounded(config.get("default_profile").text(), 80));
     }
     doc.set("runtimes", runtime_rows);

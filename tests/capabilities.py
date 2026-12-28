@@ -60,7 +60,7 @@ forced = [*wire, "unknown_v1"]
 
 class Hub(Endpoint):
     def do_GET(self):
-        self.answer(200, [] if self.path.endswith("/assignments") else {})
+        self.answer(200, self.server.rows if self.path.endswith("/assignments") else {})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -70,6 +70,7 @@ class Hub(Endpoint):
         caps = body["capabilities"]
         if not h.finished.is_set():
             h.beats.append(caps)
+            h.profiles.append(body["readiness"].get("computer_profile"))
             rejected = [i for i, name in enumerate(caps) if name not in h.allowed]
             if len(caps) > h.limit or rejected:
                 detail = "body.capabilities: invalid list"
@@ -80,10 +81,11 @@ class Hub(Endpoint):
         self.answer(200, dict(features=dict(computer_logins_v1=True)))
 
 
-def observe(label, cfg, offered, allowed, limit=100, indexed=False):
+def observe(label, cfg, offered, allowed, limit=100, indexed=False, rows=()):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as h:
             h.beats, h.finished = [], Event()
+            h.rows, h.profiles = rows, []
             h.allowed, h.limit, h.indexed = allowed, limit, indexed
             Thread(target=h.serve_forever, daemon=True).start()
             config = dict(cfg, url=f"http://127.0.0.1:{h.server_port}", runner_id="offers",
@@ -96,6 +98,7 @@ def observe(label, cfg, offered, allowed, limit=100, indexed=False):
                 expect = [name for name in wire if name in offered]
                 for i, row in enumerate(h.beats):
                     assert row == expect, (label, i, row, expect)
+                    assert h.profiles[i] == (cfg.get("default_profile", "") if "computer_logins_v1" in offered else None)
                     if i == len(h.beats) - 1:
                         break
                     if indexed and len(row) <= limit:
@@ -117,6 +120,12 @@ def observe(label, cfg, offered, allowed, limit=100, indexed=False):
 
 
 observe("default", {}, base, set(wire))
+legacy = dict(bot="demo", state="active", config=dict(runtime="codex"))
+shared = dict(legacy, computer_logins_v1=True)
+archived = dict(legacy, bot="old", state="archived")
+observe("mixed-logins", settings, enabled - {"computer_logins_v1"}, set(wire),
+        rows=[shared, dict(legacy, bot="older")])
+observe("latest-active-logins", settings, enabled, set(wire), rows=[legacy, shared, archived])
 observe("override-denied", dict(fixture_capabilities=forced, job_probe=dict(work_bytes=0),
                                synthetic_browser=True), base, set(wire))
 observe("list-only", settings, enabled, enabled - {"burst_lease_v1", "compute_jobs_v2"})
