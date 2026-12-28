@@ -51,6 +51,13 @@ def roundtrip(root, hub, limit, expected):
                               stdout=subprocess.DEVNULL)
     try:
         assert hub.heard.wait(10) and set(hub.offered) == {expected}
+        with (root / "state-test/lock").open("r+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("running registration accepted another lock")
         if limit == 0:
             assert not hub.claim.wait(0.6) and worker.poll() is None
         else:
@@ -58,6 +65,8 @@ def roundtrip(root, hub, limit, expected):
     finally:
         worker.terminate()
         assert worker.wait(timeout=10) == 0
+    with (root / "state-test/lock").open("r+") as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def sizing(root, hub):

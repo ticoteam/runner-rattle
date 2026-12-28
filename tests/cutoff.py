@@ -97,6 +97,7 @@ def exercise(binary, cut, late):
             (root / "late").touch()
         state = root / "state-cut"
         (root / "runner.json").write_text(json.dumps(dict(runner_id="cut", capacity=2,
+            stop_drain=cut in ("int-draining", "term-int", "term-term"),
             url=f"http://127.0.0.1:{hub.server_port}")))
         hub.expire, hub.done = threading.Event(), threading.Event()
         hub.expired = hub.sent = False
@@ -121,11 +122,15 @@ def exercise(binary, cut, late):
                 assert proc.poll() is None and time.monotonic() < deadline, (cut, late, actions(), hub.acks)
                 time.sleep(.01)
             assert not hub.acks and not hub.final and "turn/interrupt" not in actions()
-            if cut == "stop":
-                proc.send_signal(signal.SIGINT)
-                time.sleep(.1)
-                assert "turn/interrupt" not in actions()
+            if cut in ("term-int", "term-term"):
                 proc.terminate()
+                time.sleep(.25)
+                assert "turn/interrupt" not in actions() and proc.poll() is None
+                proc.send_signal(signal.SIGINT if cut == "term-int" else signal.SIGTERM)
+            elif cut == "term":
+                proc.terminate()
+            elif cut.startswith("int"):
+                proc.send_signal(signal.SIGINT)
             else:
                 hub.expire.set()
             assert hub.done.wait(18), (cut, late, hub.expired, actions(), phase(), hub.acks, proc.poll())
@@ -163,6 +168,6 @@ def exercise(binary, cut, late):
 
 
 if __name__ == "__main__":
-    for cutoff in ("stop", "drain"):
+    for cutoff in ("int", "int-draining", "term", "term-int", "term-term", "drain"):
         for recorded in (False, True):
             exercise(sys.argv[1], cutoff, recorded)

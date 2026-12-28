@@ -621,6 +621,7 @@ class Processes:
         self.events = queue.Queue(maxsize=512)
         self.stopping = False
         self.repeated_stop = False
+        self.stop_signal = ""
         self.caller = None
         self.env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8",
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -679,6 +680,8 @@ class Processes:
                 batch.append(item)
             response = dict(events=batch, stopping=self.stopping, repeated_stop=self.repeated_stop,
                             live=len(self.live))
+            if self.stop_signal:
+                response["stop_signal"] = self.stop_signal
             if self.reaping and self.reap_signal:
                 response["reap_signal"] = self.reap_signal
                 self.reap_signal = ""
@@ -897,6 +900,8 @@ def main():
             children.reap_signal = "INT" if signo == signal.SIGINT else "TERM"
         if children.stopping:
             children.repeated_stop = True
+        else:
+            children.stop_signal = "INT" if signo == signal.SIGINT else "TERM"
         children.stopping = True
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)

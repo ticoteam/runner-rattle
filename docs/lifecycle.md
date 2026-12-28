@@ -135,3 +135,18 @@ All four results were interrupted. The combined phase used 5.747 s wall, 0.514 s
 The supervisor normally owns one run and will not launch another. In [the restart fixture](../tests/restart_request.py), the test process takes responsibility for the replacement and sets `synthetic_restart` on its first run. The scheduler keeps the first accepted request and sends its real UTC timestamp with the next heartbeat. The fixture refuses that field, requires the retry to preserve everything else and responds with restart false. The original request still stands. A replacement without an owner ignores a further restart request. Neither process changes an installed service. The lifecycle test uses modeled time for the old twenty-minute claim window and immediate modern drain. These cases do not test an actual system service manager.
 
 D81 extends simulated update status. The synthetic sidecar can return a complete checkout comparison over the existing status route. The follower checks it asynchronously with no target release, by default every ten minutes, configurable with checkout_poll_ms. It wakes a heartbeat at completion and holds restart while the comparison owns the checkout. Generated recovery observations, entry-marks in the test state directory, runner_entry and commit supply status. The hub must request entry and commit. The replay output includes update_error. No update process, remote Git fetch, repair, rollback, revision adoption or system service runs. The comparison uses a ten-second HTTP timeout.
+
+### Registration lifetime and stop signals
+
+D84 supersedes the D41 interpretation of the first SIGINT. The process
+adapter reports the first signal and whether it repeated. The scheduler
+interrupts on INT and on ordinary TERM. The development settings
+`kind: docker` and `stop_drain: true` stand in for the two upstream
+environment switches. Either starts a drain on TERM until another INT
+or TERM arrives or the drain ends. The managed cutoff test crosses six
+sequences with both read timings and checks the hub and SQLite.
+
+The registration guard unlocks on release. Its unit test retains the
+same file with another owner through reacquisition, modeling inherited
+file lifetime without forking. The sizing test checks flock contention
+in both directions against a real managed process.

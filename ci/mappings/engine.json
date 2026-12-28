@@ -1,4 +1,7 @@
 {
+  "src/main.rs:770": ["tests/cutoff.py","First INT or ordinary TERM and both second signals after a draining TERM"],
+  "src/lock.rs:104": ["src/engine.rt","Explicit unlock with retained open file, no actual fork"],
+  "src/lock.rs:121": ["tests/accounts/size.py","Python and managed runner flock exclusion in both directions"],
   "src/turn_limits.rs:897": ["tests/turn_limits.py", "generated manager requests bind limits to the runner unit, no systemd"],
   "src/turn_limits.rs:945": ["src/isolation/scope.rt", "wrapper_arguments_precede_the_harness checks projection, no OS scope wrapper"],
   "src/turn_limits.rs:986": ["src/isolation/scope.rt", "parent_slice_needs_every_limit checks containment, job launch enforcement pending"],

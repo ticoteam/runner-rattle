@@ -1180,8 +1180,14 @@ impl Engine {
         self.live = poll.get("live").number();
         if poll.get("stopping").flag() && !self.stopping {
             self.stopping = true;
-            self.lifecycle.apply(&event("shutdown", "", now));
+            let signal = poll.get("stop_signal").text();
+            let drains = self.config.get("kind").text() == "docker" || self.config.get("stop_drain").flag();
+            let immediate = signal == "INT" || (signal == "TERM" && !drains);
+            let mut request = event("shutdown", "", now);
+            request.set("immediate", Json::Flag(immediate));
+            self.lifecycle.apply(&request);
             self.services.stop_accepting();
+            if immediate && self.services.busy() { self.services.shutdown(); }
         }
         if poll.get("repeated_stop").flag() {
             self.lifecycle.apply(&event("shutdown", "", now));
@@ -1287,17 +1293,50 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
     }
 }
 
-pub fn run(path: &str, id: &str) -> Result<Json, String> {
+struct Registration(std::sync::Arc<File>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Closing our descriptor alone cannot release an inherited open description.
+        let _ = self.0.unlock();
+    }
+}
+
+fn registration(path: &str) -> Result<Registration, String> {
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::MetadataExt;
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(0x20000 | 0x800)
+        .open(path).map_err(|_| "cannot open runner lock".to_string())?;
+    if !lock.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+        return Err("invalid runner lock".to_string());
+    }
+    lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    Ok(Registration(std::sync::Arc::new(lock)))
+}
+
+#[test]
+fn registration_releases_even_with_a_retained_file() {
+    let dir = format!("/tmp/rattle-registration-{}", std::process::id());
+    fs::create_dir(&dir).unwrap();
+    let path = format!("{dir}/lock");
+    let first = registration(&path).unwrap();
+    let retained = first.0.clone();
+    assert!(registration(&path).is_err());
+    drop(first);
+    let next = registration(&path).unwrap();
+    drop(retained);
+    drop(next);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&dir).unwrap();
+}
+
+pub fn run(path: &str, id: &str) -> Result<Json, String> {
     let directory = format!("state-{id}");
     fs::create_dir_all(&directory).map_err(|_| "cannot create state directory".to_string())?;
     if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
         return Err("invalid fixture state directory".to_string());
     }
-    let lock = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(0x20000 | 0x800)
-        .open(format!("{directory}/lock"))
-        .map_err(|_| "cannot open runner lock".to_string())?;
-    lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    let _registration = registration(&format!("{directory}/lock"))?;
     let mut config = crate::cli::locked(path, id)?;
     faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
