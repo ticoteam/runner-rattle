@@ -154,6 +154,7 @@
   "src/gittests.rs:3288": ["tests/worktrees/run.py", "add, verify-index and repeated lookup return the same link"],
   "src/gittests.rs:3366": ["tests/worktrees/run.py", "resume checkout_ready after failed setup"],
   "src/gittests.rs:3426": ["tests/worktrees/run.py", "attach and reread a manually created linked worktree"],
+  "src/gittests.rs:1355": ["tests/worktrees/open_idle.py", "only the clean approved idle checkout leaves, then the next turn reopens at its original commit. Branch remains and ignored content is protected"],
   "src/gittests.rs:3961": ["tests/worktrees/rebased.py", "explicitly reviewed local main carries an equivalent task patch. Park the registered worktree and restore it with the original commit and inode"],
   "src/gittests.rs:5732": ["tests/worktrees/archives.py", "local archive independently recovers both staged and unstaged binary changes, no remote, removal or cross-host restore. tests/worktrees/archive_restart.py interrupts the same conditional ref mechanism"],
   "src/gittests.rs:3980": ["tests/worktrees/rebased.py", "one additional unmerged task commit prevents open release. A whitespace difference, stale main or unfinished review also keeps the task"],

@@ -333,6 +333,9 @@ impl Engine {
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
             .and_then(|path| {
                 if !relationship && !checkout.pending() {
+                    if !disposable && self.workers.is_empty() && self.parked.is_empty() {
+                        crate::bot_files::standing::ensure(&self.config, &attempt, &path)?;
+                    }
                     checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?;
                 }
                 Ok(path)

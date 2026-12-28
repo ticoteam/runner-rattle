@@ -342,6 +342,14 @@ fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json>
         storage::store(&root, &marker, &row)?;
         return Ok(report(row, &path, &git::inspect(&base, &path, &branch)?));
     }
+    if row.has("idle_target") {
+        let target = row.get("idle_target").text();
+        if present || op != "add" || row.get("checkout_state").text() != "initializing" ||
+            target != row.get("expected_head").text() || target != row.get("checkout_target").text() ||
+            git::head(&base, &format!("refs/heads/{branch}"))? != target || git::head(&base, "HEAD")? != target {
+            return Err("Idle checkout needs review before reopening".to_string());
+        }
+    }
     let preserve = op == "restore" && row.get("checkout_state").text() == "removed" &&
         ((present && spec.get("keep_obstruction").flag()) || row.has("retention_slot"));
     if !present || preserve {
@@ -402,6 +410,7 @@ fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json>
         storage::store(&root, &marker, &row)?;
         let mode = if op == "attach" { "" } else { config.get("worktrees").get(&key).get("setup_command").text() };
         git::setup(&path, mode)?;
+        row.remove("idle_target");
         state(&mut row, "ready");
         storage::store(&root, &marker, &row)?;
     }

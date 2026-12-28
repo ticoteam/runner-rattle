@@ -90,7 +90,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         return;
     }
     let params = frame.get("params");
-    if method == "item/completed" { h.commands.complete(params); }
+    super::terminals::observe(h, method, params);
     if method == "account/rateLimits/updated" {
         h.codex_windows.observe(params.get("rateLimits"));
         return;

@@ -1,6 +1,7 @@
 //! One low-space review of generated session folders. All pages must
-//! succeed before any action. Only independently registered, locally
-//! closed task fixtures qualify for removal.
+//! succeed before any action. An idle open task also requires a verified
+//! local assignment and explicit approval of its exact starting commit.
+mod idle;
 use super::{Json, command, storage};
 use crate::hub::{Call, Hub};
 use std::fs;
@@ -15,6 +16,7 @@ pub(super) struct Review {
     next: usize,
     results: Vec<Json>,
     pending: Option<Call>,
+    assigned: Vec<String>,
 }
 
 pub(super) fn valid(s: &str) -> bool {
@@ -94,6 +96,19 @@ pub(super) fn remove(config: &Json, bot: &str, task: &str, policy: &str) -> bool
 }
 
 impl Review {
+    pub(super) fn assignments(&mut self, rows: &Json) {
+        self.assigned.clear();
+        if rows.list().len() > 256 { return; }
+        for row in rows.list() {
+            let bot = row.get("bot").text();
+            if !valid(bot) || row.get("burst_guest").flag() || self.assigned.iter().any(|b| b == bot) {
+                self.assigned.clear();
+                return;
+            }
+            self.assigned.push(bot.to_string());
+        }
+    }
+
     pub(super) fn due(&self, config: &Json) -> bool {
         !self.done && config.get("synthetic_session_checkouts").flag() &&
             config.get("projects_dir").text() == "projects" &&
@@ -104,7 +119,12 @@ impl Review {
 
     pub(super) fn tick(&mut self, config: &Json, hub: &Hub, idle: bool) {
         if !idle {
-            if self.pending.is_some() { *self = Review::default(); }
+            if self.pending.is_some() {
+                self.pending = None;
+                self.keys.clear();
+                self.results.clear();
+                self.next = 0;
+            }
             return;
         }
         let policy = config.get("synthetic_session_review");
@@ -176,6 +196,11 @@ impl Review {
                     config.get("closed_tasks").get(task).flag() {
                     budget -= 1;
                     if remove(config, bot, task, "synthetic_session_review") { removed.push(Json::Text(name)); }
+                } else if class == 2 && budget > 0 && row.get("status").text() == "open" &&
+                    policy.get("apply").flag() && policy.get("open_heads").has(&name) &&
+                    self.assigned.iter().any(|b| b == bot) {
+                    budget -= 1;
+                    if idle::release(config, bot, task).is_some() { removed.push(Json::Text(name)); }
                 }
             }
             report.set("eligible", Json::List(planned));

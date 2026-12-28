@@ -185,6 +185,8 @@
   "src/keeper.rs:971": ["tests/lifecycle/cases.py","release_cases"],
   "src/keeper.rs:999": ["tests/lifecycle/retiring.py","cold launch blocks while prior child retires"],
   "src/keeper.rs:1051": ["tests/lifecycle/tool.py","synthetic tool on one kept process with grants revoked between turns"],
+  "src/tool_relay.rs:764": ["tests/lifecycle/tool.py","truncated loopback response fails even with a complete JSON object"],
+  "src/tool_relay.rs:840": ["tests/lifecycle/tool.py","concurrent turn succeeds while another has eight partial requests"],
   "src/lease.rs:126": ["tests/lifecycle/cases.py","attempts"],
   "src/lease.rs:160": ["tests/lifecycle/cases.py","attempts"],
   "src/hosts/antigravity.rs:6503": ["src/services/runtime/models.rt","model_aliases_and_old_server_gates"],

@@ -508,9 +508,11 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
         }
         return;
     }
-    for child in info.get("receiverThreadIds").list() {
-        if !child.text().is_empty() && child.text() != h.thread.as_str() && !h.children.has(child.text()) {
-            h.children.set(child.text(), s(&h.turn));
+    if kind == "collabAgentToolCall" {
+        for child in info.get("receiverThreadIds").list() {
+            if !child.text().is_empty() && child.text() != h.thread.as_str() && !h.children.has(child.text()) {
+                h.children.set(child.text(), s(&h.turn));
+            }
         }
     }
     let child = info.get("agentThreadId").text();
@@ -528,12 +530,13 @@ fn handle_item(h: &mut Host, out: &mut Vec<Json>, p: &Json, ended: bool) {
         if !child.is_empty() && child != h.thread.as_str() && !h.children.has(child) {
             h.children.set(child, s(&h.turn));
         }
+        if !matches!(state, "started" | "completed" | "interrupted") { return; }
         event.set("subagent", obj(vec![("id", s(child)), ("type", info.get("agentPath").clone()),
             ("parent_id", parent), ("model", info.get("model").clone()), ("status", s(state))]));
     } else if !ended { event.set("summary", s(&summary)); }
     if kind == "commandExecution" {
         shell_labels(&mut event, info.get("command").text());
-        if !ended && h.waiting != "initialize" { h.commands.start(p, &event); }
+        if !ended && h.waiting != "initialize" && !h.children.has(thread) { h.commands.start(p, &event); }
     }
     if !h.first(format!("tool:{}:{}:{}", thread, id, state)) { return; }
     if h.children.has(thread) { publish(out, &h.thread, h.children.get(thread).text(), event); }
@@ -634,7 +637,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let p = frame.get("params");
     // A late result can retire its own old command but cannot be
     // published as a tool of the next attempt.
-    if method == "item/completed" { h.commands.complete(p); }
+    terminals::observe(h, method, p);
     if h.commands.pending() && method != "item/completed" { return; }
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();

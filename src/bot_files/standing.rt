@@ -1,5 +1,7 @@
 //! Rewrite only the delimited section and retired template phrases.
 mod text;
+mod checkout;
+pub(crate) use checkout::ensure;
 
 const OPEN: &str = "<!-- tico:standing (Tico keeps this section the same for every bot and rewrites it; put your own instructions above it) -->";
 const CLOSE: &str = "<!-- /tico:standing -->";

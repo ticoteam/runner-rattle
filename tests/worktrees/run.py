@@ -312,6 +312,8 @@ import lanes
 lanes.exercise(BINARY, HOST)
 import review
 review.exercise(BINARY, HOST)
+import open_idle
+open_idle.exercise(BINARY, HOST)
 import departures
 departures.exercise(BINARY, HOST)
 import local_departures

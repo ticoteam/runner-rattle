@@ -24,6 +24,8 @@ PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
 CLONE_DIRS = {".rattle-personal", ".rattle-fetch"}
 GIT = {"status", "rev-parse", "worktree", "check-ref-format",
        "symbolic-ref", "ls-files", "rev-list"}
+STANDING = ("AGENTS.md", "AGENT.md", "CLAUDE.md", "state.md", "memory/archive/state.md")
+STANDING_COMMIT = ["commit", "-q", "--only", "-m", "Instructions: AGENTS.md with Tico's standing section", "--"]
 INSTRUCTION_READS = (
     ["ls-files", "--stage", "-z", "--", "AGENTS.md", "CLAUDE.md"],
     ["cat-file", "blob", "HEAD:AGENTS.md"],
@@ -178,10 +180,14 @@ def git_capture(proc, cancelled, timeout=30, cap=256 << 20, err_cap=1 << 20):
 
 def marked_git(root, cwd, args):
     """Bind write arguments to one opted-in generated repository and its registration."""
+    standing = (args == ["ls-tree", "--name-only", "HEAD", "--", *STANDING] or
+                args == ["diff", "--cached", "--quiet", "HEAD", "--", *STANDING] or
+                args in (["cat-file", "-p", "HEAD:" + name] for name in STANDING) or
+                args[:6] == STANDING_COMMIT or args[:3] == ["add", "--", "AGENTS.md"])
     catchup = args[:1] in (["diff-tree"], ["diff-index"], ["restore"]) or args[:2] == ["cat-file", "-s"]
     archive = args == ["stash", "create"] or (len(args) == 4 and args[0] == "update-ref" and
                                                args[1].startswith("refs/rattle/session-wip/"))
-    if catchup or archive:
+    if catchup or archive or standing:
         scope = []
     elif args[:3] == ["add", "-N", "--"]:
         scope = args[3:]
@@ -190,7 +196,7 @@ def marked_git(root, cwd, args):
         scope = args[6:]
     else:
         return False
-    if not catchup and not archive and scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
+    if not catchup and not archive and not standing and scope not in (["memory"], ["knowledge"], ["memory", "knowledge"]):
         return False
     location = re.fullmatch(r"projects/(sessions/)?bot-([a-z][a-z0-9_-]{0,49})(?:/([a-z][a-z0-9_-]{0,49}))?",
                             cwd.relative_to(root).as_posix())
@@ -211,13 +217,16 @@ def marked_git(root, cwd, args):
     option = "synthetic_branch_catchup" if catchup else "synthetic_note_commits"
     if archive:
         option = "synthetic_session_archives"
+    if standing:
+        option = "synthetic_standing"
     if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", runner) or config.get(option) is not True or
             config.get("synthetic_session_checkouts") is not True or config.get("projects_dir") != "projects" or
             config.get("repos", {}).get(bot) != base.relative_to(root).as_posix() or
             below(root, common) != common or not common.is_dir()):
         return False
     inode = f"{common.stat().st_dev}-{common.stat().st_ino}"
-    if not catchup and not archive and json.loads(text(common / "rattle-notes")) != dict(
+    marker = "rattle-standing" if standing else "rattle-notes"
+    if not catchup and not archive and json.loads(text(common / marker)) != dict(
             runner=runner, bot=bot, admin=inode):
         return False
     # The generated fixture starts with just the four Git init defaults.
@@ -246,6 +255,21 @@ def marked_git(root, cwd, args):
                admin / "REVERT_HEAD", admin / "rebase-merge", admin / "rebase-apply"]
     if any(p.exists() or p.is_symlink() for p in refused):
         return False
+    if standing:
+        if (task or os.path.lexists(admin / "index.lock") or below(root, admin / "index") != admin / "index" or
+                not (admin / "index").is_file() or (admin / "index").stat().st_nlink != 1 or
+                any(os.path.lexists(cwd / path / ".gitattributes") for path in ("memory", "memory/archive"))):
+            return False
+        for name in STANDING:
+            path = cwd / name
+            if below(root, path) != path or (os.path.lexists(path) and (
+                    not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 1048576)):
+                return False
+        if args[0] in ("add", "commit"):
+            names = args[2:] if args[0] == "add" else args[6:]
+            return (names[:1] == ["AGENTS.md"] and names == [n for n in STANDING if n in names]
+                    and (cwd / "AGENTS.md").is_file())
+        return True
     if archive:
         policy = config.get("synthetic_session_departures", {})
         if (not task or row.get("branch") != branch or row.get("link_id") != f"session-{bot}-{task}" or

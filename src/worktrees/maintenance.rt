@@ -45,10 +45,14 @@ impl Maintenance {
 
     pub fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
         self.departures.assigned(config, rows, now);
+        self.review.assignments(rows);
     }
 
     pub fn guard_assignments(&mut self, blocked: bool) {
-        if blocked { self.departures.invalidate(); }
+        if blocked {
+            self.departures.invalidate();
+            self.review.assignments(&Json::Null);
+        }
     }
 
     pub fn accept(&mut self, config: &Json, body: &Json) {
