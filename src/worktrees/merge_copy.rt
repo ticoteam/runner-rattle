@@ -1,0 +1,204 @@
+//! Save one approved flat-file edit on top of the task tip. The real index,
+//! checkout, branch and merge are never switched, reset or removed.
+use super::{Json, git, storage, review};
+use crate::{bot_files::regular, process};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+fn oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn merge_tree(code: u64, output: &str) -> Option<&str> {
+    let first = output.lines().next()?.trim();
+    (code <= 1 && oid(first)).then_some(first)
+}
+
+fn flat(name: &str) -> bool {
+    name.len() <= 80 && name.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase()) &&
+        name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+struct Task<'a> {
+    path: &'a str,
+    marker: &'a str,
+    file: &'a str,
+    head: &'a str,
+    incoming: &'a str,
+}
+
+fn args(values: &[&str]) -> Vec<Json> {
+    values.iter().map(|a| Json::string(a)).collect()
+}
+
+impl Task<'_> {
+    fn request(&self, values: &[&str], input: Option<&str>) -> Option<Json> {
+        let mut req = Json::op("git");
+        req.set("cwd", Json::string(self.path));
+        req.set("worktree_marker", Json::string(self.marker));
+        req.set("merge_draft", Json::string(self.file));
+        req.set("args", Json::List(args(values)));
+        if let Some(data) = input { req.set("input", Json::string(data)); }
+        process::exchange(&req).ok()
+    }
+
+    fn object(&self, values: &[&str], input: Option<&str>) -> Option<String> {
+        let answer = self.request(values, input)?;
+        let value = answer.get("text").text().trim();
+        oid(value).then(|| value.to_string())
+    }
+
+    fn tree(&self, id: &str) -> Option<Vec<(String, String)>> {
+        let out = self.request(&["ls-tree", "-z", id], None)?;
+        let mut entries = Vec::new();
+        for entry in out.get("text").text().strip_suffix('\0')?.split('\0') {
+            let (blob, name) = entry.strip_prefix("100644 blob ")?.split_once('\t')?;
+            if !flat(name) || !oid(blob) || entries.len() >= 64 { return None; }
+            entries.push((name.to_string(), blob.to_string()));
+        }
+        Some(entries)
+    }
+
+    fn current(&self, admin: &str) -> Option<()> {
+        for item in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "rebase-apply",
+                     "rebase-merge", "sequencer", "index.lock", "locked"] {
+            if storage::exists(&format!("{admin}/{item}")).ok()? { return None; }
+        }
+        let tip = regular::text(&format!("{admin}/MERGE_HEAD"), regular::SMALL).ok()?;
+        if tip.trim() != self.incoming || git::head(self.path, "HEAD").ok()? != self.head ||
+            git::head(self.path, "origin/main").ok()? != self.incoming ||
+            git::head(self.path, "refs/remotes/origin/main").ok()? != self.incoming {
+            return None;
+        }
+        Some(())
+    }
+
+    // The reconstructed conflict labels must match the original invocation.
+    // A different merge spelling can therefore conservatively refuse a copy.
+    fn inspect(&self) -> Option<String> {
+        let answer = self.request(&["merge-tree", "--write-tree", "HEAD", "origin/main"], None)?;
+        let text = answer.get("text").text();
+        let Json::Num(raw) = answer.get("code") else { return None };
+        let code = raw.parse::<u64>().ok()?;
+        let tree = merge_tree(code, text)?;
+        if code != 1 { return None; }
+        let (_, rest) = text.split_once('\n')?;
+        let (conflicts, _) = rest.split_once("\n\n")?;
+        let merged = self.tree(tree)?;
+        let mut index = String::new();
+        let mut stages = conflicts.lines().peekable();
+        let mut hashes = args(&["hash-object", "--no-filters", "--"]);
+        for (name, blob) in &merged {
+            let suffix = format!("\t{name}");
+            if stages.peek().is_some_and(|line| line.ends_with(&suffix)) {
+                if name == self.file { return None; }
+                for stage in 1..=3 {
+                    let line = stages.next()?;
+                    let value = line.strip_prefix("100644 ")?.strip_suffix(&format!(" {stage}{suffix}"))?;
+                    if !oid(value) { return None; }
+                    index.push_str(line);
+                    index.push('\0');
+                }
+            } else {
+                index.push_str(&format!("100644 {blob} 0{suffix}\0"));
+            }
+            hashes.push(Json::string(name));
+        }
+        if conflicts.is_empty() || stages.next().is_some() ||
+            git::registered_command(self.path, self.marker, args(&["ls-files", "--stage", "-z"])).ok()? != index {
+            return None;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(self.path).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name() == ".git" { continue; }
+            count += 1;
+            let info = fs::symlink_metadata(entry.path()).ok()?;
+            if count > merged.len() || !info.is_file() || info.permissions().mode() & 0o111 != 0 {
+                return None;
+            }
+        }
+        if count != merged.len() { return None; }
+        let actual = git::registered_command(self.path, self.marker, hashes).ok()?;
+        if actual.lines().count() != merged.len() { return None; }
+        let mut edit = None;
+        for ((name, expected), live) in merged.iter().zip(actual.lines()) {
+            if name == self.file {
+                if live == expected || !oid(live) { return None; }
+                edit = Some(live.to_string());
+            } else if expected != live { return None; }
+        }
+        edit
+    }
+
+    fn build(&self, edit: &str) -> Option<String> {
+        let original = self.tree(self.head)?;
+        let incoming = self.tree(self.incoming)?;
+        if incoming.iter().any(|(name, _)| name == self.file) { return None; }
+        let mut body = String::new();
+        let mut found = false;
+        for (name, blob) in &original {
+            let id = if name == self.file {
+                if found || edit == blob { return None; }
+                found = true;
+                edit
+            } else { blob.as_str() };
+            body.push_str(&format!("100644 blob {id}\t{name}\0"));
+        }
+        if !found || self.object(&["hash-object", "-w", "--no-filters", "--", self.file], None)? != edit {
+            return None;
+        }
+        let tree = self.object(&["mktree", "-z"], Some(&body))?;
+        self.object(&["commit-tree", &tree, "-p", self.head, "-m", "Save unrelated task edit"], None)
+    }
+}
+
+pub(super) fn save(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Option<()> {
+    let task = row.get("task_id").text();
+    let link = config.get("synthetic_worktree_links").get(row.get("link_id").text());
+    let permit = link.get("merge_draft");
+    if !permit.has("file") || !config.get("_idle_merge_copy").flag() ||
+        !config.get("synthetic_backup").flag() ||
+        !config.get("closed_tasks").get(task).flag() || config.get("task_busy").flag() ||
+        config.has("_move_target") || !base.starts_with("projects/repos/") ||
+        row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+        link.get("task_id").text() != task || link.get("branch").text() != row.get("branch").text() ||
+        link.get("repo").text() != row.get("repo").text() || link.get("path").text() != row.get("path").text() ||
+        link.get("bot").text() != config.get("bot").text() { return None; }
+    let copy = Task { path, marker, file: permit.get("file").text(), head: permit.get("head").text(),
+                      incoming: permit.get("incoming").text() };
+    if !flat(copy.file) || !oid(copy.head) || !oid(copy.incoming) ||
+        !review::copies::prior(base, task, copy.head, "").ok()?.is_empty() { return None; }
+    let admin = git::metadata(base, path).ok()?;
+    copy.current(&admin)?;
+    let edit = copy.inspect()?;
+    let saved = copy.build(&edit)?;
+    if copy.inspect()? != edit || git::named(path).ok()? != row.get("branch").text() { return None; }
+    copy.current(&admin)?;
+    let fresh = Json::parse(&regular::text("runner.json", regular::CONTENT).ok()?)?;
+    if fresh.get("task_busy").flag() || !fresh.get("closed_tasks").get(task).flag() ||
+        fresh.get("synthetic_worktree_links").get(row.get("link_id").text()).stringify() != link.stringify() ||
+        fresh.get("repos").get(row.get("repo").text()).text() != base ||
+        !fresh.get("synthetic_backup").flag() || fresh.get("runner_id").text() != config.get("runner_id").text() {
+        return None;
+    }
+    git::backup(base, task, &saved, "").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_tree;
+
+    #[test]
+    fn only_tree_results_from_supported_merge_statuses() {
+        for width in [40, 64] {
+            let id = "a".repeat(width);
+            assert_eq!(merge_tree(0, &format!(" {id}\n")), Some(id.as_str()));
+            assert_eq!(merge_tree(1, &format!("{id}\nconflict\n")), Some(id.as_str()));
+            assert_eq!(merge_tree(129, &id), None);
+        }
+        for bad in ["", "usage: git merge-tree", "not a tree\n", &"g".repeat(40), &"a".repeat(41)] {
+            assert_eq!(merge_tree(0, bad), None);
+        }
+    }
+}

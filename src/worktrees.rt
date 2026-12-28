@@ -6,6 +6,7 @@ mod capacity;
 mod movement;
 mod kept;
 mod recovery;
+mod merge_copy;
 mod release;
 mod git;
 mod initialization;
@@ -233,6 +234,7 @@ fn removal_allowed(config: &Json, current: &Json, row: &Json) -> bool {
 }
 
 const OPEN_OPERATION: &str = "Kept worktree with a Git operation in progress";
+const SAVED_DRAFT: &str = "Kept open merge and copied one unrelated edit to local WIP";
 
 fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
     let task = row.get("task_id").text();
@@ -248,6 +250,9 @@ fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> An
     let branch = row.get("branch").text();
     let details = git::inspect(base, path, branch)?;
     if details.get("operation_in_progress").flag() {
+        if merge_copy::save(config, base, path, marker, row).is_some() {
+            return Err(SAVED_DRAFT.to_string());
+        }
         return Err(OPEN_OPERATION.to_string());
     }
     if details.get("dirty").flag() {

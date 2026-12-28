@@ -126,6 +126,7 @@ impl Maintenance {
         worktrees.set(repo, policy);
         local.set("worktrees", worktrees);
         let expedite = snapshot.is_some();
+        local.set("_idle_merge_copy", Json::Flag(idle && !expedite));
         local.set("_pressure_retry", Json::string(snapshot.unwrap_or("")));
         let details = super::cleanup_detail(listed)?;
         let moved = super::moved_to(&details, config.get("runner_id").text());
@@ -172,8 +173,9 @@ impl Maintenance {
                     if op == "restore" && reason == "Expected a linked Git worktree" {
                         fail.set("occupied", Json::Flag(true));
                     }
-                    if op == "remove" && reason == super::OPEN_OPERATION {
+                    if op == "remove" && (reason == super::OPEN_OPERATION || reason == super::SAVED_DRAFT) {
                         fail.set("operation", Json::Flag(true));
+                        fail.set("copied", Json::Flag(reason == super::SAVED_DRAFT));
                     }
                     self.attempts.set(id, fail);
                 } else {
@@ -191,7 +193,10 @@ impl Maintenance {
         let inspection = invoke("inspect");
         if let Ok(row) = &inspection {
             if self.attempts.get(id).get("operation").flag() && row.get("operation_in_progress").flag() {
-                result.set("error", Json::string(super::OPEN_OPERATION));
+                let warning = if self.attempts.get(id).get("copied").flag() {
+                    super::SAVED_DRAFT
+                } else { super::OPEN_OPERATION };
+                result.set("error", Json::string(warning));
             }
             for key in ["state", "branch", "dirty_files"] {
                 if row.has(key) { result.set(key, row.get(key).clone()); }

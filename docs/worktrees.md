@@ -55,12 +55,33 @@ stages, stage-zero entries, file bytes and modes, task tip, branch, linked
 directory and registration, and the fixture peer's refs. It checks the
 logical index entries, allowing Git to refresh its internal stat cache.
 
-The edited bytes survive **only in the original checkout**. The peer still
-has the old `other`. The pin saves the edit alongside the task versions of
-both conflicts, excludes `mainonly` and removes the checkout. Rattle makes
-no such WIP copy and cannot recover this edit on another machine. The
-merge-tree result parser at 5886 remains a gap. Removal never invokes
-merge-tree or treats an unsupported command as evidence of a safe merge.
+By default the edited bytes survive **only in the original checkout**.
+The peer still has the old `other`. The pin saves the edit alongside the
+task versions of both conflicts, excludes `mainonly` and removes the checkout.
+
+The separate opt-in [merge copy](../src/worktrees/merge_copy.rt) requires
+an idle, ordinary managed cleanup, a locally closed task, `synthetic_backup`
+and a `merge_draft` object on its local link. The approval names one
+task-only `file`, the original task `head` and the `incoming` commit at
+`origin/main`. It permits only small flat trees of ordinary non-executable
+files with simple ASCII names. The Rattle code checks both heads, rebuilds
+the merge, compares the complete staged listing and working file hashes,
+and checks again before creating a previously absent local WIP ref. The
+supervisor allows scoped Git object commands and passes through the
+merge-tree exit status. Status 129 with plausible output must still refuse
+the copy (5886). A merge spelled differently can produce different conflict
+labels and conservatively refuse the copy.
+
+The new commit has just the task tip as its parent. Only the approved
+file's bytes change. The fixture alone transports this ref to a fresh
+disposable repository and checks the runner's restore action, including a
+non-UTF-8 draft at 6066. A manual resolution, staged resolution, ignored
+draft, existing WIP or unsupported Git leaves the original and any existing
+ref intact. No path removes the merging checkout, including after a copy.
+There is no live transfer, automatic resolution or claim that an external
+writer cannot race the checks. Interrupted saves can leave unreachable Git
+objects. The report describes a single saved edit and never marks the
+whole merge as backed up.
 
 [Hosted storage job 161777668512](https://github.com/ticoteam/runner-rattle/actions/runs/52309923019/job/161777668512) at `96e2dc5` passed the CLI FIFO and merge cases on the shared-syntax diagnostic path. The live-turn and expanded error precedence cases came later.
 

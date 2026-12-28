@@ -252,6 +252,35 @@ def sealed_pair(root, cwd, source_arg, refspec=None):
     return bool(re.fullmatch("[0-9a-f]{40}", head) and (refspec is None or refspec == head + ":refs/heads/main"))
 
 
+def merge_operation(root, cwd, args, req):
+    """Only object operations on a registered task with a locally approved draft."""
+    name = req.get("merge_draft")
+    if (not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9._-]{0,79}", name)
+            or not registered_task(root, cwd, ["hash-object", "--no-filters", "--", name],
+                                   req.get("worktree_marker"))):
+        return False
+    config = root / "runner.json"
+    if config.is_symlink() or not config.is_file() or config.stat().st_size > 1 << 20:
+        return False
+    links = json.loads(config.read_text()).get("synthetic_worktree_links", {})
+    if not isinstance(links, dict) or not any(
+            link.get("path") == cwd.relative_to(root / "projects").as_posix() and
+            link["merge_draft"].get("file") == name for link in links.values()
+            if isinstance(link, dict) and isinstance(link.get("merge_draft"), dict)):
+        return False
+    if "input" in req:
+        return args == ["mktree", "-z"]
+    if args in (["merge-tree", "--write-tree", "HEAD", "origin/main"],
+                ["hash-object", "-w", "--no-filters", "--", name]):
+        return True
+    oid = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+    if args[:2] == ["ls-tree", "-z"] and len(args) == 3:
+        return re.fullmatch(oid, args[2])
+    return (len(args) == 6 and args[0] == "commit-tree" and args[2] == "-p"
+            and args[4:] == ["-m", "Save unrelated task edit"]
+            and all(re.fullmatch(oid, args[i]) for i in (1, 3)))
+
+
 def note_operation(root, cwd, args):
     """Object I/O and fast-forward in the same opted-in, sealed publication pair."""
     bot = cwd.name.removeprefix("bot-")
@@ -810,8 +839,12 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            joining = req.get("note_objects") is True
-            if joining:
+            merging = "merge_draft" in req
+            joining = req.get("note_objects") is True or merging
+            if merging:
+                if op != "git" or not merge_operation(self.root, cwd, args, req):
+                    raise ValueError("invalid draft operation")
+            elif joining:
                 if (op != "git" or not note_operation(self.root, cwd, args) or
                         ("input" in req) != (args[0] in ("hash-object", "mktree"))):
                     raise ValueError("invalid note operation")
@@ -911,7 +944,7 @@ class Processes:
                 if joining and "input" in req:
                     data = req["input"].encode("utf-8")
                     if len(data) > 1 << 20:
-                        raise ValueError("note object too large")
+                        raise ValueError("Git object too large")
                     stream = tempfile.TemporaryFile(dir=self.root)
                     stream.write(data)
                     stream.seek(0)
@@ -929,6 +962,8 @@ class Processes:
             except subprocess.TimeoutExpired:
                 self.timed_out_add = pending
                 raise
+            if merging and args[0] == "merge-tree":
+                return dict(code=code, text=data.decode("utf-8"))
             if code:
                 return dict(error=f"git {args[0]} failed ({code})")
             return dict(text=data.decode("utf-8"))
