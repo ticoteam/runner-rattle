@@ -23,7 +23,11 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
         configure(h, out);
         return;
     }
-    let args = vec![s("acp"), s("--gemini-dir"), s(h.config.get("home").text()),
+    let Some(dir) = acp_store::plan_home(h) else {
+        failed(h, out, "Synthetic Antigravity plan directory unavailable");
+        return;
+    };
+    let args = vec![s("acp"), s("--gemini-dir"), s(&dir),
         s("--app-data-dir"), s("antigravity-cli")];
     h.start(out, args);
     let fs = obj(vec![("readTextFile", Json::Flag(false)), ("writeTextFile", Json::Flag(false))]);

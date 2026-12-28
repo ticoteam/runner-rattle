@@ -144,6 +144,10 @@ impl Worker {
     }
 
     fn advance_inputs(&mut self, now: u64, hub: &Hub, permitted: bool) -> Result<bool, String> {
+        if !permitted && !self.interrupted && self.host.is_active() &&
+            self.attempt.get("config").get("runtime").text() == "pi" {
+            self.handle(&Json::op("withdraw_inputs"), now)?;
+        }
         let ended = self.completion.has("outcome");
         let mut unconfirmed = false;
         if !self.inputs.ids("dispatching").is_empty() { return Err(UNCERTAIN.to_string()); }

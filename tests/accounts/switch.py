@@ -29,8 +29,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply([])
         if self.path.endswith("/credential-runtime"):
             hub.reads += 1
-            return self.reply(dict(subscriptions=[dict(row, kind=row["runtime"] + "_login", revision=1)
-                                                  for row in hub.job.get("subscriptions", [])]))
+            rows = [dict(row, kind=row["runtime"] + "_login", revision=1)
+                    for row in hub.job.get("subscriptions", [])]
+            for row in rows:
+                if row["runtime"] == "antigravity":
+                    row["encoding"] = "legacy" if row["id"] == "alpha" else "unified"
+                    if hub.job["id"] == "invalid":
+                        row["encoding"] = "unknown"
+            return self.reply(dict(subscriptions=rows))
         self.reply({})
 
     def do_POST(self):
@@ -90,6 +96,59 @@ else:
 """
 
 
+acp = r"""
+import json, sys
+from pathlib import Path
+
+def recv(method):
+    msg = json.loads(sys.stdin.readline())
+    assert msg["method"] == method
+    return msg["id"]
+
+def emit(**data):
+    print(json.dumps(data), flush=True)
+
+root = Path(__file__).resolve().parents[1]
+aid = (root / "current").read_text()
+path = Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+if aid in ("local", "again"):
+    assert path == Path("state-switch")
+else:
+    assert path.parent == Path("state-switch") and path.name.startswith("acp-plan-")
+    assert not any(label in str(path) for label in ("alpha", "beta"))
+    folder = root / path
+    marker = folder / "fixture-format"
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert list(folder.iterdir()) == [marker]
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert marker.read_text() == ("legacy" if aid in ("first", "return") else "unified")
+    with (root / "homes").open("a") as seen:
+        print(path.name, file=seen)
+emit(id=recv("initialize"), result=dict(agentCapabilities=dict(sessionCapabilities=dict(resume={}))))
+auth = recv("authenticate")
+if aid == "refused":
+    (root / "trace").write_text(json.dumps(["refused", ""]))
+    emit(id=auth, error=dict(message="synthetic refusal"))
+    assert not sys.stdin.read()
+else:
+    emit(id=auth, result={})
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] in ("session/new", "session/resume")
+    fresh = request["method"] == "session/new"
+    session = aid if fresh else request["params"]["sessionId"]
+    option = dict(id="model", type="select", currentValue="gemini-4-neon",
+                  options=[dict(value="gemini-4-neon")])
+    emit(id=request["id"], result=dict(sessionId=session, configOptions=[option]))
+    prompt = recv("session/prompt")
+    (root / "trace").write_text(json.dumps(["new" if fresh else "resumed", session]))
+    if aid == "replace":
+        marker.unlink()
+        marker.write_text("replacement")
+    emit(id=prompt, result=dict(stopReason="end_turn"))
+    sys.stdin.read()
+"""
+
+
 def step(root, hub, runtime, aid, plan, session):
     hub.sent, hub.reads, hub.beats = False, 0, []
     hub.done = threading.Event()
@@ -97,6 +156,11 @@ def step(root, hub, runtime, aid, plan, session):
                    config=dict(runtime=runtime), run_session=True)
     if plan:
         hub.job["subscriptions"] = [dict(synthetic=True, runtime=runtime, id=plan)]
+    if runtime == "antigravity":
+        hub.job.pop("thread_id")
+        cfg = json.loads((root / "runner.json").read_text())
+        cfg["synthetic_acp_plans"] = aid != "disabled"
+        (root / "runner.json").write_text(json.dumps(cfg))
     (root / "current").write_text(aid)
     trace = root / "trace"
     trace.unlink(missing_ok=True)
@@ -107,8 +171,21 @@ def step(root, hub, runtime, aid, plan, session):
     finally:
         p.terminate()
         assert p.wait(timeout=10) == 0
-    assert hub.reads == int(bool(plan)) and hub.beats, aid
+    assert hub.reads == int(bool(plan) and aid != "disabled") and hub.beats, aid
     assert "model_subscriptions_v1" in hub.beats[0], aid
+    if runtime == "antigravity":
+        homes = list((root / "state-switch").glob("acp-plan-*"))
+        if aid == "replace":
+            assert len(homes) == 1 and (homes[0] / "fixture-format").read_text() == "replacement"
+        else:
+            assert not homes, aid
+        if aid in ("disabled", "invalid", "refused"):
+            assert hub.completion["outcome"] == "failed", aid
+            if aid == "refused":
+                assert json.loads(trace.read_text()) == ["refused", ""]
+            else:
+                assert not trace.exists()
+            return
     assert hub.completion["outcome"] == "completed", aid
     mode = "new" if session == aid else "resumed"
     assert hub.completion["session"]["kind"] == mode, aid
@@ -119,19 +196,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        for runtime in ("claude", "codex"):
+        for runtime in ("claude", "codex", "antigravity"):
             with tempfile.TemporaryDirectory(prefix="runner-rattle-switch-", dir="/tmp") as tmp:
                 directory = Path(tmp)
                 (directory / "fake").mkdir()
-                (directory / "fake" / (runtime + ".py")).write_text(child)
+                (directory / "fake" / (runtime + ".py")).write_text(acp if runtime == "antigravity" else child)
                 config = dict(url=f"http://127.0.0.1:{server.server_port}", runner_id="switch",
                               synthetic_accounts=True, synthetic_plans=True, capacity=1)
                 (directory / "runner.json").write_text(json.dumps(config))
                 step(directory, server, runtime, "first", "alpha", "first")
                 step(directory, server, runtime, "local", "", "local")
-                step(directory, server, runtime, "second", "beta", "first" if runtime == "claude" else "second")
+                step(directory, server, runtime, "second", "beta", "second" if runtime == "codex" else "first")
                 step(directory, server, runtime, "again", "", "local")
                 step(directory, server, runtime, "return", "alpha", "first")
+                if runtime == "antigravity":
+                    for failure in ("disabled", "invalid", "refused"):
+                        step(directory, server, runtime, failure, "beta", "")
+                    step(directory, server, runtime, "replace", "beta", "first")
+                    homes = (directory / "homes").read_text().splitlines()
+                    assert len(homes) == len(set(homes)) == 5
             print("Managed plan switch, local separation and restart passed for", runtime, flush=True)
     finally:
         server.shutdown()

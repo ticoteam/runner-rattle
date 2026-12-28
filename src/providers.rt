@@ -87,6 +87,7 @@ pub struct Host {
     pi_cutoff: bool,
     pi_agent: Option<pi_agent::Agent>,
     pi_input: Option<pi::Pending>,
+    pi_controls_closed: bool,
     waiting: String,
     turns: u64,
     turn: String,
@@ -173,7 +174,7 @@ impl Host {
             "antigravity" => acp::steerable(self),
             "claude" => self.claude_limit_at.is_none() && version::allows(&self.config, 296) &&
                 (!self.config.has("echo") || self.config.get("echo").flag()),
-            "pi" => self.pi_input.is_none(),
+            "pi" => !self.pi_controls_closed && self.pi_input.is_none(),
             _ => false,
         }
     }
@@ -217,6 +218,7 @@ impl Host {
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
             acp_history: acp_store::History::default(),
             pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false, pi_agent: None, pi_input: None,
+            pi_controls_closed: false,
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             child_turns: Json::new(), child_retries: Json::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
@@ -256,6 +258,7 @@ impl Host {
         self.pi_queue.clear();
         self.pi_clear = None;
         self.pi_input = None;
+        self.pi_controls_closed = false;
         self.pi_cutoff = false;
         self.turns += 1;
         self.prior_turn = self.turn.clone();
@@ -579,6 +582,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "prepare" => prepare(h, req, &mut out),
         "prepare_thread" => prepare_thread(h, req, &mut out),
         "turn" => turn(h, req, &mut out),
+        "withdraw_inputs" if h.provider == "pi" && h.active => pi::withdraw_inputs(h, &mut out),
         "park" => {
             if !h.config.get("supervised").flag() && req.get("wake").flag() { h.allow_late(req.get("masks")); }
             park::start(h, &mut out);

@@ -978,6 +978,18 @@ def pi_pending(program, case):
         host.send("steer", uuid="pending", elapsed_ms=5, prompt="late")
         request = host.frames[-1]
         answer = dict(type="response", id=request["id"], command="steer", success=True)
+        if case in ("loss", "loss_settled"):
+            host.incoming(dict(type="message_end", message=dict(role="assistant", content="final answer")))
+            if case == "loss_settled":
+                host.incoming(dict(type="agent_settled"))
+            host.send("withdraw_inputs")
+            compare(host.incoming(answer), [], "ignore late steer after loss")
+            host.incoming(dict(type="queue_update", steering=["late"]))
+            host.incoming(dict(type="agent_settled"))
+            compare([frame["type"] for frame in host.frames], ["prompt", "steer"], "no controls after loss")
+            compare([e["text"] for e in host.events if e.get("final")], ["final answer"], "preserve final reply")
+            compare([e["status"] for e in host.events if e["kind"] == "turn_completed"], ["completed"], "loss")
+            return
         if case == "deadline":
             compare(host.send("tick", elapsed_ms=120004), [], "early deadline")
             host.send("tick", elapsed_ms=120005)
@@ -2141,7 +2153,7 @@ def main(program, fixtures=None):
     cases += [("pi/files/" + k, pi_files, k) for k in ("router", "gateway", "invalid", "remote", "link")]
     cases += [("pi/input/" + k, pi_pending, k) for k in
               ("newer", "compact", "malformed", "array", "accepted", "returned", "cancel", "refused",
-               "wrong", "deadline", "clear_timeout")]
+               "wrong", "deadline", "clear_timeout", "loss", "loss_settled")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]

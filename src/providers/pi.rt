@@ -91,6 +91,17 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     }
 }
 
+// Lease loss ends permission to steer or inspect a queue. It does not
+// discard the final answer the child was already producing.
+pub fn withdraw_inputs(h: &mut Host, out: &mut Vec<Json>) {
+    h.pi_controls_closed = true;
+    h.pi_queue.clear();
+    if let Some(sent) = h.pi_input.take() {
+        h.refused.push(sent.message);
+        if sent.settled { end(h, out); }
+    }
+}
+
 fn uncertain(h: &mut Host, out: &mut Vec<Json>, reason: &str) {
     if let Some(sent) = h.pi_input.take() { h.refused.push(sent.message); }
     finish(h, out, failure(reason));
@@ -334,7 +345,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
                 else if !e.text().is_empty() { e.text().to_string() }
                 else { f.get("message").text().to_string() };
         }
-        "queue_update" => {
+        "queue_update" if !h.pi_controls_closed => {
             h.pi_queue = queued(f);
             h.pi_queue.retain(|line| !line.is_empty());
         }

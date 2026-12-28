@@ -8,15 +8,18 @@ const REFUSED: &str = "Automatic fallback subscription could not be activated";
 
 fn metadata(row: &Json) -> bool {
     row.get("synthetic").flag() && label(row.get("id").text()) &&
-        matches!(row.get("runtime").text(), "claude" | "codex") &&
+        matches!(row.get("runtime").text(), "claude" | "codex" | "antigravity") &&
         matches!(row.get("activate"), Json::Null | Json::Flag(_)) &&
         row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "activate"))
 }
 
 fn delivery(row: &Json) -> bool {
-    plans::valid(row) && matches!(row.get("runtime").text(), "claude" | "codex") &&
+    let acp = row.get("runtime").text() == "antigravity";
+    let encoding = if acp { matches!(row.get("encoding").text(), "legacy" | "unified") }
+        else { !row.has("encoding") };
+    plans::valid(row) && encoding &&
         matches!(row.get("revision"), Json::Num(raw) if raw.parse::<i64>().is_ok_and(|n| n > 0)) &&
-        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "kind" | "revision"))
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "kind" | "revision" | "encoding"))
 }
 
 pub fn prepare(config: &Json, a: &mut Json) -> bool {
@@ -24,6 +27,8 @@ pub fn prepare(config: &Json, a: &mut Json) -> bool {
     let requests = a.get("subscriptions").list();
     if requests.is_empty() || !requests.iter().any(|r| r.get("synthetic").flag()) { return true; }
     let valid = config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
+        (config.get("synthetic_acp_plans").flag() ||
+            !requests.iter().any(|r| r.get("runtime").text() == "antigravity")) &&
         !a.has("attempt_credential") && !a.has("synthetic_subscription") && requests.len() <= 2 &&
         requests.iter().all(metadata) && (requests.len() == 1 ||
             (requests[0].get("runtime").text() != requests[1].get("runtime").text() &&
@@ -91,7 +96,11 @@ impl Gate {
     pub fn poll(&mut self, a: &mut Json, hub: &Hub, services: &mut Services, now: u64)
         -> Result<bool, &'static str> {
         if !self.expected { return Ok(true); }
-        let runtime = a.get("config").get("runtime").text().to_string();
+        let runtime = match a.get("config").get("runtime").text() {
+            "agy" => "antigravity",
+            "claude-code" | "claude_code" => "claude",
+            other => other,
+        }.to_string();
         if runtime.is_empty() { return Err(MISSING); }
         if self.active == runtime { return Ok(true); }
         if !self.active.is_empty() {

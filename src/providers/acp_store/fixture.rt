@@ -1,0 +1,52 @@
+//! A private format marker for a fake child. Session receipts stay in
+//! the shared runner state. This directory never contains a login.
+use super::{fs, File, OpenOptions, MetadataExt, OpenOptionsExt, PermissionsExt, Write};
+use std::os::unix::io::AsRawFd;
+
+pub(super) struct Home {
+    pub name: String,
+    root: File,
+    directory: File,
+    marker: Option<File>,
+}
+
+fn under(parent: &File, leaf: &str) -> String {
+    format!("/proc/self/fd/{}/{leaf}", parent.as_raw_fd())
+}
+
+fn original(file: &File, path: &str) -> bool {
+    let Ok(created) = file.metadata() else { return false };
+    let Ok(current) = fs::symlink_metadata(path) else { return false };
+    created.dev() == current.dev() && created.ino() == current.ino()
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let path = under(&self.root, &self.name);
+        if !original(&self.directory, &path) { return; }
+        if let Some(marker) = &self.marker {
+            let leaf = under(&self.directory, "fixture-format");
+            if !original(marker, &leaf) { return; }
+            let _ = fs::remove_file(leaf);
+        }
+        let _ = fs::remove_dir(path);
+    }
+}
+
+pub(super) fn create(root: &str, encoding: &str) -> Option<Home> {
+    if !root.starts_with("state-") || !crate::engine::safe(root) ||
+        !matches!(encoding, "legacy" | "unified") { return None; }
+    let root = OpenOptions::new().read(true).custom_flags(0x30000).open(root).ok()?;
+    let name = format!("acp-plan-{}", crate::engine::id().ok()?);
+    let path = under(&root, &name);
+    fs::create_dir(&path).ok()?;
+    let directory = OpenOptions::new().read(true).custom_flags(0x30000).open(&path).ok()?;
+    let mut home = Home { name, root, directory, marker: None };
+    home.directory.set_permissions(fs::Permissions::from_mode(0o700)).ok()?;
+    home.marker = Some(OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(0x20000).open(under(&home.directory, "fixture-format")).ok()?);
+    let file = home.marker.as_mut()?;
+    file.write_all(encoding.as_bytes()).ok()?;
+    file.sync_all().ok()?;
+    Some(home)
+}

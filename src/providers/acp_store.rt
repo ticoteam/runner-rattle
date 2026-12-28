@@ -4,6 +4,7 @@ use super::{Host, Json, tag};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+mod fixture;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -22,6 +23,19 @@ pub(super) struct History {
     pub continued: bool,
     pub paragraph: bool,
     receipt: String,
+    home: Option<fixture::Home>,
+}
+
+pub(super) fn plan_home(h: &mut Host) -> Option<String> {
+    let root = h.config.get("home").text();
+    if !h.config.has("_acp_plan_encoding") { return Some(root.to_string()); }
+    if !h.config.get("synthetic_acp_plan").flag() || !h.config.get("supervised").flag() {
+        return None;
+    }
+    let home = fixture::create(root, h.config.get("_acp_plan_encoding").text())?;
+    let path = format!("{root}/{}", home.name);
+    h.acp_history.home = Some(home);
+    Some(path)
 }
 
 fn local(id: &str) -> bool {

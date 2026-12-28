@@ -220,8 +220,12 @@ impl Worker {
         open.set("keep", Json::Flag(self.keep));
         open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
+        open.remove("_acp_plan_encoding");
         if provider == "antigravity" && !turn::sessions::binding(&self.attempt).is_empty() {
             open.set("synthetic_acp_plan", Json::Flag(true));
+            if self.attempt.get("_managed_plans").flag() {
+                open.set("_acp_plan_encoding", self.attempt.get("synthetic_subscription").get("encoding").clone());
+            }
         }
         open.set("session_id", Json::string(&session));
         open.set("require_existing", Json::Flag(!self.attempt.get("continue_thread").text().is_empty()));
