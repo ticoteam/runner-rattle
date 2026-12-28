@@ -1,4 +1,6 @@
 {
+  "src/goals.rs:366": ["tests/providers/objectives.py","Managed waiting and objective comparison"],
+  "src/goals.rs:409": ["tests/providers/objectives.py","Claude command ordering, staging and refusals"],
   "src/browser/launch.rs:644": ["tests/integrations/launch.py","Generated XDG folders"],
   "src/browser/launch.rs:656": ["tests/integrations/launch.py","Pipe and headless argument projection only"],
   "src/browser/launch.rs:735": ["tests/integrations/launch.py","Generated Preferences clean-exit repair"],

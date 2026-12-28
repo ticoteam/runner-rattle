@@ -101,8 +101,7 @@ fn reset(settings: &Json, message: &str, failed_ms: Option<u64>, now: u64) -> Op
 pub fn apply(settings: &Json, attempt: &Json, completion: &mut Json, failed_ms: Option<u64>, now: u64) {
     if !completion.get("limited").flag() || completion.has("limit_resets_at") ||
         completion.get("outcome").text() != "failed" ||
-        !matches!(attempt.get("config").get("runtime").text(), "" | "codex") ||
-        !(attempt.get("limit_resets_at").flag() || attempt.get("features").get("limit_resets_at").flag()) {
+        !matches!(attempt.get("config").get("runtime").text(), "" | "codex") {
         return;
     }
     if let Some(value) = reset(settings, completion.get("error").text(), failed_ms, now) {

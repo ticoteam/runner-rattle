@@ -114,8 +114,7 @@ impl Accounts {
     }
 
     pub fn limits(&self, attempt: &Json, completion: &mut Json, now: u64) {
-        if !self.enabled || !completion.get("limited").flag() || completion.has("limit_resets_at") ||
-            !(attempt.get("limit_resets_at").flag() || attempt.get("features").get("limit_resets_at").flag()) {
+        if !self.enabled || !completion.get("limited").flag() || completion.has("limit_resets_at") {
             return;
         }
         let runtime = attempt.get("config").get("runtime").text();
