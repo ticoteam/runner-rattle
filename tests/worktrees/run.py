@@ -309,3 +309,5 @@ import branches
 branches.exercise(BINARY, HOST)
 import guidance
 guidance.exercise(BINARY, HOST)
+import fallback
+fallback.exercise(BINARY, HOST)

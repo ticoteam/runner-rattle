@@ -1,0 +1,77 @@
+//! Explicit fixture permission to use a bot's main directory when there
+//! is positively no upstream. Unknown Git state never grants permission.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const REFUSE: &str = "No approved task checkout fallback";
+
+fn approved(config: &Json, bot: &str, path: &str) -> bool {
+    config.get("synthetic_session_checkouts").flag() &&
+        config.get("projects_dir").text() == "projects" &&
+        config.get("synthetic_task_fallbacks").get(bot).text() == path &&
+        config.get("repos").get(bot).text() == path && path == format!("projects/bot-{bot}")
+}
+
+fn local(path: &str) -> Answer<String> {
+    let sandbox = storage::canonical(".")?;
+    let bot = path.strip_prefix("projects/bot-").unwrap_or("");
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') ||
+        !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) ||
+        !storage::component(bot) || !storage::exists(path)? ||
+        storage::exists(".git")? || storage::exists("projects/.git")? {
+        return Err(REFUSE.to_string());
+    }
+    let settings = regular::text("runner.json", regular::CONTENT)?;
+    let current = Json::parse(&settings).ok_or_else(|| REFUSE.to_string())?;
+    if !approved(&current, bot, path) { return Err(REFUSE.to_string()); }
+    Ok(current.get("runner_id").text().to_string())
+}
+
+pub(crate) fn plain_stamp(path: &str) -> Answer<String> {
+    let runner = local(path)?;
+    let tag = format!("{path}/.rattle-unversioned");
+    if runner.is_empty() || storage::exists(&format!("{path}/.git"))? ||
+        regular::text(&tag, 200)? != path.strip_prefix("projects/bot-").unwrap_or("") {
+        return Err(REFUSE.to_string());
+    }
+    let directory = fs::symlink_metadata(path).map_err(|_| REFUSE.to_string())?;
+    let marker = fs::symlink_metadata(&tag).map_err(|_| REFUSE.to_string())?;
+    if !directory.is_dir() || !marker.is_file() || directory.uid() != marker.uid() ||
+        directory.dev() != marker.dev() { return Err(REFUSE.to_string()); }
+    Ok(format!("{runner}:{}:{}:{}:{}", directory.dev(), directory.ino(), marker.dev(), marker.ino()))
+}
+
+pub(super) fn ordinary(config: &Json, bot: &str, task: &str, base: &str) -> Answer<bool> {
+    if !config.get("synthetic_task_fallbacks").has(bot) { return Ok(false); }
+    if !approved(config, bot, base) || local(base)? != config.get("runner_id").text() {
+        return Err(REFUSE.to_string());
+    }
+    let _held = storage::lock("projects")?;
+    if storage::exists(&storage::marker("projects", task, bot)?)? {
+        return Ok(false); // Normal registration verification takes precedence.
+    }
+    if storage::exists(&format!("projects/sessions/bot-{bot}/{task}"))? {
+        return Err(REFUSE.to_string());
+    }
+    if !storage::exists(&format!("{base}/.git"))? {
+        plain_stamp(base)?;
+        return Ok(true);
+    }
+    storage::identity(base)?;
+    let _gate = crate::repositories::guard(base)?;
+    if git::named(base)? != "main" { return Err(REFUSE.to_string()); }
+    git::head(base, "HEAD")?;
+    let contents = regular::text(&format!("{base}/.git/config"), 262144)?;
+    // Only a simple generated local main with no tracking or remote
+    // sections is positive evidence for fallback. Never fetch to decide.
+    let upstream = contents.lines().any(|line| {
+        let section = line.trim().to_ascii_lowercase();
+        section.starts_with("[branch ") || section.starts_with("[remote ")
+    });
+    if !upstream { return Ok(true); }
+    git::head(base, "@{upstream}").map_err(|_| "Cannot read the configured task upstream".to_string())?;
+    Ok(false)
+}

@@ -427,7 +427,9 @@ impl Worker {
                             // A fixture flag stands in for a verification step.
                             self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
                                 (self.attempt.get("synthetic_verification").flag() &&
-                                    payload.get("auth_rejected").flag());
+                                    (payload.get("auth_rejected").flag() ||
+                                     (self.attempt.get("config").get("runtime").text() == "codex" &&
+                                      self.recovery.refused_login)));
                             if !self.interrupted && !self.capacity.message &&
                                 !self.recovery.mirror_failed {
                                 self.fallback = turn::fallback_after(&self.attempt, &payload, self.tools_ran);
@@ -482,7 +484,29 @@ impl Worker {
                     if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
                         action.set("watch_directory", Json::string(&self.directory));
                     }
-                    process::exchange(&action)?;
+                    if let Err(reason) = process::exchange(&action) {
+                        if action.get("op").text() == "spawn" && action.get("provider").text() == "claude" &&
+                            reason == "provider file absent before allocation" && self.started && self.exited &&
+                            !self.interrupted && !self.voice.enabled() && !self.recovery.progressed &&
+                            !self.recovery.compacting && !self.recovery.restarting &&
+                            !self.attempt.get("fallback_side").flag() {
+                            // The supervisor rejected the spawn before creating a
+                            // child. No other transport error proves this fact.
+                            self.recovery.cache.delivered = false;
+                            self.host = providers::Host::new();
+                            self.keep = false;
+                            self.fail("Claude unavailable before startup");
+                            let mut diagnostic = Json::new();
+                            diagnostic.set("error_type", Json::string("runtime"));
+                            diagnostic.set("runner_error", Json::string("Claude unavailable before startup"));
+                            if !self.outbox.append("diagnostic", &diagnostic, now.saturating_mul(1000)) {
+                                return Err("Cannot record unallocated provider".to_string());
+                            }
+                            self.fallback = turn::unallocated(&self.attempt, self.tools_ran);
+                            return Ok(());
+                        }
+                        return Err(reason);
+                    }
                     if action.get("op").text() == "spawn" {
                         self.exited = false;
                         self.mark("harness_spawned", now);

@@ -320,7 +320,7 @@ impl Engine {
         } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
             && !attempt.get("_managed_plans").flag()
-            && !attempt.has("browser_exit")
+            && matches!(attempt.get("browser_exit"), Json::Null)
             && !attempt.get("integrations").get("screen").flag()
             && !attempt.get("continuing").flag()
             && !attempt.get("company_skills").flag()
@@ -379,7 +379,10 @@ impl Engine {
             }
         }
         w.mark("claimed", now);
-        if !plans_ok { w.fail("Invalid synthetic subscription request"); }
+        if w.attempt.get("_payer_unavailable").flag() {
+            w.admission.yielding = true;
+            w.completion.set("outcome", Json::string("interrupted"));
+        } else if !plans_ok { w.fail("Invalid synthetic subscription request"); }
         else if let Err(reason) = browser_exit { w.fail(reason); }
         else if let Err(reason) = profile {
             w.fail(&reason);

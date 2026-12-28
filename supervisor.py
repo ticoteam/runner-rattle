@@ -514,6 +514,11 @@ class Processes:
             if key in self.live or req["provider"] not in PROVIDERS:
                 raise ValueError("invalid child")
             script = below(self.root, "fake/" + req["provider"] + ".py")
+            # A missing fixture would otherwise start Python successfully
+            # and look like a provider that exited after taking the prompt.
+            if (req["provider"] == "claude" and script == self.root / "fake/claude.py"
+                    and not script.exists()):
+                return dict(error="provider file absent before allocation")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
             if req["provider"] in ("pi", "codex", "claude", "antigravity"):

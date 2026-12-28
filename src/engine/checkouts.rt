@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 pub(super) struct Checkout {
     stamp: String,
     revision: String,
+    unversioned: bool,
     waited: bool,
 }
 
@@ -30,10 +31,15 @@ impl Checkout {
         if cwd == projects || cwd.starts_with(".rattle-personal/") {
             return Ok(Checkout::default());
         }
+        if cwd.starts_with("projects/bot-") && config.has("synthetic_task_fallbacks") &&
+            std::fs::symlink_metadata(format!("{cwd}/.git")).is_err() {
+            let stamp = crate::worktrees::plain_stamp(cwd)?;
+            return Ok(Checkout { stamp, unversioned: true, ..Checkout::default() });
+        }
         let _gate = crate::repositories::guard(cwd)?;
         let stamp = observe(cwd)?;
         let revision = crate::worktrees::checkout_head(cwd, "HEAD")?;
-        Ok(Checkout { stamp, revision, waited: false })
+        Ok(Checkout { stamp, revision, waited: false, unversioned: false })
     }
 
     pub(super) fn key(&self, cwd: &str) -> Json {
@@ -43,6 +49,11 @@ impl Checkout {
 
     pub(super) fn verify(&mut self, cwd: &str) -> Result<(), String> {
         if self.stamp.is_empty() { return Ok(()); }
+        if self.unversioned {
+            if self.stamp != crate::worktrees::plain_stamp(cwd)? { return Err(CHANGED.to_string()); }
+            self.waited = false;
+            return Ok(());
+        }
         if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
         if self.waited {
             let _gate = crate::repositories::guard(cwd)?;

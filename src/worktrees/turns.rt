@@ -105,6 +105,9 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
     }
     if !task.is_empty() { safe(&format!("{root}/sessions/bot-{bot}/{task}"))?; }
     if explicit.is_empty() && folder.is_empty() && source.is_empty() && !enabled {
+        if settings.get("memory_pass").flag() {
+            return Err("A memory pass needs a separate task checkout".to_string());
+        }
         return assigned(config, bot, task);
     }
     if !plain(owner) || !plain(bot) || (!folder.is_empty() && !plain(folder)) {
@@ -115,6 +118,12 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
         else { format!("{root}/{folder}") };
     if !safe(&base)? {
         return Err("Requested fixture checkout unavailable".to_string());
+    }
+    if enabled && owner == bot && !task.is_empty() && super::fallback::ordinary(config, bot, task, &base)? {
+        if settings.get("memory_pass").flag() {
+            return Err("A memory pass has no checkout of its own".to_string());
+        }
+        return Ok(base);
     }
     let mut local = config.clone();
     if explicit.is_empty() { bind(&mut local, owner, &base)?; }

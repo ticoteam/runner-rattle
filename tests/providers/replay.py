@@ -728,6 +728,48 @@ def codex_compact(program, case):
         compare([e["kind"] for e in host.events if e["kind"].startswith("turn_")], [want], "compact outcome")
 
 
+def codex_refusal(program, case):
+    with fake(program, "codex") as host:
+        host.send("turn", prompt="check")
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="main"))
+        host.ack("turn/start", turn=dict(id="work"))
+        host.incoming(dict(method="turn/started", params=dict(threadId="main", turn=dict(id="work"))))
+        info = dict(responseStreamDisconnected=dict(httpStatusCode=401))
+        error = dict(message="Request failed", codexErrorInfo=info)
+        routing = "workspace routing discovery unauthorized (401)"
+        if case == "plain":
+            error = dict(message="unexpected status 401 Unauthorized")
+        elif case == "changed":
+            error.update(message="Refresh skipped because you have since logged out or signed in to another account.",
+                         codexErrorInfo="unauthorized")
+        elif case == "already":
+            error["message"] = "Not logged in"
+        elif case == "routing":
+            error = dict(message=routing, additionalDetails="Model request could not be made", codexErrorInfo="other")
+        elif case == "timeout":
+            error = dict(message="workspace routing discovery timed out", codexErrorInfo="other")
+        elif case == "initial":
+            error["codexErrorInfo"] = "unauthorized"
+        if case == "stalled":
+            host.send("in", elapsed_ms=90, frame=dict(method="error", params=dict(
+                threadId="main", turnId="work", error=error, willRetry=True)))
+            notice = host.events[-1]
+            compare(notice["kind"], "error", "reconnecting notice")
+            check("authentication_error" not in notice["error"] and "code" not in notice, "notice held login")
+            host.send("tick", elapsed_ms=600090)
+        else:
+            turn = dict(id="work", status="failed", error=error)
+            host.incoming(dict(method="turn/completed", params=dict(threadId="main", turn=turn)))
+        failed, = [event for event in host.events if event["kind"] == "turn_failed"]
+        structured = case not in ("plain", "changed", "timeout")
+        compare(failed.get("code"), "api_error_401" if structured else None, "structured status")
+        compare(failed.get("class"), "permission_error" if structured else None, "structured refusal")
+        check(not failed["limit"], "login failure classified as limit")
+        compare("authentication_error" in failed["error"], case not in ("changed", "timeout", "already"),
+                "login refusal marker")
+
+
 def codex_options(program, case):
     levels = {"fresh": "high", "resume": "medium", "unknown": None, "default": None}
     value = {"fresh": " HIGH ", "resume": "Medium", "unknown": "unrecognized"}.get(case, "default")
@@ -2268,6 +2310,8 @@ def main(program, fixtures=None):
               ("", "0.170.2", "0.171.0", "1.0.0")]
     cases += [("codex/options/" + k, codex_options, k) for k in
               ("fresh", "resume", "unknown", "default", "blocked", "skills")]
+    cases += [("codex/sign-in/" + k, codex_refusal, k) for k in
+              ("plain", "changed", "already", "routing", "timeout", "initial", "stalled", "status")]
     cases += [("claude/meter/" + k, claude_meter, k) for k in
               ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
     cases += [("claude/saved-cost/" + k, claude_saved_cost, k) for k in

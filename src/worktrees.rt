@@ -10,6 +10,8 @@ mod rooms;
 pub mod relationship;
 mod maintenance;
 mod departures;
+mod fallback;
+pub(crate) use fallback::plain_stamp;
 mod review;
 mod turns;
 mod rules;

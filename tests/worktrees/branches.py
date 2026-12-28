@@ -66,7 +66,7 @@ class Branches(Endpoint):
 
 
 def exercise(binary, supervisor):
-    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp, (
+    with (tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp,
             ThreadingHTTPServer(("127.0.0.1", 0), Branches) as hub):
         root = Path(temp)
         base = root / "projects/source"

@@ -67,7 +67,7 @@ class Guidance(Endpoint):
 
 
 def exercise(binary, supervisor):
-    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, (
+    with (tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp,
             ThreadingHTTPServer(("127.0.0.1", 0), Guidance) as hub):
         root = Path(tmp)
         hub.projects = root / "projects"

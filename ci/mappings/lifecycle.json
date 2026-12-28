@@ -85,6 +85,7 @@
   "src/events.rs:1521": ["src/events.rt","retry_and_turn_intervals"],
   "src/events.rs:1538": ["src/events.rt","retry_and_turn_intervals checks a close before the rollover deadline"],
   "src/events.rs:1603": ["src/events.rt","resumed_hints_and_staggered_channels checks ready, reset and first drop"],
+  "src/env.rs:1084": ["tests/accounts/payer.py","synthetic required payer scope, mismatch and no fallback"],
   "src/fetch_fresh.rs:990": ["tests/lifecycle/events.py","SSE reconnection and checkout refresh"],
   "src/fetch_fresh.rs:721": ["src/services/fetch.rt","turn_and_chat_fetch_windows"],
   "src/fetch_fresh.rs:825": ["tests/services/placement.py","chat starts on a recent fetch and stages privately at idle"],

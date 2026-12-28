@@ -67,6 +67,12 @@ The next diagnostic at `daf20b1` passed queued directory replacement and prompt 
 
 [Hosted storage job 161793750732](https://github.com/ticoteam/runner-rattle/actions/runs/52314672317/job/161793750732) passed the confirmed PI digest case, queued directory replacement and failed initialization retry. Same-directory branch replacement and late-lock cases came later.
 
+## Task fallback decisions
+
+The [fallback guard](../src/worktrees/fallback.rt) permits an ordinary task to use an explicitly approved local base under projects/bot-ID. It requires synthetic_session_checkouts and matching synthetic_task_fallbacks and repos entries. A non-Git directory must contain a private regular .rattle-unversioned file naming the bot. The admission checks include the directory and marker identities and reread the local approval before startup. A configured tracking section or remote requires a readable local upstream reference to continue to normal linked checkout creation. A missing upstream in that case blocks admission. A main repository with no tracking or remote sections can use the locally approved fallback. A memory pass needs its own checkout in every case.
+
+[The fixture](../tests/worktrees/fallback.py) checks actual provider working directories and verifies the failed cases never start or create session trees. It includes a FIFO in the marker slot, a pre-existing unregistered destination, a missing configured remote and a successfully isolated memory pass. The configuration policy is deliberately narrower than Git's full upstream discovery behavior. It does not contact a remote, reproduce Git stderr or broaden fallback eligibility for unapproved checkouts. This pass began around 15:33 UTC on 2026-12-28.
+
 ## Agent rules and prompt reuse
 
 For a generated checkout under projects, [the prompt cache](../src/turn/cache.rt) reads up to 64 KiB of a regular AGENT.md using the bounded file helper at turn start. It uses a digest of those bytes to decide whether to shorten the standing prompt. Every symlink, including a valid local link, receives the full standing prompt. Missing or unreadable rules clear the prior fingerprint after a successful turn. Restored or changed rules require one full turn before shortening resumes. The prompt-only harness with the generic projects directory still supplies an explicit synthetic identity.

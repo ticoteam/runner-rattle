@@ -1,4 +1,5 @@
 {
+  "src/execute/tests.rs:1867": ["tests/lazy.py", "absent Claude before allocation, Pi on same acknowledged start and no replay on actual exit"],
   "src/execute/tests.rs:3055": ["src/turn.rt", "tool_witnesses_are_independent and tests/turn/check.py for uncertain starts"],
   "src/execute/tests.rs:3066": ["tests/harness_pair.py", "company Codex candidate before a tool runs and refusal after a tool"],
   "src/execute/tests.rs:3103": ["tests/harness_pair.py", "legacy Gemini and mismatched Pi report interrupted with no CLI or start"],
@@ -38,7 +39,7 @@
   "src/execute/tests.rs:1132": ["tests/lifecycle/grace.py", "blocked claim receipt releases and requires a new place. Short receipt retains the original grant"],
   "src/execute/tests.rs:1195": ["tests/lifecycle/grace.py", "held supervisor reply triggers a real waiting request at or after the 1500 ms grace period and concurrent renewals"],
   "src/execute/tests.rs:1308": ["tests/lifecycle/grace.py", "409 while claim receipt is still blocked. Accept a failed completion only after the supervisor resumes. No startup"],
-  "src/execute/tests.rs:1873": ["tests/handback.py", "reserved Claude starts before process creation and without an additional place"],
+  "src/execute/tests.rs:1873": ["tests/lazy.py", "reserved claim keeps its place through lazy allocation failure. Also exercised in tests/handback.py"],
   "src/execute/tests.rs:1878": ["tests/handback.py", "payer_wait becomes historical without a completion. Repair after interrupted SQL phase change"],
   "src/execute/tests.rs:1905": ["tests/handback.py", "burst_draining fences claims, records planned_drain and yields without any action"],
   "src/util.rs:317": ["src/turn/context.rt", "prompt_json_separators exercises Python separators and non-ASCII data, shared with Claude outbound frames"],

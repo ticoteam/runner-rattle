@@ -308,6 +308,14 @@ fn publish(out: &mut Vec<Json>, thread: &str, turn: &str, mut event: Json) {
     emit(out, event);
 }
 
+fn login_refusal(lower: &str) -> bool {
+    ["authentication_error", "not logged in", "please run /login", "incorrect api key",
+     "invalid authentication credentials", "invalid api key", "api key is invalid", "api key is revoked",
+     "api key is expired", "missing bearer or basic authentication", "log out and sign in again",
+     "oauth session expired and could not be refreshed", "has no refresh token; sign in again"]
+        .iter().any(|phrase| lower.contains(*phrase))
+}
+
 fn error(err: &Json, retry: bool) -> Json {
     let details = err.get("additionalDetails").text().trim();
     let message = err.get("message").text();
@@ -329,15 +337,23 @@ fn error(err: &Json, retry: bool) -> Json {
     if kind.is_empty() { kind = err.get("error").get("type").text(); }
     let kind = kind.to_lowercase();
     let lower = text.to_lowercase();
+    let changed = lower.contains("since logged out or signed in to another account");
+    let routing = "workspace routing discovery unauthorized (401)";
     let code = match kind.as_str() {
         "usagelimitexceeded" | "ratelimitexceeded" => 429,
         "unauthorized" => 401,
-        _ if lower.contains("workspace routing discovery unauthorized (401)") => 401,
+        _ if lower.contains(routing) || message.to_ascii_lowercase().contains(routing) => 401,
         _ => status,
     };
     let quota = kind.contains("usagelimit") || kind.contains("ratelimit") ||
         kind.contains("usage_limit") || kind.contains("rate_limit");
-    if quota && (!limit(&text) || lower.contains("try again in ")) {
+    if !retry && (code == 401 || lower.contains("401 unauthorized")) {
+        // A skipped refresh because the account changed does not reject
+        // the login that now owns the profile. Wording alone has no code.
+        if !changed && !login_refusal(&lower) && !limit(&text) {
+            text.push_str(" (authentication_error)");
+        }
+    } else if quota && (!limit(&text) || lower.contains("try again in ")) {
         text.push_str(" (usage limit)");
     } else if !limit(&text) {
         if kind.contains("overloaded") { text.push_str(" (overloaded)"); }
@@ -351,7 +367,7 @@ fn error(err: &Json, retry: bool) -> Json {
         event.set("limit", Json::Flag(true));
         event.set("code", s("api_error_429"));
         event.set("class", s("usage_limit"));
-    } else if code == 401 {
+    } else if code == 401 && !changed {
         event.set("code", s("api_error_401"));
         event.set("class", s("permission_error"));
     }

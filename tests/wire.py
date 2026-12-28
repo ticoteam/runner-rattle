@@ -179,6 +179,7 @@ def job(index):
         a["bot"] = "queued"
         a["message"].update(from_actor="bot:ops", sender_id="bot:ops")
     if index == 2:
+        assert "browser_exit" in a and a["browser_exit"] is None
         del a["start_reserved"]
     if index == 3:
         a["bot"] = "limit"

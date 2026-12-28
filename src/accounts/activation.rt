@@ -2,6 +2,7 @@
 //! switch. A pending candidate never serves as an already delivered plan.
 use super::{Json, label, plans, slot};
 use crate::{hub::{Call, Hub}, services::Services};
+mod payer;
 
 const MISSING: &str = "Synthetic subscription is unavailable";
 const REFUSED: &str = "Automatic fallback subscription could not be activated";
@@ -29,6 +30,7 @@ fn delivery(row: &Json, attempts: bool) -> bool {
 pub fn prepare(config: &Json, a: &mut Json) -> bool {
     a.remove("_managed_plans");
     a.remove("_attempt_plans");
+    if let Some(valid) = payer::prepare(config, a) { return valid; }
     let managed = config.get("synthetic_plans").flag();
     let supplied = a.get("subscriptions");
     if matches!(supplied, Json::Null) { return true; }
@@ -38,7 +40,7 @@ pub fn prepare(config: &Json, a: &mut Json) -> bool {
     let valid = config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
         (config.get("synthetic_acp_plans").flag() ||
             !requests.iter().any(|r| r.get("runtime").text() == "antigravity")) &&
-        !a.has("attempt_credential") && !a.has("synthetic_subscription") &&
+        matches!(a.get("synthetic_subscription"), Json::Null) &&
         !requests.is_empty() && requests.len() <= 2 &&
         requests.iter().all(metadata) && (requests.len() == 1 ||
             (requests[0].get("runtime").text() != requests[1].get("runtime").text() &&
@@ -83,13 +85,18 @@ pub(crate) struct Gate {
     attempts: bool,
     scoped: bool,
     home: Option<slot::Home>,
+    claude: Option<slot::Home>,
+    paid_claude: bool,
 }
 
 impl Gate {
     pub fn new(a: &Json) -> Self {
         let expected = a.get("_managed_plans").flag();
         let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
-        Self { waiting: None, expected, direct: Vec::new(), loaded: !upfront, active: String::new(),
+        let direct = a.get("_paid_labels").list().to_vec();
+        let paid_claude = direct.first().is_some_and(|row| row.get("runtime").text() == "claude");
+        Self { waiting: None, expected, loaded: !upfront || !direct.is_empty(), direct,
+            active: String::new(), claude: None, paid_claude,
             attempts: a.get("_attempt_plans").flag(), scoped: false, home: None }
     }
 
@@ -114,7 +121,14 @@ impl Gate {
     // Ignore arbitrary slot references from caller-supplied fixture fields.
     pub fn process(&mut self, directory: &str, env: &mut Json) -> Result<(), String> {
         env.remove("TICO_FIXTURE_CODEX_SLOT");
+        env.remove("TICO_FIXTURE_CLAUDE_SLOT");
         self.home = None;
+        self.claude = None;
+        if self.expected && self.paid_claude {
+            let slot = slot::create(directory, "attempt").ok_or(MISSING.to_string())?;
+            env.set("TICO_FIXTURE_CLAUDE_SLOT", Json::Text(format!("{directory}/{}", slot.name)));
+            self.claude = Some(slot);
+        }
         if !self.expected || !self.scoped { return Ok(()); }
         let home = slot::create(directory, "attempt").ok_or(MISSING.to_string())?;
         env.set("TICO_FIXTURE_CODEX_SLOT", Json::Text(format!("{directory}/{}", home.name)));
@@ -151,8 +165,8 @@ impl Gate {
         }
         // A Claude process can also receive a scoped Codex command label.
         // That separate slot has no effect on the active runtime's billing.
-        self.scoped = runtime == "claude" &&
-            self.direct.iter().any(|row| row.get("source").text() == "attempt");
+        self.scoped = runtime == "claude" && self.direct.iter().any(|row|
+            row.get("source").text() == "attempt" && row.get("runtime").text() == "codex");
         if let Some(target) = declared.iter().find(|r| r.get("runtime").text() == runtime) {
             let automatic = target.get("activate").flag();
             let candidates = if automatic {
@@ -167,7 +181,7 @@ impl Gate {
             let selected = hits.next().ok_or(failure)?.clone();
             if hits.next().is_some() { return Err(failure); }
             let one_turn = selected.get("source").text() == "attempt";
-            self.scoped |= one_turn;
+            self.scoped |= one_turn && runtime == "codex";
             a.set("synthetic_subscription", selected);
             if !one_turn && !services.account_start(a) { return Err(failure); }
         }

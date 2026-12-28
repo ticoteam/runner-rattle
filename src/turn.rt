@@ -126,6 +126,14 @@ fn tool_witnesses_are_independent() {
 }
 
 pub fn fallback_after(attempt: &Json, failure: &Json, observed: bool) -> Option<Json> {
+    select_fallback(attempt, failure, observed, false)
+}
+
+pub fn unallocated(attempt: &Json, observed: bool) -> Option<Json> {
+    select_fallback(attempt, &Json::Null, observed, true)
+}
+
+fn select_fallback(attempt: &Json, failure: &Json, observed: bool, absent: bool) -> Option<Json> {
     let held = failure.get("held").flag() && attempt.get("_held_login").flag();
     let limited = held || failure.get("limit").flag() || failure.get("limited").flag() ||
         text(failure, "class") == "usage_limit";
@@ -140,7 +148,7 @@ pub fn fallback_after(attempt: &Json, failure: &Json, observed: bool) -> Option<
         yes(attempt.get("message").get("refs").get("goal_action")) ||
         text(attempt.get("chat_goal"), "status") == "active" { return None; }
     let rejected = failure.get("auth_rejected").flag() || text(failure, "code") == "api_error_401";
-    if (!limited && !rejected) || attempt.get("fallback_named").flag() { return None; }
+    if (!limited && !rejected && !absent) || attempt.get("fallback_named").flag() { return None; }
     let c = attempt.get("config");
     let named = c.get("fallback");
     if yes(named.get("off")) { return None; }
@@ -149,7 +157,7 @@ pub fn fallback_after(attempt: &Json, failure: &Json, observed: bool) -> Option<
             return choose(attempt, named, true);
         }
     }
-    if !limited { return None; }
+    if !limited && !absent { return None; }
     let choices = if attempt.has("fallback_models") { attempt.get("fallback_models") } else { c.get("fallback_models") };
     for row in choices.list() {
         if let Some(next) = choose(attempt, row, false) { return Some(next); }
