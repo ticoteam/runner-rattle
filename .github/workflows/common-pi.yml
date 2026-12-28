@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: ['rattle blood rust']
+        order: ['rattle blood rust', 'rattle rust blood', 'rust rattle blood', 'rust blood rattle', 'blood rattle rust', 'blood rust rattle']
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
