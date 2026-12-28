@@ -255,5 +255,5 @@ def rebuilt(binary, supervisor, git):
         last.call("backup", ok=False)
         assert last.ref(wip) == apart and git(last.tree, "rev-parse", "HEAD") == ahead
     print("backup retained after landed removal, recreated on fresh disks and advanced safely")
-    from refused_history import exercise
-    exercise(Disk, fresh, git)
+    import record
+    record.exercise("refused_history", Disk, fresh, git)

@@ -73,7 +73,9 @@ The author read the delivery, engine, transport and CLI sources, the existing re
 | Provider usage through handoff | 26 uncached input, 144,056 cache writes, 1,377,628 cache reads, 20,117 output |
 | Provider usage through final response | 28 uncached input, 144,921 cache writes, 1,539,092 cache reads, 20,621 output |
 | Cost | Unknown |
-| Compile, proof, test and regression results | Pending hosted CI |
+| Compile, proof, test and regression results | Original checked proof build, application and suite passed. The host disconnected during the unit step. Optimized verification was lost. |
+
+The [separate recovery run](https://github.com/ticoteam/runner-rattle/actions/runs/52375969444) checks the exact isolated application and fixtures at a9ae845. Driver 93d682c uses the observer from 0c862b5 to run both proof targets and force the unit test with one Bazel job. Keep its timings separate. The original failure remains in the record.
 
 The coordinator counted each provider message once, 13 at handoff and
 14 by 18:40:41 UTC. The final total of 165,570 excluding reads or 1,704,662

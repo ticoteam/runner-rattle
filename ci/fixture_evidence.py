@@ -22,6 +22,21 @@ for row in phases:
     if "fixture" in row:
         observed[mode, row["fixture"]].append([row["phase"], row["exit_code"]])
 
+# These are call outcomes within a single process, never additional command
+# exits or CPU charges. A missing call does not inherit its parent's result.
+nested = root / "worktree-cases.jsonl"
+if nested.exists():
+    for line in nested.read_text().splitlines():
+        row = json.loads(line)
+        assert row["run"] == run and row["revision"] == sha and type(row["passed"]) is bool
+        mode = row["flavor"]
+        if mode not in ("checked", "optimized"):
+            continue
+        case = row["fixture"]
+        assert Path(case).parent == Path("tests/worktrees") and Path(case).is_file()
+        assert row["method"] in ("exercise", "refresh")
+        observed[mode, case].append(["worktrees/" + row["method"], 0 if row["passed"] else 1])
+
 
 def observation(mode, case):
     if case["checked_result"] == "skipped":
@@ -58,4 +73,8 @@ print(json.dumps(summary, sort_keys=True))
 for mode in modes:
     if builds.get(mode + "/suite") == 0:
         assert observed[mode, "tests/providers/replay.py"] and observed[mode, "tests/lifecycle/formal.py"]
+        for name in ("maintenance", "refused_history", "initialization", "personal", "capacity"):
+            assert observed[mode, "tests/worktrees/" + name + ".py"], name
+        assert {entry[0] for entry in observed[mode, "tests/worktrees/chat.py"]} == {
+            "worktrees/exercise", "worktrees/refresh"}
         assert counts[mode]["fixture failed"] == 0

@@ -6,6 +6,8 @@ import sqlite3
 from pathlib import Path
 import subprocess
 import sys
+import traceback
+from record import exercise
 import tempfile
 
 BINARY = str(Path(sys.argv[1]).resolve())
@@ -296,65 +298,31 @@ def run(root):
     disputed.unlink()
     call("discard", "memory-tidy", "ordinary")
     print("personal room isolation and safe disposal passed")
-    import conflicts
-    conflicts.exercise(root, config, raw_git, call)
+    exercise("conflicts", root, config, raw_git, call)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
-    run(Path(directory))
+def primary():
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+        run(Path(directory))
 
 
-import maintenance
-maintenance.exercise(BINARY, HOST)
-import session_sizes
-session_sizes.exercise(BINARY, HOST)
-import lanes
-lanes.exercise(BINARY, HOST)
-import remote
-remote.exercise(BINARY, HOST)
-import review
-review.exercise(BINARY, HOST)
-import open_idle
-open_idle.exercise(BINARY, HOST)
-import review_race
-review_race.exercise(BINARY, HOST)
-import departures
-departures.exercise(BINARY, HOST)
-import local_departures
-local_departures.exercise(BINARY, HOST)
-import space
-space.exercise(BINARY, HOST)
-import archives
-archives.exercise(BINARY, HOST)
-import archive_restart
-archive_restart.exercise(BINARY, HOST)
-import release
-release.exercise(BINARY, HOST)
-import rebased
-rebased.exercise(BINARY, HOST)
-import branches
-branches.exercise(BINARY, HOST)
-import guidance
-guidance.exercise(BINARY, HOST)
-import fallback
-fallback.exercise(BINARY, HOST)
-import memory
-memory.exercise(BINARY, HOST)
-import personal
-personal.exercise(BINARY, HOST)
-import checkout_wait
-checkout_wait.exercise(BINARY)
-import checkout_locks
-checkout_locks.exercise(BINARY)
-import copy_owners
-copy_owners.exercise(BINARY, HOST)
-import notes
-notes.exercise(BINARY, HOST)
-import call_memory
-call_memory.exercise(BINARY, HOST)
-import capacity
-capacity.exercise(BINARY, HOST)
-import movement
-movement.exercise(BINARY, HOST)
-import initialization
-initialization.exercise(BINARY, HOST)
+# Each entry creates its own temporary root. Finish independent checks even
+# after a failure and propagate a nonzero process result to the enclosing job.
+cases = ("primary", "maintenance", "session_sizes", "lanes", "remote", "review", "open_idle",
+         "review_race", "departures", "local_departures", "space", "archives", "archive_restart",
+         "release", "rebased", "branches", "guidance", "fallback", "memory", "personal", "checkout_wait",
+         "checkout_locks", "copy_owners", "notes", "call_memory", "capacity", "movement", "initialization")
+failed = []
+for case in cases:
+    try:
+        if case == "primary":
+            primary()
+        elif case in ("checkout_wait", "checkout_locks"):
+            exercise(case, BINARY)
+        else:
+            exercise(case, BINARY, HOST)
+    except Exception:
+        traceback.print_exc()
+        failed.append(case)
+if failed:
+    raise SystemExit("Worktree failures in " + ", ".join(failed))

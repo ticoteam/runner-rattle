@@ -148,10 +148,8 @@ def exercise(binary, supervisor):
                 proc.terminate()
                 assert proc.wait(timeout=10) == 0
                 hub.shutdown()
-        import kept
-        kept.exercise(root, binary, supervisor, git)
-        import recovery
-        recovery.exercise(root, binary, supervisor, git)
-        import turns
-        turns.exercise(root, binary, supervisor)
+        import record
+        record.exercise("kept", root, binary, supervisor, git)
+        record.exercise("recovery", root, binary, supervisor, git)
+        record.exercise("turns", root, binary, supervisor)
     print("local backup, error precedence, generation-aware removal and disk heartbeat passed")

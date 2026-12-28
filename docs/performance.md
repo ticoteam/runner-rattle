@@ -270,3 +270,15 @@ A separate managed Pi barrier held 1, 10 or 30 generated providers simultaneousl
 [Cold worker 5](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170/job/161948650162) finished at 20:12:16 UTC. Clean debug took 968.379 s, the no-op 32.611 s and the one-line edit 945.165 s. The original and edit each reported five internal processes and 54 sandboxed actions. The edit began after the functional suite in a fresh batch invocation. Its command retained the repository cache but omitted the disk action cache. The log shows the core interface at 19:14:00 UTC, core contracts and theorem, global, OS and alloc proofs, std contracts at 19:18:29, runner.tests theorem at 19:19:02, std theorem and typing at 19:26:14 and 19:28:57, and runner verdict at 19:29:18. This is direct evidence that dependency work repeated. Elapsed time alone cannot identify the contribution of each changed condition.
 
 The separate cache control uses one GitHub-hosted worker per build mode. Each starts from the unedited seed restored into its own temporary workspace. It uses the same batch invocation, jobs, repository cache, disk cache and target for three successive builds. The edit must change the release response to dev-probe and change both hashes. A one-use mark prevents reusing an edited working copy. No worker saves its cache. These diagnostic results are separate from both the original five-round study and its optimized-only follow-up.
+
+### Successful development CI observations
+
+The following are distinct revisions, with the checked standard library action cache restored. All six commands in each row exited zero. Wall times are seconds. RSS is the maximum single-process reading across the six commands, in KiB. Both proof and unit phases include compilation. These are development checks and cannot substitute for repeated verification of a single candidate.
+
+| Revision and run | Proof build | Debug | Checked suite | Unit | Optimized | Optimized suite | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [76236e3](https://github.com/ticoteam/runner-rattle/actions/runs/52358882369) | 287.787 | 317.100 | 915.969 | 349.995 | 636.389 | 916.810 | 13,133,232 |
+| [0a7097d](https://github.com/ticoteam/runner-rattle/actions/runs/52359268728) | 252.106 | 296.541 | 917.830 | 299.484 | 562.128 | 909.417 | 13,196,668 |
+| [410aa47](https://github.com/ticoteam/runner-rattle/actions/runs/52365059311) | 248.394 | 274.014 | 1012.065 | 326.254 | 568.663 | 997.509 | 13,480,968 |
+
+[Combining the targets](https://github.com/ticoteam/runner-rattle/actions/runs/52372852089/job/161993270559) with one Bazel job still ran two distinct theorem actions for runner.tests, at 72/87 and 75/87. Running the unit binary took 0.6 s. The single build job does not explain the older host disconnects. No proof target was removed.
