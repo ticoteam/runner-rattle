@@ -23,6 +23,8 @@ use crate::process;
 pub use ready::{computer_logins, fixture_reports, instructions, publish, readiness};
 pub use access::mcp_for_run;
 pub use artifacts::pending_under;
+pub(crate) use artifacts::digest;
+pub(crate) use archive::encode;
 pub(crate) use runtime::models::claude as claude_models;
 
 fn tail(text: &str, limit: usize) -> String {

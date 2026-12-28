@@ -1,0 +1,62 @@
+//! Only a generated cache entry whose current digest appears in local
+//! package metadata can qualify for this exception. No package is run.
+use super::{Json, Scope, full};
+use crate::{services, bot_files::regular};
+
+fn record_value(hex: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    for pair in hex.as_bytes().chunks(2) {
+        let digits = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+    }
+    Some(services::encode(&bytes).trim_end_matches('=').replace('+', "-").replace('/', "_"))
+}
+
+fn wheel(scope: &Scope, site: &str, name: &str, digest: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(full(site)) else { return false };
+    let prefix = format!("{name},sha256={digest},");
+    for entry in entries.take(4096) {
+        let Ok(entry) = entry else { return false };
+        let file = entry.file_name();
+        let Some(folder) = file.to_str() else { continue };
+        if !folder.ends_with(".dist-info") { continue; }
+        let path = format!("{site}/{folder}/RECORD");
+        if !scope.regular(&path) { continue; }
+        let Ok(table) = regular::text(&full(&path), regular::CONTENT) else { continue };
+        if table.lines().any(|line| line.starts_with(prefix.as_str())) { return true; }
+    }
+    false
+}
+
+fn cargo(scope: &Scope, package: &str, name: &str, digest: &str) -> bool {
+    let path = format!("{package}/.cargo-checksum.json");
+    if !scope.regular(&path) { return false; }
+    let Ok(data) = regular::text(&full(&path), regular::CONTENT) else { return false };
+    let Some(table) = Json::parse(&data) else { return false };
+    table.get("files").get(name).text() == digest
+}
+
+pub(super) fn verified(scope: &Scope, class: &str, root: &str, path: &str) -> bool {
+    // --disk owns stdin itself, so only a supervised fixture can use
+    // the same SHA-256 operation that checks publication integrity.
+    if !scope.git_enabled || std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !matches!(class, "home_cache" | "finished_task_cache" | "migrated_cache") ||
+        path.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\')) { return false; }
+    let Some((mut parent, leaf)) = path.rsplit_once('/') else { return false };
+    let lower = leaf.to_ascii_lowercase();
+    if !lower.starts_with("credentials") && !matches!(lower.as_str(), "auth.json" | "hosts.yml") {
+        return false;
+    }
+    if !scope.regular(path) { return false; }
+    let Ok(data) = regular::read(&full(path), regular::CONTENT) else { return false };
+    let Some(digest) = services::digest(&data) else { return false };
+    let Some(encoded) = record_value(&digest) else { return false };
+    let prefix = format!("{root}/");
+    while parent == root || parent.starts_with(prefix.as_str()) {
+        let name = &path[parent.len() + 1..];
+        if cargo(scope, parent, name, &digest) || wheel(scope, parent, name, &encoded) { return true; }
+        let Some((next, _)) = parent.rsplit_once('/') else { break };
+        parent = next;
+    }
+    false
+}

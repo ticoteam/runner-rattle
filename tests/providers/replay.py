@@ -64,6 +64,8 @@ class Fake:
             kind = action["op"]
             if kind == "event":
                 self.events.append(action["frame"])
+            elif kind == "late":
+                check(self.provider == "antigravity", "late reply provider")
             elif kind == "spawn":
                 check(action["provider"] == self.provider, "spawn target")
                 self.args.append(action["args"])
@@ -1558,6 +1560,86 @@ def acp_events(program, case):
             check("quota reached" not in json.dumps(host.events), "notice leaked")
 
 
+def acp_late(program, case):
+    mask = "synthetic-prior-marker"
+    with fake(program, "antigravity", keep=True) as host:
+        host.send("turn", prompt="test")
+        host.ack("initialize")
+        host.ack("authenticate")
+        host.ack("session/new", sessionId="root")
+        host.ack("session/prompt", stopReason="end_turn")
+        host.send("park", elapsed_ms=1, wake=case != "disabled", masks=[mask])
+        host.events.clear()
+
+        def update(now, tag, text=""):
+            return host.send("in", elapsed_ms=now, frame=dict(method="session/update", params=dict(
+                sessionId="root", update=dict(sessionUpdate=tag, content=dict(type="text", text=text)))))
+
+        def ask(owner, key=1):
+            return host.incoming(dict(method="session/request_permission", id=key, params=dict(
+                sessionId=owner, toolCall=dict(title="" if case == "untitled" else "ask " + mask),
+                options=[dict(optionId="once", kind="allow_once")])))
+
+        if case in ("disabled", "stale"):
+            ask("other" if case == "stale" else "root")
+            compare(host.frames[-1]["result"]["outcome"], dict(outcome="cancelled"), "idle refusal")
+            compare(host.send("tick", elapsed_ms=21000), [], "no wake")
+            return
+        asking = case in ("permission", "talking", "untitled", "unheard", "after")
+        if asking:
+            compare(ask("root"), [], "held permission")
+        if case != "untitled":
+            update(100, "agent_message_chunk", "reply " + mask)
+            if case == "bounded":
+                update(199, "agent_message_chunk", " x" * 4500)
+            if case not in ("talking", "quiet", "cut"):
+                update(200, "usage_update")
+        if case == "talking":
+            update(1999, "agent_message_chunk", " later")
+        expected = "reply ••••"
+        prefix = ""
+        if case == "cut":
+            prefix = expected
+        else:
+            due = 2001 if asking else 20100 if case == "quiet" else 2200
+            compare(host.send("tick", elapsed_ms=due - 1), [], "wake deadline")
+            wake, = host.send("tick", elapsed_ms=due)
+            compare(wake["op"], "late", "late wake")
+            if case == "bounded":
+                expected = (expected + " x" * 4500)[:6000]
+            if case == "talking":
+                expected += " later"
+            if case == "untitled":
+                expected = ""
+            compare(wake["text"], expected, "wake words")
+            title = "an action it gave no name" if case == "untitled" else "ask ••••"
+            compare(wake["asked"], [title] if asking else [], "question titles")
+            if case == "unheard":
+                host.send("unheard")
+                ask("root", 2)
+                compare([e["result"]["outcome"] for e in host.frames[-2:]], [dict(outcome="cancelled")] * 2,
+                        "held and new requests refused")
+                return
+            if case == "after":
+                update(due + 1, "agent_message_chunk", "after synthetic-")
+                update(due + 2, "agent_message_chunk", "prior-marker")
+                update(due + 3, "usage_update")
+                prefix = "after ••••"
+            compare(host.send("tick", elapsed_ms=due + 30000), [], "one wake per keep")
+        previous = len(host.frames)
+        host.send("turn", prompt="second")
+        frames = host.frames[previous:]
+        compare(len(frames), 2 if asking else 1, "input count")
+        if asking:
+            compare(frames[0]["result"]["outcome"], dict(outcome="selected", optionId="once"),
+                    "permission at handoff")
+        compare(frames[-1]["method"], "session/prompt", "resumed")
+        update(5, "agent_message_chunk", "two")
+        host.ack("session/prompt", stopReason="end_turn")
+        compare([e["text"] for e in host.events if e["kind"] == "message"],
+                [prefix + "\n\ntwo" if prefix else "two"], "late paragraph")
+
+
 def acp_work(program, case):
     with fake(program, "antigravity", keep=True) as host:
         host.send("turn", prompt="test")
@@ -1871,6 +1953,9 @@ def main(program, fixtures=None):
               ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool")]
     cases += [("acp/work/" + k, acp_work, k) for k in
               ("command", "schedule", "daemon", "timeout", "past", "settle", "quiet", "interrupt", "exit")]
+    cases += [("acp/late/" + k, acp_late, k) for k in
+              ("ordinary", "quiet", "cut", "after", "talking", "untitled", "unheard", "permission",
+               "disabled", "stale", "bounded")]
     cases += [("acp/child/" + k, acp_child, k) for k in
               ("invoke", "start", "failed", "external", "execute", "foreign", "reported", "link", "roster",
                "full", "absent", "named", "list", "post")]

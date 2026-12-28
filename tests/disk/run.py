@@ -1,4 +1,6 @@
 """Only generated fixture names and files are used, including protected names."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -185,6 +187,91 @@ for scenario in [decide, ordinary, recheck, daily, migrated]:
         scenario(Path(temp))
 
 
+def supervised(root, op, late=False):
+    request = dict(BASE, op=op, shared=[])
+    request["recheck"] = dict(request)
+    (root / "disk-fixture" / "request.json").write_text(json.dumps(request))
+    host = Path(__file__).resolve().parents[2] / "supervisor.py"
+    if late:
+        host = Path(__file__).with_name("during.py")
+    proc = subprocess.run(
+        [sys.executable, str(host), "--root", str(root), "--binary", BINARY, "--disk-git"],
+        capture_output=True, timeout=50, text=True,
+    )
+    assert not proc.returncode and str(root) not in proc.stdout
+    return json.loads(proc.stdout)
+
+
+def package_records(root):
+    prep(root)
+    py = "home/.cache/uv/archive-v0/generated"
+    crate = "home/.cargo/registry/src/example/demo-1.0"
+    source = b"class Demo: pass\n"
+    sample = b"{}\n"
+    rust = b"pub struct Demo;\n"
+
+    def member(name, data):
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        return f"{name},sha256={digest},{len(data)}\n"
+
+    wheel = make(root, f"{py}/demo/credentials.py", source.decode())
+    example = make(root, f"{py}/demo/auth.json", sample.decode())
+    record = make(root, f"{py}/demo-1.0.dist-info/RECORD",
+                  member("demo/credentials.py", source) + member("demo/auth.json", sample) +
+                  "demo/hosts.yml,,\n" + member("profile/Login Data", sample))
+    item = make(root, f"{crate}/src/credentials.rs", rust.decode())
+    table = make(root, f"{crate}/.cargo-checksum.json",
+                 json.dumps(dict(files={"src/credentials.rs": hashlib.sha256(rust).hexdigest()})))
+    assert not check(root, "apply")["freed_bytes"]  # no supervisor for the line protocol
+    assert supervised(root, "plan")["candidate_count"] == 2
+    for name in ["demo/credentials.json", "demo/hosts.yml", "profile/Login Data", "id_ed25519"]:
+        other = make(root, f"{py}/{name}", sample.decode())
+        assert supervised(root, "plan")["candidate_count"] == 1
+        other.unlink()
+    item.write_text("changed")
+    example.write_text("changed")
+    assert not supervised(root, "apply")["freed_bytes"]
+    assert wheel.exists() and item.exists()
+    item.write_bytes(rust)
+    example.write_bytes(sample)
+    held = root / "external-record"
+    record.rename(held)
+    record.symlink_to(held)
+    os.link(table, root / "copy-of-table")
+    assert not supervised(root, "apply")["freed_bytes"]
+    record.unlink()
+    held.rename(record)
+    (root / "copy-of-table").unlink()
+    assert supervised(root, "apply")["freed_bytes"] > 0
+    assert not any(p.exists() for p in [wheel, example, item, record, table])
+    print("Disposable package caches required matching checksums and regular metadata")
+
+
+def protected_names(root):
+    prep(root)
+    # Generated sentinel labels only. No actual operator files are copied.
+    protected = [
+        "credentials.json", "credentials", ".credentials.json", "auth.json",
+        "src/credentials/local/server.key", "src/credentials/settings.json",
+        "lib/site-packages/demo/auth.json", "node_modules/demo/auth.json",
+        "node_modules/demo/profile/Login Data", "profile/Cookies", "profile/Local State",
+        ".config/chromium/default/item", ".mozilla/data", ".claude.json", ".pypirc",
+        ".local/share/keyrings/item", ".yarnrc.yml", ".password-store/item", ".ssh/data",
+        "state-fixture/runner.json",
+    ]
+    paths = [make(root, f"tmp/scratch-{i}/{name}") for i, name in enumerate(protected)]
+    dummy = make(root, "tmp/retained/browser/item")
+    (dummy.parent / "linked").symlink_to(paths[0])
+    package = "tmp/environment/site-packages"
+    make(root, f"{package}/demo-1.0.dist-info/RECORD", "demo/test.py,,\n")
+    make(root, f"{package}/demo/test.py")
+    assert check(root, "plan")["candidate_count"] == 1
+    paths.append(make(root, f"{package}/demo/auth.json"))
+    assert check(root, "apply")["candidate_count"] == 0
+    assert all(path.exists() for path in paths) and dummy.exists()
+    print("Disposable browser, package and retained directory sentinels prevented removal")
+
+
 def git_cases(root):
     prep(root)
     fixture = root / "disk-fixture"
@@ -198,18 +285,6 @@ def git_cases(root):
                                  capture_output=True, timeout=10)
         if command.returncode:
             raise AssertionError(f"local Git fixture {args[0]} failed")
-
-    def apply(op):
-        request = dict(BASE, op=op, shared=[])
-        request["recheck"] = dict(request)
-        (fixture / "request.json").write_text(json.dumps(request))
-        host = Path(__file__).resolve().parents[2] / "supervisor.py"
-        proc = subprocess.run(
-            [sys.executable, str(host), "--root", str(root), "--binary", BINARY, "--disk-git"],
-            capture_output=True, timeout=40, text=True,
-        )
-        assert not proc.returncode and str(root) not in proc.stdout
-        return json.loads(proc.stdout)
 
     for name in ("source", "tracked"):
         origin = fixture / "origins" / name
@@ -255,6 +330,10 @@ def git_cases(root):
         elif name == "borrowed":
             (checkout_path / ".git" / "objects" / "info" / "alternates").touch()
     clean = checkout("bot-published.data/repo")
+    bare = checkout("bot-bare.data/repo")
+    git(root, "clone", "-q", "--bare", "--no-local", str(fixture / "origins/source"), str(bare.parent / "sibling"))
+    late = checkout("bot-late.data/repo")
+    editing = checkout("bot-editing.data/repo")
     assigned = checkout("bot-here.data/repo")
     task = checkout("tasks/x/clean")
     dirty = checkout("tasks/x/dirty")
@@ -277,11 +356,14 @@ def git_cases(root):
     for entry in (fixture / "workspace").rglob("*"):
         if ".git" not in entry.parts:
             os.utime(entry, (stamp, stamp))
-    migrated_report = apply("migrated")
+    migrated_report = supervised(root, "migrated")
     assert migrated_report["freed_bytes"] > 0 and not (generated / ".next").exists()
     assert (shared / "node_modules").is_dir()
-    report = apply("apply")
+    report = supervised(root, "apply", late=True)
     assert report["freed_bytes"] > 0 and not clean.exists()
+    assert (late / ".git" / "index.lock").is_file()
+    assert (editing / "tracked").read_text() == "!!"
+    assert bare.exists() and (bare.parent / "sibling" / "HEAD").is_file()
     assert (consumer / "dependency" / ".package-lock.json").read_text() == "{}"
     assert (task / "tracked").is_file() and not (task / "node_modules").exists()
     assert (dirty / "node_modules" / "artifact").is_file()
@@ -290,5 +372,6 @@ def git_cases(root):
     print("disk cleanup verifies local history, index, locks, ignored data, assignment and generated caches")
 
 
-with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
-    git_cases(Path(directory))
+for case in [protected_names, package_records, git_cases]:
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
+        case(Path(directory))

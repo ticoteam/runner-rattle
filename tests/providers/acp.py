@@ -285,6 +285,134 @@ def run(root, binary, hub):
         print("PASS ACP", case)
 
 
+WAKE = r'''
+import json, sys, time
+from pathlib import Path
+
+root = Path(__file__).parent
+with (root / "processes").open("a") as log:
+    print("one", file=log)
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def read(method):
+    req = json.loads(sys.stdin.readline())
+    assert req["method"] == method
+    return req["id"]
+
+def update(tag, text=""):
+    send(method="session/update", params=dict(sessionId="active", update=dict(
+        sessionUpdate=tag, content=dict(type="text", text=text))))
+
+for method in ["initialize", "authenticate"]:
+    send(id=read(method), result={})
+send(id=read("session/new"), result=dict(sessionId="active"))
+first = read("session/prompt")
+update("agent_message_chunk", "first")
+send(id=first, result=dict(stopReason="end_turn"))
+while not (root / "allowed").exists():
+    time.sleep(.02)
+send(id="question", method="session/request_permission", params=dict(
+    sessionId="active", toolCall=dict(title="review synthetic-approval"),
+    options=[dict(kind="allow_always", optionId="all"), dict(kind="allow_once", optionId="one")]))
+update("agent_message_chunk", "late synthetic-approval")
+update("usage_update")
+answer = json.loads(sys.stdin.readline())
+assert answer["id"] == "question"
+choice = answer["result"]["outcome"]
+if (root / "deny").exists():
+    assert choice == dict(outcome="cancelled")
+else:
+    assert choice == dict(outcome="selected", optionId="one")
+    second = read("session/prompt")
+    update("agent_message_chunk", "second")
+    send(id=second, result=dict(stopReason="end_turn"))
+(root / "answered").touch()
+sys.stdin.read()
+'''
+
+
+class WakeHub(Handler):
+    def do_POST(self):
+        hub = self.server
+        aid, op = self.path.split("/")[-2:]
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        data = json.loads(raw)
+        if op == "claim":
+            ready = not hub.count or hub.count == 1 and hub.woke and len(hub.posts) == 2
+            if ready:
+                hub.count += 1
+                case = "first" if hub.count == 1 else "second"
+                self.reply(dict(attempt=dict(id=case, bot="synthetic", prompt=case, thread_id=hub.thread,
+                                             config=dict(runtime="antigravity"), lease_seconds=90)))
+                return
+        if op == "events":
+            hub.events.append(data)
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+            return
+        if op == "heartbeat":
+            self.reply(dict(turns_at_once=1))
+            return
+        if op == "complete":
+            hub.done[aid] = data
+            if aid == "first":
+                (hub.folder / "allowed").touch()
+        if op == "late-reply":
+            hub.posts.append((aid, self.headers.get("Idempotency-Key"), raw))
+            if len(hub.posts) == 1:
+                self.send_response(503)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            self.reply(dict(woke=hub.woke))
+            return
+        self.reply({})
+
+
+def wake(binary, woke):
+    import time
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), WakeHub) as hub:
+        root = Path(tmp)
+        hub.count, hub.done, hub.posts, hub.events = 0, {}, [], []
+        hub.woke, hub.thread = woke, str(uuid4())
+        hub.folder = root / "fake"
+        hub.folder.mkdir()
+        if not woke:
+            (hub.folder / "deny").touch()
+        (hub.folder / "antigravity.py").write_text(WAKE)
+        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="wake", projects_dir="projects",
+                   token="synthetic", keep_warm=True, capacity=1, synthetic_afterwatch=True,
+                   synthetic_watch_retry_ms=100, synthetic_watch_grants=["synthetic-approval"])
+        (root / "runner.json").write_text(json.dumps(cfg))
+        Thread(target=hub.serve_forever, daemon=True).start()
+        proc = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 18
+            while len(hub.done) != 1 + int(woke) or not (hub.folder / "answered").exists():
+                assert proc.poll() is None and time.monotonic() < deadline, (
+                    "ACP parked response", woke, hub.count, len(hub.posts), len(hub.done))
+                time.sleep(.05)
+        finally:
+            proc.terminate()
+            hub.shutdown()
+            assert proc.wait(timeout=10) == 0
+        assert (hub.folder / "processes").read_text().splitlines() == ["one"]
+        assert len(hub.posts) == 2 and hub.posts[0] == hub.posts[1]
+        aid, key, body = hub.posts[0]
+        assert aid == "first" and key == "late-reply:first"
+        assert json.loads(body) == dict(text="late ••••", asked=["review ••••"])
+        for case, data in hub.done.items():
+            validate_completion(data)
+            assert data["outcome"] == "completed" and data["text"] == case
+        for batch in hub.events:
+            validate_events(batch)
+            assert "synthetic-approval" not in json.dumps(batch)
+        print("PASS ACP wake", woke)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.starts, hub.keys, hub.done, hub.events, hub.end, hub.index = {}, {}, {}, [], Event(), 0
@@ -294,3 +422,5 @@ if __name__ == "__main__":
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
         finally:
             hub.shutdown()
+    for woke in (False, True):
+        wake(Path(sys.argv[1]).resolve(), woke)

@@ -86,18 +86,12 @@ fn origin_commit(path: &str) -> Result<String, &'static str> {
     Ok(commit.to_string())
 }
 
-pub fn clear(path: &str, candidate: &str) -> Result<(), &'static str> {
+pub fn settled(path: &str) -> Result<(), &'static str> {
     private_repository(path)?;
     let index = ask(path, &["ls-files", "-v", "-z"])?;
     for record in index.split('\0') {
         if !record.is_empty() && !record.starts_with("H ") {
             return Err("unsaved_work");
-        }
-    }
-    if !candidate.is_empty() {
-        let rel = candidate.strip_prefix(format!("{}/", path).as_str()).ok_or("changed")?;
-        if !ask(path, &["ls-files", "-z", "--", rel])?.is_empty() {
-            return Err("tracked");
         }
     }
     if !ask(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
@@ -111,6 +105,17 @@ pub fn clear(path: &str, candidate: &str) -> Result<(), &'static str> {
     }
     if !ask(path, &["for-each-ref", "refs/stash"])?.is_empty() {
         return Err("stash");
+    }
+    Ok(())
+}
+
+pub fn clear(path: &str, candidate: &str) -> Result<(), &'static str> {
+    settled(path)?;
+    if !candidate.is_empty() {
+        let rel = candidate.strip_prefix(format!("{}/", path).as_str()).ok_or("changed")?;
+        if !ask(path, &["ls-files", "-z", "--", rel])?.is_empty() {
+            return Err("tracked");
+        }
     }
     let origin = origin_commit(path)?;
     // Compare even hidden local branches against the actual fixture source.

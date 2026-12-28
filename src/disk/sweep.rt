@@ -1,6 +1,7 @@
 use super::{Counter, DAY, Json, add, counters, folder_state, git, listed};
 use std::fs::{self, File, Metadata};
 use std::os::unix::fs::MetadataExt;
+mod packages;
 
 // No caller-provided path is opened. Every file lives under this fixture
 // inside the private temporary directory created by the integration harness.
@@ -186,7 +187,7 @@ impl Scope {
         }
     }
 
-    fn check_parent(&self, path: &str) -> Result<(), &'static str> {
+    fn check_parent(&self, path: &str, repos: &mut Vec<String>) -> Result<(), &'static str> {
         let mut cursor = path;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             let dot = format!("{}/.git", parent);
@@ -195,7 +196,10 @@ impl Scope {
                     if !self.git_enabled || !info.is_dir() {
                         return Err("git_checkout");
                     }
-                    return git::clear(&full(parent), &full(path));
+                    let repo = full(parent);
+                    git::clear(&repo, &full(path))?;
+                    repos.push(repo);
+                    return Ok(());
                 }
                 Err(error) => {
                     if error.kind() != std::io::ErrorKind::NotFound {
@@ -214,10 +218,11 @@ fn protected(leaf: &str) -> bool {
     let n = folded.as_str();
     if matches!(n, "cookies" | "login data" | "local state" | ".credentials.json" | "auth.json"
         | "hosts.yml" | ".ssh" | ".netrc" | ".npmrc" | ".git-credentials" | ".gitconfig"
-        | ".codex" | ".claude" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
-        | ".azure" | ".kube" | "runner.json" | ".rattle-worktrees" | ".rattle-personal")
+        | ".codex" | ".claude" | ".claude.json" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
+        | ".azure" | ".kube" | ".pypirc" | ".mozilla" | ".password-store" | "runner.json"
+        | "keyrings" | "google-chrome" | "chromium" | "ms-playwright" | ".rattle-worktrees" | ".rattle-personal")
         || n.starts_with(".env") || n.starts_with("credentials") || n.starts_with("id_")
-        || n.starts_with(".antigravity") || n.starts_with("state-") {
+        || n.starts_with(".antigravity") || n.starts_with(".yarnrc") || n.starts_with("state-") {
         return true;
     }
     for extension in [".whl", ".crate", ".tgz", ".tar.gz", ".zip", ".rlib", ".rmeta", ".d"] {
@@ -246,11 +251,12 @@ struct Item {
     bytes: u64,
     newest: u64,
     inode: u64,
+    repos: Vec<String>,
 }
 
 impl Item {
     fn new(class: &'static str, path: String, owner: &str) -> Item {
-        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0 }
+        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0, repos: Vec::new() }
     }
 
     fn check(&mut self, scope: &Scope, snapshot: &Json) -> Result<(), &'static str> {
@@ -277,12 +283,14 @@ impl Item {
             return Err("linked_worktree");
         }
         let identity = scope.safe(&self.path).ok_or("unreadable")?;
+        let mut repos = Vec::new();
         if self.class == "finished_task_cache" || (self.class == "migrated_cache" && scope.git_enabled) {
-            scope.check_parent(&self.path)?;
+            scope.check_parent(&self.path, &mut repos)?;
         }
         if self.inode != 0 && self.inode != identity.ino() {
             return Err("changed");
         }
+        let recheck = self.inode != 0;
         self.inode = identity.ino();
         self.bytes = 0;
         self.newest = 0;
@@ -294,7 +302,7 @@ impl Item {
                 return Err("too_many_entries");
             }
             let label = path.split('/').last().unwrap_or("");
-            if protected(label) {
+            if protected(label) && !packages::verified(scope, self.class, &self.path, &path) {
                 return Err("credential_name");
             }
             let meta = fs::symlink_metadata(full(&path)).map_err(|_| "unreadable")?;
@@ -313,7 +321,9 @@ impl Item {
                 for name in names {
                     if name == ".git" {
                         if scope.git_enabled && matches!(self.class, "orphaned_bot_data" | "tmp") {
-                            git::clear(&full(&path), "")?;
+                            let repo = full(&path);
+                            git::clear(&repo, "")?;
+                            repos.push(repo);
                             continue;
                         }
                         return Err("git_checkout");
@@ -330,6 +340,8 @@ impl Item {
                 return Err("live_file");
             }
         }
+        if recheck && repos != self.repos { return Err("changed"); }
+        self.repos = repos;
         if overlaps(snapshot.get("held"), &self.path) {
             return Err("in_use");
         }
@@ -341,6 +353,13 @@ impl Item {
         if age > 0 && self.newest >= scope.now.saturating_sub(age) {
             return Err("recent");
         }
+        Ok(())
+    }
+
+    // Other repositories, package records and pending publication work
+    // can take time to check. Look for new Git activity before removal.
+    fn settled(&self) -> Result<(), &'static str> {
+        for repo in &self.repos { git::settled(repo)?; }
         Ok(())
     }
 
@@ -519,6 +538,8 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
                 add(&mut blocked, item.class, reason, was);
             } else if crate::services::pending_under(config, &full(&item.path)) {
                 add(&mut blocked, item.class, "in_use", was);
+            } else if let Err(reason) = item.settled() {
+                add(&mut blocked, item.class, reason, was);
             } else if was != item.bytes || modified != item.newest || !item.remove() {
                 add(&mut blocked, item.class, "changed", was);
             } else {

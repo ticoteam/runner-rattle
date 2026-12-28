@@ -172,6 +172,11 @@ impl Watches {
         if !self.enabled || self.late.iter().any(|item| item.aid == aid) { return; }
         let Some(frame) = Json::parse(line) else { return };
         if frame.get("type").text() != "fixture_late_reply" { return; }
+        self.wake(aid, &frame);
+    }
+
+    pub fn wake(&mut self, aid: &str, frame: &Json) {
+        if !self.enabled || self.late.iter().any(|item| item.aid == aid) { return; }
         let scrub = |s: &Json| Json::Text(crate::flight::redact(s.text(), &self.values));
         let mut body = Json::new();
         body.set("text", scrub(frame.get("text")));
@@ -179,8 +184,9 @@ impl Watches {
         self.late.push(Late { aid: aid.to_string(), body: body.stringify(), tries: 0, next: 0, call: None });
     }
 
-    pub fn tick(&mut self, hub: &Hub, now: u64) -> Result<(), String> {
-        if !self.enabled { return Ok(()); }
+    pub fn tick(&mut self, hub: &Hub, now: u64) -> Result<Vec<String>, String> {
+        let mut unheard = Vec::new();
+        if !self.enabled { return Ok(unheard); }
         let mut changed = false;
         for item in &mut self.items {
             let aid = item.row.get("aid").text();
@@ -212,6 +218,9 @@ impl Watches {
             if let Some(call) = &mut reply.call {
                 let Some(result) = call.poll() else { continue };
                 reply.call = None;
+                if result.ok() && matches!(result.body.get("woke"), Json::Flag(false)) {
+                    unheard.push(reply.aid.clone());
+                }
                 if !result.retry() { reply.tries = 6; }
                 else { reply.next = now.saturating_add(self.delay); }
             } else if now >= reply.next && reply.tries < 6 {
@@ -222,6 +231,6 @@ impl Watches {
             }
         }
         self.late.retain(|r| r.call.is_some() || r.tries < 6);
-        Ok(())
+        Ok(unheard)
     }
 }

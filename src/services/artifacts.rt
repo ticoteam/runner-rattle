@@ -47,7 +47,7 @@ pub fn pending_under(config: &Json, root: &str) -> bool {
     })
 }
 
-fn digest(data: &[u8]) -> Option<String> {
+pub(crate) fn digest(data: &[u8]) -> Option<String> {
     digest_encoded(archive::encode(data))
 }
 

@@ -18,6 +18,7 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
         return;
     }
     if h.running {
+        acp_late::give(h, out);
         if changed { h.acp_step = 0; }
         configure(h, out);
         return;
@@ -163,6 +164,7 @@ fn configure(h: &mut Host, out: &mut Vec<Json>) {
     let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input(&h.prompt))]);
     h.call(out, "session/prompt", params);
     h.acp_wait.push(h.rpc);
+    acp_late::carry(h, out);
 }
 
 pub fn steerable(h: &Host) -> bool {
@@ -219,7 +221,7 @@ fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
     h.questions.push_str(text.trim());
 }
 
-fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+pub(super) fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let params = f.get("params");
     let ours = h.active && !h.closing && !h.interrupted && !h.session.is_empty() &&
         params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt";

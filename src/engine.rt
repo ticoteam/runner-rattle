@@ -537,7 +537,13 @@ impl Engine {
     }
 
     fn advance(&mut self, now: u64) -> Result<(), String> {
-        if !self.stopping { self.watches.tick(&self.hub, now)?; }
+        if !self.stopping {
+            for aid in self.watches.tick(&self.hub, now)? {
+                if let Some(item) = self.parked.iter_mut().find(|p| p.owner == aid) {
+                    item.parked_frame("unheard", None, now, &mut self.watches)?;
+                }
+            }
+        }
         self.diagnostics.poll(&self.hub, &self.directory, now,
             self.config.get("features").get("run_diagnostics").flag());
         let mut i = 0;
@@ -766,6 +772,10 @@ impl Engine {
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
                     self.services.limits(&w.attempt, &mut w.completion, now);
+                    if park && self.config.get("synthetic_afterwatch").flag() && !w.completion.has("fallback") &&
+                        !w.attempt.get("fallback_side").flag() && !crate::turn::sessions::side(&w.attempt) {
+                        w.host.allow_late(self.config.get("synthetic_watch_grants"));
+                    }
                     let mut finished = w.finish(now, park)?;
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
@@ -849,10 +859,9 @@ impl Engine {
             if self.watches.event(row) { continue; }
             if let Some(i) = self.parked.iter().position(|p| p.child == key) {
                 if row.get("op").text() == "in" {
-                    self.watches.late(&self.parked[i].owner, row.get("line").text());
                     if self.parked[i].host.parked() {
-                        self.parked[i].parked_frame(Json::parse(row.get("line").text()), now)?;
-                    }
+                        self.parked[i].parked_frame("in", Json::parse(row.get("line").text()), now, &mut self.watches)?;
+                    } else { self.watches.late(&self.parked[i].owner, row.get("line").text()); }
                 }
                 if row.get("op").text() == "exit" {
                     let old = self.parked.remove(i);
@@ -876,7 +885,9 @@ impl Engine {
             }
         }
         for item in &mut self.parked {
-            if item.host.pausing() { item.parked_frame(None, now)?; }
+            if item.host.pausing() || (!self.stopping && item.host.wake_due(now)) {
+                item.parked_frame("tick", None, now, &mut self.watches)?;
+            }
         }
         // Only paced, later text may cross a poll boundary. Check every owner
         // even when another owner's journal failed.

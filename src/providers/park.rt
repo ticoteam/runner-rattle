@@ -39,6 +39,10 @@ fn pause(h: &mut Host, out: &mut Vec<Json>, thread: &str, turn: &str) {
 }
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>) {
+    if h.provider == "antigravity" && !h.active && h.running && !h.closing {
+        h.parking.active = true;
+        return;
+    }
     if h.provider == "claude" && !h.active {
         if h.parkable() { h.echo.park(); }
         else { h.stop(out, true); }
@@ -63,6 +67,7 @@ fn stop_turn(h: &mut Host, out: &mut Vec<Json>, pos: usize) {
 }
 
 pub fn expire(h: &mut Host, out: &mut Vec<Json>) {
+    if h.provider == "antigravity" { super::acp_late::expire(h, out); return; }
     while let Some(pos) = h.parking.sent.iter().position(|req| h.elapsed_ms.saturating_sub(req.since) >= 5000) {
         stop_turn(h, out, pos);
     }
@@ -70,6 +75,7 @@ pub fn expire(h: &mut Host, out: &mut Vec<Json>) {
 
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     if h.closing { return; }
+    if h.provider == "antigravity" { super::acp_late::receive(h, out, frame); return; }
     let method = frame.get("method").text();
     if method.is_empty() {
         let id = frame.get("id").number();

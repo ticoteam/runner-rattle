@@ -35,12 +35,14 @@ pub struct Parked {
 }
 
 impl Parked {
-    pub fn parked_frame(&mut self, frame: Option<Json>, now: u64) -> Result<(), String> {
-        if !self.host.parked() || (frame.is_none() && !self.host.pausing()) { return Ok(()); }
-        let mut request = Json::op(if frame.is_some() { "in" } else { "tick" });
+    pub fn parked_frame(&mut self, op: &str, frame: Option<Json>, now: u64,
+                        watches: &mut crate::afterwatch::Watches) -> Result<(), String> {
+        if !self.host.parked() { return Ok(()); }
+        let mut request = Json::op(op);
         request.set("elapsed_ms", Json::uint(now));
         if let Some(value) = frame { request.set("frame", value); }
         for mut action in providers::dispatch(&mut self.host, &request) {
+            if action.get("op").text() == "late" { watches.wake(&self.owner, &action); }
             if matches!(action.get("op").text(), "out" | "signal" | "close") {
                 action.set("id", Json::string(&self.child));
                 process::exchange(&action)?;

@@ -3,6 +3,7 @@
 use crate::json::Json;
 
 mod acp;
+mod acp_late;
 mod acp_store;
 mod acp_limit;
 mod acp_steps;
@@ -564,7 +565,11 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "prepare" => prepare(h, req, &mut out),
         "prepare_thread" => prepare_thread(h, req, &mut out),
         "turn" => turn(h, req, &mut out),
-        "park" => park::start(h, &mut out),
+        "park" => {
+            if !h.config.get("supervised").flag() && req.get("wake").flag() { h.allow_late(req.get("masks")); }
+            park::start(h, &mut out);
+        }
+        "unheard" if h.parked() && h.provider == "antigravity" => acp_late::refused(h, &mut out),
         "in" if h.parked() => park::receive(h, &mut out, req.get("frame")),
         "in" => receive(h, req, &mut out),
         "tick" if h.parked() => park::expire(h, &mut out),

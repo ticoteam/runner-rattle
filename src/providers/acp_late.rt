@@ -1,0 +1,111 @@
+//! Process output between two admitted ACP turns. The old turn may wake
+//! the thread once. Only a new active turn can give a held permission.
+use super::{Host, Json, acp, delta, null, obj, s};
+
+#[derive(Default)]
+pub(super) struct Late {
+    enabled: bool,
+    masks: Vec<String>,
+    text: String,
+    asks: Vec<Json>,
+    due: Option<u64>,
+    until: Option<u64>,
+    sent: bool,
+}
+
+impl Host {
+    pub fn allow_late(&mut self, values: &Json) {
+        if self.provider != "antigravity" { return; }
+        self.acp_history.late = Late::default();
+        self.acp_history.late.enabled = true;
+        for value in values.list().iter().chain(self.config.get("redact_values").list().iter()) {
+            if !value.text().is_empty() { self.acp_history.late.masks.push(value.text().to_string()); }
+        }
+    }
+
+    pub fn wake_due(&self, now: u64) -> bool {
+        self.acp_history.late.due.is_some_and(|at| now >= at)
+    }
+}
+
+impl Late {
+    pub fn busy(&self, now: u64) -> bool { self.until.is_some_and(|until| now < until) }
+
+    fn later(&mut self, now: u64, wait: u64) {
+        self.until.get_or_insert(now.saturating_add(1800000));
+        if self.sent { return; }
+        let at = now.saturating_add(wait);
+        self.due = Some(if self.asks.is_empty() { at } else { self.due.unwrap_or(at).min(at) });
+    }
+
+    fn clean(&self, text: &str, size: usize) -> String {
+        crate::flight::diagnostics::clean(text.trim(), &self.masks).chars().take(size).collect()
+    }
+}
+
+pub fn expire(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.wake_due(h.elapsed_ms) { return; }
+    let late = &mut h.acp_history.late;
+    let mut titles = Vec::new();
+    for frame in &late.asks {
+        let title = frame.get("params").get("toolCall").get("title").text();
+        titles.push(if title.trim().is_empty() { s("an action it gave no name") }
+            else { Json::Text(late.clean(title, 200)) });
+    }
+    out.push(obj(vec![("op", s("late")), ("text", Json::Text(late.clean(&late.text, 6000))),
+        ("asked", Json::List(titles))]));
+    late.due = None;
+    late.sent = true;
+    late.text.clear();
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    let params = frame.get("params");
+    let method = frame.get("method").text();
+    if method == "session/update" && null(frame.get("id")) && params.get("sessionId").text() == h.session.as_str() {
+        h.acp_history.work.parked(params.get("update"));
+    }
+    let late = &mut h.acp_history.late;
+    let ours = late.enabled && !h.session.is_empty() && params.get("sessionId").text() == h.session.as_str();
+    if !null(frame.get("id")) {
+        if method.is_empty() { return; }
+        if ours && method == "session/request_permission" && late.asks.len() < 32 {
+            if !late.asks.iter().any(|f| f.get("id").stringify() == frame.get("id").stringify()) {
+                late.asks.push(frame.clone());
+                late.later(h.elapsed_ms, 2000);
+            }
+        } else { acp::respond(h, out, frame); }
+        return;
+    }
+    if !ours || method != "session/update" { return; }
+    let update = params.get("update");
+    match update.get("sessionUpdate").text() {
+        "agent_message_chunk" => {
+            let room = 8192usize.saturating_sub(late.text.chars().count());
+            late.text.extend(update.get("content").get("text").text().chars().take(room));
+            if !late.text.trim().is_empty() { late.later(h.elapsed_ms, 20000); }
+        }
+        "usage_update" if !late.text.trim().is_empty() => late.later(h.elapsed_ms, 2000),
+        _ => {}
+    }
+}
+
+pub fn refused(h: &mut Host, out: &mut Vec<Json>) {
+    let late = &mut h.acp_history.late;
+    late.enabled = false;
+    late.due = None;
+    late.until = None;
+    for frame in std::mem::take(&mut late.asks) { acp::respond(h, out, &frame); }
+}
+
+pub fn give(h: &mut Host, out: &mut Vec<Json>) {
+    for frame in std::mem::take(&mut h.acp_history.late.asks) { acp::respond(h, out, &frame); }
+}
+
+pub fn carry(h: &mut Host, out: &mut Vec<Json>) {
+    let late = std::mem::take(&mut h.acp_history.late);
+    if late.text.trim().is_empty() { return; }
+    h.answer = late.clean(&late.text, 6000);
+    h.acp_history.paragraph = true;
+    delta(out, "text", &h.answer);
+}
