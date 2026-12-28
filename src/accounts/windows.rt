@@ -102,6 +102,7 @@ impl Accounts {
         owner.usage = usage;
         if !window.plan.is_empty() {
             let mut account = object(&owner.account);
+            if !account.has("checked_at") { account.set("checked_at", Json::Null); }
             account.set("plan", Json::Text(window.plan));
             owner.account = account;
         }

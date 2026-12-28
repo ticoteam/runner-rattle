@@ -45,7 +45,8 @@ def exercise(root, server, legacy):
     server.legacy, server.asked, server.reports = legacy, False, []
     receipt = root / "calls.txt"
     receipt.write_text("")
-    config = dict(runner_id="sim", url=f"http://127.0.0.1:{server.server_port}",
+    config = dict(runner_id="sim", url=f"http://127.0.0.1:{server.server_port}", synthetic_accounts=True,
+                  fixture_epoch_s=1760000000,
                   runtimes={name: dict(probe="demo") for name in ["antigravity", "claude", "codex"]})
     (root / "runner.json").write_text(json.dumps(config))
     child = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
@@ -64,6 +65,9 @@ def exercise(root, server, legacy):
         else:
             raise AssertionError("runtime probes did not produce a heartbeat")
         assert server.asked
+        assert "account" not in rows["codex"]
+        assert rows["claude"]["account"]["email"] == "demo@example.test"
+        assert rows["claude"]["account"]["checked_at"].startswith("2025-10-09T08:53:")
         assert server.reports[-1]["bots"]["relationship-worker"]["ready"]
         assert rows["antigravity"]["listed_models"] == [
             dict(slug="gemini-demo", efforts=["low", "high"], default_effort="high", display_name="Demo")]
@@ -100,6 +104,8 @@ elif op == "initialize":
     reply["response"] = dict(request_id="tico-models",subtype="success",response=dict(models=[
         dict(resolvedModel="demo",displayName="Demo",supportedEffortLevels=["high"]),
         dict(resolvedModel="older",overflow=True)]))
+elif kind == "claude":
+    reply.update(loggedIn=True, email="demo@example.test", subscriptionType="Pro")
 print(json.dumps(reply))
 """)
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:

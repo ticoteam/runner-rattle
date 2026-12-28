@@ -196,6 +196,7 @@ impl Worker {
         open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
         open.set("session_id", Json::string(&session));
+        open.set("require_existing", Json::Flag(!self.attempt.get("continue_thread").text().is_empty()));
         let supplied = self.attempt.get("thread_id").text();
         let thread = if !self.recovery.claude_thread.is_empty() {
             self.recovery.claude_thread.clone()

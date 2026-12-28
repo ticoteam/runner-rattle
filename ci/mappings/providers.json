@@ -130,6 +130,7 @@
   "src/hosts/antigravity.rs:5005": ["tests/providers/replay.py","acp_config"],
   "src/hosts/antigravity.rs:5052": ["tests/providers/replay.py","acp_config"],
   "src/hosts/antigravity.rs:5080": ["tests/providers/replay.py","acp_config"],
+  "src/hosts/antigravity.rs:5384": ["tests/providers/acp.py","broken, strictbroken, afterbroken and last"],
   "src/hosts/antigravity.rs:5445": ["tests/providers/replay.py","acp_timeout silence"],
   "src/hosts/antigravity.rs:5462": ["tests/providers/replay.py","acp_timeout tool"],
   "src/hosts/antigravity.rs:5774": ["tests/providers/replay.py","acp_timeout silence, resume inside session wait"],

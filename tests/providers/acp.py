@@ -13,8 +13,10 @@ from uuid import uuid4
 from threads import Handler, ROOT
 from wire import validate_completion, validate_events, validate_start
 
-CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race")
-REUSE = {"localagain": "missing", "again": "move", "owed": "failed"}
+CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
+         "broken", "strictbroken", "afterbroken", "last")
+REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
+         "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
 FAKE = r'''
 import json, os, sys
 from pathlib import Path
@@ -41,9 +43,9 @@ def finish():
 record("launch")
 emit(id=read("initialize")["id"], result=dict(agentCapabilities=dict(sessionCapabilities=dict(resume={}))))
 emit(id=read("authenticate")["id"], result={})
-renew = case in ("missing", "move", "failed", "race")
-remote = "second" if case in ("again", "localagain", "owed") or renew else "first"
-if case != "missing":
+renew = case in ("missing", "move", "failed", "race", "afterbroken")
+remote = "second" if case in ("again", "localagain", "owed", "last") or renew else "first"
+if case not in ("missing", "afterbroken"):
     resume = read("session/resume")
     assert resume["params"]["sessionId"] == ("first" if renew else remote)
     if renew or case in ("strict", "network"):
@@ -75,6 +77,9 @@ record("checked")
 if case == "late":
     emit(id=request["id"], error=dict(message="Session not found"))
     finish()
+if case == "broken":
+    emit(id=request["id"], error=dict(message="messages.8.content.2.thinking.signature: Field required"))
+    finish()
 emit(method="session/update", params=dict(sessionId=remote, update=dict(
     sessionUpdate="agent_message_chunk", content=dict(type="text", text="answer"))))
 if case == "failed":
@@ -102,7 +107,7 @@ class Hub(Handler):
                               dict(id="cursor", body="cursor")],
                      message=dict(id=case, from_actor="human:fixture", body="body-" + case),
                      run_header="header-" + case)
-            if case == "strict":
+            if case in ("strict", "strictbroken"):
                 a["continue_thread"] = hub.keys[key]
             self.reply(dict(attempt=a))
             return
@@ -119,6 +124,9 @@ class Hub(Handler):
             if aid == "failed":
                 receipt = hub.records / (hub.keys[aid] + ".json")
                 hub.partial = json.loads(receipt.read_text())
+            if aid in ("broken", "strictbroken"):
+                receipt = hub.records / (hub.keys["broken"] + ".json")
+                hub.detached.append(json.loads(receipt.read_text()))
             hub.done[aid] = data
         self.reply({})
         if len(hub.done) == len(CASES):
@@ -170,33 +178,42 @@ def run(root, binary, hub):
         key = REUSE.get(case, case)
         row = hub.done[case]
         validate_completion(row)
-        expected = {"strict": "interrupted", "failed": "failed", "network": "failed",
+        expected = {"strict": "interrupted", "strictbroken": "interrupted", "broken": "failed",
+                    "failed": "failed", "network": "failed",
                     "race": "failed", "late": "failed"}.get(case, "completed")
         assert row["outcome"] == expected, "ACP outcome " + case
+        if case == "strictbroken":
+            assert hub.detached == [{"needs_history": True}] * 2
+            assert case not in hub.starts and not (fake / case).exists()
+            print("PASS ACP", case)
+            continue
         calls = (fake / case).read_text().splitlines()
         assert calls.count("launch") == 1, "repeated launch " + case
         expected_calls = int(case not in ("strict", "network"))
         assert calls.count("session/prompt") == calls.count("checked") == expected_calls, (
             f"prompt {case}, received {calls.count('session/prompt')}, checked {calls.count('checked')}")
-        assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race")), "replacement " + case
+        assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race", "afterbroken")), "replacement " + case
         start, = hub.starts[case]
         validate_start(start)
         local = saved["agent-" + key]
         assert start["thread_id"] == local and (local != hub.keys[key]) == (key == "missing"), "local ID " + case
         receipt = hub.records / (local + ".json")
-        expected_remote = "winner" if key == "race" else "second" if key in ("missing", "move", "failed") else "first"
+        expected_remote = "winner" if key == "race" else "second" if key in ("missing", "move", "failed", "broken") else "first"
         assert json.loads(receipt.read_text()) == dict(conversation_id=expected_remote), "remote ID " + case
         assert receipt.stat().st_mode & 0o777 == 0o600
         if case in ("move", "missing", "failed"):
             assert row["session"]["why"] == "not_found"
         if case == "failed":
             assert hub.partial == dict(conversation_id="second", needs_history=True)
+        if case == "afterbroken":
+            assert row["session"]["kind"] == "resumed"
         print("PASS ACP", case)
 
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.starts, hub.keys, hub.done, hub.events, hub.end, hub.index = {}, {}, {}, [], Event(), 0
+        hub.detached = []
         Thread(target=hub.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), Path(sys.argv[1]).resolve(), hub)

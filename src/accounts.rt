@@ -200,6 +200,38 @@ impl Accounts {
             .map(|r| r.generation).unwrap_or(0)
     }
 
+    pub fn read(&mut self, kind: &str, generation: u64, frame: &Json, now: u64) {
+        if !self.enabled || self.marks.has(kind) || !matches!(kind, "claude" | "codex") { return; }
+        let Some(row) = self.rows.iter_mut().find(|r| r.runtime == kind && r.profile.is_empty() &&
+            !r.removed && r.generation == generation && now >= r.rejected_until) else { return };
+        let signed = !matches!(frame, Json::Null);
+        let mut account = Json::Null;
+        if signed {
+            let mut source = frame.clone();
+            if kind == "codex" && frame.get("account_read").get("result").has("account") {
+                source.set("account", frame.get("account_read").get("result").get("account").clone());
+            }
+            account = report::account(kind, &source);
+            if matches!(account, Json::Null) { return; }
+            if let Some(at) = stamp(self.epoch.saturating_add(now / 1000)) {
+                account.set("checked_at", Json::Text(at));
+            }
+        }
+        let email = row.account.get("email").text();
+        let next = account.get("email").text();
+        let altered = (!email.is_empty() && !next.is_empty() && email != next) ||
+            (row.account.get("kind").text() == "api_key") != (account.get("kind").text() == "api_key");
+        if altered || (!signed && row.signed) {
+            row.generation += 1;
+            for key in ["five_hour", "weekly", "model_weekly"] {
+                if row.usage.get(key).get("origin").text() != "subscription" { row.usage.remove(key); }
+            }
+        }
+        row.account = account;
+        row.signed = signed;
+        self.changed = true;
+    }
+
     // Conversation bindings may be shared between plans. A live child
     // additionally depends on which synthetic login launched it.
     pub fn host(&self, config: &Json, attempt: &mut Json) -> Json {
@@ -419,6 +451,8 @@ pub fn request(input: &Json) -> Json {
             "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
             "account" => actions.push(report::account(event.get("runtime").text(), event)),
             "beat" => accounts.gates(event),
+            "read" => accounts.read(event.get("runtime").text(), event.get("generation").number(),
+                event.get("frame"), now),
             "host" => actions.push(accounts.host(&config, &mut event.get("attempt").clone())),
             "window" => {
                 if let Some(value) = window(event.get("attempt"), event) { accounts.remember(value, now); }

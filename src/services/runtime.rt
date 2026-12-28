@@ -22,6 +22,7 @@ struct Probe {
     deadline: u64,
     next_list: u64,
     frame: Option<Json>,
+    generation: u64,
     installed: bool,
     version: String,
     status: &'static str,
@@ -59,6 +60,11 @@ fn hold_listing(row: &Json) -> bool {
         row.get("signed_out").flag() || row.get("authenticated").text() == "rejected"
 }
 
+fn codex_signed_out(frame: &Json) -> bool {
+    let result = frame.get("account_read").get("result");
+    result.get("requiresOpenaiAuth").flag() && result.has("account") && matches!(result.get("account"), Json::Null)
+}
+
 impl Probe {
     fn answer(&mut self, frame: &Json, now: u64) {
         if self.listing {
@@ -82,11 +88,7 @@ impl Probe {
             "failed" => "failed",
             _ => "unknown",
         };
-        if self.runtime == "codex" {
-            let result = frame.get("account_read").get("result");
-            if result.get("requiresOpenaiAuth").flag() && result.has("account") &&
-                matches!(result.get("account"), Json::Null) { self.status = "missing"; }
-        }
+        if self.runtime == "codex" && codex_signed_out(frame) { self.status = "missing"; }
         if self.runtime == "antigravity" {
             if let Json::Text(text) = frame.get("models_output") {
                 self.status = if text.to_ascii_lowercase().contains("please sign in") { "missing" }
@@ -120,13 +122,14 @@ impl Probes {
             if !crate::engine::safe(label) || label.len() > 64 { continue; }
             let scope = inputs(config, assignments, kind, row);
             let owner = self.entries.iter().position(|p| p.runtime == kind &&
-                p.label == label && p.scope == scope && !p.kill);
+                p.label == label && p.scope == scope);
             let index = match owner {
                 Some(i) => i,
                 None => {
                     self.entries.push(Probe {
                         runtime: kind.to_string(), label: label.to_string(), scope,
                         keyed: hold_listing(row),
+                        generation: row.get("_login_generation").number(),
                         ..Probe::default()
                     });
                     self.entries.len() - 1
@@ -174,23 +177,27 @@ impl Probes {
         }
     }
 
-    pub fn event(&mut self, event: &Json, now: u64) {
+    pub fn event(&mut self, event: &Json, now: u64) -> Option<(String, u64, Json)> {
         let id = event.get("id").text();
-        if id.is_empty() { return; }
-        let Some(p) = self.entries.iter_mut().find(|p| p.id == id) else { return };
+        if id.is_empty() { return None; }
+        let p = self.entries.iter_mut().find(|p| p.id == id)?;
         match event.get("op").text() {
             "in" => {
                 let line = event.get("line").text();
-                p.frame = Some(if p.frame.is_none() && line.len() <= 65_536 {
+                p.frame = Some(if !p.kill && now < p.deadline && p.frame.is_none() && line.len() <= 65_536 {
                     Json::parse(line).unwrap_or(Json::Null)
                 } else { Json::Null });
             }
             "exit" => {
                 p.id.clear();
                 let frame = p.frame.take().unwrap_or(Json::Null);
-                if !p.wanted { return; }
-                if !p.kill && now < p.deadline && event.get("code").stringify() == "0" &&
-                    frame.get("synthetic").flag() {
+                if !p.wanted { return None; }
+                // Receipt of a timely signed-out answer settles the check.
+                // The child may then need extra time to close.
+                let missing = p.runtime == "codex" && !p.listing && codex_signed_out(&frame);
+                let success = !p.kill && now < p.deadline && event.get("code").stringify() == "0";
+                let accepted = frame.get("synthetic").flag() && (success || missing);
+                if accepted {
                     p.answer(&frame, now);
                 } else if !p.listing {
                     p.status = "unknown";
@@ -200,9 +207,20 @@ impl Probes {
                 }
                 p.kill = false;
                 self.changed = true;
+                if accepted && !p.listing && p.installed && !p.keyed &&
+                    matches!(p.runtime.as_str(), "codex" | "claude") {
+                    if missing || (p.runtime == "claude" && matches!(frame.get("loggedIn"), Json::Flag(false))) {
+                        p.status = "missing";
+                        p.need_list = false;
+                        p.listed.clear();
+                        return Some((p.runtime.clone(), p.generation, Json::Null));
+                    }
+                    if p.status == "ready" { return Some((p.runtime.clone(), p.generation, frame)); }
+                }
             }
             _ => {}
         }
+        None
     }
 
     pub fn shutdown(&self, actions: &mut Vec<Json>) {
@@ -234,7 +252,7 @@ fn timer_requests_and_profile_changes() {
             let mut exit = Json::op("exit");
             exit.set("id", actions[0].get("id").clone());
             exit.set("code", Json::uint(1));
-            probes.event(&exit, now);
+            let _ = probes.event(&exit, now);
             actions.clear();
         } else { assert!(actions.is_empty()); }
     }
@@ -252,6 +270,39 @@ fn timer_requests_and_profile_changes() {
     assert_ne!(before, shared);
     config.set("profiles", Json::parse(r#"{"a":{"dir":"profiles/b","share_operator":true}}"#).unwrap());
     assert_ne!(shared, inputs(&config, &Json::Null, "claude", &Json::Null));
+}
+
+#[test]
+fn timely_signed_out_result_survives_slow_exit() {
+    for (received, expected) in [(DEADLINE - 1, "missing"), (DEADLINE, "unknown")] {
+        let mut config = Json::parse(r#"{"runtimes":{"codex":{"probe":"sample","_login_generation":5}}}"#).unwrap();
+        let mut probes = Probes::default();
+        probes.prepare(&mut config, &Json::Null);
+        let mut actions = Vec::new();
+        probes.tick(false, 0, &mut actions);
+        let id = actions[0].get("id").clone();
+        let mut frame = Json::op("in");
+        frame.set("id", id.clone());
+        frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready","account_read":{"result":{"account":null,"requiresOpenaiAuth":true}}}"#));
+        assert!(probes.event(&frame, received).is_none());
+        probes.tick(false, DEADLINE, &mut actions);
+        assert_eq!(actions[1].get("signal").text(), "KILL");
+        probes.prepare(&mut config, &Json::Null);
+        let mut exit = Json::op("exit");
+        exit.set("id", id);
+        exit.set("code", Json::uint(137));
+        let result = probes.event(&exit, DEADLINE + 1);
+        if received < DEADLINE {
+            let (kind, generation, value) = result.unwrap();
+            assert_eq!(kind, "codex");
+            assert_eq!(generation, 5);
+            assert!(matches!(value, Json::Null));
+        } else { assert!(result.is_none()); }
+        probes.prepare(&mut config, &Json::Null);
+        assert_eq!(config.get("runtimes").get("codex").get("authenticated").text(), expected);
+        probes.tick(false, DEADLINE + 2, &mut actions);
+        assert_eq!(actions.len(), 2);
+    }
 }
 
 #[test]
@@ -292,11 +343,11 @@ fn version_wait_and_managed_probe() {
     let mut frame = Json::op("in");
     frame.set("id", id.clone());
     frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready","version":"2.1.332 (Claude Code)"}"#));
-    probes.event(&frame, 6000);
+    let _ = probes.event(&frame, 6000);
     let mut exit = Json::op("exit");
     exit.set("id", id);
     exit.set("code", Json::uint(0));
-    probes.event(&exit, 6001);
+    let _ = probes.event(&exit, 6001);
     probes.prepare(&mut config, &Json::Null);
     probes.tick(false, 6002, &mut actions);
     assert_eq!(config.get("runtimes").get("claude").get("version").text(), "2.1.332 (Claude Code)");

@@ -221,7 +221,7 @@ impl Host {
         self.acp_history.boundary = false;
         self.acp_history.notice.clear();
         self.acp_history.prompt = req.get("acp_replacement").text().to_string();
-        self.acp_history.required = req.get("require_existing").flag();
+        self.acp_history.required = req.get("require_existing").flag() || self.config.get("require_existing").flag();
         self.acp_answer = Json::Null;
         self.acp_usage = Json::new();
         self.pi_queue.clear();

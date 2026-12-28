@@ -61,6 +61,33 @@ def replay():
     assert codex["five_hour"]["used_percent"] == 1
 
 
+def account_read():
+    own = dict(id="own", config=dict(runtime="codex"), _billing=dict(codex="subscription"))
+    turn = dict(op="window", attempt=own, window_minutes=10080, used_percent=37, plan_type="plus")
+
+    def read(email, at_ms, generation=0):
+        account = dict(type="chatgpt", email=email, planType="pro", extra="discarded")
+        return dict(op="read", runtime="codex", at_ms=at_ms, generation=generation,
+                    frame=dict(synthetic=True, account_read=dict(result=dict(account=account))))
+
+    changes = [turn, read("one@example.test", 1000), dict(turn, plan_type="max"),
+               read("one@example.test", 2000), read("two@example.test", 3000),
+               dict(op="read", runtime="codex", generation=0), turn,
+               dict(op="read", runtime="codex", generation=1, frame=dict(synthetic=True, account=dict(type="apiKey")))]
+    events = [e for change in changes for e in [change, dict(op="readiness")]]
+    result = subprocess.run([binary, "--accounts"], text=True, capture_output=True, timeout=10, check=True,
+                            input=json.dumps(dict(config=config, events=events)) + "\n")
+    assert "discarded" not in result.stdout
+    rows = [s["readiness"]["runtimes"]["codex"] for s in json.loads(result.stdout)["states"][1::2]]
+    assert rows[0]["account"] == dict(plan="plus", checked_at=None)
+    assert rows[1]["account"]["checked_at"] == "2025-10-09T08:53:21+00:00"
+    assert rows[2]["account"] == dict(rows[1]["account"], plan="max")
+    assert all(r["weekly"]["used_percent"] == 37 for r in rows[:4])
+    assert "weekly" not in rows[4] and rows[4]["account"]["email"] == "two@example.test"
+    assert rows[4] == rows[5] and rows[6]["weekly"]["used_percent"] == 37
+    assert rows[7]["account"]["kind"] == "api_key" and "weekly" not in rows[7]
+
+
 def limited():
     first = "2025-10-09T09:53:20+00:00"
     last = "2025-10-09T12:53:20+00:00"
@@ -161,6 +188,7 @@ for line in sys.stdin:
 
 
 replay()
+account_read()
 limited()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-usage-", dir="/tmp") as temp:
     with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
