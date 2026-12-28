@@ -245,6 +245,34 @@ def legacy(program, path):
         compare(host.events, expected, "events")
 
 
+def shell_events(program, data):
+    # All commands stay inert. Only a protocol frame is constructed.
+    provider, path = data
+    rows = json.loads(path.read_text())
+    compare(len(rows), 29, "shell corpus")
+    with fake(program, provider, thread_id="th") as host:
+        host.send("turn", prompt="demo")
+        if provider == "codex":
+            host.ack("initialize")
+            host.ack("thread/start", thread=dict(id="th"))
+            host.ack("turn/start", turn=dict(id="tu"))
+        for n, row in enumerate(rows):
+            key = f"tool-{n+1}"
+            expected = dict(row[provider], item_id=key)
+            pos = len(host.events)
+            if provider == "codex":
+                block = dict(id=key, type="commandExecution", command=row["command"])
+                host.incoming(dict(method="item/started", params=dict(threadId="th", turnId="tu", item=block)))
+            else:
+                block = dict(id=key, type="tool_use", name="Bash", input=dict(command=row["command"]))
+                host.incoming(dict(type="assistant", message=dict(id=key, content=[block])))
+                # Session and turn association happen outside this adapter.
+                expected.pop("thread_id")
+                expected.pop("turn_id")
+            compare(host.events[pos:], [expected], "recovery event " + str(n))
+        check("synthetic-private-marker" not in json.dumps(host.events), "private arguments")
+
+
 def session(program, provider):
     with fake(program, provider, keep=True, redact_values=["synthetic-mask-value"]) as host:
         host.send("turn", prompt="first")
@@ -2359,6 +2387,8 @@ def main(program, fixtures=None):
         recorded = sorted(base.glob("*/replay/*/input.json"))
         snapshots = sorted(base.glob("*/*.expected.json"))
         check(len(recorded) == 10 and len(snapshots) == 14, "incomplete reference corpus")
+        cases += [(name + "/recovery-shell-events", shell_events, (name, base / "recovery-shell-events.json"))
+                  for name in ("codex", "claude")]
         cases += [(str(p.parent.relative_to(base)), replay, p.parent) for p in recorded]
         cases += [(str(p.relative_to(base)), legacy, p.with_suffix("").with_suffix(".jsonl")) for p in snapshots]
     else:

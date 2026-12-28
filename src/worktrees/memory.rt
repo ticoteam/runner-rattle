@@ -1,0 +1,133 @@
+//! A nightly memory pass never edits the linked task checkout directly.
+//! An uncertain copy remains available in the disposable fixture for review.
+use super::{Answer, Json, git, storage};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const REFUSE: &str = "Cannot verify the generated memory pass checkout";
+
+fn paths(config: &Json, bot: &str, aid: &str) -> Answer<(String, String)> {
+    let runner = config.get("runner_id").text();
+    if !storage::component(runner) || !storage::component(bot) || !storage::component(aid) ||
+        runner.len() + bot.len() + aid.len() > 208 || aid.len() > 160 {
+        return Err(REFUSE.to_string());
+    }
+    Ok((format!(".rattle-personal/{runner}/{bot}/memory-{aid}"),
+        format!("projects/.rattle-worktrees/{}-{runner}-{}-{bot}-{aid}.memory", runner.len(), bot.len())))
+}
+
+fn private(config: &Json) -> Answer<()> {
+    let root = storage::canonical(".")?;
+    if !config.get("synthetic_session_checkouts").flag() || config.get("projects_dir").text() != "projects" ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !root.starts_with("/tmp/runner-rattle-") || root[5..].contains('/') ||
+        !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) {
+        return Err(REFUSE.to_string());
+    }
+    Ok(())
+}
+
+fn no_room(config: &Json, bot: &str, aid: &str) -> Answer<()> {
+    let runner = config.get("runner_id").text();
+    let other = format!("projects/.rattle-worktrees/{}-{runner}-{}-{bot}-memory-{aid}.copy", runner.len(), bot.len());
+    if storage::exists(&other)? { return Err(REFUSE.to_string()); }
+    Ok(())
+}
+
+fn identity(path: &str) -> Answer<String> {
+    if !storage::exists(path)? { return Err(REFUSE.to_string()); }
+    let info = fs::symlink_metadata(path).map_err(|_| REFUSE.to_string())?;
+    if !info.is_dir() { return Err(REFUSE.to_string()); }
+    Ok(format!("{}-{}", info.dev(), info.ino()))
+}
+
+pub fn create(config: &Json, attempt: &Json) -> Answer<String> {
+    private(config)?;
+    if attempt.get("personal").flag() || attempt.has("burst_repository") {
+        return Err(REFUSE.to_string());
+    }
+    let lane = super::lane(attempt);
+    let task = lane.strip_prefix("task:").ok_or_else(|| REFUSE.to_string())?;
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let aid = attempt.get("id").text();
+    let (path, marker) = paths(config, bot, aid)?;
+    let source = super::for_turn(config, attempt)?;
+    if source != format!("projects/sessions/bot-{bot}/{task}") { return Err(REFUSE.to_string()); }
+    let _held = storage::lock("projects")?;
+    no_room(config, bot, aid)?;
+    if storage::exists(&path)? || storage::exists(&marker)? { return Err(REFUSE.to_string()); }
+    let registry = storage::marker("projects", task, bot)?;
+    let row = storage::read(&registry)?.ok_or_else(|| REFUSE.to_string())?;
+    let from = attempt.get("config").get("shared_from").text().trim_start_matches("bot:");
+    let base = config.get("repos").get(if from.is_empty() { bot } else { from }).text();
+    storage::relative(base)?;
+    super::verify(&row, task, bot, base)?;
+    let _gate = crate::repositories::guard(base)?;
+    let branch = format!("rattle-session/{bot}/{task}");
+    if row.get("checkout_state").text() != "ready" || row.get("branch").text() != branch ||
+        row.get("path").text() != format!("sessions/bot-{bot}/{task}") ||
+        row.get("link_id").text() != format!("session-{bot}-{task}") {
+        return Err(REFUSE.to_string());
+    }
+    let snapshot = git::inspect(base, &source, &branch)?;
+    if snapshot.get("operation_in_progress").flag() { return Err(REFUSE.to_string()); }
+    let head = snapshot.get("head").text();
+    let (parent, _) = path.rsplit_once('/').ok_or_else(|| REFUSE.to_string())?;
+    fs::create_dir_all(parent).map_err(|_| REFUSE.to_string())?;
+    fs::create_dir(&path).map_err(|_| REFUSE.to_string())?;
+    let mut owner = Json::new();
+    owner.set("runner", config.get("runner_id").clone());
+    owner.set("bot", Json::string(bot));
+    owner.set("attempt", Json::string(aid));
+    owner.set("path", Json::string(&path));
+    owner.set("inode", Json::Text(identity(&path)?));
+    owner.set("head", Json::string(head));
+    storage::store("projects", &marker, &owner)?;
+    drop(_gate);
+    git::clone_room(&source, &path)?;
+    if identity(&path)? != owner.get("inode").text() || git::head(&path, "HEAD")? != head {
+        return Err(REFUSE.to_string());
+    }
+    owner.set("admin", Json::Text(storage::identity(&path)?));
+    storage::store("projects", &marker, &owner)?;
+    Ok(path)
+}
+
+pub fn active(config: &Json, bot: &str, aid: &str, cwd: &str) -> bool {
+    cwd.starts_with(".rattle-personal/") && paths(config, bot, aid).is_ok_and(|(path, _)| path == cwd)
+}
+
+fn discard(config: &Json, bot: &str, aid: &str) -> Answer<bool> {
+    private(config)?;
+    let _held = storage::lock("projects")?;
+    let (path, marker) = paths(config, bot, aid)?;
+    no_room(config, bot, aid)?;
+    let owner = storage::read(&marker)?.ok_or_else(|| REFUSE.to_string())?;
+    let head = owner.get("head").text();
+    if owner.get("runner").text() != config.get("runner_id").text() ||
+        owner.get("bot").text() != bot || owner.get("attempt").text() != aid ||
+        owner.get("path").text() != path || owner.get("inode").text() != identity(&path)? ||
+        owner.get("admin").text() != storage::identity(&path)? ||
+        !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(REFUSE.to_string());
+    }
+    let _gate = crate::repositories::guard(&path)?;
+    let changed = git::memory_changes(&path, head)?;
+    git::removable(&path)?;
+    if crate::services::pending_under(config, &path) || owner.get("inode").text() != identity(&path)? ||
+        owner.get("admin").text() != storage::identity(&path)? ||
+        storage::read(&marker)?.ok_or_else(|| REFUSE.to_string())?.stringify() != owner.stringify() {
+        return Err(REFUSE.to_string());
+    }
+    fs::remove_dir_all(&path).map_err(|_| REFUSE.to_string())?;
+    fs::remove_file(&marker).map_err(|_| REFUSE.to_string())?;
+    Ok(changed)
+}
+
+pub fn settle(config: &Json, bot: &str, aid: &str) -> Option<String> {
+    match discard(config, bot, aid) {
+        Ok(false) => None,
+        Ok(true) => Some("Nightly memory tidy: this pass changed its private checkout. The copy was discarded without publishing.".to_string()),
+        Err(_) => Some("Nightly memory tidy kept an unverified private checkout for review.".to_string()),
+    }
+}

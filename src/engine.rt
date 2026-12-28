@@ -278,6 +278,8 @@ impl Engine {
             worktrees::page(&self.config, bot, worktrees::room(&attempt), aid)
         } else if relationship {
             worktrees::relationship::create(&self.directory, aid)
+        } else if attempt.get("config").get("memory_pass").flag() {
+            worktrees::memory::create(&self.config, &attempt)
         } else if attempt.get("personal").flag() {
             worktrees::personal_for_turn(&self.config, &attempt)
         } else {
@@ -319,6 +321,7 @@ impl Engine {
             logical.as_str()
         } else { attempt.get("thread_id").text() };
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("config").get("memory_pass").flag()
             && !attempt.get("_managed_plans").flag()
             && matches!(attempt.get("browser_exit"), Json::Null)
             && !attempt.get("integrations").get("screen").flag()
@@ -365,6 +368,7 @@ impl Engine {
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
         w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
+            && !w.attempt.get("config").get("memory_pass").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
         if w.watch {
             w.watch_note = self.watches.note(&w.bot, w.attempt.get("thread_id").text());
@@ -711,6 +715,8 @@ impl Engine {
             w.admission.owns_login(now, w.started, w.exited, w.sealed || w.interrupted || w.fallback.is_some()));
         let blocked = checkouts::blocked(&self.workers, &self.config);
         for (slot, w) in self.workers.iter_mut().enumerate() {
+            let memory = w.attempt.get("config").get("memory_pass").flag() &&
+                worktrees::memory::active(&self.config, &w.bot, &w.aid, &w.cwd);
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
                 let release = s.get("lost").flag() || s.get("stopped").flag() ||
@@ -832,6 +838,15 @@ impl Engine {
                             }
                         }
                     }
+                } else if memory && w.completion.has("outcome") && !w.exited {
+                    // Keep renewing while the provider releases its private checkout.
+                    if w.stopping == 0 {
+                        w.close();
+                        w.stopping = now.saturating_add(2000);
+                    } else if now >= w.stopping {
+                        w.kill();
+                        w.stopping = now.saturating_add(2000);
+                    }
                 } else if w.completion.has("outcome") {
                     if permitted { w.settle_model_exit(now)?; }
                     if w.auth_refused && permitted && !w.interrupted &&
@@ -854,12 +869,21 @@ impl Engine {
                         !w.attempt.get("fallback_side").flag() && !crate::turn::sessions::side(&w.attempt) {
                         w.host.allow_late(self.config.get("synthetic_watch_grants"));
                     }
+                    if memory {
+                        if let Some(text) = worktrees::memory::settle(&self.config, &w.bot, &w.aid) {
+                            let mut note = Json::new();
+                            note.set("text", Json::Text(text));
+                            if !w.admission.returned && !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot journal memory checkout disposition".to_string());
+                            }
+                        }
+                    }
                     let mut finished = w.finish(now, park)?;
                     let busy = park && w.host.background(now);
                     if busy { finished.set("background", Json::Flag(true)); }
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
-                    if w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
+                    if !memory && w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
                         self.services.completed(&self.config, &w.attempt, &w.cwd)?;
                     }
@@ -902,7 +926,7 @@ impl Engine {
                 w.cwd == format!("{}/tmp/relationship-runs/{}", self.directory, w.aid) {
                 worktrees::relationship::clear(&self.directory, &w.aid)?;
             }
-            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
+            if !memory && w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
                 let room = worktrees::room(&w.attempt);
                 if crate::services::pending_under(&self.config, &w.cwd) {
                     self.services.defer_personal(&w.cwd, &w.bot, room, &w.aid);

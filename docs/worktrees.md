@@ -129,6 +129,14 @@ The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_
 
 The [loopback fixture](../tests/worktrees/session_sizes.py) compares heartbeat totals with independent Python filesystem queries. It includes a sparse file, links within and across bots, malformed names, symlinked directories, a permission change and more than 200 valid bots. A 750 ms test interval replaces the ordinary 30-minute cadence. The ordinary interval, live mount changes and concurrent hostile replacements remain untested. This pass ran from about 13:12 to 13:15 UTC on 2026-12-28.
 
+## Memory passes
+
+In a private generated test root, a memory pass requires a registered session branch. It runs in a fresh independent clone at the session's committed HEAD with its origin removed. It cannot use an ordinary task fallback, a warm child, afterwatch or automatic file publication. After provider exit the runner checks both checkout and Git directory identities against a separate owner record. It drops the copy and records changed files or commits in the event stream before terminal settlement. A conflicting registration, changed directory, pending upload, preservation marker, nested checkout or Git lock instead leaves the copy for review.
+
+The [memory pass fixture](../tests/worktrees/memory.py) samples the directories and event log as the hub receives completion. It uses a real local commit and loose file on a failed and a successful synthetic Claude turn. A local bare comparison copy, main and the linked session must retain their original heads. Three controls exercise a preservation marker, path substitution and a disputed owner. This fixture does not publish, reapply uncommitted session edits or recover unfinished private clones after a crash. It preserves ambiguous remnants in the disposable root. Independent cloning costs extra storage and the generated process still runs under the test user's identity.
+
+The first hosted guidance run exposed an invalid test marker. Opening identity is present on full and shortened prompts. The test now checks that identity is always visible and a unique standing strategy line is omitted only when the shortened notice is present.
+
 ## Make page isolation
 
 D27 routes a Make page task into an empty directory with a generated room ID even for a personal Assistant claim. The existing owner record binds cleanup to the registration, bot, attempt, directory and inode. No bot checkout is cloned. The two workspace environment variables point at the scratch directory. The origin marker records the attempt. The managed page test runs successful and failed fake Pi turns and checks for separate sessions, discarded local reports, no automatic file upload and an untouched main directory. The lifecycle is a development fixture. The child still runs under the synthetic test user's identity and the shared test root is not an OS sandbox. Explicit page publication remains outside this test.

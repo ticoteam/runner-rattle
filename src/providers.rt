@@ -8,6 +8,8 @@ mod acp_store;
 mod acp_limit;
 mod acp_steps;
 mod acp_work;
+pub(crate) use acp_store::conversation as acp_conversation;
+pub(crate) use acp_limit::notice as acp_notice;
 mod claude;
 mod codex;
 pub mod codex_reset;
@@ -25,6 +27,8 @@ mod pi_agent;
 mod pi_relay;
 mod permissions;
 mod progress;
+mod shell;
+use shell::{labels as shell_labels, program};
 mod transcript;
 mod usage;
 mod version;
@@ -659,38 +663,6 @@ fn refuses_unknown_provider_and_idle_interrupt() {
     req.set("provider", s("unknown"));
     assert_eq!(dispatch(&mut h, &req)[0].get("op").text(), "error");
     assert_eq!(dispatch(&mut h, &tag("op", "interrupt"))[0].get("op").text(), "error");
-}
-
-// A shell summary never carries the argument vector. Only unambiguous,
-// single-program reads are safe to label as read-only during recovery.
-fn program(command: &str) -> String {
-    let word = command.split_whitespace().next().unwrap_or("");
-    let name = word.rsplit('/').next().unwrap_or("");
-    if name.len() > 48 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
-        return String::new();
-    }
-    name.to_string()
-}
-
-fn shell_labels(event: &mut Json, command: &str) {
-    let plain = command.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b' ' | b'/'));
-    let reads = matches!(program(command).as_str(), "ls" | "pwd" | "cat" | "head" | "tail" | "wc" |
-        "stat" | "which" | "diff" | "du" | "df" | "echo" | "printf" | "cut" | "tr" | "realpath");
-    event.set("reads_only", Json::Flag(plain && reads));
-    let mut labels = Vec::new();
-    let lower = command.to_lowercase();
-    for (phrase, label) in [
-        ("gh pr merge", "merge pull request"), ("gh release create", "publish release"),
-        ("release now", "publish release"), ("npm publish", "publish package"),
-        ("cargo publish", "publish package"), ("twine upload", "publish package"),
-        ("docker push", "publish package"), ("approval consume", "consume approval"),
-        ("mail send", "send email"), ("sendmail", "send email"),
-        ("webhook send", "send webhook"), ("webhook retry", "send webhook"),
-        ("support send", "send support report"), ("stripe payments create", "make payment"),
-    ] {
-        if lower.contains(phrase) { labels.push(s(label)); }
-    }
-    event.set("outside_actions", Json::List(labels));
 }
 
 #[test]

@@ -24,6 +24,7 @@
   "src/execute/tests.rs:3825": ["tests/worktrees/guidance.py", "missing rules invalidate the prior fingerprint and restored or changed regular rules need one full turn before shortening"],
   "src/execute/tests.rs:6383": ["tests/worktrees/fallback.py", "memory pass refused in a marked ordinary directory where an approved ordinary task can run, with separate linked memory checkout control"],
   "src/execute/tests.rs:6428": ["tests/worktrees/fallback.py", "approved generated main with no tracking declaration accepts a task, configured missing remote prevents fallback and session creation"],
+  "src/execute/tests.rs:6701": ["tests/worktrees/memory.py", "failed pass commits and loose files removed from disposable clone before hub settlement, task and main retained with original head"],
   "src/execute/tests.rs:6556": ["tests/repositories/burst.py", "exercise publishes a completed clean commit into a paired bare local copy, blocks dirty and wrong-repository turns"],
   "src/execute/tests.rs:6592": ["tests/repositories/burst.py", "exercise blocks a new turn on an uncommitted edit or a commit absent from the synthetic published branch"],
   "src/execute/tests.rs:6614": ["tests/repositories/burst.py", "exercise classifies running and claimed receipts across restarts without publishing unreviewed commits"],

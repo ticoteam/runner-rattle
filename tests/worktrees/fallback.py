@@ -109,8 +109,10 @@ def exercise(binary, supervisor):
             assert hub.started == ["ordinary", "local", "separate", "upstream"], hub.started
             assert all((outcome == "completed") == (aid in hub.started) for aid, outcome in hub.done.items())
             assert (root / "placements").read_text().splitlines() == [
-                "projects/bot-plain", "projects/bot-local", "projects/sessions/bot-session/job",
+                "projects/bot-plain", "projects/bot-local", ".rattle-personal/bases/session/memory-separate",
                 "projects/sessions/bot-tracked/job"]
+            assert (root / "projects/sessions/bot-session/job/.git").is_file()
+            assert not (root / ".rattle-personal/bases/session/memory-separate").exists()
             for bot in ("plain", "other", "local", "broken", "unresolved", *UNSUPPORTED):
                 assert not (root / f"projects/sessions/bot-{bot}/job").exists()
             for bot, fragment in UNSUPPORTED.items():

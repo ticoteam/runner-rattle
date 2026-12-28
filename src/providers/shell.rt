@@ -1,0 +1,262 @@
+//! Conservative recovery hints for inert tool descriptions. Unsupported
+//! syntax never earns read-only status. This module runs no commands.
+use super::{Json, s};
+
+const READ: &[&str] = &[
+    "board", "doc history", "doc list", "doc read", "doc search", "docs links",
+    "goal company", "goal list", "goal show", "goals", "inbox show", "needs-you show",
+    "note list", "notes", "page list", "page show", "page data get", "page data list",
+    "repo list", "task context", "task list", "task show", "task tree", "tasks list",
+    "tasks show", "thread list", "thread search", "thread show",
+];
+
+const OTHER: &[&str] = &[
+    "approval consume", "bot status history", "email archive", "email label", "email mark-read",
+    "email mark-unread", "email send", "email unarchive", "email unlabel", "goal status", "history",
+    "mail send", "message send", "page link", "page unlink", "release now", "status set",
+    "support send", "task close", "task create", "task update", "webhook recover", "webhook retry",
+    "webhook send",
+];
+
+fn command_path(args: &[String]) -> String {
+    let mut path = String::new();
+    for word in args.iter().take(3) {
+        let next = if path.is_empty() { word.clone() } else { format!("{} {}", path, word) };
+        if next.is_empty() || word.contains(' ') || !READ.iter().chain(OTHER).any(|p|
+            *p == next || p.strip_prefix(&next).is_some_and(|tail| tail.starts_with(' '))) { break; }
+        path = next;
+    }
+    path
+}
+
+fn assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else { return false };
+    !name.is_empty() && name.bytes().enumerate().all(|(i, b)|
+        b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn read_run(name: &str, args: &[String]) -> bool {
+    let simple = !args.iter().any(|a| a.contains(['?', '*', '[', '~']));
+    let short = |letters: &str| args.iter().any(|arg| arg.starts_with('-') &&
+        !arg.starts_with("--") && arg.chars().any(|c| letters.contains(c)));
+    let flag = |prefix: &str| args.iter().any(|arg| arg.starts_with(prefix));
+    match name {
+        "cd" => args.len() <= 1,
+        "export" => !args.is_empty() && args.iter().all(|a| assignment(a)),
+        "hub" | "tico" => READ.contains(&command_path(args).as_str()),
+        "git" if simple && !args.is_empty() => match args[0].as_str() {
+            "status" | "rev-parse" => true,
+            "log" | "show" | "diff" => !args.iter().any(|a| {
+                let option = a.split('=').next().unwrap_or("");
+                option.starts_with("--") && ["--output", "--ext-diff", "--textconv"].iter()
+                    .any(|x| x.starts_with(option))
+            }),
+            "branch" => args[1..].iter().all(|a| matches!(a.as_str(),
+                "--list" | "--all" | "--verbose" | "--remotes" | "--show-current" | "--no-color") ||
+                (a.starts_with('-') && a[1..].chars().all(|c| "arlv".contains(c))) ||
+                (!a.starts_with('-') && args.iter().any(|x| x == "--list"))),
+            _ => false,
+        },
+        "rg" => simple && !flag("--pre") && !flag("--hostname-bin"),
+        "file" => simple && !short("C") && !flag("--c"),
+        "uniq" => simple && args.iter().all(|a| a.starts_with('-')),
+        "tree" => simple && !short("oR") && !flag("--o"),
+        "sort" => simple && !short("o") && !flag("--o") && !flag("--comp"),
+        "date" => simple && !short("s") && !flag("--s"),
+        "fd" => simple && !short("xX") && !flag("--exec"),
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "jq" | "stat" | "which" |
+        "diff" | "du" | "df" | "echo" | "printf" | "cut" | "tr" | "realpath" => true,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    title: String,
+    read: bool,
+    work: bool,
+    named: bool,
+}
+
+impl Report {
+    fn record(&mut self, words: &[String], plain: &[bool]) {
+        let mut pos = 0;
+        while pos < words.len() && plain[pos] && assignment(&words[pos]) { pos += 1; }
+        if pos == words.len() { return; }
+        if words[pos] == "env" && plain[pos] {
+            let mut next = pos + 1;
+            while next < words.len() && plain[next] &&
+                (assignment(&words[next]) || matches!(words[next].as_str(), "-0" | "-i")) { next += 1; }
+            if next == words.len() { return; }
+            if !words[next].starts_with('-') { pos = next; }
+        }
+        let head = &words[pos];
+        let args = &words[pos + 1..];
+        self.read &= plain[pos] && read_run(head, args);
+        let label = head.rsplit('/').next().unwrap_or("");
+        if !plain[pos] || label.is_empty() || label.len() > 40 || label.starts_with('-') ||
+            !label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            self.work = true;
+            return;
+        }
+        if matches!(label, "tico" | "hub") && !self.named {
+            let path = command_path(args);
+            self.title = if path.is_empty() { label.to_string() } else { format!("{} {}", label, path) };
+            self.named = true;
+            self.work = true;
+        } else if !self.work {
+            self.title = label.to_string();
+            self.work = match label {
+                "cd" | "." | "source" => args.len() > 1,
+                "export" => !args.iter().all(|a| assignment(a)),
+                _ => true,
+            };
+        }
+    }
+}
+
+// Scan one line, keeping quoted data in a single word. Only a whole,
+// unambiguous shell wrapper may contribute an inner description.
+fn describe(command: &str, depth: usize) -> Report {
+    if depth > 3 || command.len() > 32768 || !command.is_ascii() { return Report::default(); }
+    let mut report = Report { read: true, ..Report::default() };
+    let mut words: Vec<String> = Vec::new();
+    let mut plain: Vec<bool> = Vec::new();
+    let mut word = String::new();
+    let mut literal = true;
+    let mut quote = None;
+    let mut comment = false;
+    let mut line = command.chars().chain(std::iter::once('\n')).peekable();
+    let mut count = 0;
+    let mut redirect = false;
+    while let Some(c) = line.next() {
+        if comment && c != '\n' { continue; }
+        comment = false;
+        if Some(c) == quote { quote = None; continue; }
+        if quote != Some('\'') && matches!(c, '$' | '\x60' | '\\' | '\r') { return Report::default(); }
+        if quote.is_some() { word.push(c); continue; }
+        if matches!(c, '\'' | '"') {
+            quote = Some(c);
+            literal = false;
+            continue;
+        }
+        if c == '#' && literal && word.is_empty() { comment = true; continue; }
+        if matches!(c, '(' | ')' | '{' | '}') { return Report::default(); }
+        if !matches!(c, ' ' | '\t' | '\n' | '&' | '|' | ';' | '<' | '>') {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() || !literal {
+            words.push(std::mem::take(&mut word));
+            plain.push(literal);
+            literal = true;
+            if words.len() > 1024 { return Report::default(); }
+        }
+        if c == ' ' || c == '\t' { continue; }
+        if matches!(c, '<' | '>') {
+            redirect = true;
+            report.read = false;
+            if words.is_empty() { return Report::default(); }
+            if c == '<' && line.peek() == Some(&'<') {
+                report.record(&words, &plain);
+                return report;
+            }
+            continue;
+        }
+        if matches!(c, '&' | '|') && line.peek() == Some(&c) { line.next(); }
+        else if c == '&' { report.read = false; }
+        if words.is_empty() {
+            if c != '\n' { report.read = false; }
+            continue;
+        }
+        if count == 0 && line.peek().is_none() && !redirect && words.len() == 3 &&
+            plain[0] && plain[1] && matches!(words[0].rsplit('/').next(), Some("bash" | "sh" | "zsh")) &&
+            matches!(words[1].as_str(), "-c" | "-lc") {
+            return describe(&words[2], depth + 1);
+        }
+        report.record(&words, &plain);
+        count += 1;
+        words.clear();
+        plain.clear();
+    }
+    if quote.is_some() { return Report::default(); }
+    report.read &= count != 0;
+    report
+}
+
+fn actions(command: &str) -> Vec<Json> {
+    // Labels are conservative even if a command only mentions an action.
+    // Scan a bounded prefix without returning any of its argument text.
+    let mut flat = String::from(" ");
+    for c in command.chars().take(32768) {
+        if c.is_ascii_alphanumeric() || c == '_' { flat.push(c.to_ascii_lowercase()); }
+        else if !matches!(c, '\'' | '"') && !flat.ends_with(' ') { flat.push(' '); }
+    }
+    flat.push(' ');
+    let merge = flat.contains(" gh api ") && [" merge ", " merged ", " merging "].iter().any(|q| flat.contains(*q));
+    let mut rows = Vec::new();
+    for (title, options) in [
+        ("merge pull request", &[" gh pr merge "][..]),
+        ("publish release", &[" gh release create ", " tico release now ", " hub release now "][..]),
+        ("publish package", &[" npm publish ", " docker push ", " docker image push ", " twine upload ", " cargo publish "][..]),
+        ("consume approval", &[" approval consume "][..]),
+        ("send email", &[" mail send ", " email send ", " sendmail "][..]),
+        ("send webhook", &[" webhook send ", " webhook retry ", " webhook recover "][..]),
+        ("send support report", &[" tico support send ", " hub support send "][..]),
+        ("make payment", &[" stripe payments create ", " stripe payments confirm ",
+            " stripe payment_intents create ", " stripe payment_intents confirm "][..]),
+    ] {
+        if options.iter().any(|q| flat.contains(*q)) || (title == "merge pull request" && merge) {
+            rows.push(s(title));
+        }
+    }
+    rows
+}
+
+pub(super) fn program(command: &str) -> String {
+    describe(command, 0).title
+}
+
+pub(super) fn labels(event: &mut Json, command: &str) {
+    event.set("reads_only", Json::Flag(describe(command, 0).read));
+    event.set("outside_actions", Json::List(actions(command)));
+}
+
+#[test]
+fn whole_line_must_read() {
+    for line in [
+        "cd /repo && tico task list --status open | head", "cd /w && hub needs-you show",
+        "git status --short && git diff --stat", "git branch -avv && git branch --list release",
+        "export NAME=value; env LOCAL=sample cat notes", "bash -lc 'cd /w && tico task show 1'",
+        "ls # comment\nwc -l notes", "jq '.rows[] | {title}' example", "tico page list --linked task:7",
+    ] { assert!(describe(line, 0).read); }
+    for line in [
+        "hub -q task list", "hub task close 7", "git log --out=notes", "git branch new",
+        "cd /w && git push", "cat notes >other", "git show --ext-diff", "date -s 10:00",
+        "cat $VAR", "cat $(ls)", "sort -o out f", "ls | xargs cat", "cat 'unfinished",
+        "ls &", "cat <<END\nsample\nEND", "source setup", "sh -c 'cat file' arg",
+        "bash -lc 'tico page link file-1'", "tico page unlink file-1", "",
+    ] { assert!(!describe(line, 0).read); }
+}
+
+#[test]
+fn summaries_hide_arguments_and_comments() {
+    for (line, name) in [
+        ("cd /tmp && env MODE=fixture npm test", "npm"),
+        ("cd /tmp && echo sample && tico task show 7", "tico task show"),
+        ("tico message send demo private-marker", "tico message send"),
+        ("tico task note private-marker close", "tico task"),
+        ("hub bot status history private-marker", "hub bot status history"),
+        ("tico task create --title 'tico task close'", "tico task create"),
+        ("cat file # && tico task show 7", "cat"),
+        ("cat <<END\ntico task show private-marker\nEND", "cat"),
+        ("> private-marker npm test", ""), ("cd /tmp && >private-marker npm", ""),
+        ("X=$(printf private-marker) tico task show", ""),
+        ("bash -lc 'cd /w; npm test'", "npm"), ("/usr/bin/hub task close 42", "hub task close"),
+        ("tico unknown private-marker", "tico"), ("tico page link file-1 --as Spec", "tico page link"),
+    ] { assert_eq!(program(line), name); }
+    let labels = actions("hub email send demo && tico approval consume 1 && tico email send demo");
+    assert_eq!(labels.len(), 2);
+    assert_eq!(labels[0].text(), "consume approval");
+    assert_eq!(labels[1].text(), "send email");
+}

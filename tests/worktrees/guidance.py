@@ -19,7 +19,8 @@ text = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
 session = "synthetic-" + folder
 resumed = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else ""
 summary = dict(folder=folder, short="standing context of this conversation is unchanged" in text,
-               full="an AI teammate at" in text, resumed=resumed, leaked="fixture-opaque-guidance" in text)
+               full="synthetic-strategy-marker" in text, opening="an AI teammate at" in text,
+               resumed=resumed, leaked="fixture-opaque-guidance" in text)
 with (root/"seen").open("a") as f:
     f.write(json.dumps(summary) + "\n")
 print(json.dumps(dict(type="system", subtype="init", session_id=session)), flush=True)
@@ -55,6 +56,7 @@ class Guidance(Endpoint):
             aid = bot + str(n)
             return self.answer(dict(attempt=dict(id=aid, bot=bot, config=dict(runtime="claude"),
                 run_session=True, lease_seconds=90, fixture_guidance="constant-claim",
+                learned=dict(strategy="synthetic-strategy-marker"),
                 conversation=dict(id=bot, kind="task"), task=dict(id="job", title="fixture"),
                 message=dict(id="m-" + aid, from_actor="human:fixture", body="question"))))
         if self.path.endswith("/events"):
@@ -99,7 +101,8 @@ def exercise(binary, supervisor):
             assert len(observations) == len(hub.jobs)
             for (bot, n), row in zip(hub.jobs, observations):
                 short = bot == "regular" and n in (1, 5, 7)
-                assert row["folder"] == bot and row["short"] == short and row["full"] != short, (bot, n, row)
+                assert row["opening"] and row["folder"] == bot, (bot, n, row)
+                assert row["short"] == short and row["full"] != short, (bot, n, row)
                 assert row["resumed"] == ("synthetic-" + bot if n else "") and not row["leaked"], (bot, n, row)
                 result = hub.done[bot + str(n)]
                 assert result["outcome"] == "completed"

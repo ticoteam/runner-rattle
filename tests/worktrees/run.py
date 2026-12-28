@@ -311,3 +311,5 @@ import guidance
 guidance.exercise(BINARY, HOST)
 import fallback
 fallback.exercise(BINARY, HOST)
+import memory
+memory.exercise(BINARY, HOST)

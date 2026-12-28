@@ -268,6 +268,11 @@ pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
 }
 
 pub(super) fn verify_files(path: &str, marker: &str) -> Answer<()> {
+    removable(path)?;
+    verify_tracked(path, marker)
+}
+
+pub(super) fn removable(path: &str) -> Answer<()> {
     // Git ignores whole generated directories. An unrelated checkout inside
     // one must survive. A scan failure is enough reason to defer removal.
     let mut todo = vec![path.to_string()];
@@ -300,7 +305,19 @@ pub(super) fn verify_files(path: &str, marker: &str) -> Answer<()> {
             }
         }
     }
-    verify_tracked(path, marker)
+    Ok(())
+}
+
+pub(super) fn memory_changes(path: &str, expected: &str) -> Answer<bool> {
+    let listed = git(path, &["worktree", "list", "--porcelain"])?;
+    let expected_path = format!("worktree {}", storage::canonical(path)?);
+    if listed.lines().filter(|line| line.starts_with("worktree ")).count() != 1 ||
+        !listed.lines().any(|line| line == expected_path) ||
+        !git(path, &["remote"])?.trim().is_empty() {
+        return Err("Memory copy has external relationships".to_string());
+    }
+    let dirty = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    Ok(!dirty.is_empty() || head(path, "HEAD")? != expected)
 }
 
 pub fn remove(base: &str, path: &str, marker: &str) -> Answer<()> {
