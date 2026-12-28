@@ -144,6 +144,8 @@ def test(root, hub):
         answer = subprocess.run([*cmd, *args], text=True, capture_output=True, timeout=15)
         assert (answer.returncode == 0) == ok, (args[0], answer.returncode)
         if ok:
+            if args[0] == "adopt":
+                return answer.stdout.splitlines()
             return json.loads(answer.stdout)
 
     setup = ["enroll", "--url", hub.origin, "--code-file", "fixture.json",
@@ -152,7 +154,7 @@ def test(root, hub):
     call(*setup, ok=False)
     assert call("status")["assignments"] == []
     call("adopt", ok=False)
-    assert call("adopt", "--bot", "qa", "--bot", "here") == ["qa"]
+    assert call("adopt", "--bot", "qa", "--bot", "here") == ["Assigned qa to this machine"]
     assert hub.adopts == [{"bot": "qa", "expected_generation": 2}]
     assert call("doctor")["checks"] == []
     assert call("profile", "add", "first")["default_profile"] == "first"

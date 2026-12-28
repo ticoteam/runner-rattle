@@ -1,6 +1,8 @@
 // Synthetic account relay. Only a fixture can opt into the service, and a
 // successful child exit still requires an explicit verified status frame.
 mod report;
+mod credits;
+pub(crate) use report::stamp;
 mod plans;
 mod work;
 pub use plans::binding;

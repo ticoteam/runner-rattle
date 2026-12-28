@@ -109,7 +109,7 @@ struct Watch {
     key: String,
     bot: String,
     spec: Spec,
-    before: Option<files::Snapshot>,
+    before: files::Snapshot,
     began: u64,
     code: Option<Json>,
     timed_out: bool,
@@ -202,7 +202,7 @@ impl Watchers {
             "exit" => w.code = Some(event.get("code").clone()),
             "answer" if w.report_sent => {
                 if !(200..300).contains(&event.get("status").number()) {
-                    if let Some(before) = &w.before { before.restore(); }
+                    w.before.restore();
                 }
                 w.done = true;
             }
@@ -242,11 +242,11 @@ impl Watchers {
                     continue;
                 }
                 if !files::file(&format!("{}/{}", folder, spec.args[0].text())) { continue; }
+                let Some(before) = files::Snapshot::read(&folder, &spec.name) else { continue };
                 self.last.retain(|(k, _)| k != &key);
                 self.last.push((key.clone(), now));
                 self.serial += 1;
                 let id = format!("svc-watch-{}", self.serial);
-                let before = files::Snapshot::read(&folder, &spec.name);
                 let mut masks: Vec<String> = config.get("watcher_redactions").list().iter()
                     .map(|v| v.text().to_string()).collect();
                 masks.sort_by(|a, b| b.len().cmp(&a.len()));

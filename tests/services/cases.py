@@ -104,6 +104,46 @@ def readiness(root):
     print("Services readiness, access, mail and legacy manifest cases passed")
 
 
+def extra_checks(root):
+    repo = root / "bots" / "bot-reviewed"
+    (repo / ".claude").mkdir(parents=True)
+    deny = ["Bash(gh pr merge:*)", "Bash(git push --force)", "Read(omit-this)"]
+    (repo / ".claude/settings.json").write_text(json.dumps(dict(permissions=dict(deny=deny))))
+    rules = repo / "AGENTS.md"
+    rules.write_text("Never use `gh pr merge`. Once accepted, run `gh pr merge --squash`.")
+    bot = dict(assignment, profile="", bot="reviewed", config=dict(runtime="claude"))
+    other = dict(bot, bot="relationship-worker")
+    probe = dict(installed=True, synthetic=True, authenticated="ready", loggedIn=True,
+                 email="fixture@example.test", account={"omit-this": True})
+    settings = dict(config, synthetic_accounts=True, runtimes=dict(claude=probe))
+    ready = run(root, [], settings, [bot, other])["readiness"]
+    assert ready["bots"]["relationship-worker"]["ready"]
+    assert "omit-this" not in json.dumps(ready)
+    warnings = ready["bots"]["reviewed"]["warnings"]
+    assert len(warnings) == 2 and "gh pr merge" in warnings[0] and "git push" in warnings[1]
+    rules.write_text("Never run `gh pr merge`. The settings deny `gh pr merge`.")
+    rows = run(root, [], settings, [bot])["readiness"]["bots"]
+    assert len(rows["reviewed"]["warnings"]) == 1
+    probe["authenticated"] = "missing"
+    view = run(root, [], settings, [bot])["readiness"]
+    assert "account" not in view["runtimes"]["claude"] and not view["bots"]["reviewed"]["warnings"]
+    assert not view["bots"]["reviewed"]["ready"]
+    pi = dict(bot, config=dict(runtime="pi", api_key_env="FAKE_API_KEY"))
+    sibling = dict(pi, bot="relationship-worker")
+    settings = dict(config, runtimes=dict(pi=dict(installed=True)), grants={"reviewed": ["FAKE_API_KEY"]})
+    rows = run(root, [], settings, [pi, sibling])["readiness"]["bots"]
+    assert rows["reviewed"]["ready"] and not rows["relationship-worker"]["ready"]
+    settings["grants"]["relationship-worker"] = ["FAKE_API_KEY"]
+    settings["rejected"] = {"reviewed": True}
+    rows = run(root, [], settings, [pi, sibling])["readiness"]["bots"]
+    assert not rows["reviewed"]["ready"] and rows["relationship-worker"]["ready"]
+    # A full heartbeat defers general instructions. Mail keeps its own cap.
+    bots = [dict(assignment, bot=f"mail-{i}", mail_agent=True) for i in range(22)]
+    page = run(root, [event("instructions")], dict(config, heartbeat_bytes=1_800_000), bots)
+    body = page["states"][0]["actions"][0]
+    assert not body["agent_instructions"] and len(body["mail_agent_instructions"]) == 20 and body["more"]
+
+
 def declarations(root, repo):
     original = (repo / "employee.yaml").read_text()
     (repo / "bot.yaml").write_text(original + """
@@ -152,6 +192,10 @@ def watchers(root):
     assert not rows[7]["actions"] and rows[9]["actions"][0]["id"] == "svc-watch-2"
     skip = dict(assignment, onboarding_state="needs_setup")
     assert not run(root, [tick()], bots=[skip])["states"][0]["actions"]
+    cursor = root / "bots" / "bot-demo" / ".state" / "queue" / "cursor"
+    cursor.symlink_to(root / "bots" / "bot-demo" / "AGENT.md")
+    assert not run(root, [tick()], bots=[assignment])["states"][0]["actions"]
+    cursor.unlink()
     print("Services watcher schedule, timeout, event validation and redaction passed")
 
 
@@ -512,6 +556,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     root = Path(directory)
     repository = fixture(root)
     readiness(root)
+    extra_checks(root)
     declarations(root, repository)
     watchers(root)
     archives(root)

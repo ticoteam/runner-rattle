@@ -11,7 +11,7 @@ pub fn runtime(name: &str) -> bool {
     matches!(name, "codex" | "claude" | "antigravity" | "pi")
 }
 
-fn ordinary(text: &str) -> bool {
+pub(super) fn ordinary(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxa-", "xoxb-",
         "xoxp-", "bearer ", "eyj"].iter().any(|s| lower.contains(*s)) { return false; }
@@ -68,7 +68,7 @@ pub fn account(runtime: &str, fixture: &Json) -> Json {
     if out.fields().is_empty() { Json::Null } else { out }
 }
 
-fn stamp(seconds: u64) -> Option<String> {
+pub(crate) fn stamp(seconds: u64) -> Option<String> {
     if seconds >= 4_102_444_800 { return None; }
     let mut days = seconds / 86400;
     let mut year = 1970;
@@ -107,6 +107,9 @@ pub fn windows(reply: &Json, now: u64) -> Json {
     let mut result = Json::new();
     result.set("state", Json::string("unavailable"));
     if !reply.get("synthetic").flag() { return result; }
+    if reply.has("seven_day") || reply.has("five_hour") || reply.has("limits") {
+        return super::credits::usage(reply, now);
+    }
     let bucket = if reply.has("rateLimitsByLimitId") {
         reply.get("rateLimitsByLimitId").get("codex")
     } else { reply.get("rateLimits") };

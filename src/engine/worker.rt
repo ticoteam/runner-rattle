@@ -51,6 +51,8 @@ pub struct Worker {
     pub fallback: Option<Json>,
     pub tools_ran: bool,
     pub keep: bool,
+    pub watch: bool,
+    pub watch_note: String,
 }
 
 impl Worker {
@@ -81,7 +83,7 @@ impl Worker {
             directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
             recovery: super::resume::Recovery::default(),
             capacity: super::capacity::Capacity::default(),
-            fallback: None, tools_ran: false, keep: false,
+            fallback: None, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
 
@@ -163,7 +165,27 @@ impl Worker {
         let mut begin = Json::op("turn");
         begin.set("goal", self.goal.request());
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
-        begin.set("prompt", Json::Text(turn::prompt(&self.attempt)));
+        let prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id());
+        if !self.host.session_id().is_empty() && self.recovery.cache.metadata.is_some() {
+            let prior = turn::sessions::record(&self.attempt, &self.directory);
+            if prior.get("context").number() > 0 {
+                let mut clear = Json::new();
+                clear.set("context", Json::uint(0));
+                if !turn::sessions::update(&self.attempt, &self.directory, self.host.session_id(), &clear) {
+                    return Err("cannot invalidate previous prompt receipt".to_string());
+                }
+                crate::state::continuity::save(&self.attempt, &self.directory)?;
+            }
+        }
+        begin.set("prompt", Json::Text(prompt));
+        if self.watch_note.is_empty() && !self.recovery.cache.instructions.is_empty() {
+            begin.set("instructions", Json::string(&self.recovery.cache.instructions));
+            begin.set("turn_text", Json::string(&self.recovery.cache.turn_text));
+        }
+        if !self.watch_note.is_empty() {
+            let prompt = format!("{}\n\n{}", self.watch_note, begin.get("prompt").text());
+            begin.set("prompt", Json::Text(prompt));
+        }
         begin.set("uuid", Json::string(&id()?));
         self.handle(&begin, now)
     }
@@ -181,7 +203,9 @@ impl Worker {
         if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
         if self.sealed || self.recovery.restarting { return Ok(()); }
         let actions = providers::dispatch(&mut self.host, req);
-        self.actions(actions, req.get("op").text() == "exit", now)
+        self.actions(actions, req.get("op").text() == "exit", now)?;
+        if req.get("op").text() == "in" { self.refresh_after_compaction(req.get("frame"), now)?; }
+        Ok(())
     }
 
     fn actions(&mut self, actions: Vec<Json>, exit: bool, now: u64) -> Result<(), String> {
@@ -245,6 +269,9 @@ impl Worker {
                             }
                         }
                         "tokens" => {
+                            if !self.recovery.compacting {
+                                self.recovery.cache.tokens = payload.get("total").number();
+                            }
                             self.completion.set("tokens_in", payload.get("input").clone());
                             self.completion.set("tokens_out", payload.get("output").clone());
                             self.completion.set("usage", payload.get("usage").clone());
@@ -258,6 +285,9 @@ impl Worker {
                 _ => {
                     action.set("id", Json::string(&self.child));
                     action.set("cwd", Json::string(&self.cwd));
+                    if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
+                        action.set("watch_directory", Json::string(&self.directory));
+                    }
                     process::exchange(&action)?;
                     if action.get("op").text() == "spawn" { self.exited = false; }
                 }
@@ -335,7 +365,7 @@ impl Worker {
         if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
         self.sealed = true;
         self.stopping = now + 2000;
-        if !park { self.close(); }
+        if !park && !(self.watch && self.exited) { self.close(); }
         Ok(event(if park { "finish" } else { "exit" }, &self.aid, now))
     }
 

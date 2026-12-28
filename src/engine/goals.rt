@@ -93,6 +93,11 @@ impl Worker {
     }
 
     pub fn finish_session(&mut self) -> Result<(), String> {
+        let cache = &self.recovery.cache;
+        if (self.attempt.get("run_notes").flag() || self.attempt.get("features").get("run_notes").flag()) &&
+            self.completion.get("outcome").text() == "completed" {
+            if let Some(report) = cache.reported() { self.completion.set("notes", report); }
+        }
         if self.completion.get("outcome").text() == "completed" {
             crate::turn::quota::settle(&self.attempt, "success", 0);
         }
@@ -104,6 +109,16 @@ impl Worker {
             return Err("session metadata unavailable".to_string());
         }
         if self.completion.has("thread_id") {
+            if let Some(mut metadata) = cache.metadata.clone() {
+                let valid = self.completion.get("outcome").text() == "completed" && !cache.compacted;
+                if valid {
+                    metadata.set("context", Json::uint(cache.tokens));
+                    if !crate::turn::sessions::update(&self.attempt, &self.directory,
+                        self.completion.get("thread_id").text(), &metadata) {
+                        return Err("session fingerprint unavailable".to_string());
+                    }
+                }
+            }
             crate::state::continuity::save(&self.attempt, &self.directory)?;
         }
         Ok(())

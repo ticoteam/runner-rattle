@@ -285,8 +285,19 @@ fn opening(a: &Json, parts: &mut Vec<String>, page: bool, setup: bool, assistant
     }
 }
 
-pub fn render(a: &Json) -> String {
+#[derive(Default)]
+pub struct Sections {
+    pub parts: Vec<String>,
+    pub standing: Vec<usize>,
+    pub task: Vec<usize>,
+    pub instructions: Vec<usize>,
+}
+
+pub fn render(a: &Json) -> String { sections(a).parts.join("\n\n") }
+
+pub fn sections(a: &Json) -> Sections {
     let mut parts = Vec::new();
+    let mut standing = Vec::new();
     let m = a.get("message");
     let bot = text(a, "bot");
     let assistant = bot == named(a, "assistant_bot", "assistant");
@@ -299,7 +310,9 @@ pub fn render(a: &Json) -> String {
     let page_task = a.get("make_page").get("task");
     let page = matches!(page_task, Json::Object(_));
     opening(a, &mut parts, page, setup, assistant);
+    let data_start = parts.len();
     metadata(a, &mut parts);
+    standing.extend(data_start..parts.len());
     page_pointer(&mut parts, m, assistant);
     sources(a, &mut parts);
     if page {
@@ -307,6 +320,7 @@ pub fn render(a: &Json) -> String {
         parts.push(format!("Make a page for task {} using the person’s request. Read referenced content with `tico file read ID` and `tico meeting read ID`. Write one .html file and run `tico page publish FILE --task {}`. The page runs no scripts. Tico files and pins it on the task.\nTask (user content): {}", id, id, pretty(page_task)));
     }
     if matches!(a.get("updates"), Json::Object(_)) { parts.push(format!("{}\n{}", UPDATES_HEADER, pretty(a.get("updates")))); }
+    let rules_start = parts.len();
     let short = assistant || matches!(bot, "designer" | "video-owner");
     parts.push(if short { VISUAL.to_string() } else { VISUAL_TEAM.to_string() });
     parts.push(REVERSIBLE.to_string());
@@ -315,11 +329,19 @@ pub fn render(a: &Json) -> String {
     if !setup && !assistant && !assigned && !page && human { parts.push(FILE_ASK.to_string()); }
     let spoken = yes(m.get("refs").get("voice"));
     if spoken { parts.push(VOICE.to_string()); }
+    let mut instructions = Vec::new();
+    if !page {
+        instructions.push(if yes(a.get("repo_sync_problem")) { 1 } else { 0 });
+        instructions.extend(rules_start..parts.len());
+    }
     if yes(a.get("routine")) {
         parts.push(ROUTINE.to_string());
         if yes(a.get("_stale_playbook")) { parts.push(text(a, "_stale_playbook").to_string()); }
     }
+    standing.extend(rules_start..parts.len());
+    let task_start = parts.len();
     task(a, &mut parts);
+    let task = (task_start..parts.len()).collect();
     if yes(a.get("_repo_rules")) && (!yes(a.get("resumed")) || yes(a.get("_repo_rules_changed"))) {
         parts.push(text(a, "_repo_rules").to_string());
     }
@@ -331,5 +353,5 @@ pub fn render(a: &Json) -> String {
     if human && !setup && !spoken && matches!(kind, "chat" | "task") { parts.push(LENGTH.to_string()); }
     if human && !setup && kind == "chat" { parts.push(CHAT.to_string()); }
     if !text(a, "run_header").trim().is_empty() { parts.push(text(a, "run_header").to_string()); }
-    parts.join("\n\n")
+    Sections { parts, standing, task, instructions }
 }

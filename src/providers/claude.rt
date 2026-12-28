@@ -233,7 +233,9 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         h.error = f.get("result").text().to_string();
         if h.error.is_empty() { h.error = f.get("subtype").text().to_string(); }
     } else { h.answer = f.get("result").text().to_string(); }
-    h.pending.push(f.clone());
+    let mut marker = f.clone();
+    marker.set("meter_boundary", n(h.requests.len() as u64));
+    h.pending.push(marker);
     if background_running(h) || f.get("queued_turn_count").number() > 0 { return; }
     if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {

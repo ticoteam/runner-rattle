@@ -1,0 +1,72 @@
+use super::{Json, WITHHELD};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write, ErrorKind};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+fn read(path: &str) -> Result<Option<String>, String> {
+    let error = "unsafe or unreadable synthetic watch data";
+    let info = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(error.to_string()),
+    };
+    if !info.is_file() || info.nlink() != 1 || info.len() > 1_048_576 { return Err(error.to_string()); }
+    let mut file = OpenOptions::new().read(true).custom_flags(0x20800).open(path)
+        .map_err(|_| error.to_string())?;
+    let actual = file.metadata().map_err(|_| error.to_string())?;
+    if actual.ino() != info.ino() || actual.dev() != info.dev() { return Err(error.to_string()); }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|_| error.to_string())?;
+    Ok(Some(text))
+}
+
+pub(super) fn valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && !matches!(name, "." | "..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn load(dir: &str) -> Result<Vec<Json>, String> {
+    let Some(text) = read(&format!("{dir}/background.json"))? else { return Ok(Vec::new()) };
+    let Some(Json::List(rows)) = Json::parse(&text) else { return Err("invalid background state".to_string()) };
+    Ok(rows)
+}
+
+pub(super) fn save(dir: &str, rows: Vec<Json>) -> Result<(), String> {
+    let error = "cannot save synthetic background state";
+    let target = format!("{dir}/background.json");
+    let tmp = format!("{target}.tmp");
+    if rows.is_empty() {
+        if read(&target)?.is_some() {
+            fs::remove_file(target).map_err(|_| error.to_string())?;
+        }
+    } else {
+        let text = Json::List(rows).stringify();
+        if text.len() > 1_048_576 { return Err(error.to_string()); }
+        if read(&tmp)?.is_some() { fs::remove_file(&tmp).map_err(|_| error.to_string())?; }
+        let mut file = OpenOptions::new().create_new(true).mode(0o600).write(true)
+            .custom_flags(0x20000).open(&tmp).map_err(|_| error.to_string())?;
+        file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| error.to_string())?;
+        fs::rename(tmp, target).map_err(|_| error.to_string())?;
+    }
+    File::open(dir).and_then(|f| f.sync_all()).map_err(|_| error.to_string())
+}
+
+pub(super) fn statuses(dir: &str, aid: &str) -> Json {
+    let mut codes = Json::new();
+    if let Ok(Some(data)) = read(&format!("{dir}/watch-{aid}.status")) {
+        for line in data.lines() {
+            let Some((pid, code)) = line.split_once(' ') else { continue };
+            if pid.parse::<u32>().is_ok() {
+                if let Ok(value) = code.parse::<i32>() { codes.set(pid, Json::Num(value.to_string())); }
+            }
+        }
+    }
+    codes
+}
+
+pub(super) fn tail(dir: &str, aid: &str, task: &str, values: &[String]) -> String {
+    let path = format!("{dir}/watch-{aid}-{task}.txt");
+    let Ok(Some(raw)) = read(&path) else { return WITHHELD.to_string() };
+    let text = crate::flight::redact(&raw, values);
+    text.chars().skip(text.chars().count().saturating_sub(2000)).collect()
+}

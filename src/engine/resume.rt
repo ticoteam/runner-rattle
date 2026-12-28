@@ -5,6 +5,7 @@ use crate::turn::continuity;
 
 #[derive(Default)]
 pub struct Recovery {
+    pub cache: crate::turn::cache::Cache,
     pub compacting: bool,
     pub ready: bool,
     pub restarting: bool,
@@ -48,8 +49,31 @@ impl Worker {
             report.set("why", Json::string("compacted"));
             self.completion.set("session", report);
         }
-        self.attempt.remove("compact_first");
         self.begin(now)
+    }
+
+    pub fn refresh_after_compaction(&mut self, frame: &Json, now: u64) -> Result<(), String> {
+        if self.interrupted || self.voice.enabled() || self.recovery.compacting ||
+            self.completion.has("outcome") || !self.host.is_active() { return Ok(()); }
+        let runtime = self.attempt.get("config").get("runtime").text();
+        if runtime == "pi" && frame.get("type").text() == "compaction_end" &&
+            matches!(frame.get("result"), Json::Object(_)) {
+            self.recovery.cache.compacted = true;
+        }
+        if !matches!(runtime, "claude" | "claude-code" | "claude_code") ||
+            frame.get("type").text() != "system" || frame.get("subtype").text() != "compact_boundary" ||
+            (!frame.get("session_id").text().is_empty() && frame.get("session_id").text() != self.host.session_id()) {
+            return Ok(());
+        }
+        self.recovery.cache.compacted = true;
+        if !self.recovery.cache.restore.is_empty() && self.host.supports_steer() {
+            let mut request = Json::op("steer");
+            request.set("prompt", Json::string(&self.recovery.cache.restore));
+            request.set("uuid", Json::Text(super::id()?));
+            self.handle(&request, now)?;
+            self.recovery.cache.restored = true;
+        }
+        Ok(())
     }
 
     fn replace(&mut self, reason: &str, detail: &str) {

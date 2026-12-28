@@ -65,6 +65,8 @@ struct Engine {
     published: Json,
     negotiation: negotiation::Negotiation,
     diagnostics: diagnostics::Queue,
+    watches: crate::afterwatch::Watches,
+    health: crate::health::Health,
     page: Json,
     services: services::Services,
     repositories: crate::repositories::Manager,
@@ -218,6 +220,11 @@ impl Engine {
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
         self.services.account_start(&w.attempt);
         w.keep = keep;
+        w.watch = self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
+            && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
+        if w.watch {
+            w.watch_note = self.watches.note(&w.bot, w.attempt.get("thread_id").text());
+        }
         w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
         w.claimed = now;
         w.mark("claimed", now);
@@ -250,6 +257,7 @@ impl Engine {
                 let limit = body.get("turns_at_once").number();
                 tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.negotiation.body.get("capacity").clone() });
                 self.places = body.get("start_places").flag();
+                self.health.enabled = body.get("performance").flag();
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
                 self.services.listed(body);
@@ -308,7 +316,13 @@ impl Engine {
                         w.attempt.set("start_reserved", Json::Flag(true));
                         w.next_start = now;
                     }
-                    "place" if body.get("stop").flag() => w.interrupt(now),
+                    "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => w.interrupt(now),
+                    "waiting" if reply.status == 422 => {
+                        let call = self.hub.send(&format!("attempts/{aid}/start-place"), "",
+                            r#"{"waiting":"pre-start requirements"}"#);
+                        schedule(&mut self.requests, "waiting_legacy", aid, call, now);
+                    }
+                    "waiting" | "waiting_legacy" if !reply.ok() && !reply.retry() => w.fail("hub refused wait"),
                     "started" if reply.ok() => {
                         let state = self.lifecycle.apply(&event("acknowledged", aid, now));
                         if !state.get("ok").flag() || state.get("stopped").flag() {
@@ -333,6 +347,7 @@ impl Engine {
     }
 
     fn advance(&mut self, now: u64) -> Result<(), String> {
+        if !self.stopping { self.watches.tick(&self.hub, now)?; }
         self.diagnostics.poll(&self.hub, &self.directory, now,
             self.config.get("features").get("run_diagnostics").flag());
         let mut i = 0;
@@ -399,6 +414,9 @@ impl Engine {
             }
         }
         self.load.turns = self.workers.iter().filter(|w| w.outbox.active(now * 1000)).count() as u64;
+        let active = self.workers.iter().filter(|w| !w.sealed).count() as u64;
+        if !self.stopping { self.health.tick(&self.config, &self.hub, now, active); }
+        let snapshot = self.health.snapshot(self.config.get("features").get("load_snapshot").flag(), active);
         for w in &mut self.workers {
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
@@ -418,7 +436,9 @@ impl Engine {
                     } else { w.interrupt(now); }
                 }
                 w.drive_busy(now, permitted);
-                if !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
+                let held = self.health.held.filter(|_| !w.started && !w.attempt.get("harness_allocated").flag()
+                    && s.get("prepared_handle").number() == 0);
+                if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
                     w.poll_material(&self.hub, now);
                 }
                 let call_id = crate::events::voice_call(&w.attempt);
@@ -437,6 +457,7 @@ impl Engine {
                 } else if w.completion.has("outcome") {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
+                    if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     let finished = w.finish(now, park)?;
                     if w.completion.get("outcome").text() == "completed" &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
@@ -455,7 +476,7 @@ impl Engine {
                     self.next_claim = now;
                 } else if permitted && !w.interrupted && !w.waiting_capacity() {
                     if wake { w.next_input = now; }
-                    drive(w, &self.hub, &mut self.requests, now, interval, s.get("prepared_handle").number());
+                    drive(w, &self.hub, &mut self.requests, now, interval, s.get("prepared_handle").number(), held, &snapshot);
                 }
             }
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
@@ -491,7 +512,11 @@ impl Engine {
         for row in poll.get("events").list() {
             let key = row.get("id").text();
             if key.starts_with("svc-") { self.services.event(row); continue; }
+            if self.watches.event(row) { continue; }
             if let Some(i) = self.parked.iter().position(|p| p.child == key) {
+                if row.get("op").text() == "in" {
+                    self.watches.late(&self.parked[i].owner, row.get("line").text());
+                }
                 if row.get("op").text() == "exit" {
                     let old = self.parked.remove(i);
                     self.lifecycle.apply(&event("end_ran", &old.owner, now));
@@ -501,6 +526,14 @@ impl Engine {
             if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
                 let mut req = row.clone();
                 if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
+                if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
+                    req.get("frame").get("type").text() == "fixture_background_kept" {
+                    self.watches.keep(&w.aid, &w.bot, w.host.session_id(), req.get("frame"), now)?;
+                    w.keep = false;
+                    w.exited = true;
+                    w.completion.set("outcome", Json::string("completed"));
+                    continue;
+                }
                 if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
             }
         }
@@ -508,11 +541,25 @@ impl Engine {
     }
 }
 
-fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64, prepared: u64) {
-    if !w.goal.ready() || !w.material.ready() { return; }
+fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64,
+    prepared: u64, held: Option<u64>, snapshot: &Option<Json>) {
     let aid = w.aid.as_str();
+    let pending = queue.iter().any(|r| r.aid == aid &&
+        matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
+    if let Some(pct) = held {
+        if !pending && now >= w.next_start && w.attempt.has("start_reservation_seconds") {
+            w.attempt.remove("start_reserved");
+            let mut wait = Json::new();
+            wait.set("waiting", Json::Text(format!("computer busy: memory {pct}%")));
+            let call = hub.send(&format!("attempts/{aid}/start-place"), "", &wait.stringify());
+            schedule(queue, "waiting", aid, call, now);
+            w.next_start = now + 1000;
+        }
+        return;
+    }
+    if !w.goal.ready() || !w.material.ready() { return; }
     if !w.started && now >= w.next_start &&
-        !queue.iter().any(|r| r.aid == aid && matches!(r.purpose, "place" | "started")) {
+        !pending {
         w.next_start = now + 1000;
         if w.attempt.has("start_reservation_seconds") && !w.attempt.get("start_reserved").flag() {
             let call = hub.send(&format!("attempts/{aid}/start-place"), "", "{}");
@@ -523,6 +570,7 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
             if prepared > 0 && w.prepared_handle.is_none() { w.prepared_handle = Some(prepared); }
             let mut body = Json::new();
             body.set("thread_id", w.attempt.get("thread_id").clone());
+            if let Some(data) = snapshot { body.set("load_snapshot", data.clone()); }
             let call = hub.send(&format!("attempts/{aid}/started"), &format!("started:{aid}"), &body.stringify());
             schedule(queue, "started", aid, call, now);
         }
@@ -553,6 +601,8 @@ pub fn run(mut config: Json) -> Result<Json, String> {
         workers.push(Worker::new(job, &directory, String::new(), true)?);
     }
     let mut runner = Engine {
+        watches: crate::afterwatch::Watches::open(&config, &directory)?,
+        health: crate::health::Health::default(),
         events: crate::events::Events::new(&config),
         repositories: crate::repositories::Manager::new(),
         worktree_maintenance: worktrees::Maintenance::new(),

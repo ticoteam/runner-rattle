@@ -3,7 +3,7 @@
 use crate::{json::Json, manifest};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub fn relative(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') &&
@@ -31,7 +31,7 @@ pub fn file(path: &str) -> bool {
         if !safe(&path[..i], false) { return false; }
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_file(),
+        Ok(meta) => meta.is_file() && meta.nlink() == 1,
         Err(_) => false,
     }
 }

@@ -34,12 +34,29 @@ struct Pipe {
 fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Renewal>) {
     let mut rows: Vec<Registration> = Vec::new();
     loop {
+        if rows.is_empty() {
+            match commands.recv() {
+                Ok(Command::Add(row)) => rows.push(row),
+                Ok(Command::Drop(_)) => {}
+                Err(_) => return,
+            }
+            continue;
+        }
         let delay = if rows.iter().any(|r| r.call.is_some()) { 2 } else { 25 };
         match commands.recv_timeout(Duration::from_millis(delay)) {
             Ok(Command::Add(row)) => rows.push(row),
             Ok(Command::Drop(id)) => rows.retain(|r| r.serial != id),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Honor queued retirements before starting any network operations.
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Add(row)) => rows.push(row),
+                Ok(Command::Drop(id)) => rows.retain(|r| r.serial != id),
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
+            }
         }
         for row in &mut rows {
             let elapsed = row.origin.elapsed().as_millis() as u64;

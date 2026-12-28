@@ -2,6 +2,7 @@
 use crate::json::Json;
 
 mod context;
+pub mod cache;
 pub mod continuity;
 pub mod goals;
 pub mod skills;
@@ -146,6 +147,8 @@ pub fn request(req: &Json) -> Json {
     let a = req.get("attempt");
     let dir = text(req, "directory");
     match text(req, "op") {
+        "headroom" => Json::Flag(cache::room(a.get("context").number(), a.get("size").number(),
+            a.get("compact_at").number())),
         "key" => Json::string(&key(a)),
         "session" => Json::string(&session(a, dir)),
         "remember" => Json::Flag(remember(a, dir, text(req, "session_id"))),

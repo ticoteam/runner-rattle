@@ -125,7 +125,8 @@ fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
 
 fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let params = f.get("params");
-    let ours = params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt" && !h.interrupted;
+    let ours = h.active && !h.closing && !h.interrupted && !h.session.is_empty() &&
+        params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt";
     let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", f.get("id").clone())]);
     match f.get("method").text() {
         "session/request_permission" => {
@@ -137,7 +138,7 @@ fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
                 for option in params.get("options").list() {
                     let id = option.get("optionId").text();
                     let once = option.get("kind").text() == "allow_once";
-                    if guards::selectable(ours, once, interactive) && !id.is_empty() {
+                    if guards::selectable(ours, once, interactive) && !id.trim().is_empty() {
                         outcome = obj(vec![("outcome", s("selected")), ("optionId", s(id))]);
                         break;
                     }

@@ -14,6 +14,9 @@ python3 ci/resources.py models bash tests/lifecycle/run.sh "$bin" "$ref" || fail
 python3 ci/resources.py providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 python3 ci/resources.py children python3 tests/providers/children.py "$bin" || fail=1
 python3 ci/resources.py resume python3 tests/providers/restart.py "$bin" || fail=1
+python3 ci/resources.py prompts python3 tests/providers/prompts.py "$bin" || fail=1
+python3 ci/resources.py afterwatch python3 tests/afterwatch/run.py "$bin" || fail=1
+python3 ci/resources.py isolation python3 tests/isolation/run.py "$bin" || fail=1
 python3 ci/resources.py capacity python3 tests/providers/capacity.py "$bin" || fail=1
 python3 ci/resources.py turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 python3 ci/resources.py worktrees python3 tests/worktrees/run.py "$bin" || fail=1

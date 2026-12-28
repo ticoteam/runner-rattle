@@ -5,9 +5,11 @@ use crate::json::Json;
 mod acp;
 mod claude;
 mod codex;
+mod context;
 mod guards;
 mod mcp;
 mod pi;
+mod permissions;
 mod usage;
 
 pub struct Host {
@@ -30,6 +32,9 @@ pub struct Host {
     goal: Json,
     goal_active: bool,
     codex_totals: Json,
+    keeps_context: bool,
+    instructions: String,
+    turn_text: String,
     acp_init: Json,
     acp_options: Json,
     acp_step: u8,
@@ -52,6 +57,7 @@ pub struct Host {
     requests: Vec<usage::Charge>,
     streams: Json,
     pending: Vec<Json>,
+    cost_state: Json,
     answer: String,
     message_id: String,
     questions: String,
@@ -114,7 +120,8 @@ impl Host {
             elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
-            pending: Vec::new(), answer: String::new(), message_id: String::new(),
+            keeps_context: false, instructions: String::new(), turn_text: String::new(),
+            pending: Vec::new(), cost_state: Json::Null, answer: String::new(), message_id: String::new(),
             questions: String::new(), error: String::new(), compacted: false, compact_since: None,
         }
     }
@@ -143,6 +150,8 @@ impl Host {
         self.retry_error = Json::Null;
         self.turn = format!("turn-{}", self.turns);
         self.prompt = req.get("prompt").text().to_string();
+        self.instructions = req.get("instructions").text().to_string();
+        self.turn_text = req.get("turn_text").text().to_string();
         self.answer.clear();
         self.message_id.clear();
         self.questions.clear();
@@ -275,6 +284,13 @@ fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     h.provider = if name == "claude-code" { "claude".to_string() } else { name.to_string() };
     h.config = req.clone();
     h.session = req.get("session_id").text().to_string();
+    if h.provider == "claude" {
+        if h.session.is_empty() && req.get("fork_from").text().is_empty() {
+            h.cost_state = obj(vec![("totalCostUSD", n(0)), ("modelUsage", Json::new())]);
+        } else {
+            h.cost_state = req.get("synthetic_cost_state").clone();
+        }
+    }
     h.thread = req.get("thread_id").text().to_string();
     if !h.session.is_empty() { h.thread = h.session.clone(); }
     h.effort = req.get("effort").text().to_string();
@@ -323,7 +339,8 @@ fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         "codex" => codex::receive(h, out, frame),
         "claude" if h.active => claude::receive(h, out, frame),
         "pi" if h.active => pi::receive(h, out, frame),
-        "antigravity" if h.active => acp::receive(h, out, frame, req.get("line").text()),
+        "antigravity" if h.active || (!null(frame.get("id")) && frame.has("method")) =>
+            acp::receive(h, out, frame, req.get("line").text()),
         _ => {}
     }
 }

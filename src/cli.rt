@@ -9,6 +9,28 @@ use std::os::unix::fs::OpenOptionsExt;
 
 type ResultDoc = Result<Json, String>;
 
+pub const HELP: &str = "Usage: tico-runner [--config CONFIG] COMMAND\n\nCommands\n  enroll  run  status  doctor  adopt  profile  flight  screen  worktree  git-credential\n\nOptions\n  --help  --version  --release  --build-id\n\nSynthetic development fixtures only. Use supervisor.py.";
+
+fn syntax(command: &str) -> &'static str {
+    match command {
+        "enroll" => "enroll --url URL --code-file FILE --label LABEL --projects DIR [--environment ID]",
+        "run" => "run",
+        "status" => "status",
+        "doctor" => "doctor",
+        "adopt" => "adopt [--team TEAM] [--bot BOT]...",
+        "profile" => "profile add NAME [--share-operator] | profile list | profile login NAME RUNTIME",
+        "screen" => "screen on|off|status",
+        "flight" => "flight summary [--since DURATION] [--dir DIR]",
+        "worktree" => "worktree add REPO | attach PATH | setup REPO [--task TASK]",
+        "git-credential" => "git-credential [--socket SOCKET] [--bot BOT] [ACTION]",
+        _ => "COMMAND [OPTIONS]",
+    }
+}
+
+fn usage(command: &str) -> String {
+    format!("usage: tico-runner [--config CONFIG] {}", syntax(command))
+}
+
 fn arg(args: &[String], i: usize) -> &str {
     args.get(i).map(|s| s.as_str()).unwrap_or("")
 }
@@ -18,6 +40,39 @@ fn flag<'a>(args: &'a [String], key: &str) -> &'a str {
         if pair[0] == key { return pair[1].as_str(); }
     }
     ""
+}
+
+fn options(args: &[String], valid: &[&str]) -> bool {
+    let mut seen = Vec::new();
+    for pair in args.chunks(2) {
+        let name = pair[0].as_str();
+        if pair.len() != 2 || !valid.contains(&name) || pair[1].is_empty() ||
+            pair[1].starts_with('-') || (name != "--bot" && seen.contains(&name)) { return false; }
+        seen.push(name);
+    }
+    true
+}
+
+fn accepts(args: &[String]) -> bool {
+    let command = arg(args, 0);
+    match command {
+        "status" | "doctor" | "run" => args.len() == 1,
+        "enroll" => options(&args[1..], &["--url", "--code-file", "--label", "--projects", "--environment"]) &&
+            ["--url", "--code-file", "--label", "--projects"].iter().all(|key| !flag(args, key).is_empty()),
+        "adopt" => args.len() > 1 && options(&args[1..], &["--bot", "--team"]),
+        "screen" => args.len() == 2 && matches!(arg(args, 1), "on" | "off" | "status"),
+        "flight" => arg(args, 1) == "summary" && options(&args[2..], &["--dir", "--since"]),
+        "profile" => match arg(args, 1) {
+            "list" => args.len() == 2,
+            "login" => args.len() == 4 && profile_name(arg(args, 2)),
+            "add" => (args.len() == 3 && profile_name(arg(args, 2))) ||
+                (args.len() == 4 && ((arg(args, 2) == "--share-operator" && profile_name(arg(args, 3))) ||
+                    (arg(args, 3) == "--share-operator" && profile_name(arg(args, 2))))),
+            _ => false,
+        },
+        "worktree" | "git-credential" | "browser" | "search" => true,
+        _ => false,
+    }
 }
 
 fn read(name: &str) -> ResultDoc {
@@ -43,7 +98,7 @@ fn save(path: &str, data: &Json, create: bool) -> Result<(), String> {
 }
 
 fn simulate(path: &str, args: &[String]) -> ResultDoc {
-    if fs::symlink_metadata(path).is_ok() { return Err("already configured".to_string()); }
+    if fs::symlink_metadata(path).is_ok() { return Err(usage("enroll")); }
     let code = read(flag(args, "--code-file"))?;
     let projects = flag(args, "--projects");
     let url = flag(args, "--url");
@@ -165,7 +220,7 @@ fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
             }
             return Err("fixture sign-in timeout".to_string());
         }
-        _ => return Err("invalid profile, name or action".to_string()),
+        _ => return Err(usage("profile")),
     }
     out.set("default_profile", Json::string(config.get("default_profile").text()));
     Ok(out)
@@ -182,29 +237,52 @@ fn adopt(hub: &Hub, config: &Json, args: &[String]) -> ResultDoc {
         if !(bots.contains(&bot) || (!team.is_empty() && team == row.get("team").text())) { continue; }
         matched = true;
         if row.get("runner_id").text() == config.get("runner_id").text() { continue; }
+        if !safe(bot) { return Err("invalid fixture assignment".to_string()); }
         let mut data = Json::new();
         data.set("bot", Json::string(bot));
         data.set("expected_generation", row.get("generation").clone());
         hub.request("runners/adopt", &data.stringify())?;
-        rows.push(Json::string(bot));
+        rows.push(format!("Assigned {bot} to this machine\n"));
     }
-    if !matched { return Err("no eligible bots match".to_string()); }
-    Ok(Json::List(rows))
+    if !matched { return Err(usage("adopt")); }
+    Ok(Json::Text(rows.join("")))
 }
 
-pub fn command(mut args: Vec<String>) -> ResultDoc {
+pub fn command(raw: Vec<String>) -> ResultDoc {
+    let mut args = Vec::new();
+    for token in raw {
+        if token.starts_with("--") {
+            if let Some((key, value)) = token.split_once('=') {
+                args.push(key.to_string());
+                args.push(value.to_string());
+                continue;
+            }
+        }
+        args.push(token);
+    }
+    let mut path = "runner.json".to_string();
+    if let Some(i) = args.iter().position(|s| s == "--config") {
+        if !safe(arg(&args, i + 1)) || arg(&args, i + 1).starts_with('-') { return Err(usage("")); }
+        args.remove(i);
+        path = args.remove(i);
+    }
+    let cmd = arg(&args, 0);
+    if cmd == "help" || args.iter().any(|a| a == "--help" || a == "-h") {
+        let next = if cmd == "help" { arg(&args, 1) } else { cmd };
+        if matches!(next, "" | "-h" | "--help") { return Ok(Json::Text(format!("{HELP}\n"))); }
+        return Ok(Json::Text(format!("Usage: tico-runner [--config CONFIG] {}\n", syntax(next))));
+    }
+    if !accepts(&args) || args.iter().any(|s| s == "--config") { return Err(usage(cmd)); }
     let root = std::env::current_dir().map_err(|_| "test root unavailable".to_string())?;
     if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
         !root.to_string_lossy().starts_with("/tmp/runner-rattle-") {
         return Err("run via supervisor.py in a disposable synthetic workspace".to_string());
     }
-    let mut path = "runner.json".to_string();
-    if let Some(i) = args.iter().position(|s| s == "--config") {
-        if !safe(arg(&args, i + 1)) { return Err("invalid config name".to_string()); }
-        args.remove(i);
-        path = args.remove(i);
+    if cmd == "flight" && !flag(&args, "--dir").is_empty() {
+        let folder = flag(&args, "--dir");
+        if !safe(folder) || !fixture_folder(folder) { return Err(usage(cmd)); }
+        return crate::flight::summary(&Json::new(), &args[1..]).map(Json::Text).map_err(|_| usage(cmd));
     }
-    let cmd = arg(&args, 0);
     if cmd == "enroll" { return simulate(&path, &args); }
     let mut config = read(&path)?;
     if !safe(config.get("runner_id").text()) ||
@@ -212,7 +290,7 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
         return Err("expected a test registration".to_string());
     }
     match cmd {
-        "flight" => crate::flight::summary(&config, &args[1..]).map(Json::Text),
+        "flight" => crate::flight::summary(&config, &args[1..]).map(Json::Text).map_err(|_| usage(cmd)),
         "git-credential" => {
             let mut query = String::new();
             loop {
@@ -236,9 +314,10 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
                 "status" => return crate::integrations::command(&config, &args),
                 _ => return Err("expected screen on, off or status".to_string()),
             }
-            let mut out = Json::new();
-            out.set("screen", Json::string(if config.get("screen").flag() { "on" } else { "off" }));
-            out.set("set_by", Json::string(if config.has("screen") { "runner.json" } else { "default" }));
+            let mut out = crate::integrations::command(&config, &args)?;
+            if out.get("set_by").text() == "TICO_SCREEN" {
+                out.set("note", Json::string("TICO_SCREEN takes precedence over this setting"));
+            }
             Ok(out)
         }
         "run" => engine::run(config),

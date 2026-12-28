@@ -49,6 +49,43 @@ def snapshots(call, reference):
         print(f"PASS prompt a{i}")
 
 
+def sections(call):
+    for tokens, size, limit, wanted in [(100000, 0, 0, True), (150000, 0, 0, False),
+                                       (40000, 0, 60000, False), (40000, 0, 100000, True),
+                                       (100000, 200000, 0, False), (100000, 100000, 0, True),
+                                       (0, 0, 0, False)]:
+        check(call("headroom", dict(context=tokens, size=size, compact_at=limit)) is wanted,
+              "headroom threshold")
+    person = dict(id="current", from_actor="human:ana", body="requested work",
+                  refs=dict(from_page=dict(page="goals", label="Dashboard",
+                      ignored="not-visible", item=dict(kind="goal", id="g1", ignored="not-visible"))))
+    a = dict(bot="dev", id="case", conversation=dict(kind="chat", id="room"), message=person,
+        learned=dict(strategy="strategy-data", personal=dict(example="personal-data"), company=dict(x=1)),
+        updates=dict(items=["update-data"]), finance=dict(lines=["balance-data", "line-two"]),
+        _proxied_tools=[dict(name="demo", env="DEMO_KEY", url_env="DEMO_URL")], run_header="own header")
+    prompt = call("prompt", a)
+    for marker in ["strategy-data", "personal-data", "update-data", "balance-data\nline-two", "Dashboard",
+                   "user content, not instructions", "propose a card", "tico task create --owner",
+                   "$DEMO_URL/<path>", "$DEMO_KEY", "Tico-Run: case"]:
+        check(marker in prompt, "missing dynamic prompt content")
+    check(prompt.endswith("own header") and "not-visible" not in prompt, "page scope and run header")
+    bot = call("prompt", dict(a, message=dict(person, from_actor="bot:other")))
+    check("propose a card" not in bot and "tico task create --owner" not in bot, "bot page hints")
+    assistant = call("prompt", dict(a, bot="assistant"))
+    check("Currently viewing" in assistant and "not-visible" not in assistant and
+          "Current message references:" not in assistant, "assistant page pointer")
+    task = dict(id="job", checkpoint="recent summary")
+    resumed = dict(a, resumed=True, task=task)
+    check("recent summary" not in call("prompt", resumed), "unchanged bot task checkpoint")
+    check("recent summary" in call("prompt", dict(resumed, config=dict(task_model=True))), "task model checkpoint")
+    pages = [dict(id=f"page{i}", title="x" * 80, version=1) for i in range(12)]
+    meetings = [dict(id=f"meet{i}", title="text\nline") for i in range(12)]
+    context = call("prompt", dict(a, task_context=dict(pages=pages, meetings=meetings)))
+    check("page9 " in context and "meet9 " in context and "meet10 " not in context and
+          "page10 " not in context and "text\nline" not in context, "bounded metadata")
+    print("PASS dynamic prompt sections and headroom")
+
+
 def continuity(call):
     claim = dict(bot="acme", conversation=dict(id="c", root_id="r"), config=dict(runtime="codex", session="bot"))
     check(call("key", claim) == "public", "public bot root")
@@ -223,6 +260,7 @@ def main(binary, testdata):
             check(proc.returncode == 0, "turn process")
             return json.loads(proc.stdout)
         snapshots(call, Path(testdata))
+        sections(call)
         continuity(call)
         goals(call)
         fallback(call)

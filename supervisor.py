@@ -95,7 +95,7 @@ def launch(root, cwd, script, args, env, record):
     # temporary signal mask belongs only to this thread across spawn.
     status = -1
     if record:
-        status = os.open(root / "fixture-reap.status",
+        status = os.open(record,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     read, notify = os.pipe() if script.name == "job.py" else (-1, -1)
     old = signal.pthread_sigmask(signal.SIG_BLOCK, child_reaper.MASK)
@@ -107,6 +107,7 @@ def launch(root, cwd, script, args, env, record):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             text=True, encoding="utf8", errors="replace")
         proc.subreaper = True
+        proc.can_keep = bool(record)
         if notify >= 0:
             os.close(notify)
             notify = -1
@@ -342,7 +343,17 @@ class Processes:
                            TMPDIR=str(cwd.parent / "tmp"), OUT=str(cwd.parent / "out"))
             if self.reaping and (key != "fixture-reap" or req["provider"] != "claude"):
                 raise ValueError("expected fake Claude")
-            proc = launch(self.root, cwd, script, req["args"], env, self.reaping)
+            record = self.root / "fixture-reap.status" if self.reaping else None
+            if "watch_directory" in req:
+                folder = req["watch_directory"]
+                if (self.reaping or req["provider"] != "claude" or
+                        not re.fullmatch(r"turn-[a-zA-Z0-9._-]{1,200}", key) or
+                        not re.fullmatch(r"state-[a-zA-Z0-9._-]{1,220}", folder) or
+                        below(self.root, folder) != self.root / folder):
+                    raise ValueError("invalid synthetic watch")
+                record = self.root / folder / ("watch-" + key[5:] + ".status")
+                env.update(TICO_FIXTURE_WATCH_DIR=folder, TICO_FIXTURE_WATCH_ID=key[5:])
+            proc = launch(self.root, cwd, script, req["args"], env, record)
             self.live[key] = proc
             self.pipes[key] = Pipes(proc)
             threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
@@ -356,7 +367,7 @@ class Processes:
         elif op == "signal":
             if key in self.live:
                 signals = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGUSR2}
-                if self.reaping:
+                if self.live[key].can_keep:
                     signals["KEEP"] = signal.SIGUSR1
                 self.live[key].send_signal(signals[req["signal"]])
         else:

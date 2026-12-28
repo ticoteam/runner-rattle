@@ -1,0 +1,147 @@
+//! Synthetic Claude usage windows and reset options. Grant identifiers
+//! remain local. All comparisons use UTC seconds on the 1970–2099 clock.
+use super::{Json, report::{ordinary, stamp}};
+
+fn timestamp(value: &str) -> Option<u64> {
+    if !value.is_ascii() || value.len() < 20 || value.len() > 40 { return None; }
+    for (i, byte) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {
+        if value.as_bytes()[i] != byte { return None; }
+    }
+    let number = |s: &str| {
+        if s.bytes().all(|c| c.is_ascii_digit()) { s.parse::<u64>().ok() } else { None }
+    };
+    let year = number(&value[..4])?;
+    let month = number(&value[5..7])?;
+    let day = number(&value[8..10])?;
+    let hour = number(&value[11..13])?;
+    let minute = number(&value[14..16])?;
+    let second = number(&value[17..19])?;
+    if !(1970..2100).contains(&year) || !(1..=12).contains(&month) ||
+        day == 0 || hour >= 24 || minute >= 60 || second >= 60 { return None; }
+    let feb = if year % 4 == 0 { 29 } else { 28 };
+    let days = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day > days[(month - 1) as usize] { return None; }
+    let mut elapsed = (year - 1970) * 365 + (year - 1969) / 4 + day - 1;
+    for n in &days[..(month - 1) as usize] { elapsed += *n; }
+    let mut seconds = ((elapsed * 24 + hour) * 60 + minute) * 60 + second;
+    let mut tail = &value[19..];
+    if let Some(fraction) = tail.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 { return None; }
+        tail = &fraction[digits..];
+    }
+    if tail != "Z" {
+        if tail.len() != 6 || &tail[3..4] != ":" { return None; }
+        let hours = number(&tail[1..3])?;
+        let mins = number(&tail[4..])?;
+        if hours >= 24 || mins >= 60 { return None; }
+        let offset = (hours * 60 + mins) * 60;
+        match tail.as_bytes()[0] {
+            b'-' => seconds += offset,
+            b'+' if seconds >= offset => seconds -= offset,
+            _ => return None,
+        }
+    }
+    if seconds < 4_102_444_800 { Some(seconds) } else { None }
+}
+
+fn kind(row: &Json) -> usize {
+    if row.get("gives_back_weekly").flag() { return 2; }
+    match row.get("type").text() {
+        "session" => 0,
+        "weekly" => 1,
+        "full" => 3,
+        _ => {
+            let windows = row.get("clears").list();
+            let count = windows.iter().filter(|v| v.text() == "five_hour").count();
+            if windows.is_empty() { 3 } else if count == 0 { 1 }
+            else if count == windows.len() { 0 } else { 3 }
+        }
+    }
+}
+
+fn expiry(seconds: u64) -> Json {
+    stamp(seconds).map(Json::Text).unwrap_or(Json::Null)
+}
+
+fn credits(block: &Json, now: u64) -> Json {
+    if !block.get("eligible").flag() { return Json::Null; }
+    let mut rows: Vec<(usize, u64, u64)> = Vec::new();
+    let mut next = None;
+    let mut total = 0;
+    for grant in block.get("grants").list().iter().take(100) {
+        let id = grant.get("id").text();
+        let count = grant.get("resets_left").number().min(1000);
+        if id.is_empty() || id.len() > 40 || !id.bytes().all(|c| c.is_ascii_lowercase() ||
+            c.is_ascii_digit() || c == b'-' || c == b'_') || !grant.get("usable_now").flag() ||
+            grant.get("paused").flag() || count == 0 { continue; }
+        let at = match grant.get("ends_at") {
+            Json::Null => u64::MAX,
+            Json::Text(value) => {
+                let Some(t) = timestamp(value) else { continue };
+                if t <= now { continue; }
+                t
+            }
+            _ => continue,
+        };
+        if id == block.get("next_grant_id").text() { next = Some(at); }
+        let index = kind(grant);
+        total += count;
+        if let Some(row) = rows.iter_mut().find(|r| r.0 == index && r.1 == at) { row.2 += count; }
+        else { rows.push((index, at, count)); }
+    }
+    let Some(next) = next else { return Json::Null };
+    rows.sort();
+    let mut options = Vec::new();
+    for (index, end, count) in rows {
+        let mut row = Json::new();
+        row.set("kind", Json::string(["session", "weekly", "fable", "full"][index]));
+        row.set("expires_at", expiry(end));
+        row.set("count", Json::uint(count));
+        options.push(row);
+    }
+    let mut result = Json::new();
+    result.set("available", Json::uint(total));
+    result.set("next_expires_at", expiry(next));
+    result.set("options", Json::List(options));
+    result
+}
+
+fn window(value: &Json) -> Option<Json> {
+    let raw = if value.has("utilization") { value.get("utilization") } else { value.get("percent") };
+    let Json::Num(text) = raw else { return None };
+    let amount = text.parse::<f64>().ok()?;
+    if !amount.is_finite() { return None; }
+    timestamp(value.get("resets_at").text())?;
+    let mut row = Json::new();
+    row.set("resets_at", value.get("resets_at").clone());
+    row.set("used_percent", if amount < 0.0 { Json::uint(0) } else if amount > 100.0 {
+        Json::uint(100)
+    } else { raw.clone() });
+    Some(row)
+}
+
+pub fn usage(data: &Json, now: u64) -> Json {
+    let mut result = Json::new();
+    let Some(week) = window(data.get("seven_day")) else {
+        result.set("state", Json::string("failed"));
+        return result;
+    };
+    result.set("weekly", week);
+    result.set("state", Json::string("succeeded"));
+    if let Some(five) = window(data.get("five_hour")) { result.set("five_hour", five); }
+    let mut models = Vec::new();
+    for item in data.get("limits").list() {
+        let name = item.get("scope").get("model").get("display_name").text();
+        if name.is_empty() || name.len() > 80 || !ordinary(name) || name.chars().any(char::is_control) { continue; }
+        if !result.has("scoped_model") { result.set("scoped_model", Json::string(name)); }
+        if matches!(item.get("is_active"), Json::Flag(false)) { continue; }
+        let Some(mut model) = window(item) else { continue };
+        model.set("model", Json::string(name));
+        models.push(model);
+        if models.len() == 10 { break; }
+    }
+    result.set("models", Json::List(models));
+    result.set("reset_credits", credits(data.get("cedar_ember"), now));
+    result
+}

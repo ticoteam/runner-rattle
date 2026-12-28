@@ -1,0 +1,38 @@
+use super::Json;
+use std::collections::VecDeque;
+
+// Simulate a breadth-first pass over already pinned identities. A replacement
+// is a different inode. A symlink never grants traversal of its children.
+pub(super) fn plan(input: &Json) -> Json {
+    let limit = if input.has("limit") { input.get("limit").number().min(20_000) } else { 20_000 };
+    let mut waiting = VecDeque::new();
+    for root in input.get("roots").list() { waiting.push_back((root, 0u64)); }
+    let mut seen = Vec::new();
+    let mut accepted = Vec::new();
+    let mut refused = Vec::new();
+    let mut pending = Vec::new();
+    let mut visits = 0;
+    while let Some((node, depth)) = waiting.pop_front() {
+        let id = node.get("inode").number();
+        if seen.contains(&id) { continue; }
+        seen.push(id);
+        if visits >= limit { pending.push(Json::uint(id)); continue; }
+        visits += 1;
+        let kind = node.get("kind").text();
+        if depth > 64 || id == 0 || !matches!(kind, "file" | "directory")
+            || (kind == "file" && node.get("links").number() > 1)
+            || node.get("ancestor_link").flag() || node.get("unreadable").flag() {
+            refused.push(Json::uint(id));
+            continue;
+        }
+        if node.get("owner").text() == "supervisor" { accepted.push(Json::uint(id)); }
+        if kind == "directory" {
+            for entry in node.get("entries").list() { waiting.push_back((entry, depth + 1)); }
+        }
+    }
+    let mut out = Json::new();
+    out.set("adopted", Json::List(accepted));
+    out.set("refused", Json::List(refused));
+    out.set("pending", Json::List(pending));
+    out
+}

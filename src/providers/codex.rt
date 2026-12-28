@@ -46,7 +46,13 @@ fn begin_prompt(h: &mut Host, out: &mut Vec<Json>) {
     }
     let mut args = policy(h);
     args.set("threadId", s(&h.thread));
-    args.set("input", if h.prompt.is_empty() { Json::List(Vec::new()) } else { input(&h.prompt) });
+    let split = h.keeps_context && !h.instructions.is_empty() && !h.turn_text.is_empty() &&
+        matches!(h.goal.get("action").text(), "" | "continue" | "task");
+    let prompt = if split {
+        args.set("additionalContext", context::entries(&h.instructions));
+        &h.turn_text
+    } else { &h.prompt };
+    args.set("input", if prompt.is_empty() { Json::List(Vec::new()) } else { input(prompt) });
     args.set("summary", s("auto"));
     args.set("sandboxPolicy", tag("type", "dangerFullAccess"));
     if !h.effort.is_empty() { args.set("effort", s(&h.effort)); }
@@ -101,6 +107,7 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     match h.waiting.as_str() {
         "initialize" | "skills/extraRoots/set" => {
             if h.waiting == "initialize" {
+                h.keeps_context = context::retained(result.get("userAgent").text());
                 send(out, rpc("initialized", Json::new(), 0));
                 let dir = h.config.get("skills_dir").text();
                 if !dir.is_empty() {
@@ -155,13 +162,17 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     }
 }
 
-fn respond(out: &mut Vec<Json>, frame: &Json) {
+fn respond(h: &Host, out: &mut Vec<Json>, frame: &Json) {
     let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", frame.get("id").clone())]);
     let method = frame.get("method").text();
     let result = match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => tag("decision", "decline"),
         "item/permissions/requestApproval" => obj(vec![("permissions", Json::new()), ("scope", s("turn"))]),
-        "mcpServer/elicitation/request" => tag("action", "cancel"),
+        "execCommandApproval" | "applyPatchApproval" => {
+            let refusal = tag("rejection", "Not available in this fixture.");
+            obj(vec![("decision", obj(vec![("denied", refusal)]))])
+        }
+        "mcpServer/elicitation/request" => permissions::form(h, frame.get("params")),
         "item/tool/requestUserInput" => obj(vec![("answers", Json::new())]),
         "item/tool/call" => {
             let text = obj(vec![("type", s("inputText")), ("text", s("Tico registered no dynamic tools."))]);
@@ -400,7 +411,7 @@ fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let method = frame.get("method").text();
     if method.is_empty() { response(h, out, frame); return; }
-    if !null(frame.get("id")) { respond(out, frame); return; }
+    if !null(frame.get("id")) { respond(h, out, frame); return; }
     let p = frame.get("params");
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();

@@ -55,6 +55,37 @@ def identity():
     assert ambiguous["state"] == "unavailable" and failed["state"] == "failed"
 
 
+def claude_usage():
+    # A single turn has a plan window and individual model limits.
+    window = dict(utilization=57.5, resets_at="2024-01-04T00:00:00Z")
+    model = dict(percent=101, resets_at=window["resets_at"], scope=dict(model=dict(display_name="Model B")))
+    first = dict(model, is_active=False, scope=dict(model=dict(display_name="Model A")))
+    weekly = dict(id="item_1", usable_now=True, resets_left=600, type="weekly",
+                  ends_at="2024-01-06T00:00:00+02:00")
+    grants = [weekly, dict(weekly, id="item_2", resets_left=2000), dict(weekly, id="item_3", ends_at=None),
+              dict(weekly, id="item_4", ends_at="2024-01-01T00:00:00Z"),
+              dict(weekly, id="item_5", ends_at="2024-02-30T00:00:00Z"),
+              dict(weekly, id="item_6", ends_at="2024-01-0١T00:00:00Z"),
+              dict(weekly, id="item_7", paused=True), dict(weekly, id="item_8", usable_now=False),
+              dict(weekly, id="item_9", type="session", resets_left=1)]
+    block = dict(eligible=True, next_grant_id="item_1", grants=grants)
+    data = dict(op="weekly", synthetic=True, seven_day=window, limits=[first, model], cedar_ember=block)
+    many = [dict(weekly, id=f"item_{day}", ends_at=f"2024-01-{day:02d}T00:00:00Z", resets_left=1)
+            for day in range(2, 23)]
+    states = run(data, dict(data, cedar_ember=dict(block, next_grant_id="item_7")),
+                 dict(data, cedar_ember=dict(block, grants=many, next_grant_id="item_2")),
+                 dict(data, seven_day=None))
+    got, paused, grouped, failed = (s["actions"][0] for s in states)
+    assert got["weekly"]["used_percent"] == 57.5 and got["scoped_model"] == "Model A"
+    assert len(got["models"]) == 1 and got["models"][0]["used_percent"] == 100
+    assert got["models"][0]["model"] == "Model B" and "item_" not in json.dumps(got)
+    credits = got["reset_credits"]
+    assert credits["available"] == 2201 and credits["next_expires_at"] == "2024-01-05T22:00:00+00:00"
+    assert [g["count"] for g in credits["options"]] == [1, 1600, 600]
+    assert paused["reset_credits"] is None and failed["state"] == "failed"
+    assert grouped["reset_credits"]["available"] == len(grouped["reset_credits"]["options"]) == 21
+
+
 def session():
     child = "svc-auth-1"
     opening = [tick, answer("logins", dict(logins=[login])), tick]
@@ -162,7 +193,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.headers_seen.append((self.command, self.path, self.headers))
-        if self.path.endswith("/runner-logins"):
+        if self.path.endswith("/runners/assignments") and self.server.doctor:
+            self.reply([dict(bot="test", state="active", runner_id="registration",
+                             config=dict(runtime="codex", harness="unsupported"))])
+        elif self.path.endswith("/runner-logins"):
             self.reply({"logins": [login]})
         elif self.path.endswith("/runner-subscription-refreshes"):
             self.reply({"refreshes": [dict(login, id="read", profile="other")]})
@@ -193,6 +227,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.endswith("/attempts/holder/complete"):
             self.reply({})
             completed.set()
+        elif self.path.endswith("/runners/heartbeat"):
+            runtime = data["readiness"]["runtimes"]["codex"]
+            self.server.reports.append(runtime)
+            if "weekly" in runtime or "key" in runtime:
+                field = "weekly" if "weekly" in runtime else "key"
+                path = "body.readiness.StructuredReadiness.runtimes.codex."
+                self.reply(dict(error=dict(detail=path + field + ": Extra input")), 422)
+                return
+            self.reply({})
         elif self.path.endswith("/runner-logins/fixture/report"):
             self.reply({"state": data["state"]})
         elif self.path.endswith("/runner-claude-logins"):
@@ -247,6 +290,36 @@ def registration(root, cmd, url):
     assert (folder / "claude").stat().st_mode & 0o777 == 0o700
     (folder.parent / "link").symlink_to(folder, target_is_directory=True)
     call("modern", "profile", "add", "link", ok=False)
+    result = subprocess.run([*cmd, "--config", "modern.json", "doctor"], text=True,
+                            capture_output=True, timeout=10)
+    assert result.returncode == 1
+    output = json.loads(result.stdout)
+    assert output["credentials_directory"] == "bots/secrets"
+    assert output["checks"] == [output["readiness"]["bots"]["test"]]
+    assert not output["checks"][0]["ready"] and output["checks"][0]["problems"]
+
+
+def commands(root, cmd):
+    (root / "timings").mkdir()
+    summary = subprocess.run([*cmd, "--config=unset.json", "flight", "summary",
+                              "--dir=timings", "--since=90s"], text=True,
+                             capture_output=True, timeout=10, check=True)
+    assert summary.stdout.startswith("No flight file")
+    for args in [["--config=x.json", "adopt"], ["--config", "a", "--config", "b", "run"],
+                 ["status", "--unrecognized"], ["run", "extra"], ["profile", "list", "unknown"],
+                 ["adopt", "--team", "a", "--team", "b"], ["screen", "enabled"],
+                 ["flight", "summary", "--dir=timings", "--since=-1m"],
+                 ["enroll", "--label", "demo", "--projects", "bots"], []]:
+        proc = subprocess.run([*cmd, *args], text=True, capture_output=True, timeout=10)
+        assert proc.returncode == 2 and "usage:" in proc.stderr and not proc.stdout
+    for args, expected in [(["--help"], "--config"), (["help", "profile"], "login"),
+                           (["flight", "summary", "-h"], "--since"),
+                           (["profile", "add", "--help"], "--share-operator")]:
+        result = subprocess.run([binary, *args], text=True, capture_output=True, timeout=10, check=True)
+        assert expected in result.stdout
+    result = subprocess.run([*cmd, "status", "--config=modern.json"], text=True, capture_output=True,
+                            timeout=10, check=True)
+    assert json.loads(result.stdout)["runner_id"] == "registration"
 
 
 def headers(records):
@@ -286,16 +359,23 @@ for line in sys.stdin:
 """)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.claimed = False
+        hub.doctor = True
         hub.headers_seen = []
         hub.release = root / "fake" / "release"
         hub.observed = []
+        hub.reports = []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         settings = dict(config, runner_id="sim", projects_dir="bots", url=f"http://127.0.0.1:{hub.server_port}",
                         profiles=dict(demo=dict(dir="profiles/demo")), default_profile="demo")
+        runtime = dict(config["runtimes"]["codex"], **account)
+        runtime.update(usage, key=dict(name="DEMO_API_KEY", source="computer", extra="omit-this"))
+        settings["runtimes"] = {"codex": runtime}
         (root / "runner.json").write_text(json.dumps(settings))
         cmd = [sys.executable, supervisor, "--root", root, "--binary", binary]
         registration(root, cmd, settings["url"])
+        hub.doctor = False
+        commands(root, cmd)
         output = subprocess.run([*cmd, "profile", "login", "demo", "codex"], text=True,
                                 capture_output=True, timeout=12, check=True)
         assert json.loads(output.stdout)["signed_in"] and "omit-this" not in output.stdout
@@ -303,6 +383,11 @@ for line in sys.stdin:
         try:
             assert done.wait(10)
             assert completed.wait(12) and released.wait(5)
+            initial, reduced, accepted = hub.reports[:3]
+            assert "weekly" in initial and "five_hour" in initial
+            assert "weekly" not in reduced and "five_hour" not in reduced
+            assert reduced["key"] == dict(name="DEMO_API_KEY", source="computer")
+            assert "key" not in accepted and accepted["account"] == initial["account"]
             assert [row[0]["revision"] for row in hub.observed if row] == [3, 4]
             end = time.monotonic() + 5
             while time.monotonic() < end:
@@ -324,6 +409,7 @@ for line in sys.stdin:
 
 
 identity()
+claude_usage()
 session()
 plans()
 stale_reads()

@@ -54,6 +54,8 @@ At 12:22 UTC I added five Codex compaction replays. The host waits for both the 
 
 At 12:30 UTC I added `tests/providers/restart.py`. It seeds synthetic SQLite sessions and checks supervised interactions for a transient resume failure, a repeated refusal, a missing thread, Codex, Claude and Pi compaction, failed compaction, an unavailable replacement and a required continuation whose provider no longer has the original thread. The previous mapping remains until the next thread is confirmed. These tests use fixed reason labels. Only the named failure classes and tested protocol orders are covered.
 
+[Diagnostic run 52295419735](https://github.com/ticoteam/runner-rattle/actions/runs/52295419735) passed the nine session recovery cases. At 12:36 UTC I added Codex context negotiation to `providers/context.rt` and the supervised prompt tests described in [turn.md](turn.md). Four direct replays cover unversioned, 0.170, 0.171 and 1.0 servers. Ordered application entries preserve every byte across UTF-8 splits at the 4000-byte limit.
+
 The file `ci/mappings/providers.json` associates selected pinned reference tests with reviewed substitute scenarios. Each entry describes partial coverage. Direct replays check host-level behavior. A match to a replay alone leaves the corresponding engine integration open.
 
 ### Remaining gaps

@@ -490,6 +490,64 @@ def codex_compact(program, case):
         compare([e["kind"] for e in host.events if e["kind"].startswith("turn_")], [want], "compact outcome")
 
 
+def codex_context(program, version):
+    instructions = "Rule\n\n" + "☂" * 2200 + "\n" + "item " * 9000
+    question = "Requested work"
+    full = instructions + "\n\n" + question
+    with fake(program, "codex") as host:
+        host.send("turn", prompt=full, turn_text=question, instructions=instructions)
+        host.ack("initialize", userAgent="tico-keeper/" + version + " (synthetic)" if version else "")
+        host.ack("thread/start", thread=dict(id="test"))
+        params = host.frames[-1]["params"]
+        if version in ("0.170.2", ""):
+            check("additionalContext" not in params and params["input"][0]["text"] == full, "inline context")
+            return
+        entries = params["additionalContext"]
+        check(len(entries) > 10 and list(entries) == sorted(entries), "ordered instruction keys")
+        check(all(k.startswith("tico_instructions_") and v["kind"] == "application" and
+                  len(v["value"].encode()) <= 4000 for k, v in entries.items()), "instruction limits")
+        check("".join(v["value"] for v in entries.values()) == instructions, "context split lost bytes")
+        check(params["input"][0]["text"] == question, "context duplicated")
+
+
+def claude_meter(program, case):
+    prior = dict(inputTokens=1000, cacheReadInputTokens=100, cacheCreationInputTokens=10, outputTokens=30)
+    snapshot = dict(totalCostUSD=1.5, modelUsage=dict(sample=prior))
+    params = {}
+    if case in ("resumed", "fork", "unknown", "decreased", "compact"):
+        params["fork_from" if case == "fork" else "session_id"] = "before"
+        if case != "unknown":
+            params["synthetic_cost_state"] = snapshot
+    with fake(program, "claude", **params) as host:
+        host.send("turn", prompt="/compact" if case == "compact" else "hello")
+        usage = dict(input_tokens=2, cache_read_input_tokens=7, cache_creation_input_tokens=3,
+                     output_tokens=5, cache_creation=dict(ephemeral_1h_input_tokens=2))
+        observed = dict(inputTokens=1002, cacheReadInputTokens=107, cacheCreationInputTokens=13, outputTokens=35)
+        if case == "decreased":
+            observed["outputTokens"] = 1
+        if case == "cut":
+            host.incoming(dict(type="stream_event", event=dict(type="message_start",
+                              message=dict(id="i1", usage=usage))))
+            host.incoming(dict(type="result", result="", usage={}, queued_turn_count=1))
+        host.incoming(dict(type="result", result="ok", total_cost_usd=1.75,
+                           usage={} if case == "compact" else usage, modelUsage=dict(sample=observed)))
+        if case == "unsettled":
+            host.incoming(dict(type="stream_event", event=dict(type="message_start",
+                              message=dict(id="i2", usage=usage))))
+            host.incoming(dict(type="stream_event", event=dict(type="message_delta", usage=dict(output_tokens=6))))
+        host.send("exit", code=0)
+        token, = [e for e in host.events if e["kind"] == "tokens"]
+        details = token["usage"]
+        count = 2 if case in ("cut", "unsettled") else 1
+        compare([details["input"], details["cached"], details["cache_write"], details["output"]],
+                [12 * count, 7 * count, 3 * count, 5 * count + int(case == "unsettled")], "meter counts")
+        cost = (None if case in ("unknown", "decreased", "unsettled") else
+                0.25 if case in ("fork", "resumed", "compact") else 1.75)
+        compare(token["cost_usd"], cost, "incremental cost")
+        compare(details.get("cache_write_1h"), None if case in ("cut", "unsettled", "compact") else 2,
+                "cache write split")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -500,6 +558,10 @@ def main(program, fixtures=None):
     cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
     cases += [("codex/compact/" + k, codex_compact, k) for k in
               ("early", "item", "interrupted", "timeout", "exit")]
+    cases += [("codex/context/" + (k or "unknown"), codex_context, k) for k in
+              ("", "0.170.2", "0.171.0", "1.0.0")]
+    cases += [("claude/meter/" + k, claude_meter, k) for k in
+              ("new", "resumed", "fork", "unknown", "decreased", "unsettled", "cut", "compact")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

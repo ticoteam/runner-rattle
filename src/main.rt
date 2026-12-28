@@ -19,6 +19,9 @@ mod disk;
 mod state;
 mod repositories;
 mod reap;
+mod afterwatch;
+mod health;
+mod isolation;
 pub mod accounts;
 pub mod events;
 
@@ -43,6 +46,8 @@ fn main() {
         "--lifecycle" => lines(lifecycle::request),
         "--services" => lines(services::request),
         "--accounts" => lines(accounts::request),
+        "--health" => lines(health::request),
+        "--isolation" => lines(isolation::request),
         "--reap" => std::process::exit(reap::command(&args[1..])),
         "--repositories" => lines(repositories::request),
         "--repositories-git" => println!("{}", repositories::fixture().stringify()),
@@ -59,7 +64,7 @@ fn main() {
         "--version" | "-V" => println!("tico-runner 0.5.4"),
         "--release" => println!("dev"),
         "--build-id" => println!("{}", env!("TICO_BUILD_ID")),
-        "--help" | "-h" => println!("tico-runner [--config runner.json] run|status|doctor|adopt|enroll|profile|worktree|screen|flight|git-credential\nSynthetic development fixtures only. Use supervisor.py."),
+        "--help" | "-h" => println!("{}", cli::HELP),
         _ => match cli::command(args) {
             Ok(Json::Text(text)) => print!("{}", text),
             Ok(output) => {
@@ -69,6 +74,10 @@ fn main() {
                 }
             }
             Err(error) => {
+                if error.starts_with("usage: ") {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
                 eprintln!("tico-runner: {error}");
                 std::process::exit(1);
             }

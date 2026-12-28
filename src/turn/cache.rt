@@ -1,0 +1,151 @@
+//! Fingerprints for synthetic prompt inputs. Save digests alone after a
+//! successful turn. Never infer a section's role by matching its contents.
+// SPDX-License-Identifier: Apache-2.0
+// The restore notice and task reminder are adapted from runner-rs/src/prompt.rs
+// at ticoteam/tico c4cf6bd113. See LICENSE.
+use super::{context, sessions, skills, text, yes, Json};
+
+const RESTORE: &str = "Your context was compacted during this turn; here again is what this turn's prompt left out because you already had it.";
+
+pub fn room(tokens: u64, bytes: u64, limit: u64) -> bool {
+    let threshold = if limit > 0 { limit } else { 250000 };
+    tokens > 0 && tokens.saturating_add(bytes / 4).saturating_mul(10) < threshold.saturating_mul(6)
+}
+
+fn digest(body: &str) -> String {
+    if body.trim().is_empty() || body.len() > 65536 { return String::new(); }
+    skills::digest(body).unwrap_or_default()
+}
+
+fn fingerprint(parts: &context::Sections, group: &[usize], salt: &str) -> String {
+    if group.is_empty() || salt.is_empty() { return String::new(); }
+    let mut list = vec![Json::string(salt)];
+    for i in group { list.push(Json::string(&parts.parts[*i])); }
+    digest(&Json::List(list).stringify())
+}
+
+#[derive(Default)]
+pub struct Cache {
+    pub instructions: String,
+    pub turn_text: String,
+    pub restore: String,
+    pub restored: bool,
+    pub compacted: bool,
+    pub tokens: u64,
+    pub report: Option<Json>,
+    pub metadata: Option<Json>,
+}
+
+impl Cache {
+    pub fn prepare(&mut self, original: &Json, dir: &str, session: &str) -> String {
+        *self = Cache::default();
+        let refs = original.get("message").get("refs");
+        if !original.has("message") || yes(refs.get("command")) || yes(refs.get("goal_action")) {
+            return super::prompt(original);
+        }
+        let cfg = original.get("config");
+        let supported = matches!(text(cfg, "runtime"), "pi" | "claude" | "claude-code" | "claude_code");
+        let remember = supported && sessions::reusable(original) && !yes(cfg.get("stateless"));
+        let mut a = original.clone();
+        a.remove("seen_notes");
+        a.set("_repo_rules_changed", Json::Flag(true));
+        let full = super::prompt(&a);
+        let mut old = Json::new();
+        if remember && !session.is_empty() && !yes(a.get("_side_ran")) && !yes(a.get("compact_first")) {
+            let prior = sessions::record(&a, dir);
+            let count = prior.get("context").number();
+            if text(&prior, "session") == session && !prior.get("interrupted").flag() &&
+                room(count, full.len() as u64, cfg.get("compact_at").number()) {
+                old = prior;
+            }
+        }
+        let mut held = Vec::new();
+        let mut seen = Json::new();
+        let mut notes = Json::new();
+        let mut meta = Json::new();
+        for key in ["pipeline", "stage"] {
+            let body = text(a.get("pipeline_notes"), key);
+            let hash = if remember { digest(body) } else { String::new() };
+            let last = text(&old, key);
+            let disposition = if body.trim().is_empty() {
+                if last.is_empty() { continue; }
+                seen.set(key, Json::string("retired"));
+                "retracted"
+            } else if !hash.is_empty() && hash == last {
+                held.push(body.to_string());
+                seen.set(key, Json::string(body));
+                "held"
+            } else { "given" };
+            notes.set(key, Json::string(disposition));
+            meta.set(key, Json::Text(hash));
+        }
+        if !notes.fields().is_empty() { self.report = Some(notes); }
+        if !remember {
+            if matches!(text(cfg, "runtime"), "" | "codex") {
+                let plan = context::sections(&a);
+                let mut fixed = Vec::new();
+                let mut current = Vec::new();
+                let notice = text(&a, "session_notice");
+                if !notice.is_empty() { current.push(notice.to_string()); }
+                for (i, line) in plan.parts.iter().enumerate() {
+                    if plan.instructions.contains(&i) { fixed.push(line.clone()); }
+                    else { current.push(line.clone()); }
+                }
+                self.instructions = fixed.join("\n\n");
+                self.turn_text = current.join("\n\n");
+            }
+            return full;
+        }
+        a.set("seen_notes", seen);
+        let rules = text(&a, "_repo_rules").to_string();
+        let rules_digest = digest(&rules);
+        if !rules_digest.is_empty() && rules_digest == text(&old, "rules") {
+            a.set("_repo_rules_changed", Json::Flag(false));
+            held.push(rules);
+        }
+        meta.set("rules", Json::Text(rules_digest));
+        let layout = context::sections(&a);
+        // A missing fixture identity cannot establish unchanged instructions.
+        // No user checkout or real AGENTS.md is opened.
+        let guidance = text(&a, "fixture_guidance");
+        let key = if guidance.is_empty() { String::new() } else {
+            Json::List(vec![cfg.get("runtime").clone(), cfg.get("model").clone(), Json::string(guidance)]).stringify()
+        };
+        let standing = fingerprint(&layout, &layout.standing, &key);
+        let task = a.get("task");
+        let tid = text(task, "id");
+        let task_hash = fingerprint(&layout, &layout.task, tid);
+        let short = !standing.is_empty() && standing == text(&old, "standing");
+        let same_task = !task_hash.is_empty() && task_hash == text(&old, "task");
+        meta.set("standing", Json::Text(standing));
+        meta.set("task", Json::Text(task_hash));
+        self.metadata = Some(meta);
+        let mut parts = Vec::new();
+        for (index, body) in layout.parts.iter().enumerate() {
+            if short && layout.standing.contains(&index) {
+                if index == layout.standing[0] { parts.push(super::labels::STANDING_SEEN.to_string()); }
+                held.push(body.clone());
+            } else if same_task && layout.task.contains(&index) {
+                if index == layout.task[0] {
+                    parts.push(format!("Assigned task {tid}: {} (unchanged since your last turn; \u{60}tico task show {tid}\u{60} has it)", text(task, "title")));
+                }
+                held.push(body.clone());
+            } else { parts.push(body.clone()); }
+        }
+        if !held.is_empty() { self.restore = format!("{}\n\n{}", RESTORE, held.join("\n\n")); }
+        if !text(&a, "session_notice").is_empty() {
+            parts.insert(0, text(&a, "session_notice").to_string());
+        }
+        parts.join("\n\n")
+    }
+
+    pub fn reported(&self) -> Option<Json> {
+        let mut notes = self.report.clone()?;
+        if self.restored {
+            for key in ["pipeline", "stage"] {
+                if text(&notes, key) == "held" { notes.set(key, Json::string("given")); }
+            }
+        }
+        Some(notes)
+    }
+}

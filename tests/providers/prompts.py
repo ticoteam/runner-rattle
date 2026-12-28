@@ -1,0 +1,186 @@
+"""Synthetic prompt reuse. The test log contains only fixed labels."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = ("first", "again", "moved", "retired", "boundary", "fresh", "changed",
+         "near", "unknown", "older", "pi-first", "pi-again", "modern", "legacy")
+FIXTURE = r'''
+import json, sys, os
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+def read():
+    return json.loads(sys.stdin.readline())
+
+case = os.environ["TICO_FIXTURE_CASE"]
+if case in ("modern", "legacy"):
+    version = "0.172.0" if case == "modern" else "0.170.0"
+    send(id=read()["id"], result=dict(userAgent="tico-keeper/" + version))
+    assert read()["method"] == "initialized"
+    send(id=read()["id"], result=dict(thread=dict(id="demo")))
+    request = read()
+    data = request["params"]
+    question = data["input"][0]["text"]
+    fixed = "".join(item["value"] for item in data.get("additionalContext", {}).values())
+    assert ("an AI teammate at" in fixed) == (case == "modern")
+    assert ("an AI teammate at" in question) == (case == "legacy")
+    for label in ("Example", "pipeline-data", "body-" + case, "header-" + case, "balance-data"):
+        assert label in question and label not in fixed
+    send(id=request["id"], result=dict(turn=dict(id="one")))
+    send(method="turn/started", params=dict(threadId="demo", turn=dict(id="one")))
+    send(method="turn/completed", params=dict(threadId="demo", turn=dict(id="one", status="completed")))
+    sys.stdin.read()
+    sys.exit(0)
+pi = case.startswith("pi-")
+session = "stored-pi" if pi else "stored-claude"
+msg = read()["message"]
+text = msg if pi else msg["content"][0]["text"]
+if not pi:
+    send(type="system", subtype="init", session_id=session)
+else:
+    send(type="session", id=session)
+short = case in ("again", "moved", "retired", "boundary", "older", "pi-again")
+assert ("standing context of this conversation is unchanged" in text) == short
+assert ("pipeline-data" not in text) == (short or case == "changed")
+assert ("task show job" in text) == (short or case == "changed")
+assert ("stage-data" in text) == (case in ("first", "pi-first"))
+assert ("new-stage" in text) == (case == "moved")
+assert ("stage notes you were given" in text) == (case == "retired")
+assert ("repo-rules" not in text) == (short or case == "changed")
+assert text.endswith("header-" + case) and "body-" + case in text
+if case == "boundary":
+    for _ in range(2):
+        send(type="system", subtype="compact_boundary", session_id=session)
+        replay = read()
+        assert replay["priority"] == "next"
+        again = replay["message"]["content"][0]["text"]
+        assert "repo-rules" in again and "pipeline-data" in again and "body-" not in again
+
+tokens = 170000 if case == "changed" else 0 if case == "near" else 1000
+if pi:
+    send(type="message_end", message=dict(role="assistant", content="ok", usage=dict(input=tokens, output=1)))
+    send(type="agent_settled")
+else:
+    send(type="result", result="ok", usage=dict(input_tokens=tokens, output_tokens=1 if tokens else 0))
+sys.stdin.read()
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        raw = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.reply([])
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        server = self.server
+        if self.path.endswith("/claim"):
+            if server.index == len(CASES) or server.index != len(server.done):
+                self.reply({})
+                return
+            i = server.index
+            case = CASES[i]
+            server.index += 1
+            runtime = "pi" if case.startswith("pi-") else "claude"
+            if case in ("modern", "legacy"):
+                runtime = "codex"
+            notes = dict(pipeline="pipeline-data")
+            if case in ("first", "again", "pi-first", "pi-again"):
+                notes["stage"] = "stage-data"
+            elif case == "moved":
+                notes["stage"] = "new-stage"
+            claim = dict(id=case, bot="bot-" + runtime, config=dict(runtime=runtime),
+                         run_notes=case != "older", lease_seconds=90, pipeline_notes=notes,
+                         fixture_environment=dict(TICO_FIXTURE_CASE=case),
+                         fixture_guidance="rev-one" if i < 6 else "rev-two",
+                         _repo_rules="repo-rules", run_header="header-" + case, finance=dict(lines=["balance-data"]),
+                         message=dict(id="m-" + case, from_actor="human:tester", body="body-" + case),
+                         conversation=dict(id="room", kind="task"), task=dict(id="job", title="Example"))
+            self.reply(dict(attempt=claim))
+        elif self.path.endswith("/events"):
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        elif self.path.endswith("/complete"):
+            server.done[self.path.split("/")[-2]] = data
+            self.reply({})
+            if len(server.done) == len(CASES):
+                server.end.set()
+        elif self.path.endswith("/heartbeat"):
+            self.reply(dict(turns_at_once=1))
+        else:
+            self.reply({})
+
+
+def check(value, label):
+    if not value:
+        raise AssertionError(label)
+
+
+def run(root, binary, hub):
+    (root / "fake").mkdir()
+    for provider in ("pi", "claude", "codex"):
+        (root / "fake" / (provider + ".py")).write_text(FIXTURE)
+    cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="reuse", capacity=1,
+               projects_dir="projects", token="synthetic", keep_warm=False)
+    (root / "runner.json").write_text(json.dumps(cfg))
+    child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        check(hub.end.wait(50), f"prompt reuse blocked at case {hub.index}")
+        child.terminate()
+        check(child.wait(timeout=10) == 0, "prompt shutdown")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    for case in CASES:
+        row = hub.done[case]
+        check(row["outcome"] == "completed" and (case in ("modern", "legacy") or row["text"] == "ok"),
+              "prompt content " + case)
+        held = case in ("again", "moved", "retired", "changed", "pi-again")
+        expected = dict(pipeline="held" if held else "given")
+        if case in ("first", "again", "moved", "pi-first", "pi-again"):
+            expected["stage"] = "held" if case in ("again", "pi-again") else "given"
+        if case == "retired":
+            expected["stage"] = "retracted"
+        check(row.get("notes") == (None if case == "older" else expected), "note report " + case)
+        print("PASS prompt reuse", case)
+    state = root / "state-reuse"
+    with closing(sqlite3.connect(state / "runner.sqlite")) as db:
+        metadata = dict(db.execute("SELECT thread,digest FROM session_repo_rules"))
+    check(len(metadata["standing:stored-claude"]) == 64 and metadata["context:stored-pi"] == "1001",
+          "stored prompt digest")
+    journal = (state / "sessions.ndjson").read_text()
+    check(not any(s in journal or s in str(metadata) for s in ("pipeline-data", "repo-rules", "body-")),
+          "plaintext in digest store")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as hub:
+        hub.index, hub.done, hub.end = 0, {}, Event()
+        Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            run(Path(tmp), Path(sys.argv[1]).resolve(), hub)
+        finally:
+            hub.shutdown()

@@ -115,29 +115,87 @@ pub fn record(h: &mut Host, parent: &str, msg: &Json) {
     h.requests.push(next);
 }
 
-pub fn settle(h: &Host, out: &mut Vec<Json>) {
+fn amount(raw: &Json) -> Option<f64> {
+    if let Json::Num(value) = raw {
+        let price = value.parse::<f64>().ok()?;
+        if price.is_finite() && price >= 0.0 { return Some(price); }
+    }
+    None
+}
+
+// An unconfirmed starting balance cannot be charged to this turn.
+fn change(before: &Json, after: &Json, total: u64) -> Option<(Json, Charge)> {
+    let prior = amount(before.get("totalCostUSD"))?;
+    let latest = amount(after.get("totalCostUSD"))?;
+    if latest + 0.000000001 < prior { return None; }
+    let previous = before.get("modelUsage");
+    let models = after.get("modelUsage");
+    if previous.fields().iter().any(|(name, _)| !models.has(name)) { return None; }
+    let mut sum = [0u64; 4];
+    for (name, values) in models.fields() {
+        let old = previous.get(name);
+        for (i, key) in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"]
+            .iter().enumerate() {
+            let growth = values.get(key).number().checked_sub(old.get(key).number())?;
+            sum[i] = sum[i].checked_add(growth)?;
+        }
+    }
+    let mut usage = charge("", &Json::Null, true);
+    usage.uncached = sum[0].checked_add(sum[2])?;
+    usage.written = sum[2];
+    usage.cached = sum[1];
+    usage.output = sum[3];
+    let tokens = usage.uncached.checked_add(usage.cached)?.checked_add(usage.output)?;
+    if !models.fields().is_empty() && tokens < total { return None; }
+    let cost = if prior == 0.0 { after.get("totalCostUSD").clone() }
+        else { Json::Num((latest - prior).max(0.0).to_string()) };
+    Some((cost, usage))
+}
+
+pub fn settle(h: &mut Host, out: &mut Vec<Json>) {
     let mut totals = charge("", &Json::Null, true);
     let mut cost = Json::Null;
     let mut hourly = 0u64;
     let mut split = false;
     let mut missing = false;
+    let mut boundary = 0;
+    let mut latest = Json::Null;
     for result in &h.pending {
         let u = result.get("usage");
         let part = charge("", u, true);
-        totals.add(&part);
+        let through = (result.get("meter_boundary").number() as usize).min(h.requests.len());
+        if part.uncached == 0 && part.cached == 0 && part.output == 0 {
+            for step in &h.requests[boundary..through] {
+                totals.add(step);
+                if step.written > 0 { missing = true; }
+            }
+        } else { totals.add(&part); }
+        boundary = through;
         let hour = u.get("cache_creation").get("ephemeral_1h_input_tokens");
         if !null(hour) {
             split = true;
             hourly = hourly.saturating_add(hour.number());
         } else if part.written > 0 { missing = true; }
-        cost = result.get("total_cost_usd").clone();
+        latest = obj(vec![("totalCostUSD", result.get("total_cost_usd").clone()),
+            ("modelUsage", result.get("modelUsage").clone())]);
     }
     let mut requests = Vec::new();
-    for req in &h.requests {
-        if h.pending.is_empty() { totals.add(req); }
+    for (index, req) in h.requests.iter().enumerate() {
+        if index >= boundary {
+            totals.add(req);
+            if req.written > 0 { missing = true; }
+        }
         let main = if req.main { 1 } else { 0 };
         requests.push(Json::List(vec![n(req.uncached), n(req.cached), n(req.output), n(main)]));
     }
+    let used = totals.uncached.saturating_add(totals.cached).saturating_add(totals.output);
+    if boundary == h.requests.len() {
+        if let Some((price, added)) = change(&h.cost_state, &latest, used) {
+            cost = price;
+            if used == 0 && h.prompt == "/compact" { totals = added; }
+        }
+        h.cost_state = latest;
+    } else { h.cost_state = Json::Null; }
     let input = totals.uncached.saturating_add(totals.cached);
     let total = input.saturating_add(totals.output);
     if total == 0 { return; }

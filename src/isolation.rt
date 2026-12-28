@@ -1,0 +1,96 @@
+//! Pure contracts over synthetic IDs, times, inode snapshots and options.
+//! No calls to a process launcher or operating-system privilege APIs.
+mod limits;
+mod adoption;
+mod leases;
+use crate::json::Json;
+
+fn number(value: &Json) -> Option<u64> {
+    match value {
+        Json::Text(s) | Json::Num(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub struct Idle {
+    delay: u64,
+    since: Option<u64>,
+}
+
+impl Idle {
+    pub fn new(seconds: &Json) -> Idle {
+        Idle { delay: number(seconds).unwrap_or(0).saturating_mul(1000), since: None }
+    }
+
+    pub fn due(&mut self, now_ms: u64, busy: bool, settling: bool) -> bool {
+        if busy || self.delay == 0 {
+            self.since = None;
+            return false;
+        }
+        let start = self.since.unwrap_or(now_ms);
+        self.since = Some(start);
+        !settling && limits::elapsed(self.delay, now_ms.saturating_sub(start))
+    }
+}
+
+fn sandbox(req: &Json) -> Json {
+    let mut result = Json::new();
+    let mut idle = Idle::new(req.get("idle_secs"));
+    let mut exits = Vec::new();
+    for step in req.get("events").list() {
+        let mode = step.get("activity").text();
+        exits.push(Json::Flag(idle.due(step.get("at_ms").number(),
+            !matches!(mode, "idle" | "settling"), mode == "settling")));
+    }
+    let code = number(req.get("restart_code")).unwrap_or(0);
+    result.set("restart_code", Json::uint(limits::restart(code)));
+    result.set("sleep", Json::List(exits));
+    result.set("systemd_booted", Json::Flag(req.get("systemd_entry").text() == "directory"));
+    let runtime = req.get("runtime").text().trim().eq_ignore_ascii_case("gvisor");
+    let flags = req.get("chrome_flags").text();
+    let projected = if runtime && !flags.split_whitespace().any(|s| s == "--no-sandbox") {
+        format!("{flags} --no-sandbox").trim_start().to_string()
+    } else { flags.to_string() };
+    result.set("chrome_flags", Json::Text(projected));
+    result
+}
+
+fn identity(req: &Json) -> Json {
+    let uid = number(req.get("uid")).unwrap_or(0);
+    let gid = if matches!(req.get("gid"), Json::Null) ||
+        matches!(req.get("gid"), Json::Text(v) if v.is_empty()) {
+        uid
+    } else { number(req.get("gid")).unwrap_or(u64::MAX) };
+    let active = uid > 0 && uid <= u32::MAX as u64 && gid <= u32::MAX as u64
+        && uid != req.get("euid").number();
+    let mut out = Json::new();
+    out.set("isolated", Json::Flag(active));
+    out.set("state_mode", Json::uint(if active { 0o711 } else { 0o700 }));
+    if active {
+        out.set("uid", Json::uint(uid));
+        out.set("gid", Json::uint(gid));
+        out.set("umask", Json::uint(0o002));
+        out.set("ambient_caps", Json::List(Vec::new()));
+        out.set("inherited_caps", Json::List(Vec::new()));
+        let groups = leases::groups(req.get("grants").get(&uid.to_string()), gid);
+        out.set("groups", groups);
+        let mut modes = Json::new();
+        for (name, kind) in req.get("state_entries").fields() {
+            if name == "mirrors" || kind.text() == "link" { continue; }
+            let mode = if name == "bin" { 0o755 } else if kind.text() == "directory" { 0o700 } else { 0o600 };
+            modes.set(name, Json::uint(mode));
+        }
+        out.set("entries", modes);
+    }
+    out
+}
+
+pub fn request(input: &Json) -> Json {
+    match input.get("op").text() {
+        "sandbox" => sandbox(input),
+        "identity" => identity(input),
+        "adopt" => adoption::plan(input),
+        "leases" => leases::plan(input),
+        _ => Json::op("unsupported"),
+    }
+}

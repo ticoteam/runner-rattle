@@ -5,6 +5,49 @@ fn runtime_valid(runtime: &str) -> bool {
     matches!(runtime, "codex" | "claude" | "antigravity" | "pi")
 }
 
+// Compare declarations only. No command text is ever executed.
+fn denied(repo: &str, warnings: &mut Vec<Json>) {
+    let path = format!("{repo}/.claude/settings.json");
+    if !files::file(&path) || std::fs::metadata(&path).map(|m| m.len() > 65_536).unwrap_or(true) { return; }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let Some(settings) = Json::parse(&text) else { return };
+    let mut blocked = Vec::new();
+    for item in settings.get("permissions").get("deny").list().iter().take(200) {
+        let Some(body) = item.text().trim().strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else { continue };
+        let rule = body.trim_end_matches(|c| matches!(c, '*' | ':' | ' '));
+        let words: Vec<&str> = rule.split_whitespace().collect();
+        if !matches!(words.first().copied(), Some("gh") | Some("git")) ||
+            words.len() > 5 || words.iter().any(|word| word.len() > 25 ||
+                !word.bytes().all(|c| c == b'-' || c.is_ascii_lowercase())) { continue; }
+        let name = words.join(" ");
+        if !blocked.contains(&name) { blocked.push(name); }
+    }
+    if blocked.is_empty() { return; }
+    blocked.sort();
+    let mut conflicts = Vec::new();
+    let instructions = files::instructions(repo).unwrap_or_default().to_ascii_lowercase();
+    for clause in instructions.split(|c| matches!(c, '.' | ';' | ':' | '?' | '!')) {
+        for (offset, _) in clause.match_indices("`gh ") {
+            let lead = &clause[..offset];
+            if ["never", "don't", "do not", "does not", "must not", "may not",
+                "cannot", "can't", "deny", "denies", "denied"].iter().any(|word| lead.contains(*word)) { continue; }
+            let words: Vec<&str> = clause[offset + 1..].split('`').next().unwrap_or("")
+                .split_whitespace().take(3).collect();
+            if words.len() != 3 || words.iter().any(|word| word.len() > 25 ||
+                !word.bytes().all(|c| c == b'-' || c.is_ascii_lowercase())) { continue; }
+            let cmd = words.join(" ");
+            if blocked.iter().any(|s| cmd == *s || cmd.starts_with(&format!("{s} "))) &&
+                !conflicts.contains(&cmd) { conflicts.push(cmd); }
+        }
+    }
+    if !conflicts.is_empty() {
+        conflicts.sort();
+        warnings.push(Json::Text(format!("Claude Code blocks commands requested by the instructions. Review {}.", conflicts.join(", "))));
+    }
+    let list: String = blocked.join(", ").chars().take(450).collect();
+    warnings.push(Json::Text(format!("Claude Code denies {list}")));
+}
+
 fn aligned(doc: &Json, bot: &str, expected: &Json) -> bool {
     if !matches!(doc, Json::Object(_)) { return false; }
     let name = doc.get("name").text();
@@ -82,6 +125,8 @@ fn report(config: &Json, assignment: &Json) -> Json {
         problems.push(Json::string("Runtime sign-in is not ready"));
     }
     let host = spec.get("harness").text();
+    if present && runtime == "claude" && (host.is_empty() || host == "claude") &&
+        auth == "ready" && installed.get("installed").flag() { denied(&repo, &mut warnings); }
     if !host.is_empty() && host != runtime {
         problems.push(Json::Text(format!("This runner does not run the {} harness", host)));
     }
@@ -128,6 +173,17 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         if config.get("synthetic_accounts").flag() {
             for key in ["account", "weekly", "five_hour"] {
                 if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
+            }
+            let key = probe.get("key");
+            let variable = key.get("name").text();
+            let source = key.get("source").text();
+            if probe.get("synthetic").flag() && variable.len() <= 64 && variable.ends_with("_API_KEY") &&
+                variable.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') &&
+                matches!(source, "computer" | "terminal" | "shared") {
+                let mut hint = Json::new();
+                hint.set("name", Json::string(variable));
+                hint.set("source", Json::string(source));
+                runtime.set("key", hint);
             }
         }
         runtime_rows.set(name, runtime);

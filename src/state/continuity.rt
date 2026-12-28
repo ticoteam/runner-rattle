@@ -77,6 +77,17 @@ pub fn restore(a: &Json, dir: &str) -> Result<(), String> {
         } else { metadata.set(key, saved); }
     }
     let cursor = first(dir, "cursor-get", vec![thread.clone()], "message")?;
+    for (tag, field) in [("standing", "standing"), ("standing-task", "task"), ("context", "context")] {
+        let saved = first(dir, "rules-get", vec![s(&format!("{tag}:{id}"))], "digest")?;
+        if field == "context" {
+            metadata.set(field, Json::uint(saved.text().parse::<u64>().unwrap_or(0)));
+        } else if saved.text().len() == 64 { metadata.set(field, saved); }
+    }
+    let notes = first(dir, "rules-get", vec![s(&format!("standing-notes:{id}"))], "digest")?;
+    if let Some((pipeline, stage)) = notes.text().split_once('\n') {
+        if pipeline.len() == 64 { metadata.set("pipeline", s(pipeline)); }
+        if stage.len() == 64 { metadata.set("stage", s(stage)); }
+    }
     if !cursor.text().is_empty() { metadata.set("cursor", cursor); }
     // Insert id and marker together so a crash cannot revive a refused transcript.
     if !sessions::import(a, dir, id, &metadata) { return Err("session import failed".to_string()); }
@@ -103,6 +114,15 @@ pub fn save(a: &Json, dir: &str) -> Result<(), String> {
         commands.push(statement("rules-set", vec![tag, s(text)]));
     }
     if row.has("cursor") { commands.push(statement("cursor-set", vec![thread.clone(), row.get("cursor").clone()])); }
+    for (name, digest) in [
+        ("standing", row.get("standing").text().to_string()),
+        ("standing-task", row.get("task").text().to_string()),
+        ("standing-notes", format!("{}\n{}", row.get("pipeline").text(), row.get("stage").text())),
+        ("context", row.get("context").number().to_string()),
+    ] {
+        let tag = s(&format!("{}:{}", name, thread.text()));
+        commands.push(statement("rules-set", vec![tag, s(&digest)]));
+    }
     transaction(dir, commands)?;
     Ok(())
 }
