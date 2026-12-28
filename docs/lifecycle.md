@@ -45,7 +45,9 @@ The SSE reader classifies 90 seconds with no bytes as a timeout. It detects a cu
 
 The reference paths below are relative to the pinned Tico `runner-rs/src`. The centralized workflow invokes `tests/lifecycle/run.sh BINARY REFERENCE_ROOT` on a standard Ubuntu x64 GitHub runner. It runs the Python driver against the Rattle executable, writes only synthetic temporary JSONL and checks the upstream `formal/` files with EveryState 0.4.3. No reference runner code is loaded. The [initial diagnostic workflow](https://github.com/ticoteam/runner-rattle/actions/runs/52284665324) exercised the common Rust syntax through rustc. Its EveryState checks validate the diagnostic execution. The Rattle compiler and proof results remain separate.
 
-| Reference | Behavior and tests in tests/lifecycle | Evidence status |
+The table records early diagnostic results. See the [native model results](#checked-model-checkpoint) for subsequent checks.
+
+| Reference | Behavior and tests in tests/lifecycle | Historical status during bootstrap |
 | --- | --- | --- |
 | hosts/codex/tests/fv_trace.rs, keeper.rs | `release_cases` drives handoff, lost-before-release, lost-after-park, lost-kept, turn-running, interrupt-ends and interrupt-timeout. Only interrupt-ends permits one hidden transition for the completion that arrives during the wait. | Passed rustc diagnostic, checked build pending |
 | follow/tests/fv_trace.rs | `drain_cases` drives normal, decide-race and drain. The protected model must accept all three. The broken model must reject decide-race with code 20 at line 6. | Passed rustc diagnostic, checked build pending |
@@ -191,6 +193,18 @@ zero. Six broken invariant checks returned 12 and the broken decide-race
 schedule returned 20. NeverParkWhileTurnStillRunning also holds under the
 broken configuration and returned zero as expected. These finite model
 checks are separate from compilation proofs and synthetic process tests.
+
+The [28ceb1f](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325/job/162043244797)
+and [e733fb8](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934/job/162051259189)
+checks repeated these results in both modes. The [pinned pre-fix model](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/formal/CodexReleaseHost.tla#L47-L48)
+already waits for the turn to finish. [Park1](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/formal/CodexReleaseHost.tla#L85-L95)
+requires `turn1 = "ended"` before consulting `ApplyFixes`. The zero exit
+therefore checks a preserved property. The [test](../tests/lifecycle/formal.py)
+isolates each invariant with TypeOK. Under the pre-fix ownership race,
+`NoKillOfActiveAttempt2`, `NoEvictForeignSession` and
+`NoParkedProcessKilled` each fail by name. These three counterexamples
+cover ownership transfer. Neither configuration removes the turn-running
+guard, so this experiment does not test detection of its removal.
 
 ### Stop while handing off a process
 

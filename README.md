@@ -6,13 +6,14 @@ The Rattle scheduler in [src/engine.rt](src/engine.rt) owns admission, lease ren
 
 ## Evidence
 
-The [first](https://github.com/ticoteam/runner-rattle/actions/runs/52379512857)
-and [repeat](https://github.com/ticoteam/runner-rattle/actions/runs/52380158529)
-workflows at `359be6f` passed checked builds, proofs, units and both
-application suites. Each build mode linked 1,206 reference rows to passing
-fixtures. That count allows partial scenarios and shared fixtures.
-[Coverage and remaining gaps](docs/coverage.md) distinguish these results
-from the later `28ceb1f` measurement candidate. The [external components](docs/processes.md)
+The [28ceb1f measurement candidate](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325)
+and [an additional run at e733fb8](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934)
+passed checked builds, proofs, units and both application suites. They
+used identical application and test inputs. Each build mode linked 1,210
+reference rows to passing fixtures. That count allows partial scenarios
+and shared fixtures. [Coverage and remaining gaps](docs/coverage.md)
+records the missing evidence and interrupted attempts separately.
+The [external components](docs/processes.md)
 include a Python supervisor, SQLite bridge and C process reaper.
 
 | Question | Where to look |

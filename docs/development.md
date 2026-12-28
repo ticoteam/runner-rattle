@@ -21,12 +21,12 @@ The [retry exercise](retry-edit.md) records its own edit time, model usage,
 first failure and subsequent verification. The comparison coordinator
 tracks the original Rust baseline separately.
 
-The work to D156 included three initial Astra contributors and 64 Opus
+The work through D160 included three initial Astra contributors and 64 Opus
 5.6 medium assignments including the isolated retry edit and excerpt
 reviews. These are assignment counts. Do not treat each as a unique
-person or add worker tokens to inclusive goal snapshots. At 21:53 UTC
-the goal counter read 18,005,236 tokens after 38,399 seconds. The
-reconciled breakdown across all contributors, cumulative worker hours,
+person or add worker tokens to inclusive goal snapshots. At 22:52 UTC
+the goal counter read 18,263,457 tokens after 41,941 seconds. The
+reconciled uncached input, cache writes, cache reads, output, cumulative worker hours,
 model and wait totals, actual charges and final elapsed time remain
 unknown. No raw sessions, accounts or usage logs belong here.
 
@@ -322,8 +322,13 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 | D156 22:01–22:03 | [d1bc0ed storage](https://github.com/ticoteam/runner-rattle/actions/runs/52393600263/job/162064073958), [ab296f2 core](https://github.com/ticoteam/runner-rattle/actions/runs/52393921115/job/162065155154) | The diagnostic logs explicitly record the clone group and independent checkout fingerprint checks passing. The shared checkout follow-up for gittests.rs 1994 rechecks adjacent turns, preserves intervening drafts and names AGENT.md only after comparing both changes. Its tests are pending. |
 | D157 22:03–22:08 | [Role comparison](https://github.com/ticoteam/runner-rattle/actions/runs/52389704982), [history](https://github.com/ticoteam/runner-rattle/actions/runs/52394713157/job/162067848689) | All 72 managed role observations passed. The 30-turn burst saved CPU while the paced result was mixed. Combined PSS rose in every pair under both schedules. All six initial history controls passed the storage diagnostic. The pair report now separates sampled pressure from measured command resources. Its reader awaits execution. |
 | D158 22:19–22:23 | [Matched study](https://github.com/ticoteam/runner-rattle/actions/runs/52389152318), [two replacements](https://github.com/ticoteam/runner-rattle/actions/runs/52398118923) | GitHub reported lost communication with pairs 2 and 5 at 22:19:20 UTC. Neither published a debug checkpoint. The new trigger checks the same five driver blobs. Only explicit recovery selection can substitute the two replacement jobs. Original losses remain visible. The [b5e61e9 inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52395124386) records 1,427 partial links and 131 gaps. |
+| D159 22:31–22:43 | [First native candidate](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325/job/162043244797), [designated repeat attempt 1](https://github.com/ticoteam/runner-rattle/actions/runs/52388513331/job/162047147634) | 28ceb1f passed all six phases with 1,210 successful fixture links per mode. The 191b5fe repeat passed its checked application checkpoint and then lost runner communication at 22:43:08 UTC during units. No unit checkpoint or optimized verdict survives on attempt 1. The [b5e61e9 checked checkpoint](https://github.com/ticoteam/runner-rattle/actions/runs/52395124224) passed history, freshness and the application suite. |
+| D160 22:44–22:52 | [Additional repeat](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934/job/162051259189), [interrupted job](https://github.com/ticoteam/runner-rattle/actions/runs/52389151962/job/162049372082) | e733fb8 matched the 28ceb1f application fingerprint, all 313 phase exits, 1,561 fixture records, 72 worktree cases and model controls. fa97879 lost communication during units. The separate [diagnostic driver](../diagnostics/unit_pressure.py) checks both theorem commands and records the higher memory reservation associated with four threads. Normal builds and measurement pairs are unchanged. |
 
-All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.
+The development rows include both supplemental syntax diagnostics and
+native results. Only a completed checked command supplies a Rattle verdict.
+The first baseline, fresh-agent retry edit and subsequent iterations remain
+distinct.
 
 ## Developer experience checkpoint, 2026-12-28 15:42 UTC
 

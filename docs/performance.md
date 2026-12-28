@@ -385,6 +385,24 @@ The following are distinct revisions, with the checked standard library action c
 | [f058aed](https://github.com/ticoteam/runner-rattle/actions/runs/52372383243) | 278.636 | 295.046 | 1090.236 | 319.376 | 592.137 | 1072.426 | 13,567,152 |
 | [0c862b5](https://github.com/ticoteam/runner-rattle/actions/runs/52372851981) | 269.221 | 275.054 | 1089.716 | 314.445 | 581.818 | 1087.518 | 13,484,260 |
 
+### Matched application and test inputs at 28ceb1f
+
+Both runs restored the standard library actions. All six commands exited
+zero. Times are in seconds and peak process RSS is in KiB.
+
+| Revision and run | Proof build | Debug | Checked suite | Unit | Optimized | Optimized suite | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [28ceb1f](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325) | 361.682 | 387.549 | 1175.849 | 432.551 | 802.786 | 1174.022 | 14,242,544 |
+| [e733fb8](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934) | 396.466 | 411.780 | 1193.630 | 562.284 | 915.537 | 1183.792 | 14,015,224 |
+
+The first 28ceb1f workflow ran from 21:16:31 to 22:31:42 UTC on
+2026-12-28, 4,511 seconds from creation to result. GitHub reported zero
+billable Ubuntu milliseconds. Actual cost is unknown. The worker had
+four cores and 16,366,484 KiB RAM. The dependency fetch took 38.126 s
+and standard library verification with restored actions took 8.492 s.
+The source ID was `a9d4b85e197c50db`. The [five-pair study](../ci/paired/README.md)
+uses a different cache protocol and should be reported separately.
+
 ### Repeat verification at 359be6f
 
 Both native workflows used the same commit, tests and driver. All six
@@ -400,6 +418,27 @@ the next study's moved-checkout and push attribution changes.
 ### Proof action diagnosis
 
 [Combining the targets](https://github.com/ticoteam/runner-rattle/actions/runs/52372852089/job/161993270559) with one Bazel job still ran two distinct theorem actions for runner.tests, at 72/87 and 75/87. Running the unit binary took 0.6 s. The single build job does not explain the older host disconnects. No proof target was removed.
+
+These successful unit runs sampled at most one live compiler at once.
+The samples are about a minute apart and can miss peaks. The host counters
+span the first through last sample, while wall time includes the whole
+watcher invocation.
+
+| Run | Watcher s | Samples | Peak compiler RSS KiB | Peak host swap used KiB | Host full memory stall s | OOM kill delta |
+|---|---:|---:|---:|---:|---:|---:|
+| [b1b6edb](https://github.com/ticoteam/runner-rattle/actions/runs/52364779785) | 538.80 | 9 | 9,077,624 | 4,857,244 | 35.504 | 0 |
+| [410aa47](https://github.com/ticoteam/runner-rattle/actions/runs/52365059311) | 326.41 | 6 | 11,583,892 | 1,232,576 | 9.992 | 0 |
+| [28ceb1f](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325) | 432.63 | 8 | 9,233,468 | 203,528 | 4.252 | 0 |
+| [e733fb8](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934) | 562.42 | 10 | 11,077,600 | 3,167,720 | 30.530 | 0 |
+
+These observations cannot establish the cause of the disconnected jobs.
+The [isolated diagnostic](../diagnostics/unit_pressure.py) keeps three
+Bazel jobs, the frozen compiler and both theorem actions. The
+[pinned rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/bazel/proofs.bzl#L110-L130)
+couples the thread change from 12 to 4 with an increase in the theorem
+memory reservation from 3,520 to 10,000 MB. The reservation controls
+scheduling. It does not cap RSS. A single matched pair can flag a
+promising setting but cannot estimate a disconnection rate.
 
 ### Managed Pi pilot
 

@@ -120,7 +120,28 @@ reference rows. These are counts of evidence links, with equivalence unknown.
 
 The [28ceb1f inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52387324121)
 has 1,420 partial links, 132 individual gaps, six unmapped and three
-exclusions. Its results belong to a separate candidate.
+exclusions. The [first complete native result](https://github.com/ticoteam/runner-rattle/actions/runs/52387324325/job/162043244797)
+passed the proof, debug, checked suite, unit, optimized and optimized suite
+phases. Each mode linked 1,210 reference tests to passing fixtures. The
+remaining 210 partial links have no direct execution record.
+
+The [additional native run at e733fb8](https://github.com/ticoteam/runner-rattle/actions/runs/52389704934/job/162051259189)
+produced the same application fingerprint, `a9d4b85e197c50db`.
+The [revision difference](https://github.com/ticoteam/runner-rattle/compare/28ceb1f...e733fb8)
+covers measurement tooling and workflows. Application, proof and test
+inputs and the native check commands were unchanged. Comparing the two
+artifacts as multisets gives identical results for all 313 phase names,
+build modes and exits, 1,561 fixture rows and 72 worktree case records
+after excluding run identity and timing. Each suite reproduced both
+EveryState base checks, ten schedules and the same negative controls.
+Six isolated fault checks exited 12 and the broken decision race exited
+20. The pre-fix model retains the turn-running guard. Its isolated
+`NeverParkWhileTurnStillRunning` check [correctly exited zero](lifecycle.md#checked-model-checkpoint).
+
+The [designated repeat at 191b5fe](https://github.com/ticoteam/runner-rattle/actions/runs/52388513331/job/162047147634)
+and [another run at fa97879](https://github.com/ticoteam/runner-rattle/actions/runs/52389151962/job/162049372082)
+lost communication during the unit phase on their first attempts.
+Neither interrupted job establishes a unit or optimized result.
 
 The [b5e61e9 development inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52395124386)
 has 1,427 partial links, 125 individual gaps, six unmapped cases and three
