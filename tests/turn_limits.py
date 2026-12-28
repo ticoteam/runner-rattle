@@ -50,7 +50,10 @@ class Hub(Endpoint):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         aid, op = self.path.split("/")[-2:]
         if op == "heartbeat":
-            return self.answer(dict(turns_at_once=1))
+            return self.answer(dict(turns_at_once=1, start_places=True))
+        if op == "start-place":
+            h.places[aid].append(req)
+            return self.answer(dict(reserved=True))
         if op == "claim" and len(h.claimed) < h.ready:
             key = ("warm-1", "next-2")[len(h.claimed)]
             h.claimed.append(key)
@@ -73,6 +76,7 @@ def run(binary, mode):
         root = Path(temp)
         h.claimed, h.started, h.done, h.ready = [], [], [], 1
         h.events = {"warm-1": [], "next-2": []}
+        h.places = {"warm-1": [], "next-2": []}
         (root / "fake").mkdir()
         (root / "fake/pi.py").write_text(PI)
         limits = dict(ram_bytes=16 << 30, cores=8)
@@ -113,7 +117,9 @@ def run(binary, mode):
             assert not h.started and not (root / "launches").exists()
             assert result["outcome"] == "failed" and "TICO_TURN_MEMORY_MAX" in result["text"]
             return
-        assert h.started == ["warm-1", "next-2"] and h.done[0][1]["outcome"] == "completed"
+        assert h.started == ["warm-1", "next-2"] and h.done[0][1]["outcome"] == "completed", (
+            h.places, h.started, h.done)
+        assert any(row.get("harness_allocated") for row in h.places["next-2"]), h.places
         launch, = (root / "launches").read_text().splitlines()
         scope, pid, memory, quota = launch.split()
         assert (scope, int(memory), int(quota)) == ("tico-turn-warm1", (16 << 30) // 10 * 6, 6000000)

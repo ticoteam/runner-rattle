@@ -17,7 +17,10 @@ struct Probe {
     listing: bool,
     kill: bool,
     wanted: bool,
+    obsolete: bool,
     keyed: bool,
+    requested: bool,
+    notify: bool,
     due: u64,
     deadline: u64,
     next_list: u64,
@@ -67,6 +70,11 @@ fn codex_signed_out(frame: &Json) -> bool {
 }
 
 impl Probe {
+    fn projection(&self) -> String {
+        Json::List(vec![Json::Flag(self.installed), Json::string(&self.version),
+            Json::string(self.status), Json::List(self.listed.clone())]).stringify()
+    }
+
     fn answer(&mut self, frame: &Json, now: u64) {
         if self.listing {
             let rows = models::claude(frame);
@@ -111,7 +119,10 @@ impl Probes {
     pub fn configured(&self) -> bool { self.entries.iter().any(|p| p.wanted) }
 
     pub fn request(&mut self) {
-        for p in &mut self.entries { p.due = 0; }
+        for p in &mut self.entries {
+            p.due = 0;
+            p.requested = true;
+        }
     }
 
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json) {
@@ -122,14 +133,14 @@ impl Probes {
             let label = row.get("probe").text();
             if !crate::engine::safe(label) || label.len() > 64 { continue; }
             let scope = inputs(config, assignments, kind, row);
-            let owner = self.entries.iter().position(|p| p.runtime == kind &&
+            let owner = self.entries.iter().position(|p| !p.obsolete && p.runtime == kind &&
                 p.label == label && p.scope == scope);
             let index = match owner {
                 Some(i) => i,
                 None => {
                     self.entries.push(Probe {
                         runtime: kind.to_string(), label: label.to_string(), scope,
-                        keyed: hold_listing(row),
+                        keyed: hold_listing(row), requested: true,
                         generation: row.get("_login_generation").number(),
                         ..Probe::default()
                     });
@@ -151,11 +162,18 @@ impl Probes {
             }
             runtimes.set(kind, updated);
         }
+        // Never revive a retired probe, even if its inputs change back
+        // before the supervisor confirms that the old child exited.
+        for p in &mut self.entries { p.obsolete |= !p.wanted; }
         self.entries.retain(|p| p.wanted || !p.id.is_empty());
         if self.configured() { config.set("runtimes", runtimes); }
     }
 
     pub fn tick(&mut self, closing: bool, now: u64, actions: &mut Vec<Json>) {
+        // Several runtimes may participate in one batch. Only its listing
+        // phase can run before the next batch. A kill request is not an exit.
+        let running = self.entries.iter().any(|p| !p.id.is_empty());
+        let listing = self.entries.iter().any(|p| p.wanted && p.need_list);
         for p in &mut self.entries {
             if !p.id.is_empty() {
                 if !p.kill && (!p.wanted || now >= p.deadline) {
@@ -164,7 +182,8 @@ impl Probes {
                 }
                 continue;
             }
-            if closing || !p.wanted || (!p.need_list && now < p.due) { continue; }
+            if closing || !p.wanted || running || listing != p.need_list ||
+                (!p.need_list && now < p.due) { continue; }
             self.serial += 1;
             p.id = format!("svc-runtime-{}", self.serial);
             p.deadline = now.saturating_add(DEADLINE);
@@ -172,14 +191,17 @@ impl Probes {
             p.frame = None;
             p.kill = false;
             if p.listing { p.next_list = now.saturating_add(CACHE); }
-            else { p.due = now.saturating_add(INTERVAL); }
+            else {
+                p.notify = std::mem::take(&mut p.requested);
+                p.due = now.saturating_add(INTERVAL);
+            }
             let op = if p.listing { "initialize" } else { "probe" };
             actions.push(spawn(&p.id, "tool", ".", vec![Json::string(op),
                 Json::string(&p.runtime), Json::string(&p.label)]));
         }
     }
 
-    pub fn event(&mut self, event: &Json, now: u64) -> Option<(String, u64, Json)> {
+    pub fn event(&mut self, event: &Json, now: u64) -> Option<(String, u64, Json, bool)> {
         let id = event.get("id").text();
         if id.is_empty() { return None; }
         let p = self.entries.iter_mut().find(|p| p.id == id)?;
@@ -194,6 +216,7 @@ impl Probes {
                 p.id.clear();
                 let frame = p.frame.take().unwrap_or(Json::Null);
                 if !p.wanted { return None; }
+                let before = p.projection();
                 // Receipt of a timely signed-out answer settles the check.
                 // The child may then need extra time to close.
                 let missing = p.runtime == "codex" && !p.listing && codex_signed_out(&frame);
@@ -208,17 +231,18 @@ impl Probes {
                     p.version.clear();
                 }
                 p.kill = false;
-                self.changed = true;
+                let mut account = None;
                 if accepted && !p.listing && p.installed && !p.keyed &&
                     matches!(p.runtime.as_str(), "codex" | "claude") {
                     if missing || (p.runtime == "claude" && matches!(frame.get("loggedIn"), Json::Flag(false))) {
                         p.status = "missing";
                         p.need_list = false;
                         p.listed.clear();
-                        return Some((p.runtime.clone(), p.generation, Json::Null));
-                    }
-                    if p.status == "ready" { return Some((p.runtime.clone(), p.generation, frame)); }
+                        account = Some(Json::Null);
+                    } else if p.status == "ready" { account = Some(frame); }
                 }
+                self.changed |= p.notify && p.projection() != before;
+                return account.map(|value| (p.runtime.clone(), p.generation, value, p.notify));
             }
             _ => {}
         }
@@ -259,6 +283,78 @@ pub fn project(config: &Json, probe: &Json, report: &mut Json) {
     if report.get("authenticated").text() == "ready" && models::allowed(listed,
         config.get("_listed_models").flag(), config.get("_listed_legacy").flag()) {
         report.set("listed_models", Json::List(listed.to_vec()));
+    }
+}
+
+#[test]
+fn inputs_change_while_a_batch_is_running() {
+    let mut config = Json::parse(r#"{"runtimes":{"codex":{"probe":"a"},"pi":{"probe":"b"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    let mut actions = Vec::new();
+    probes.prepare(&mut config, &Json::Null);
+    probes.tick(false, 0, &mut actions);
+    assert_eq!(actions.len(), 2);
+    let first = actions[0].get("id").clone();
+    let second = actions[1].get("id").clone();
+    actions.clear();
+    // A new assignment affects Codex only. Keep the gate held even
+    // when the matching assignments revert before the old child exits.
+    let next = Json::parse(r#"[{"bot":"later","config":{"runtime":"codex"}}]"#).unwrap();
+    probes.prepare(&mut config, &next);
+    probes.tick(false, 1, &mut actions);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("signal").text(), "KILL");
+    assert_eq!(actions[0].get("id").text(), first.text());
+    actions.clear();
+    probes.prepare(&mut config, &Json::Null);
+    let mut frame = Json::op("in");
+    frame.set("id", first.clone());
+    frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready"}"#));
+    let _ = probes.event(&frame, 2);
+    let mut exit = Json::op("exit");
+    exit.set("id", first.clone());
+    exit.set("code", Json::uint(0));
+    assert!(probes.event(&exit, 3).is_none());
+    assert!(!probes.changed);
+    probes.tick(false, 4, &mut actions);
+    assert!(actions.is_empty());
+    probes.prepare(&mut config, &next);
+    exit.set("id", second);
+    let _ = probes.event(&exit, 5);
+    probes.tick(false, 6, &mut actions);
+    assert_eq!(actions.len(), 1);
+    assert_ne!(actions[0].get("id").text(), first.text());
+    let current = probes.entries.iter().find(|p| p.wanted && p.runtime == "codex").unwrap();
+    assert!(current.scope.contains("later"));
+    assert!(current.status.is_empty());
+    assert_eq!(actions[0].get("id").text(), current.id.as_str());
+}
+
+#[test]
+fn timer_and_event_wake_only_on_changed_event_rows() {
+    let mut config = Json::parse(r#"{"runtimes":{"pi":{"probe":"demo"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    for (n, when, version, wake) in [(0, 0, "1", true), (1, INTERVAL, "2", false),
+        (2, INTERVAL + 1, "2", false), (3, INTERVAL + 2, "3", true)] {
+        if n >= 2 { probes.request(); }
+        let mut actions = Vec::new();
+        probes.tick(false, when, &mut actions);
+        assert_eq!(actions.len(), 1);
+        let id = actions[0].get("id");
+        let mut frame = Json::op("in");
+        let mut answer = Json::parse(r#"{"synthetic":true,"installed":true,"authenticated":"ready"}"#).unwrap();
+        answer.set("version", Json::string(version));
+        frame.set("line", Json::Text(answer.stringify()));
+        frame.set("id", id.clone());
+        let _ = probes.event(&frame, when);
+        let mut exit = Json::op("exit");
+        exit.set("id", id.clone());
+        exit.set("code", Json::uint(0));
+        let _ = probes.event(&exit, when);
+        assert_eq!(std::mem::take(&mut probes.changed), wake);
+        probes.prepare(&mut config, &Json::Null);
+        assert_eq!(config.get("runtimes").get("pi").get("version").text(), version);
     }
 }
 
@@ -317,7 +413,8 @@ fn timely_signed_out_result_survives_slow_exit() {
         exit.set("code", Json::uint(137));
         let result = probes.event(&exit, DEADLINE + 1);
         if received < DEADLINE {
-            let (kind, generation, value) = result.unwrap();
+            let (kind, generation, value, notify) = result.unwrap();
+            assert!(notify);
             assert_eq!(kind, "codex");
             assert_eq!(generation, 5);
             assert!(matches!(value, Json::Null));

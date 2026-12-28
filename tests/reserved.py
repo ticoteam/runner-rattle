@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Thread, Event
 import time
 from restart import Endpoint
 
@@ -30,17 +30,32 @@ for line in sys.stdin:
 
 
 class Handler(Endpoint):
+    def do_GET(self):
+        if not self.path.startswith("/api/v2/runners/me/events?"):
+            return super().do_GET()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'id: 1\nevent: ready\ndata: {"seq":1}\n\n')
+        self.wfile.flush()
+        if self.server.raise_limit.wait(12):
+            self.wfile.write(b'id: 2\nevent: runner\ndata: {"kind":"capacity"}\n\n')
+            self.wfile.flush()
+            self.server.finished.wait(15)
+
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         h = self.server
         aid, path = self.path.split("/")[-2:]
         if path == "heartbeat":
-            return self.answer(dict(turns_at_once=3, start_places=True))
-        if path == "claim" and h.count < len(order):
+            limit = 1 if h.dynamic and not h.raise_limit.is_set() else 3
+            h.reports.append((data["capacity"], limit))
+            return self.answer(dict(turns_at_once=limit, start_places=True))
+        if path == "claim" and h.count < (3 if h.dynamic else len(order)):
             key = order[h.count]
             h.count += 1
             message = dict(from_actor="bot:ops", body="fixture-" + key + "-request")
-            if key == "person":
+            if key == "person" or h.dynamic:
                 message["from_actor"] = "human:fixture"
             if key in ("keeper", "carried"):
                 message.update(from_actor="keeper", sender_id="keeper", refs={"from": "human:fixture"})
@@ -63,10 +78,12 @@ class Handler(Endpoint):
         self.answer({})
 
 
-def run(root, h):
+def run(root, h, dynamic):
     h.asked, h.ack, h.renewed, h.done, h.count = [], [], set(), {}, 0
+    h.dynamic, h.raise_limit, h.finished, h.reports = dynamic, Event(), Event(), []
     Thread(target=h.serve_forever, daemon=True).start()
-    cfg = dict(runner_id="reserve", capacity=3, projects_dir="projects", token="synthetic",
+    cfg = dict(runner_id="reserve", capacity=2 if dynamic else 3, synthetic_events=dynamic,
+               projects_dir="projects", token="synthetic",
                url=f"http://127.0.0.1:{h.server_port}", synthetic_renew_ms=400)
     (root / "runner.json").write_text(json.dumps(cfg))
     (root / "fake").mkdir()
@@ -88,6 +105,20 @@ def run(root, h):
         (root / ("release-" + job)).touch()
 
     try:
+        if dynamic:
+            wait(lambda: started("one") and h.renewed == {"one", "two"})
+            assert h.count == 2 and h.asked == h.ack == ["one"]
+            h.raise_limit.set()
+            wait(lambda: all(started(key) for key in order[:3]))
+            assert not h.done and sorted(h.asked) == sorted(h.ack) == sorted(order[:3])
+            assert h.reports[0] == (2, 1) and h.reports[-1] == (2, 3)
+            for key in order[:3]:
+                release(key)
+            wait(lambda: len(h.done) == 3)
+            for key, result in h.done.items():
+                assert result["outcome"] == "completed" and result["text"] == key
+            print("PASS machine capacity 2, owner limit 1 then 3, three simultaneous children", h.reports)
+            return
         wait(lambda: all(started(k) for k in ("one", "two", "person")) and h.renewed == set(order))
         assert set(h.asked) == set(h.ack) == {"one", "two", "person"}
         release("person")
@@ -110,6 +141,7 @@ def run(root, h):
             assert result["outcome"] == "completed" and result["text"] == key, key
         print("PASS six claimed and renewed, two routine places, direct then carried person, six unique starts")
     finally:
+        h.finished.set()
         for key in order:
             release(key)
         proc.terminate()
@@ -117,6 +149,7 @@ def run(root, h):
         h.shutdown()
 
 
-with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp:
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
-        run(Path(temp), hub)
+for dynamic in (False, True):
+    with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
+            run(Path(temp), hub, dynamic)

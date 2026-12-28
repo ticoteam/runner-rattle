@@ -485,10 +485,7 @@ impl Engine {
                 tick.set("capacity", Json::uint(crate::cli::sizing::limit(body, machine)));
                 self.places = body.get("start_places").flag();
                 tick.set("start_places", Json::Flag(self.places));
-                if self.negotiation.body.get("readiness").get("bots").fields().iter()
-                    .any(|(_, bot)| !bot.get("burst_preparation").text().is_empty()) {
-                    self.next_claim = now;
-                }
+                self.events.after_preparation(self.negotiation.body.get("readiness").get("bots"));
                 self.health.enabled = body.get("performance").flag();
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
@@ -700,7 +697,9 @@ impl Engine {
                 self.services.refresh(&mut self.config, &self.assignments, now) {
                 self.beat = now;
             }
-            if self.events.take("claim") { self.next_claim = now; }
+            // An outstanding claim can still return empty. Consume any wake
+            // only once that response can no longer overwrite the deadline.
+            if self.claim.is_none() && self.events.take("claim") { self.next_claim = now; }
             if self.events.take("heartbeat") | self.events.take("sync") { self.beat = now; }
             if self.events.take("importers") { self.services.hint(); }
             self.services.relays(self.events.relays());

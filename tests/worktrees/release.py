@@ -7,8 +7,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from maintenance import Hub
+from restart import crash
 
 CLOSED = ("closed", "closing", "protected")
 
@@ -36,6 +38,15 @@ class Releases(Hub):
         return self.answer(dict(turns_at_once=1, worktree_actions=[
             dict(action="remove", link_id=key, release=key != "action" and key not in CLOSED)
             for key in hub.links]))
+
+
+class Interrupt(Releases):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/runners/heartbeat"):
+            return self.answer(dict(turns_at_once=1, worktree_actions=[
+                dict(action="remove", link_id="clean", release=True)]))
+        self.answer({})
 
 
 def exercise(binary, supervisor):
@@ -68,11 +79,13 @@ def exercise(binary, supervisor):
         paths = {key: root / "projects" / spec["path"] for key, spec in links.items()}
         args = ["--root", root, "--binary", binary]
 
-        def worktree(key, operation):
+        def worktree(key, operation, ok=True):
             settings.write_text(json.dumps(dict(config, bot="pi", task=key, worktrees=dict(pi=links[key]))))
             result = subprocess.run([sys.executable, supervisor, *args, "worktree", operation, "pi"],
                                     capture_output=True, text=True, timeout=10)
-            assert result.returncode == 0, (key, operation, result.returncode)
+            assert (result.returncode == 0) == ok, (key, operation, result.returncode)
+            if not ok:
+                return None
             return json.loads(result.stdout.splitlines()[-1])
 
         for key in keys:
@@ -139,6 +152,64 @@ def exercise(binary, supervisor):
         assert (paths["blocked"] / "other").read_text() == "new occupant"
         clean, = held.glob("clean-*/checkout")
         assert clean.stat().st_ino == identity
+        original = clean.with_name("original")
+        clean.rename(original)
+        clean.mkdir()
+        draft = clean / "draft"
+        draft.write_text("different occupant")
+        owner = clean.stat().st_ino
+        # A later close cannot authorize the new occupant or transfer the
+        # parked identity. Reopening cannot make it the restored checkout.
+        config["closed_tasks"]["clean"] = True
+        assert worktree("clean", "remove")["state"] == "removed"
+        assert draft.read_text() == "different occupant" and clean.stat().st_ino == owner
+        assert (original / ".git").is_file() and original.stat().st_ino == identity
+        del config["closed_tasks"]["clean"]
+        worktree("clean", "restore", ok=False)
+        assert draft.read_text() == "different occupant" and not paths["clean"].exists()
+        other = clean.with_name("unrelated")
+        clean.rename(other)
+        clean.symlink_to(other, target_is_directory=True)
+        worktree("clean", "restore", ok=False)
+        assert clean.is_symlink() and other.stat().st_ino == owner
+        assert (other / "draft").read_text() == "different occupant" and not paths["clean"].exists()
+        clean.unlink()
+        original.rename(clean)
         assert worktree("clean", "restore")["state"] == "present"
         assert paths["clean"].stat().st_ino == identity and not clean.exists()
+        assert (other / "draft").read_text() == "different occupant"
+        print("parked checkout identity, substituted directory and link preservation passed")
+        for stage in ("before", "after"):
+            pause = root / f"pause-{stage}"
+            pause.touch()
+            with ThreadingHTTPServer(("127.0.0.1", 0), Interrupt) as hub:
+                hub.links = {"clean": links["clean"]}
+                config["url"] = f"http://127.0.0.1:{hub.server_port}"
+                settings.write_text(json.dumps(config))
+                threading.Thread(target=hub.serve_forever, daemon=True).start()
+                runner = subprocess.Popen([sys.executable, wrapper, *args, "run"], stdout=subprocess.DEVNULL)
+                try:
+                    deadline = time.monotonic() + 16
+                    while not (root / f"reached-{stage}").exists():
+                        assert runner.poll() is None and time.monotonic() < deadline, stage
+                        time.sleep(.02)
+                    crash(runner, Path(binary).resolve())
+                finally:
+                    if runner.poll() is None:
+                        runner.terminate()
+                        runner.wait(timeout=12)
+                    hub.shutdown()
+                    pause.unlink()
+            marker = root / "projects/.rattle-worktrees/5-clean-2-pi.json"
+            saved = json.loads(marker.read_text())
+            parked = held / saved["release_slot"] / "checkout"
+            owner = paths["clean"] if stage == "before" else parked
+            assert paths["clean"].exists() != parked.exists()
+            assert owner.stat().st_ino == identity and (owner / "tracked").read_bytes() == b"seed\n"
+            assert (owner / ".git").is_file()
+            assert worktree("clean", "restore")["state"] == "present"
+            assert "release_slot" not in json.loads(marker.read_text())
+            assert paths["clean"].stat().st_ino == identity and not parked.exists()
+            assert (other / "draft").read_text() == "different occupant"
+        print("owned runner SIGKILL before and after a registered worktree move recovered the same inode")
         print("open release, same-size edits, rollback, occupied path, merged paths and closed cleanup passed")

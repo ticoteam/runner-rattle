@@ -53,7 +53,7 @@ phase admission cold python3 tests/cold.py "$bin" || fail=1
 phase admission catalog python3 tests/catalog.py "$bin" || fail=1
 phase admission page python3 tests/page.py "$bin" || fail=1
 phase admission relationship python3 tests/relationship.py "$bin" || fail=1
-for case in fast slow refusal stop expired; do
+for case in fast slow refusal stop expired regrant; do
     phase admission "preparation-$case" python3 tests/lifecycle/grace.py "$bin" "$case" || fail=1
 done
 phase admission capacity python3 tests/providers/capacity.py "$bin" || fail=1

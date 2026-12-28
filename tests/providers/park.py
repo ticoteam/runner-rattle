@@ -1,5 +1,6 @@
 """Observe Codex auto-goals during release, parking and process takeover."""
 from http.server import HTTPServer
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -242,7 +243,8 @@ class ParkHub(Handler):
 
 
 ORDER = ("codex1", "pi1", "pi2", "pi3", "pi4", "pi5", "pi6", "pi7", "pi8", "pi9",
-         "claude1", "claude2", "claude3", "claude4", "claude16", "claude17", "claude18", "claude5", "claude6",
+         "claude1", "claude2", "claude3", "claude4", "claude16", "claude17", "claude18",
+         "claude19", "claude20", "claude21", "claude5", "claude6",
          "claude13", "claude14", "claude15", "claude7", "claude8", "claude9", "claude10",
          "claude11", "claude12", "codex2",
          "codex3", "codex6", "codex7", "codex8", "codex9", "codex4", "codex5")
@@ -381,7 +383,20 @@ for line in sys.stdin:
             emit(type="user", isReplay=True)
         else:
             emit(type="user", isReplay=True, uuid=req["uuid"])
+        if name == "claude19":
+            sys.exit(1)
+        if name == "claude20":
+            import fcntl, signal, time
+            lease = (folder / "held").open("w")
+            fcntl.flock(lease, fcntl.LOCK_EX)
         emit(type="result", result=name)
+        if name == "claude20":
+            while not (folder / "retire").exists():
+                time.sleep(.01)
+            (folder / "retiring").touch()
+            os.close(1)
+            while True:
+                signal.pause()
 '''
 
 
@@ -392,6 +407,14 @@ class LifecycleHub(Handler):
         aid, op = self.path.split("/")[-2:]
         if op == "claim" and hub.count < len(ORDER) and hub.count == len(hub.done):
             case = ORDER[hub.count]
+            if case == "claude21" and (hub.folder / "held").is_file():
+                # A closed pipe makes the old child unusable before its exit.
+                # Wait for that child's lock to drop before claiming the next turn.
+                with (hub.folder / "held").open() as lease:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return self.reply({})
             hub.count += 1
             provider = case.rstrip("0123456789")
             config = dict(runtime=provider, rotate_at=1, rotate_after_turns=1)
@@ -445,6 +468,8 @@ class LifecycleHub(Handler):
                 print(json.dumps(dict(type="user", uuid="other", message=dict(content="outside"))), file=stream)
         if (op, aid) == ("complete", "claude10"):
             transcript.unlink()
+        if (op, aid) == ("complete", "claude20"):
+            (hub.folder / "retire").touch()
         if (op, aid) == ("complete", "claude13"):
             script = hub.folder / "claude.py"
             stamp = script.stat()
@@ -506,12 +531,12 @@ def run(root, binary, hub):
             if case == "claude12":
                 assert row["outcome"] == "interrupted" and not row.get("text")
                 continue
-            failed = case in ("codex5", "pi6", "pi8")
+            failed = case in ("codex5", "pi6", "pi8", "claude19")
             assert row["outcome"] == ("failed" if failed else "completed"), "outcome " + case
             fresh = case in ("codex1", "claude1", "claude5", "pi1")
             assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
             warm = case in ("codex3", "codex5", "codex9", "pi2", "pi3", "pi6", "pi8",
-                            "claude2", "claude7", "claude13", "claude15")
+                            "claude2", "claude7", "claude13", "claude15", "claude19")
             assert row["timings"]["warm"] == warm, "warm " + case
             if case == "pi3":
                 usage = row["usage"]
@@ -525,9 +550,11 @@ def run(root, binary, hub):
             "launch", "pi5", "pi6", "launch", "pi7", "pi8", "launch", "pi9"]
         assert len(set((hub.folder / "dirs").read_text().splitlines())) == 5
         assert not list((root / "state-park").glob("pi-agent-*"))
+        assert (hub.folder / "retiring").exists(), "parked child did not reach output close"
         assert (hub.folder / "claude.log").read_text().splitlines() == [
             "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
             "launch", "claude16", "launch", "claude17", "launch", "claude18",
+            "claude19", "launch", "claude20", "launch", "claude21",
             "launch", "claude5", "launch", "claude6", "claude13", "launch", "claude14", "claude15",
             "claude7", "launch", "claude8", "launch", "claude9", "launch", "claude10", "launch", "claude11"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [

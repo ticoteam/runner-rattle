@@ -233,7 +233,7 @@ impl Accounts {
             .map(|r| r.generation).unwrap_or(0)
     }
 
-    pub fn read(&mut self, kind: &str, generation: u64, frame: &Json, now: u64) {
+    pub fn read(&mut self, kind: &str, generation: u64, frame: &Json, now: u64, notify: bool) {
         if !self.enabled || self.marks.has(kind) || !matches!(kind, "claude" | "codex") { return; }
         let Some(row) = self.rows.iter_mut().find(|r| r.runtime == kind && r.profile.is_empty() &&
             !r.removed && r.generation == generation && now >= r.rejected_until) else { return };
@@ -260,10 +260,10 @@ impl Accounts {
                 if row.usage.get(key).get("origin").text() != "subscription" { row.usage.remove(key); }
             }
         }
+        self.changed |= notify && (row.signed != signed || row.account.stringify() != account.stringify());
         row.account = account;
         row.signed = signed;
         row.signed_out = !signed;
-        self.changed = true;
     }
 
     // Conversation bindings may be shared between plans. A live child
@@ -499,7 +499,7 @@ pub fn request(input: &Json) -> Json {
             "account" => actions.push(report::account(event.get("runtime").text(), event)),
             "beat" => accounts.gates(event),
             "read" => accounts.read(event.get("runtime").text(), event.get("generation").number(),
-                event.get("frame"), now),
+                event.get("frame"), now, true),
             "host" => actions.push(accounts.host(&config, &mut event.get("attempt").clone())),
             "window" => {
                 if let Some(value) = window(event.get("attempt"), event) { accounts.remember(value, now); }

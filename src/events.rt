@@ -164,6 +164,12 @@ impl Events {
         true
     }
 
+    pub fn after_preparation(&mut self, bots: &Json) {
+        if bots.fields().iter().any(|(_, bot)| matches!(bot.get("burst_preparation"), Json::Text(_))) {
+            self.ask("claim", self.now);
+        }
+    }
+
     fn ask(&mut self, key: &'static str, at: u64) {
         if let Some((_, due)) = self.pending.iter_mut().find(|(k, _)| *k == key) {
             *due = (*due).min(at);
@@ -399,6 +405,22 @@ fn resumed_hints_and_staggered_channels() {
     e.now += 30_000;
     for key in ALL { assert!(e.take(key)); }
     assert!(!e.inputs("t", "bot", "", e.now));
+}
+
+#[test]
+fn accepted_preparation_wakes_one_claim() {
+    let mut e = Events::new(&Json::new());
+    e.after_preparation(&Json::parse(r#"{"ops":{"ready":true},"extra":{"burst_preparation":false}}"#).unwrap());
+    assert!(!e.take("claim"));
+    for ticket in ["", "prepared"] {
+        let mut row = Json::new();
+        row.set("burst_preparation", Json::string(ticket));
+        let mut bots = Json::new();
+        bots.set("ops", row);
+        e.after_preparation(&bots);
+        e.after_preparation(&bots);
+        assert!(!e.take("sync") && e.take("claim") && !e.take("claim"));
+    }
 }
 
 #[test]

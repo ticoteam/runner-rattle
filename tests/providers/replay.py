@@ -1407,6 +1407,47 @@ def claude_receipts(program, case):
         compare([e["text"] for e in host.events if e.get("final")], ["answer"], "latest answer")
 
 
+def claude_windows(program, case):
+    epoch, reset = 4102444800, "2100-01-01T00:00:00+00:00"
+    info = dict(status="allowed", rateLimitType="five_hour", resetsAt=epoch)
+    expected = [(300, None, reset, "allowed")]
+    if case == "dual":
+        info["unifiedWindows"] = dict(five_hour=dict(utilization=.53), seven_day=dict(utilization=.17))
+        expected = [(300, 53, reset, "allowed"), (10080, 17, None, None)]
+    elif case == "odd":
+        info.update(rateLimitType="seven_day", unifiedWindows=dict(five_hour=dict(utilization=1.5),
+                    seven_day=dict(utilization="0.2"), seven_day_opus=dict(utilization=.9), monthly=dict(utilization=.1)))
+        expected = [(300, None, None, None), (10080, None, reset, "allowed")]
+    elif case == "week":
+        info.update(rateLimitType="seven_day", utilization=.42)
+        expected = [(10080, 42, reset, "allowed")]
+    elif case == "warning":
+        info.update(status="allowed_warning", utilization=.905)
+        expected = [(300, 90.5, reset, "allowed_warning")]
+    elif case == "both":
+        info.update(utilization=.6, unifiedWindows=dict(five_hour=dict(utilization=.53), seven_day=dict(utilization=None)))
+        expected = [(300, 53, reset, "allowed"), (10080, None, None, None)]
+    elif case == "fill":
+        info.update(utilization=.6, unifiedWindows=dict(five_hour=dict(utilization="x")))
+        expected = [(300, 60, reset, "allowed")]
+    elif case == "zero":
+        info.update(unifiedWindows=dict(five_hour=dict(utilization=0)))
+        expected = [(300, 0, reset, "allowed")]
+    elif case == "unknown":
+        info.update(rateLimitType="monthly", utilization=.5)
+        expected = [(None, None, reset, "allowed")]
+    elif case != "older":
+        value = {"negative": -.01, "large": sys.float_info.max, "string": "0.4", "null": None}[case]
+        info.update(utilization=value, unifiedWindows=dict(five_hour=dict(utilization=value)))
+    with fake(program, "claude", keep=True) as host:
+        host.send("turn", prompt="main")
+        for _ in range(2):
+            host.incoming(dict(type="rate_limit_event", rate_limit_info=info))
+        readings = [dict(kind="rate_limits", window_minutes=minutes, used_percent=percent,
+                         resets_at=stamp, status=status) for minutes, percent, stamp, status in expected]
+        compare([e for e in host.events if e["kind"] == "rate_limits"], readings, "usage windows and deduplication")
+
+
 def claude_quota(program, case):
     with fake(program, "claude", keep=True) as host:
         host.send("turn", prompt="main")
@@ -2345,6 +2386,9 @@ def main(program, fixtures=None):
     cases += [("claude/quota/" + k, claude_quota, k) for k in
               ("active", "using", "allowed", "warning", "rejected", "stream", "resume", "stop",
                "embedded", "synthetic", "nested", "preamble", "quoted")]
+    cases += [("claude/windows/" + k, claude_windows, k) for k in
+              ("dual", "odd", "week", "warning", "both", "fill", "zero", "unknown", "older",
+               "negative", "large", "string", "null")]
     cases += [("claude/receipt/" + k, claude_receipts, k) for k in
               ("stop", "timeout", "exit", "repeat", "pair", "bare", "goal", "single")]
     cases += [("native_controls/" + k, native_controls, k) for k in

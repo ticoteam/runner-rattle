@@ -16,6 +16,8 @@ binary, case = Path(sys.argv[1]).resolve(), sys.argv[2]
 waiting = {"waiting": "pre-start requirements"}
 places, starts, outcomes, spawns, renews = [], [], [], [], []
 released, finished, complete = threading.Event(), threading.Event(), threading.Event()
+drain = threading.Event()
+statuses, results = [], []
 origin = time.monotonic()
 deadline = origin + 15
 
@@ -54,12 +56,17 @@ class Handler(BaseHTTPRequestHandler):
                 if case == "refusal":
                     return self.answer(dict(error=dict(code="refused")), 409)
                 return self.answer(dict(reserved=False, stop=case == "stop"))
+            if case == "regrant":
+                drain.set()
+                return self.answer(dict(reserved=False))
             return self.answer(dict(reserved=True))
         if op == "started":
             starts.append((body, finished.is_set()))
         if op == "events":
+            statuses.extend(row["payload"] for row in body["events"] if row["kind"] == "status")
             return self.answer(dict(ack_seq=body["events"][-1]["seq"]))
         if op == "complete":
+            results.append(body)
             outcomes.append((body["outcome"], finished.is_set()))
             complete.set()
         self.answer({})
@@ -79,7 +86,7 @@ class Busy(supervisor.Processes):
                 time.sleep(.08)
             finished.set()
             return result
-        if complete.is_set():
+        if complete.is_set() or drain.is_set():
             self.stopping = True
         return super().action(req)
 
@@ -105,14 +112,17 @@ for line in sys.stdin:
     sys.argv = [sys.argv[0], "--root", tmp, "--binary", str(binary), "run"]
     try:
         assert supervisor.main() == 0
-        expected = dict(stop="interrupted", refusal="failed", expired="failed").get(case, "completed")
+        expected = dict(stop="interrupted", regrant="interrupted", refusal="failed", expired="failed").get(case, "completed")
         assert outcomes == [(expected, True)], (case, outcomes)
         if case in ("fast", "expired"):
             assert not places, places
         else:
             assert places[0][:2] == (waiting, False) and places[0][2] >= 1.5, places
             assert sum(row == ({}, False) for row in renews) >= 2, renews
-            assert [p[:2] for p in places[1:]] == ([({}, True)] if case == "slow" else []), places
+            assert [p[:2] for p in places[1:]] == ([({}, True)] if case in ("slow", "regrant") else []), places
+        if case == "regrant":
+            assert drain.is_set() and results[0]["yielded"]
+            assert len([row for row in statuses if row.get("planned_drain") and row.get("yielded")]) == 1
         if expected == "completed":
             assert len(spawns) == len(starts) == 1 and spawns[0][1] and starts[0][1]
             assert starts[0][0]["thread_id"] and "harness_allocated" not in starts[0][0]

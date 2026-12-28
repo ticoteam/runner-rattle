@@ -1,4 +1,8 @@
 {
+  "src/execute/tests.rs:1382": ["tests/lifecycle/grace.py", "regrant waits until placement ended and an unreserved answer triggers shutdown. No start and one planned hand-back"],
+  "src/runner.rs:2657": ["src/events.rt", "accepted_preparation_wakes_one_claim distinguishes ready and string tickets. Managed report in tests/repositories/burst.py"],
+  "src/execute/tests.rs:1342": ["tests/worktrees/lanes.py", "cancel gets Stop during checkout wait, no provider start and other claimants can acquire the same checkout"],
+  "src/execute/tests.rs:1249": ["tests/reserved.py", "event-driven owner limit 1 to 3 against machine offer 2 with active claims and held children"],
   "src/runner.rs:2406": ["tests/handback.py", "503 replay during shutdown with original key and bytes, 422 on planned_drain, one synced interrupted hand-back"],
   "src/runner.rs:2456": ["tests/reserved.py", "managed routine saturation and human start under a fixed hard limit"],
   "src/turn_limits.rs:800": ["src/isolation/scope.rt", "machine thresholds in a synthetic fixture, including a zero CPU count"],

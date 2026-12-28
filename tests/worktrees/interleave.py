@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sys
+import time
 
 source = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source))
@@ -18,6 +19,16 @@ def edit(folder):
     file.write_bytes(b"work\n")
     os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert (file.stat().st_size, file.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def interrupt_at(host, stage):
+    if not (host.root / f"pause-{stage}").is_file():
+        return
+    (host.root / f"reached-{stage}").touch()
+    deadline = time.monotonic() + 10
+    while host.caller.poll() is None:
+        assert time.monotonic() < deadline
+        time.sleep(.01)
 
 
 def during(self, request):
@@ -41,7 +52,14 @@ def during(self, request):
         if src in (tasks / "late", tasks / "blocked"):
             edit(src)
             (self.root / f"injected-{src.name}").touch()
+        if src == tasks / "clean":
+            interrupt_at(self, "before")
+            if self.caller.poll() is not None:
+                return dict(error="interrupted synthetic move")
         answer = original(self, request)
+        if src == tasks / "clean" and "error" not in answer:
+            assert dest.is_dir() and not src.exists()
+            interrupt_at(self, "after")
         if src == tasks / "blocked" and "error" not in answer:
             assert dest.is_dir() and not src.exists()
             src.mkdir()
