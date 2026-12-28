@@ -1,0 +1,70 @@
+name: Lease regression control (diagnostic only)
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/lease-control.yml']
+permissions:
+  contents: read
+jobs:
+  control:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b8279240715f0d29bef07a76d0143b5f54b5f1a2
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Restore only the D12 lease lifetime in the disposable D13 tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c0786bb92eec9159c2016b6542dbc925f4d19b33
+          git restore --source=HEAD^ -- src/lifecycle.rt src/lifecycle/attempt.rt
+          # Keep the two unrelated parked-host edits from the same revision.
+          git diff --no-color HEAD^ HEAD -- src/engine.rt | sed '/^@@ -693/,$d' | git apply --reverse
+          test "$(git diff --numstat src/engine.rt | cut -f1,2)" = $'1\t6'
+          git diff --stat
+          ! grep -n 'delivery_pending' src/engine.rt src/lifecycle/attempt.rt
+          grep -q 'parked_frame' src/engine.rt
+      - name: Expect the specific missing renewal after output
+        env:
+          MEASURE_FLAVOR: negative-control-rustc
+        run: |
+          set -euo pipefail
+          # Reuse only the diagnostic source projection and compiler options.
+          sed '/^export MEASURE_FLAVOR=/,$d' ci/dialect.sh > "$RUNNER_TEMP/export.sh"
+          source "$RUNNER_TEMP/export.sh"
+          python3 ci/resources.py control-reaper bash ci/reaper.sh
+          python3 ci/resources.py control-compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/control"
+          # Run the normal 10 s interval alone. Only add counters on failure.
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("tests/pending.py").read_text()
+          assert source.count("(False, True)") == 1
+          source = source.replace("(False, True)", "(True,)")
+          check = '            assert clock() < until and worker.poll() is None, "renewal ended before acceptance"'
+          assert source.count(check) == 1
+          source = source.replace(check, '''
+                      if clock() >= until:
+                          assert worker.poll() is None and state()[0] == "uploading"
+                          assert len(h.calls) >= 2 and len(set(h.calls)) == 1 and not h.accepted
+                          print("CONTROL held_s", round(clock()-h.entered, 3), "requests", len(h.calls),
+                                "accepted", len(h.accepted), "renewals during hold",
+                                sum(at > h.entered for at, _ in h.renewals), flush=True)
+                          raise AssertionError("renewal ended before acceptance")
+                      assert worker.poll() is None''')
+          Path("tests/negative.py").write_text(source)
+          PY
+          status=0
+          python3 ci/resources.py expected-missed-renewal python3 tests/negative.py "$out/control" > "$out/report" 2>&1 || status=$?
+          grep -E '^(RESOURCE|CONTROL|AssertionError:)' "$out/report"
+          test "$status" = 1
+          grep -q '^CONTROL .*accepted 0 renewals during hold 0$' "$out/report"
+          grep -qx 'AssertionError: renewal ended before acceptance' "$out/report"
+          echo "Expected missing renewal reproduced. Diagnostic negative control only." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: lease-control
+          path: measurements/
+          if-no-files-found: error
