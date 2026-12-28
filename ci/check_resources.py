@@ -17,6 +17,8 @@ else:
     expected.update(["compile", "suite"])
     if lane == "core":
         expected.update(["unit", "compile-unit"])
+    if lane == "admission":
+        expected.update("preparation-" + case for case in ("fast", "slow", "refusal", "stop", "expired"))
     for line in Path("ci/test.sh").read_text().splitlines():
         if line.startswith(f"phase {lane} "):
             expected.add(line.split()[2])

@@ -43,6 +43,14 @@ The 2026-12-28 pass around 13:53–13:58 UTC added Linux directory-only nonblock
 
 [Hosted storage job 161777668512](https://github.com/ticoteam/runner-rattle/actions/runs/52309923019/job/161777668512) at `96e2dc5` passed the CLI FIFO and merge cases on the shared-syntax diagnostic path. The live-turn and expanded error precedence cases came later.
 
+[Hosted storage job 161783351816](https://github.com/ticoteam/runner-rattle/actions/runs/52311609610/job/161783351816) passed the expanded maintenance and live-turn cases on the diagnostic path.
+
+## Checkout selection and waiting
+
+[The resolver](../src/worktrees/turns.rt) chooses an explicit server lane, then a task-keyed session, then main. Local repository mappings take precedence over a named folder or a shared repository leaf. With synthetic_session_checkouts enabled, a task without a registered worktree gets a separate linked checkout under sessions/bot-ID/TASK in the generated projects directory. Failed creation or verification blocks admission. A memory pass needs its own checkout. Unconfigured synthetic scenarios can still use the generic projects directory. Named folder selection in this pass is local to the turn. It does not update readiness for bots whose folder was learned only from the claim.
+
+[The polling gate](../src/engine/checkouts.rt) protects overlapping generated checkout paths and a bot's occupied lane while lease processing continues. It leaves the generic projects fallback outside checkout serialization. Once the holder exits, a waiting person takes precedence over a routine. A waiter with a reserved place gives it back after 1.5 seconds, then needs fresh authorization to start. [The loopback fixture](../tests/worktrees/lanes.py) holds one provider open, queues three claimants, stops one waiter and checks start order. It also records the actual provider directory for a renamed bot, a shared checkout and two turns in the same parent task. Alias attempts point to a generated protected folder. No real installation is involved. Shared rebases, upstream task tracking, cross-process scheduling and cold checkout timeout recovery remain open.
+
 ## Session checkout sizes
 
 The [readiness sampler](../src/services/ready/sizes.rt) implements the [session_sizes.rs comparison](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/session_sizes.rs) for generated trees under `projects_dir/sessions`. Opt in with `synthetic_session_sizes`. A background thread counts real, immediate session directories for each valid bot, totals allocated 512-byte blocks on the same device, and counts each multiply linked file once per bot. The heartbeat includes the 200 largest bot totals, ordered by bot name for ties. The measurement timestamp travels with the totals. A missing sessions directory produces an empty report. An unreadable subtree or a traversal exceeding the synthetic 200,000-entry budget preserves the previous report.

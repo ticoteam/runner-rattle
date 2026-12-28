@@ -132,7 +132,8 @@ class ParkHub(Handler):
             self.reply({})
 
 
-ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "codex2", "codex3", "codex4", "codex5")
+ORDER = ("codex1", "pi1", "pi2", "pi3", "claude1", "claude2", "claude3", "claude4", "claude5", "claude6",
+         "codex2", "codex3", "codex4", "codex5")
 CHILD = r'''
 from pathlib import Path
 import json, sys
@@ -185,8 +186,12 @@ for line in sys.stdin:
         emit(type="agent_settled")
     else:
         name = req["message"]["content"][0]["text"]
+        if name in ("claude3", "claude4", "claude6"):
+            assert sys.argv[sys.argv.index("--resume") + 1] == thread
+        else:
+            assert sys.argv[sys.argv.index("--session-id") + 1] == thread
         log(name)
-        emit(type="system", subtype="init", session_id=thread)
+        emit(type="system", subtype="init", session_id="standalone" if name == "claude5" else thread)
         emit(type="result", result=name)
 '''
 
@@ -203,9 +208,13 @@ class LifecycleHub(Handler):
             config = dict(runtime=provider, rotate_at=1, rotate_after_turns=1)
             if case in ("codex4", "codex5"):
                 config["model"] = "new-model"
-            self.reply(dict(attempt=dict(id=case, bot=provider, lease_seconds=90, prompt=case,
-                                         thread_id=provider + "-kept", config=config, run_session=True,
-                                         run_timings=True, run_timings_turn=True)))
+            claim = dict(id=case, bot=provider, lease_seconds=90, prompt=case,
+                         thread_id=provider + "-kept", config=config, run_session=True,
+                         run_timings=True, run_timings_turn=True)
+            if provider == "claude" and case != "claude5":
+                claim.update(synthetic_subscription=dict(synthetic=True, kind="claude_token",
+                             runtime="claude", revision=1, id="plan-b" if case == "claude3" else "plan-a"))
+            self.reply(dict(attempt=claim))
             return
         if op == "events":
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
@@ -256,13 +265,16 @@ def run(root, binary, hub):
             row = hub.done[case]
             validate_completion(row)
             assert row["outcome"] == ("failed" if case == "codex5" else "completed"), "outcome " + case
-            assert row["session"]["kind"] == ("new" if case.endswith("1") else "resumed"), "session " + case
+            fresh = case.endswith("1") or case == "claude5"
+            assert row["session"]["kind"] == ("new" if fresh else "resumed"), "session " + case
             assert row["timings"]["warm"] == (case in ("codex3", "codex5", "pi2", "pi3", "claude2")), "warm " + case
             assert "rotated" not in row and "fallback" not in row
             if not case.startswith("codex"):
                 assert row["text"] == case
         assert (hub.folder / "pi.log").read_text().splitlines() == ["launch", "pi1", "pi2", "pi3"]
-        assert (hub.folder / "claude.log").read_text().splitlines() == ["launch", "claude1", "claude2"]
+        assert (hub.folder / "claude.log").read_text().splitlines() == [
+            "launch", "claude1", "claude2", "launch", "claude3", "launch", "claude4",
+            "launch", "claude5", "launch", "claude6"]
         assert (hub.folder / "codex.log").read_text().splitlines() == [
             "launch", "thread/start", "codex1", "launch", "thread/resume", "codex2", "codex3",
             "launch", "thread/resume", "codex4", "codex5"]

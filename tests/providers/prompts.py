@@ -147,6 +147,9 @@ class Handler(BaseHTTPRequestHandler):
                          _repo_rules="repo-rules", run_header="header-" + case, finance=dict(lines=["balance-data"]),
                          message=dict(id="m-" + case, from_actor="human:tester", body="body-" + case),
                          conversation=dict(id="room", kind="task"), task=dict(id="job", title="Example"))
+            if runtime == "claude":
+                claim.update(synthetic_subscription=dict(synthetic=True, kind="claude_token", runtime=runtime,
+                             id="plan-a" if i < CASES.index("lost") else "plan-b", revision=1))
             if case == "lost":
                 claim["task"].update(checkpoint="checkpoint-replay")
                 claim.update(run_session=True, history=[

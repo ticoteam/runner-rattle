@@ -50,7 +50,7 @@ class Hub(Endpoint):
         if self.path.endswith("/complete"):
             h.results.append(body["outcome"])
             self.answer({})
-            if not h.pending:
+            if len(h.results) == h.expected:
                 h.done.set()
             return
         self.answer({})
@@ -76,6 +76,7 @@ for line in sys.stdin:
     Thread(target=server.serve_forever, daemon=True).start()
 
     def run(*turns):
+        server.expected = len(turns)
         server.pending, server.results, server.reports = list(turns), [], []
         server.done = Event()
         (root / "runner.json").write_text(json.dumps(cfg))

@@ -52,7 +52,7 @@ impl Attempt {
     }
 
     pub fn registered(&self) -> bool {
-        self.active || self.phase == "uploading"
+        super::guards::retain_lease(self.active, self.phase == "uploading")
     }
 
     pub fn return_once(&mut self, reason: &'static str, drain: &mut Drain) {

@@ -44,6 +44,7 @@ pub struct Worker {
     pub host: providers::Host,
     pub child: String,
     pub cwd: String,
+    pub(super) checkout: super::checkouts::Checkout,
     pub started: bool,
     pub exited: bool,
     pub sealed: bool,
@@ -95,6 +96,7 @@ impl Worker {
             stream: super::capture::Stream::new(&attempt, directory, recovering),
             timings: super::timings::Timings::new(),
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
+            checkout: super::checkouts::Checkout::default(),
             started: false, exited: true, sealed: recovering, stopping: 0,
             prepared_handle: None,
             admission: super::admission::Admission::default(),
@@ -151,6 +153,7 @@ impl Worker {
     }
 
     pub(super) fn open_host(&mut self, now: u64) -> Result<(), String> {
+        self.checkout.verify(&self.cwd)?;
         self.check_gateway(now)?;
         self.timings.harness(false);
         let mut open = self.attempt.get("config").clone();
@@ -230,6 +233,7 @@ impl Worker {
     }
 
     pub(super) fn begin(&mut self, now: u64) -> Result<(), String> {
+        self.checkout.verify(&self.cwd)?;
         self.check_gateway(now)?;
         let mut begin = Json::op("turn");
         begin.set("goal", self.goal.request());
@@ -419,6 +423,7 @@ impl Worker {
                         action.set("encoded", Json::Text(line));
                     }
                     action.set("id", Json::string(&self.child));
+                    if action.get("op").text() == "spawn" { self.checkout.verify(&self.cwd)?; }
                     action.set("cwd", Json::string(&self.cwd));
                     if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
                         action.set("watch_directory", Json::string(&self.directory));

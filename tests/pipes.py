@@ -1,6 +1,7 @@
 """Exercise the process boundary on private fake children only."""
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -9,6 +10,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import supervisor
 
 assert __debug__ and os.environ["GITHUB_ACTIONS"] == "true"
+
+def failed_output(binary):
+    # A failed diagnostic must preserve the exit code of the original error.
+    command = [binary, "--config"]
+    usage = subprocess.run(command, capture_output=True, timeout=5)
+    assert usage.returncode == 2 and usage.stderr.startswith(b"usage: ") and usage.stderr.endswith(b"\n")
+    read, write = os.pipe()
+    os.close(read)
+    with os.fdopen(write, "wb") as closed, open("/dev/full", "wb") as full:
+        for sink in (closed, full):
+            assert subprocess.run(command, stderr=sink, timeout=5).returncode == 2
+            result = subprocess.run([binary, "--wire"], input=b"{}\n", stderr=subprocess.PIPE,
+                                    stdout=sink, timeout=5)
+            assert result.returncode == 0 and not result.stderr
+    print("Preserved usage exit code on EPIPE and ENOSPC. Broken line output stopped cleanly")
+
+
+failed_output(Path(sys.argv[1]).resolve())
 assert list(supervisor.records([b"a\r", b"\nb\n\nc\r\r\n", b"\xc3", b"\xa9"])) == ["a","b","","c\r","é"]
 assert list(supervisor.records([b"a"*50000, b"a"*50000, b"\n"], 100000)) == ["a"*100000]
 for bad in ([b"x"*100000, b"y\n"], [b"\xff\n"], [b"y"*100001]):

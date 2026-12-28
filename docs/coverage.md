@@ -53,3 +53,7 @@ Every test defaults to **individual-gap** when its module has a candidate or **u
 * Rattle targets x86-64 Linux. macOS, Windows and non-x86-64 systems remain unsupported here. No evidence establishes container user separation, platform-specific process controls, system package setup, production telemetry, certificate behavior or program updates outside simulated endpoints.
 
 On 2026-12-28 at approximately 11:31 UTC, the delivery and worktree contributor began the inventory pass. The script was handed off around 11:34 UTC. Source locations replace copied test bodies to keep artifacts small and public. The scanner is descriptive. Test outcomes, compiler verdicts and timing evidence are tracked separately.
+
+### Parked-child cases with multiple fixtures
+
+Use one ledger row for each [pinned execution test](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/tests.rs#L4801-L4861). The indexed scenario for lines 4801, 4837 and 4847 is in [park.py](../tests/providers/park.py). Additional evidence in [capacity.py](../tests/providers/capacity.py) covers idle death followed by cold session resume, a completed turn immediately followed by EOF and a selected child exiting during start acknowledgment, respectively. Never add those observations to the count a second time.

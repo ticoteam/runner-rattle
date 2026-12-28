@@ -29,9 +29,12 @@ impl Address {
         let key = sessions::key(a);
         let c = a.get("conversation");
         let cfg = a.get("config");
-        let room = if matches!(key.as_str(), "bot" | "public") { "" } else { c.get("id").text() };
+        let room = if matches!(key.as_str(), "bot" | "public") { "" }
+            else if key.starts_with("root:") { c.get("root_id").text() }
+            else { c.get("id").text() };
         let protected = !a.get("profile").text().is_empty() || c.get("scope").text() == "personal" ||
-            cfg.get("task_model_fallback").flag() || a.get("personal").flag();
+            cfg.get("task_model_fallback").flag() || a.get("personal").flag() ||
+            !sessions::binding(a).is_empty();
         let name = if protected { format!("scoped:{}", sessions::scope(a, &key)) } else { key.clone() };
         let runtime = cfg.get("runtime").text();
         Address {
@@ -89,7 +92,8 @@ fn advance(a: &Json, dir: &str, address: &Address) -> Result<(), String> {
             let Some(encoded) = name.strip_prefix("scoped:") else { continue };
             let Some(entry) = Json::parse(encoded) else { continue };
             let parts = entry.list();
-            if parts.len() >= 6 && [0usize, 2, 3, 4].iter().all(|&i|
+            if parts.len() >= 6 && parts.get(6).map(|v| v.text()) == target.get(6).map(|v| v.text()) &&
+                [0usize, 2, 3, 4].iter().all(|&i|
                 matches!(&parts[i], Json::Text(_)) && parts[i].text() == target[i].text()) {
                 targets.push(s(name));
             }

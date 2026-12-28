@@ -283,3 +283,5 @@ import maintenance
 maintenance.exercise(BINARY, HOST)
 import session_sizes
 session_sizes.exercise(BINARY, HOST)
+import lanes
+lanes.exercise(BINARY, HOST)

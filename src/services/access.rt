@@ -201,6 +201,40 @@ fn candidate(entry: &Json, granted: bool) -> Option<Json> {
     Some(server)
 }
 
+// Route projection only. The fake provider receives a loopback label and
+// the unexpanded header placeholders. No proxy or network client runs here.
+fn local_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let port = rest.split('/').next()?;
+    if !port.bytes().all(|c| c.is_ascii_digit()) || port.parse::<u16>().ok()? < 1024 { return None; }
+    let at = url.len() - rest.len() + port.len();
+    let path = &url[at..];
+    if path.len() > 450 || path.contains("//") || path.split('/').any(|p| matches!(p, "." | "..")) ||
+        !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c)) { return None; }
+    Some((&url[..at], path))
+}
+
+fn route(hub: &str, proxy: &str, suffix: &str) -> Option<String> {
+    let (origin, base) = local_path(hub)?;
+    if !matches!(base, "" | "/") { return None; }
+    let (_, path) = local_path(proxy)?;
+    let tool = path.strip_prefix("/api/v2/tool-proxy/")?.split('/').next()?;
+    if tool.is_empty() { return None; }
+    let dest = if suffix.is_empty() { format!("{origin}{path}") }
+        else { format!("{origin}{}{suffix}", path.trim_end_matches('/')) };
+    local_path(&dest)?;
+    Some(dest)
+}
+
+fn redirect(hub: &str, source: &str, proxy: &Json) -> Option<String> {
+    let (origin, path) = local_path(source)?;
+    let (expected, base) = local_path(proxy.get("base").text())?;
+    if origin != expected { return None; }
+    let rest = path.strip_prefix(base.trim_end_matches('/'))?;
+    if !rest.is_empty() && !rest.starts_with('/') { return None; }
+    route(hub, proxy.get("url").text(), rest)
+}
+
 // Declared entries take precedence among supported, granted connections.
 // Reserve the built-in's name and deduplicate after filtering by transport.
 pub fn mcp_for_run(config: &Json, assignment: &Json) -> Json {
@@ -210,29 +244,53 @@ pub fn mcp_for_run(config: &Json, assignment: &Json) -> Json {
     let doc = super::files::document(&root).unwrap_or(Json::Null);
     let tools = manifest::tools_of(&doc);
     let grants = config.get("grants").get(bot);
+    let supplied = config.get("mcp_grants").get(bot);
+    let proxies = config.get("mcp_proxies").get(bot);
+    let hub = config.get("url").text();
     let mut names = vec!["tico".to_string()];
     let mut seen = Vec::new();
     let mut skipped = Vec::new();
     let mut servers = Vec::new();
     for granted in [false, true] {
-        let entries = if granted { config.get("mcp_grants").get(bot) } else { &tools };
+        let entries = if granted { supplied } else { &tools };
         for entry in entries.list() {
             let Some(mut server) = candidate(entry, granted) else { continue };
-            let label = server.get("service").text();
-            let env = server.get("env").text();
-            let key = (server.get("url").text().to_string(), env.to_string());
+            let label = server.get("service").text().to_string();
+            let env = server.get("env").text().to_string();
+            let url = server.get("url").text();
+            let remote = granted && entry.get("proxied").flag();
+            let upstream = entry.get("upstream").text();
+            let source = if remote && !upstream.is_empty() { upstream } else { url };
+            let key = (source.to_string(), env.clone());
             if seen.contains(&key) { continue; }
             let needs = !server.get("headers").fields().is_empty();
+            let managed = entry.get("vault").text() == "hub" || !env.is_empty() && (
+                supplied.list().iter().any(|v| v.get("proxied").flag() && v.get("env").text() == env) ||
+                proxies.list().iter().any(|v| v.get("env").text() == env));
             if !supported(runtime, server.get("transport").text()) {
                 skipped.push((key, format!("{}: unsupported MCP transport", label)));
                 continue;
             }
-            if !granted && needs && !grants.list().iter().any(|g| g.text() == env) {
+            if (remote || (!granted && (needs || managed))) &&
+                (env.is_empty() || !grants.list().iter().any(|g| g.text() == env)) {
                 skipped.push((key, format!("{}: MCP variable {} is not granted", label, env)));
                 continue;
             }
+            if remote || (!granted && managed) {
+                let dest = if remote {
+                    local_path(source).and_then(|_| route(hub, url, ""))
+                } else {
+                    proxies.list().iter().filter(|p| p.get("env").text() == env)
+                        .find_map(|p| redirect(hub, source, p))
+                };
+                let Some(url) = dest else {
+                    skipped.push((key, format!("{}: no matching loopback MCP proxy", label)));
+                    continue;
+                };
+                server.set("url", Json::Text(url));
+            }
             seen.push(key);
-            let name = unique(label, &mut names);
+            let name = unique(&label, &mut names);
             server.set("name", Json::Text(name));
             servers.push(server);
         }

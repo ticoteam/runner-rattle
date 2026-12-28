@@ -293,11 +293,13 @@ def unique(pairs):
 
 
 indexed = {f"{row['reference']}:{row['line']}": row for row in tests}
+conflicts = []
 for file in sorted(Path("ci/mappings").glob("*.json")):
     for key, link in json.loads(file.read_text(), object_pairs_hook=unique).items():
         row = indexed[key]
         if row["status"] == "omitted-fresh-install" or row.get("review_file"):
-            raise ValueError(f"invalid or duplicate fixture for {key}")
+            conflicts.append(f"{key} in {file} conflicts with {row.get('review_file') or row['status']}")
+            continue
         test, scenario = link
         where = Path(test)
         if (not test.startswith(("src/", "tests/", "ci/")) or ".." in where.parts
@@ -305,6 +307,8 @@ for file in sorted(Path("ci/mappings").glob("*.json")):
             raise ValueError(f"invalid fixture for {key}")
         row.update(status="partial-fixture", test_candidate=test,
                    related_scenario=scenario, review_file=file.as_posix())
+if conflicts:
+    raise ValueError("Conflicting reference assignments:\n" + "\n".join(conflicts))
 test_gaps = [row for row in tests if row["status"] in ("individual-gap", "unmapped-gap")]
 tables = dict(files=files, tests=tests, test_gaps=test_gaps, features=features, platforms=guards, manifests=manifests,
               cli=cli, omissions=omissions, extraction_gaps=gaps)

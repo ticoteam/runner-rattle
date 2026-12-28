@@ -302,6 +302,56 @@ def declarations(root, repo):
     print("Services MCP filtering, deduplication and acknowledged instruction paging passed")
 
 
+def proxy_routes(root, repo):
+    hub = "http://127.0.0.1:18443"
+    upstream = "http://127.0.0.1:18444/v1"
+    destination = "http://127.0.0.1:18445/api/v2/tool-proxy/board"
+    proxy = dict(env="DEMO_VAR", base=upstream + "/", url=destination)
+    route = hub + "/api/v2/tool-proxy/board/mcp"
+    (repo / "bot.yaml").write_text("""
+name: demo
+access:
+  - service: board
+    env: DEMO_VAR
+    vault: hub
+    mcp:
+      url: http://127.0.0.1:18444/v1/mcp
+      headers: {Authorization: "Bearer ${DEMO_VAR}"}
+""")
+
+    def project(proxies=(), grants=(), url=hub, held=True):
+        settings = dict(config, url=url, mcp_proxies=dict(demo=proxies), mcp_grants=dict(demo=grants))
+        if not held:
+            settings["grants"] = {}
+        row = run(root, [event("mcp", assignment=assignment)], settings)["states"][0]
+        return row["actions"][0]
+
+    def accepted(result, name):
+        assert not result["problems"] and len(result["servers"]) == 1
+        server = result["servers"][0]
+        assert server["url"] == route and server["name"] == name
+        assert server["headers"] == dict(Authorization="Bearer ${DEMO_VAR}")
+
+    def rejected(result):
+        assert not result["servers"] and len(result["problems"]) == 1
+
+    accepted(project([proxy]), "board")
+    for base in ["", upstream[:-1], upstream + "2", upstream.replace("18444", "18445")]:
+        rejected(project([dict(proxy, base=base)]))
+    for url in [destination + "/..", destination + "/%2e", hub + "/other",
+                "http://127.0.0.1:80/api/v2/tool-proxy/board", "https://example.test/api/v2/tool-proxy/board"]:
+        rejected(project([dict(proxy, url=url)]))
+    rejected(project([proxy], url=hub + "/nested"))
+    rejected(project([proxy], held=False))
+    grant = dict(proxied=True, tool="Alternate", url=destination + "/mcp", upstream=upstream + "/mcp",
+                 env="DEMO_VAR", headers=dict(Authorization="Bearer ${DEMO_VAR}"))
+    accepted(project(grants=[grant, grant]), "alternate")
+    accepted(project([proxy], [grant]), "board")
+    rejected(project(grants=[grant], held=False))
+    (repo / "bot.yaml").unlink()
+    print("Fixture MCP proxy routes stayed on loopback and preserved one connection per upstream")
+
+
 def watchers(root):
     key = "svc-watch-1"
     rows = run(root, [
@@ -727,6 +777,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     summary(root)
     extra_checks(root)
     declarations(root, repository)
+    proxy_routes(root, repository)
     watchers(root)
     archives(root)
     jobs(root)

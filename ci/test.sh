@@ -11,7 +11,7 @@ phase() {
         python3 ci/resources.py "$@"
     fi
 }
-phase core pipes python3 tests/pipes.py || fail=1
+phase core pipes python3 tests/pipes.py "$bin" || fail=1
 phase core reap python3 tests/reap/run.py "$bin" || fail=1
 if [[ ${DIALECT_LANE:-all} == all ]]; then
     python3 ci/resources.py wire /usr/bin/python3 tests/wire.py "$bin" "$ref" || fail=1

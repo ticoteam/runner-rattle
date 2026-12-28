@@ -1,6 +1,45 @@
 //! Choose a checkout holder for one poll. The scheduler continues lease,
 //! shutdown and upload handling for every waiter on the ordinary path.
 use super::{Hub, Json, Pending, Worker, admission, schedule};
+use std::os::unix::fs::MetadataExt;
+
+#[derive(Default)]
+pub(super) struct Checkout {
+    stamp: String,
+}
+
+const CHANGED: &str = "The selected checkout changed before startup";
+
+fn observe(cwd: &str) -> Result<String, String> {
+    if !crate::services::files::safe(cwd, false) { return Err(CHANGED.to_string()); }
+    let folder = std::fs::symlink_metadata(cwd).map_err(|_| CHANGED.to_string())?;
+    let git = std::fs::symlink_metadata(format!("{cwd}/.git")).map_err(|_| CHANGED.to_string())?;
+    if !folder.is_dir() || !(git.is_dir() || (git.is_file() && git.nlink() == 1)) {
+        return Err(CHANGED.to_string());
+    }
+    Ok(format!("{}:{}:{}:{}", folder.dev(), folder.ino(), git.dev(), git.ino()))
+}
+
+impl Checkout {
+    pub(super) fn capture(config: &Json, cwd: &str) -> Result<Checkout, String> {
+        let root = config.get("projects_dir").text();
+        let projects = if root.is_empty() { "projects" } else { root };
+        if cwd == projects || cwd.starts_with(".rattle-personal/") {
+            return Ok(Checkout::default());
+        }
+        Ok(Checkout { stamp: observe(cwd)? })
+    }
+
+    pub(super) fn key(&self, cwd: &str) -> Json {
+        if self.stamp.is_empty() { return Json::string(cwd); }
+        Json::List(vec![Json::string(cwd), Json::string(&self.stamp)])
+    }
+
+    pub(super) fn verify(&self, cwd: &str) -> Result<(), String> {
+        if !self.stamp.is_empty() && self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+        Ok(())
+    }
+}
 
 fn already_holds(w: &Worker) -> bool {
     w.started || !w.exited || w.admission.local || w.admission.unconfirmed() ||

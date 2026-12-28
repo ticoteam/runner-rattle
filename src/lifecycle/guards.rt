@@ -33,3 +33,27 @@ pub fn can_control(lost: bool, stopped: bool, closing: bool, draining: bool) -> 
     if closing { return false; }
     !draining
 }
+
+// A committed local terminal record still needs a lease while the hub
+// decides whether to accept it.
+#[total]
+pub fn retain_lease(active: bool, uploading: bool) -> bool
+    ensures executing { active ≡ true → result ≡ true }
+    ensures pending { uploading ≡ true → result ≡ true }
+    ensures retired { active ≡ false → uploading ≡ false → result ≡ false }
+{
+    if active { return true; }
+    uploading
+}
+
+#[total]
+pub fn expired_before_start(now: u64, deadline: u64, started: bool, resolving: bool) -> bool
+    ensures expired { result ≡ true → deadline ≤ now }
+    ensures waiting { result ≡ true → started ≡ false }
+    ensures safe_to_fail { result ≡ true → resolving ≡ false }
+    ensures cutoff { deadline ≤ now → started ≡ false → resolving ≡ false → result ≡ true }
+{
+    if started { return false; }
+    if resolving { return false; }
+    now >= deadline
+}

@@ -4,7 +4,22 @@ mod attempt;
 mod drain;
 mod follow;
 mod guards;
-pub use guards::can_control;
+pub use guards::{can_control, expired_before_start};
+
+#[test]
+fn lease_lifetime_and_expiration() {
+    for active in [false, true] {
+        for pending in [false, true] {
+            assert_eq!(guards::retain_lease(active, pending), active || pending);
+            for deadline in [0, 1, 44_999, 45_000, u64::MAX] {
+                for now in [0, 1, 44_999, 45_000, u64::MAX] {
+                    assert_eq!(expired_before_start(now, deadline, active, pending),
+                        !active && !pending && now >= deadline);
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn control_truth_table() {

@@ -248,11 +248,16 @@ impl Engine {
         }
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        let mut checkout = checkouts::Checkout::default();
         let workspace = if attempt.get("personal").flag() {
             worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
             worktrees::for_turn(&self.config, &attempt)
-        }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path));
+        }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
+            .and_then(|path| {
+                checkout = checkouts::Checkout::capture(&self.config, &path)?;
+                Ok(path)
+            });
         let mut reg = event("prepared", aid, now);
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
@@ -286,10 +291,11 @@ impl Engine {
             attempt.get("config").clone(), Json::Text(crate::turn::key(&attempt)),
             attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
             attempt.get("bot_session_epoch").clone(),
-            Json::Text(workspace.clone().unwrap_or_default())]);
+            checkout.key(workspace.as_deref().unwrap_or(""))]);
         reg.set("inputs", Json::Text(identity.stringify()));
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        w.checkout = checkout;
         self.services.account_start(&w.attempt);
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
@@ -592,9 +598,9 @@ impl Engine {
                         Err(reason) => w.fail(&reason),
                     }
                 }
-                if !w.started && !starting && !w.admission.unconfirmed() && !w.interrupted &&
-                    !w.completion.has("outcome") && !s.get("stopped").flag() &&
-                    now >= s.get("deadline_ms").number() {
+                if !w.interrupted && !w.completion.has("outcome") && !s.get("stopped").flag() &&
+                    crate::lifecycle::expired_before_start(now, s.get("deadline_ms").number(),
+                        w.started, starting || w.admission.unconfirmed()) {
                     w.fail("Lease expired before the turn started");
                 }
                 // Resolve an ambiguous in-flight key even when a drain closes

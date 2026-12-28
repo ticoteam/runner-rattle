@@ -1,4 +1,5 @@
 {
+  "src/util.rs:340": ["tests/pipes.py", "real EPIPE and ENOSPC on diagnostic and line output, exit status and successful newline. CLI diagnostics omit the wall clock prefix"],
   "src/product_files.rs:216": ["tests/catalog.py", "named template and botops bootstrap, skip unknown non-template, refresh once per start. Unit built_in_or_template_only"],
   "src/backlog.rs:91": ["tests/repositories/backlog.py", "fixture rejection and alias isolation, one local fast-forward per startup. Unit synthetic_denial_with_and_without_detail covers shape"],
   "src/cloud_machine.rs:100": ["tests/integrations/check.py", "machine marker name, expected fixture owner UID, default user and mismatching identity. Synthetic screen and loopback gateway only"],
@@ -22,9 +23,6 @@
   "src/playbook.rs:177": ["tests/turn/check.py", "Unicode ratios, ties and autojunk boundaries against Python SequenceMatcher"],
   "src/playbook.rs:195": ["tests/turn/check.py", "routine copies, automation migration, pointers and updated files"],
   "src/drive.rs:1413": ["tests/providers/capacity.py", "busy after tool use"],
-  "src/execute/tests.rs:4801": ["tests/providers/capacity.py", "idle death followed by cold session resume"],
-  "src/execute/tests.rs:4837": ["tests/providers/capacity.py", "completed turn immediately followed by EOF"],
-  "src/execute/tests.rs:4847": ["tests/providers/capacity.py", "selected child exits during start acknowledgment"],
   "src/execute/tests.rs:4898": ["tests/providers/capacity.py", "five empty-input retries followed by continuation"],
   "src/execute/tests.rs:4953": ["tests/providers/capacity.py", "cleared continuation"],
   "src/follow/tests/fv_trace.rs:194": [

@@ -66,6 +66,20 @@ fn owner(a: &Json) -> &str {
     present(text(room, "owner_actor"), present(text(a, "principal"), text(room, "id")))
 }
 
+// A synthetic subscription has a separate transcript namespace from
+// the computer login. The account module decides which plans can share
+// that namespace. A fallback to another runtime never inherits the plan.
+pub fn binding(a: &Json) -> String {
+    let runtime = present(text(a.get("config"), "runtime"), present(text(a, "provider"), "codex"));
+    let provider = match runtime {
+        "claude-code" | "claude_code" => "claude",
+        "agy" => "antigravity",
+        other => other,
+    };
+    if text(a.get("synthetic_subscription"), "runtime") != provider { return String::new(); }
+    crate::accounts::binding(a)
+}
+
 // Length-independent tuple encoding prevents a colon in an id from
 // overlapping the following key. No claim string ever enters the filename.
 pub fn scope(a: &Json, logical: &str) -> String {
@@ -79,8 +93,8 @@ pub fn scope(a: &Json, logical: &str) -> String {
     for part in [text(a, "bot"), runtime, text(a, "profile"), room, logical, side] {
         parts.push(Json::string(part));
     }
-    if !side.is_empty() {
-        let binding = crate::accounts::binding(a);
+    if !logical.starts_with("source:") {
+        let binding = binding(a);
         if !binding.is_empty() { parts.push(Json::Text(binding)); }
     }
     Json::List(parts).stringify()

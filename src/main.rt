@@ -36,8 +36,7 @@ fn lines(mut respond: impl FnMut(&Json) -> Json) {
             Some(req) => respond(&req),
             None => Json::op("invalid_json"),
         };
-        println!("{}", value.stringify());
-        if io::stdout().flush().is_err() { break; }
+        if writeln!(io::stdout(), "{}", value.stringify()).is_err() || io::stdout().flush().is_err() { break; }
     }
 }
 
@@ -77,10 +76,10 @@ fn main() {
             }
             Err(error) => {
                 if error.starts_with("usage: ") {
-                    eprintln!("{error}");
+                    let _ = writeln!(io::stderr(), "{error}");
                     std::process::exit(2);
                 }
-                eprintln!("tico-runner: {error}");
+                let _ = writeln!(io::stderr(), "tico-runner: {error}");
                 std::process::exit(1);
             }
         }

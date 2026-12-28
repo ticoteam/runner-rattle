@@ -24,6 +24,12 @@ lifecycle-guards-extend = grind_qf
 pub lifecycle-guards-can_control {𝓁} : needs.lifecycle-guards-can_control-needs {𝓁}
 lifecycle-guards-can_control = grind_qf
 
+pub lifecycle-guards-retain_lease {𝓁} : needs.lifecycle-guards-retain_lease-needs {𝓁}
+lifecycle-guards-retain_lease = grind_qf
+
+pub lifecycle-guards-expired_before_start {𝓁} : needs.lifecycle-guards-expired_before_start-needs {𝓁}
+lifecycle-guards-expired_before_start = grind_qf
+
 pub providers-guards-selectable {𝓁} : needs.providers-guards-selectable-needs {𝓁}
 providers-guards-selectable = grind_qf
 

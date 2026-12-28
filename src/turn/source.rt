@@ -61,7 +61,7 @@ pub fn bind(a: &mut Json, cwd: &str) -> bool {
     if text(saved, "profile") != text(a, "profile") ||
         saved.get("epoch").stringify() != current.stringify() { return false; }
     let mut scope = format!("source:{}", text(a, "job_id"));
-    let binding = crate::accounts::binding(a);
+    let binding = super::sessions::binding(a);
     if !binding.is_empty() { scope.push_str(&binding); }
     if !cwd.is_empty() && std::fs::symlink_metadata(format!("{cwd}/.git")).is_ok_and(|m| m.is_file()) {
         scope.push_str(":worktree");
