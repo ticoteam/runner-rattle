@@ -1,0 +1,112 @@
+//! A fallback can be resumed by job after another runner process starts.
+//! Announce the provisional thread before work. The source receipt always
+//! lives apart from both the primary and per-model task histories.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::source;
+
+#[derive(Default)]
+pub(super) struct Handoff {
+    preparing: bool,
+    waiting: Option<Call>,
+    armed: bool,
+    recorded: Option<Json>,
+    posted: Option<Call>,
+    attempts: u64,
+}
+
+impl Worker {
+    pub fn stage_source(&mut self, now: u64) -> Result<bool, String> {
+        if !source::side(&self.attempt) { return Ok(false); }
+        self.threads.handoff = Handoff::default();
+        if !self.attempt.get("attempt_thread").flag() {
+            self.threads.handoff.armed = true;
+            return Ok(false);
+        }
+        self.threads.handoff.preparing = true;
+        if !self.host.prestart() {
+            for op in ["prepare", "prepare_thread"] {
+                let mut req = Json::op(op);
+                req.set("elapsed_ms", Json::uint(now));
+                self.handle(&req, now)?;
+                if self.completion.has("outcome") { break; }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn poll_source(&mut self, hub: &Hub, permitted: bool, now: u64) -> Result<bool, String> {
+        let phase = &mut self.threads.handoff;
+        if !permitted || self.sealed || self.recovery.restarting {
+            phase.waiting = None;
+            phase.posted = None;
+            return Ok(false);
+        }
+        let path = format!("attempts/{}/thread", self.aid);
+        let cfg = self.attempt.get("config");
+        if phase.preparing {
+            if self.completion.has("outcome") || self.fallback.is_some() {
+                phase.waiting = None;
+                phase.preparing = false;
+                return Ok(false);
+            }
+            if let Some(call) = &mut phase.waiting {
+                let Some(reply) = call.poll() else { return Ok(true) };
+                phase.waiting = None;
+                phase.preparing = false;
+                if !reply.ok() { return Err("fallback reservation refused".to_string()); }
+                phase.armed = true;
+                self.compact_or_begin(now)?;
+                return Ok(true);
+            }
+            let provisional = self.host.prepared_id();
+            if provisional.is_empty() { return Ok(true); }
+            let mut body = Json::new();
+            body.set("thread_id", Json::string(provisional));
+            body.set("source_pending", Json::Flag(true));
+            let key = format!("source-pending:{}:{}", self.aid, cfg.get("harness").text());
+            phase.waiting = Some(hub.send(&path, &key, &body.stringify()));
+            return Ok(true);
+        }
+        if !phase.armed { return Ok(false); }
+        let live = self.attempt.get("attempt_thread").flag();
+        let needed = self.completion.get("continues").flag() ||
+            (self.completion.get("limited").flag() && (self.tools_ran || self.capacity.message));
+        if !live && !needed { return Ok(false); }
+        let session = self.host.session_id();
+        if session.is_empty() { return Ok(false); }
+        if phase.recorded.is_none() {
+            phase.recorded = Some(source::save(&self.attempt, session, &self.cwd, &self.directory)?);
+        }
+        if !live { return Ok(false); }
+        if let Some(call) = &mut phase.posted {
+            let Some(reply) = call.poll() else { return Ok(true) };
+            phase.posted = None;
+            if reply.ok() || phase.attempts >= 2 { phase.armed = false; return Ok(false); }
+        }
+        if phase.attempts == 0 || self.completion.has("outcome") {
+            let mut body = Json::new();
+            body.set("thread_id", Json::string(session));
+            if let Some(saved) = &phase.recorded { body.set("source_continuation", saved.clone()); }
+            let key = format!("source-thread:{}:{}", self.aid, cfg.get("runtime").text());
+            phase.posted = Some(hub.send(&path, &key, &body.stringify()));
+            phase.attempts += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn finish_source(&mut self) {
+        let a = &self.attempt;
+        if !a.get("source_continue").flag() || (!self.completion.get("limited").flag() &&
+            !self.completion.get("continues").flag()) { return; }
+        if a.has("_source_scope") {
+            self.completion.set("source_continuation", a.get("source_continuation").clone());
+        } else if source::side(a) {
+            if let Some(saved) = &self.threads.handoff.recorded {
+                if self.tools_ran || self.capacity.message {
+                    self.completion.set("source_continuation", saved.clone());
+                }
+            } else { self.completion.remove("continues"); }
+        }
+    }
+}

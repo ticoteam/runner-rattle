@@ -1,4 +1,8 @@
 {
+  "src/execute/tests.rs:701": ["tests/handback.py", "shutdown while started awaits acceptance, start_wait, and disconnect followed by replay with stable bytes"],
+  "src/execute/tests.rs:1873": ["tests/handback.py", "reserved Claude starts before process creation and without an additional place"],
+  "src/execute/tests.rs:1878": ["tests/handback.py", "payer_wait becomes historical without a completion. Repair after interrupted SQL phase change"],
+  "src/execute/tests.rs:1905": ["tests/handback.py", "burst_draining fences claims, records planned_drain and yields without any action"],
   "src/util.rs:317": ["src/turn/context.rt", "prompt_json_separators exercises Python separators and non-ASCII data, shared with Claude outbound frames"],
   "src/panics.rs:97": ["tests/outage.py", "location-only records on next heartbeat, deduplication, dependency suppression, old hub refusal and restart. Unit bounds_and_repeat_interval covers time and count limits"],
   "src/util.rs:306": ["src/accounts/credits.rt", "numeric epoch to UTC, positive and negative offsets, leap day on 1970 to 2099 account clock"],

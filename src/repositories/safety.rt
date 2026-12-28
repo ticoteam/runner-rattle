@@ -118,10 +118,11 @@ fn fixture_config(config: &str) -> bool {
                 _ => return false,
             };
         } else {
-            let Some((key, value)) = item.split_once('=') else { return false };
+            let Some((key, _)) = item.split_once('=') else { return false };
             if !allowed.contains(&key.trim()) { return false; }
             // Git mirror clones can record the no-tags fetch policy.
-            if key.trim() == "tagopt" && value.trim() != "--no-tags" { return false; }
+            if key.trim() == "tagopt" &&
+                !line.split_once('=').is_some_and(|(_, value)| value.trim() == "--no-tags") { return false; }
         }
     }
     true

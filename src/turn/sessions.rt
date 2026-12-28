@@ -9,6 +9,7 @@ fn relationship(a: &Json) -> bool { text(a, "lane").starts_with("entity:") }
 fn page(a: &Json) -> bool { matches!(a.get("make_page").get("task"), Json::Object(_)) }
 
 pub fn key(a: &Json) -> String {
+    if !text(a, "_source_scope").is_empty() { return text(a, "_source_scope").to_string(); }
     if relationship(a) { return format!("relationship-run:{}", text(a, "id")); }
     if page(a) { return format!("make-page:{}", text(a, "id")); }
     let task = a.get("task");
@@ -86,6 +87,9 @@ pub fn scope(a: &Json, logical: &str) -> String {
 }
 
 pub fn epoch(a: &Json, logical: &str) -> u64 {
+    if logical.starts_with("source:") {
+        return a.get("_source_epoch").list().get(1).map_or(0, |n| n.number());
+    }
     if matches!(logical, "bot" | "public") && a.has("bot_session_epoch") {
         a.get("bot_session_epoch").number()
     } else { a.get("session_epoch").number() }

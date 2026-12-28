@@ -9,6 +9,7 @@ pub struct Attempt {
     inputs: String,
     pub active: bool,
     pub started: bool,
+    acknowledging: bool,
     pub lost: bool,
     pub stopped: bool,
     stop_reason: String,
@@ -38,7 +39,7 @@ impl Attempt {
             id: event.get("aid").text().to_string(),
             thread: event.get("thread").text().to_string(),
             inputs: event.get("inputs").text().to_string(),
-            active: true, started: false, lost: false, stopped: false, stop_reason: String::new(),
+            active: true, started: false, acknowledging: false, lost: false, stopped: false, stop_reason: String::new(),
             returning: "", resumable: !event.get("cannot_resume").flag(),
             next_renew: now.saturating_add(10_000), deadline: deadline(event, now, 15),
             salvage_until: 0, handle: 0, phase: "waiting", turn: "ended",
@@ -66,9 +67,9 @@ impl Attempt {
             self.stopped = true;
         }
         if drain.active(now) {
-            if !self.started {
+            if !self.started && !self.acknowledging {
                 self.return_once("waiting", drain);
-            } else if drain.capped(now, limit, self.resumable) {
+            } else if self.started && drain.capped(now, limit, self.resumable) {
                 self.return_once("capped", drain);
             }
         }
@@ -179,7 +180,10 @@ impl Attempt {
             return false;
         }
         match op {
+            "start_sent" => self.acknowledging = true,
+            "start_rejected" => self.acknowledging = false,
             "start" | "acknowledged" => {
+                self.acknowledging = false;
                 return self.start(keeper, op == "acknowledged", !event.get("lend_failed").flag(), now);
             }
             "renew" => return self.renew(event, now),

@@ -194,6 +194,7 @@ impl Engine {
     }
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        crate::turn::source::apply(&mut attempt);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
         let profile = crate::accounts::select(&self.config, &attempt, true);
         let requested = attempt.get("profile").text().to_string();
@@ -214,7 +215,7 @@ impl Engine {
         attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
         for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
             "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at",
-            "attempt_thread"] {
+            "attempt_thread", "source_continue"] {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         let aid = attempt.get("id").text();
@@ -394,7 +395,17 @@ impl Engine {
             }
             _ => {
                 let Some(w) = self.workers.iter_mut().find(|w| w.aid == *aid && !w.sealed) else { return Ok(()) };
+                if r.purpose == "started" && !reply.ok() && !reply.retry() {
+                    self.lifecycle.apply(&event("start_rejected", aid, now));
+                }
                 match r.purpose {
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "payer_wait" => {
+                        w.admission.returned = true;
+                        w.interrupt(now);
+                    }
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "burst_draining" => {
+                        self.lifecycle.apply(&event("refused_burst_start", aid, now));
+                    }
                     "inputs" if reply.ok() => {
                         let current = self.lifecycle.apply(&event("observe", aid, now));
                         if !current.get("lost").flag() && !current.get("stopped").flag() {
@@ -536,8 +547,31 @@ impl Engine {
         for w in &mut self.workers {
             if !w.sealed {
                 let s = self.lifecycle.apply(&event("observe", &w.aid, now));
+                let release = s.get("lost").flag() || s.get("stopped").flag() ||
+                    !s.get("return_reason").text().is_empty() || self.stopping || w.interrupted;
+                if !w.outbox.settle_drain(now * 1000, release) {
+                    return Err("cannot persist provider output".to_string());
+                }
+                let mut starting = self.requests.iter().any(|r| r.purpose == "started" && r.aid == w.aid);
+                // Resolve an ambiguous in-flight key even when a drain closes
+                // admission. Never create a fresh start during a drain.
+                if !w.started && !w.interrupted && !w.completion.has("outcome") && !starting &&
+                    w.admission.unconfirmed() && s.get("return_reason").text().is_empty() &&
+                    (self.stopping || state.get("draining").flag()) &&
+                    !s.get("lost").flag() && !s.get("stopped").flag() &&
+                    now < s.get("deadline_ms").number() {
+                    if now >= w.next_start {
+                        w.admission.send(&w.aid, &self.hub, &mut self.requests, now);
+                        w.next_start = now.saturating_add(1000);
+                    }
+                    starting = true;
+                }
+                if !s.get("return_reason").text().is_empty() && !w.interrupted &&
+                    !s.get("lost").flag() && !s.get("stopped").flag() {
+                    w.hand_back(now, !w.started)?;
+                }
                 if s.get("stopped").flag() || !s.get("return_reason").text().is_empty() ||
-                    (self.stopping && !w.started) {
+                    ((self.stopping || state.get("draining").flag()) && !w.started && !starting) {
                     w.interrupt(now);
                 }
                 if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
@@ -567,7 +601,7 @@ impl Engine {
                     w.poll_goal(now, &self.hub, permitted && !w.interrupted);
                 }
                 let input_pending = w.settle_inputs(now, &self.hub, permitted);
-                let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted);
+                let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
                 if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
                     // Continue lease and upload work until control delivery settles.
                 } else if w.fallback.is_some() && permitted && !w.interrupted {
@@ -587,7 +621,7 @@ impl Engine {
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     let finished = w.finish(now, park)?;
-                    w.stream.submit(&self.hub, &w.aid, s.get("lost").flag());
+                    w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
                     if w.completion.get("outcome").text() == "completed" &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
                         self.services.completed(&self.config, &w.attempt, &w.cwd)?;
@@ -610,6 +644,9 @@ impl Engine {
                     let occupied = w.started || w.admission.local;
                     if occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || places < limit {
                         drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot);
+                        if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
+                            self.lifecycle.apply(&event("start_sent", &w.aid, now));
+                        }
                         if !occupied && w.admission.local { places += 1; }
                         if occupied && !w.started && !w.admission.local { places = places.saturating_sub(1); }
                     }
@@ -678,10 +715,13 @@ impl Engine {
                 if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
             }
         }
-        // Flush every owner, including when another owner's journal failed.
+        // Only paced, later text may cross a poll boundary. Check every owner
+        // even when another owner's journal failed.
         let mut saved = true;
         for worker in &mut self.workers {
-            if !worker.outbox.end_drain() || worker.outbox.failed() { saved = false; }
+            let release = self.stopping || worker.interrupted || worker.exited ||
+                worker.completion.has("outcome") || worker.fallback.is_some();
+            if !worker.outbox.settle_drain(now * 1000, release) || worker.outbox.failed() { saved = false; }
         }
         if !saved { return Err("cannot persist provider output".to_string()); }
         Ok(())

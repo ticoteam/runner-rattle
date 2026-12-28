@@ -48,7 +48,7 @@ def read():
 def rpc(method):
     req = read()
     assert req["method"] == method
-    return req["id"]
+    return None if method == "initialized" else req["id"]
 
 if case in ("review", "compact"):
     emit(id=rpc("initialize"), result={})
@@ -219,7 +219,8 @@ def run(root, binary, hub):
     for case, (_, start, confirmed, kept, reason) in CASES.items():
         calls = hub.calls[case]
         expected = ["started", "thread", "complete"] if confirmed else ["started", "complete"]
-        assert [action for action, _, _ in calls] == expected, "thread order " + case
+        actions = [action for action, _, _ in calls]
+        assert actions == expected, "thread order " + case + " " + ",".join(actions)
         validate_start(calls[0][1])
         assert calls[0][1]["thread_id"] == start, "started " + case
         if confirmed:

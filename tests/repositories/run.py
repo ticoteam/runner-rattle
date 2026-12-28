@@ -175,7 +175,7 @@ def gates(root, work):
         tag = saved + '\n[remote "origin"]\n  tagOpt = '
         local_config.write_text(tag + '--no-tags\n')
         assert probe("other") == dict(safe=True)
-        for value in ("--tags", "--no-tags extra", "unused"):
+        for value in ("--tags", "--NO-TAGS", "--no-tags extra", "unused"):
             local_config.write_text(tag + value + "\n")
             assert "configuration" in probe("other")["error"]
         local_config.write_text(saved + "\n[core]\n  tagOpt = --no-tags\n")

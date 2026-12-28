@@ -335,6 +335,7 @@ impl Accounts {
             let mut values = row.project(now);
             if row.profile.is_empty() {
                 global.set("signed_out", Json::Flag(self.marks.has(&row.runtime)));
+                if global.has("probe") { global.set("_login_generation", Json::uint(row.generation)); }
                 for field in ["account", "weekly", "five_hour", "authenticated"] { global.remove(field); }
                 for (key, value) in values.fields() { global.set(key, value.clone()); }
             } else {

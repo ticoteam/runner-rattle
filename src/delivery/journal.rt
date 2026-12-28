@@ -84,6 +84,14 @@ pub(super) fn prune(directory: &str) {
 }
 
 impl Outbox {
+    // The hub has already reclaimed an unstarted attempt. Persist one
+    // terminal record with no completion, including across a torn SQL update.
+    pub fn returned(&mut self) -> bool {
+        if self.closed() || self.completion.is_some() || !self.end_drain() { return false; }
+        self.historical = self.save("returned", Json::Flag(true));
+        self.historical
+    }
+
     // A different owner can have delivered the attempt during the initial
     // assignment read. Preserve the original receipt but take it out of the
     // pending namespace before the terminal SQL row ages out of retention.
@@ -221,8 +229,9 @@ impl Outbox {
                 }
                 self.synced = true;
             }
-            "historical" => {
-                if self.completion.is_none() || !value.flag() {
+            "historical" | "returned" => {
+                let returned = record.get("op").text() == "returned";
+                if self.completion.is_some() == returned || !value.flag() {
                     return false;
                 }
                 self.historical = true;

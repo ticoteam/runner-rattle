@@ -471,6 +471,55 @@ fn drain_size() {
     assert_eq!(speech.last_seq(), 3);
 }
 
+fn drain_timing() {
+    fn feed(log: &mut Outbox, at: u64, word: &str) {
+        log.begin_drain();
+        assert!(log.stage(vec![("delta".to_string(), text(word))], at));
+        assert!(log.settle_drain(at, false));
+    }
+    let mut log = Outbox::fresh("timed");
+    feed(&mut log, 100, "first");
+    assert_eq!(log.last_seq(), 1);
+    assert!(!log.shown());
+    // Arrival of a later piece must not extend the first piece's deadline.
+    feed(&mut log, 1_000, "kept ");
+    feed(&mut log, 50_999, "together");
+    assert_eq!(log.last_seq(), 1);
+    assert!(log.settle_drain(51_000, false));
+    assert_eq!(log.last_seq(), 2);
+    // An intervening tool commits with all the text before it.
+    feed(&mut log, 52_000, "before");
+    log.begin_drain();
+    assert!(log.stage(vec![("tool".to_string(), text("act"))], 53_000));
+    assert_eq!(log.last_seq(), 4);
+    // No new input is needed to release text on lease loss or shutdown.
+    feed(&mut log, 54_000, "held");
+    assert_eq!(log.last_seq(), 4);
+    assert!(log.settle_drain(54_001, true));
+    assert_eq!(log.last_seq(), 5);
+    // A late poll starts a new group even without a preceding timer tick.
+    feed(&mut log, 60_000, "prior");
+    feed(&mut log, 110_000, "later");
+    assert_eq!(log.last_seq(), 6);
+    assert!(log.finish(&Json::new()));
+    assert_eq!(log.last_seq(), 7);
+    let req = log.next(110_001, &Load::new(), true).unwrap();
+    let body = Json::parse(&req.body).unwrap();
+    let words = ["first", "kept together", "before", "act", "held", "prior", "later"];
+    for (pos, word) in words.into_iter().enumerate() {
+        assert_eq!(body.get("events").list()[pos].get("payload").get("text").text(), word);
+    }
+    let mut direct = Outbox::fresh("direct");
+    assert!(direct.append_batch(&[("delta".to_string(), text("one")),
+        ("delta".to_string(), text("two"))], 1));
+    assert_eq!(direct.last_seq(), 2);
+    let mut voice = Outbox::fresh("speech");
+    voice.voice = true;
+    feed(&mut voice, 5, "one");
+    feed(&mut voice, 6, "two");
+    assert_eq!(voice.last_seq(), 2);
+}
+
 fn drain_failure(directory: &str) {
     let mut log = Outbox::open(directory, "rejected").unwrap();
     assert!(log.append("status", &text("kept"), 0));
@@ -518,6 +567,7 @@ pub fn run(directory: &str) {
     journal_fault(directory);
     drain_boundaries(directory);
     drain_size();
+    drain_timing();
     drain_failure(directory);
     retention(directory);
     println!("delivery selftest passed");

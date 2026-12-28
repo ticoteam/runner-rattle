@@ -42,6 +42,7 @@ def save(name, rows):
 # Only assign a candidate area where a corresponding use or test exists.
 # A per-feature match still needs review and a checked result.
 AREAS = {
+    "faults": ("src/engine/faults.rt", "tests/outage.py"),
     "health": ("src/health.rt", "tests/health.py"),
     "isolation": ("src/isolation.rt", "tests/isolation/run.py"),
     "afterwatch": ("src/afterwatch.rt", "tests/afterwatch/run.py"),
@@ -72,6 +73,7 @@ AREAS = {
     "integrations": ("src/integrations.rt", "tests/integrations/check.py"),
 }
 NAMES = {
+    "faults": "panics",
     "health": "idle_load perf",
     "isolation": "isolation sandbox",
     "afterwatch": "afterwatch",

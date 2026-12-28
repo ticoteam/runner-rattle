@@ -1,12 +1,14 @@
-//! A single provider poll supplies rows already waiting at its boundary.
-//! Coalesce only before assigning durable sequence numbers.
+//! Only later provider text waits for fragments across polls. This deadline
+//! runs before durable sequencing, independently of upload pacing.
 use super::{Json, Outbox, public_kind};
 
 const CAP: usize = 16 * 1024;
+const GATHER_US: u64 = 50_000;
 
 #[derive(Default)]
 pub(super) struct Drain {
     first: u64,
+    bytes: usize,
     events: Vec<(String, Json)>,
 }
 
@@ -39,6 +41,11 @@ impl Outbox {
 
     pub(crate) fn stage(&mut self, events: Vec<(String, Json)>, now: u64) -> bool {
         if self.closed() || self.completion.is_some() || self.broken { return false; }
+        if self.collecting.as_ref().is_some_and(|batch| !batch.events.is_empty() &&
+            now.saturating_sub(batch.first) >= GATHER_US) {
+            if !self.end_drain() { return false; }
+            self.begin_drain();
+        }
         let Some(batch) = &mut self.collecting else { return self.append_batch(&events, now) };
         if events.iter().any(|(kind, row)| !public_kind(kind) || !matches!(row, Json::Object(_))) {
             return false;
@@ -47,6 +54,7 @@ impl Outbox {
         let mut flush = false;
         for (kind, row) in events {
             if kind == "delta" && fragment(&row).is_some() {
+                batch.bytes = batch.bytes.saturating_add(row.get("text").text().len());
                 if let Some((previous, payload)) = batch.events.last_mut() {
                     if previous.as_str() == "delta" && combine(payload, &row) { continue; }
                 }
@@ -57,11 +65,21 @@ impl Outbox {
         }
         // Include a following control in the same durable transaction. Never
         // hold it until the next poll, even if that poll would be immediate.
-        !flush || self.end_drain()
+        let close = flush || batch.bytes >= CAP || batch.events.len() >= super::MAX_ROWS;
+        !close || self.end_drain()
+    }
+
+    pub(crate) fn settle_drain(&mut self, now: u64, force: bool) -> bool {
+        if !force && self.emitted && !self.voice &&
+            self.collecting.as_ref().is_some_and(|batch| !batch.events.is_empty() &&
+                now.saturating_sub(batch.first) < GATHER_US) {
+            return true;
+        }
+        self.end_drain()
     }
 
     pub(crate) fn end_drain(&mut self) -> bool {
         let Some(batch) = self.collecting.take() else { return true };
-        batch.events.is_empty() || self.append_batch(&batch.events, batch.first)
+        batch.events.is_empty() || self.store_batch(&batch.events, batch.first)
     }
 }

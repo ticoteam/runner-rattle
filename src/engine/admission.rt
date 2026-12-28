@@ -21,12 +21,20 @@ pub struct Admission {
     pub body: String,
     pub grant: Option<u64>,
     pub lost_continuation: bool,
+    pub returned: bool,
+    pub yielding: bool,
     gate: Gate,
     permit: bool,
     refusals: u64,
 }
 
 impl Admission {
+    pub fn unconfirmed(&self) -> bool { self.gate == Gate::Sent }
+
+    pub fn send(&self, aid: &str, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+        let call = hub.send(&format!("attempts/{aid}/started"), &self.key(aid), &self.body);
+        schedule(queue, "started", aid, call, now);
+    }
     pub fn restart(&mut self) {
         self.gate = Gate::Host;
         self.permit = false;
@@ -140,9 +148,7 @@ pub fn advance(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64,
                 w.admission.gate = Gate::Sent;
             }
             Gate::Sent => {
-                let aid = &w.aid;
-                let call = hub.send(&format!("attempts/{aid}/started"), &w.admission.key(aid), &w.admission.body);
-                schedule(queue, "started", aid, call, now);
+                w.admission.send(&w.aid, hub, queue, now);
                 w.next_start = now + 1000;
                 return Ok(());
             }

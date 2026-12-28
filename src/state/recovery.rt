@@ -76,7 +76,7 @@ fn snapshot(directory: &str, aid: &str) -> Result<Snapshot, String> {
         match record.get("op").text() {
             "events" => data.rows.extend_from_slice(record.get("data").list()),
             "completion" => data.result = record.get("data").clone(),
-            "synced" | "historical" => data.closed = record.get("op").text().to_string(),
+            "synced" | "historical" | "returned" => data.closed = record.get("op").text().to_string(),
             _ => {}
         }
     }

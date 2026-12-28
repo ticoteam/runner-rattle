@@ -342,6 +342,7 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         }
         controls(probe, &mut runtime);
         let own = login_summary(config, assignments, name, probe, &mut runtime);
+        if own { super::runtime::project(config, probe, &mut runtime); }
         if own && config.get("synthetic_accounts").flag() {
             let key = probe.get("key");
             let variable = key.get("name").text();

@@ -1,9 +1,11 @@
 """Crash the owned test executable while the hub withholds two committed replies."""
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -123,6 +125,20 @@ def exercise(root, hub, binary):
                     break
                 assert hub.committed[path].wait(12), (path, proc.poll())
                 if path == "events":
+                    # The first POST may hold only the start event. Wait for
+                    # the first fragment's durable boundary before releasing
+                    # the next one, so they cannot share a provider drain.
+                    database = root / "state-test" / "runner.sqlite"
+                    until = time.monotonic() + 6
+                    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                        while True:
+                            prefix = [json.loads(raw)["text"] for raw, in db.execute(
+                                "SELECT payload FROM events WHERE attempt_id='crash' AND kind='delta' ORDER BY seq")]
+                            if prefix:
+                                assert prefix == ["one"]
+                                break
+                            assert proc.poll() is None and time.monotonic() < until, "first delta did not commit"
+                            time.sleep(.01)
                     (root / "append").touch()
                     journal = root / "state-test/crash.outbox"
                     until = time.monotonic() + 6

@@ -17,6 +17,8 @@ pub struct Harness {
     required: Vec<String>,
     primary: String,
     gateway: String,
+    models: bool,
+    legacy: bool,
     reads: u64,
 }
 
@@ -52,6 +54,8 @@ impl Harness {
     }
 
     pub fn project(&self, config: &mut Json) {
+        config.set("_listed_models", Json::Flag(self.models));
+        config.set("_listed_legacy", Json::Flag(self.legacy));
         if !config.get("synthetic_harness").flag() { return; }
         let mut policies = config.get("harness_versions").clone();
         if !matches!(policies, Json::Object(_)) { policies = Json::new(); }
@@ -96,6 +100,11 @@ impl Harness {
             if self.accepted {
                 let primary = body.get("default_runtime").text();
                 let gateway = body.get("gateway_runtime").text();
+                let models = body.get("readiness_listed_models").flag();
+                let legacy = body.get("readiness_listed_legacy").flag();
+                self.changed |= self.models != models || self.legacy != legacy;
+                self.models = models;
+                self.legacy = legacy;
                 self.changed |= self.primary != primary || self.gateway != gateway;
                 self.primary = primary.to_string();
                 self.gateway = gateway.to_string();

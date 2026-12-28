@@ -104,6 +104,7 @@ pub fn mirror(directory: &str, aid: &str, record: &Json) -> Result<(), String> {
             Json::Text(data.stringify()), Json::string("uploading"), id.clone()])),
         "synced" | "historical" =>
             commands.push(statement("phase", vec![Json::string(op), id.clone()])),
+        "returned" => commands.push(statement("phase", vec![Json::string("historical"), id.clone()])),
         "sending" | "checkpoint" => {}
         _ => return Err("unknown state transition".to_string()),
     }

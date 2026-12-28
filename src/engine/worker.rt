@@ -134,6 +134,7 @@ impl Worker {
             return Err("Capacity continuation requires its original session. Held for review".to_string());
         }
         if !self.host.prestart() { self.open_host(now)?; }
+        if self.stage_source(now)? { return Ok(()); }
         self.compact_or_begin(now)
     }
 
@@ -146,6 +147,13 @@ impl Worker {
             "claude-code" | "claude_code" => "claude", "agy" => "antigravity",
             "" => "codex", other => other,
         };
+        if !turn::source::bind(&mut self.attempt, &self.cwd) {
+            self.admission.lost_continuation = true;
+            return Ok(());
+        }
+        if self.attempt.has("_source_scope") {
+            self.completion.set("fallback", Json::string(provider));
+        }
         self.prepare_thread(provider, &mut open)?;
         let session = if self.recovery.replacement.is_empty() { turn::session(&self.attempt, &self.directory) }
             else {
@@ -428,6 +436,28 @@ impl Worker {
         self.completion.set("error", Json::string(reason));
     }
 
+    pub fn hand_back(&mut self, now: u64, waiting: bool) -> Result<(), String> {
+        if self.admission.returned || self.admission.yielding || self.completion.has("outcome") { return Ok(()); }
+        let resumable = !self.attempt.get("config").get("stateless").flag() &&
+            !self.attempt.get("fallback_side").flag() && !self.attempt.has("make_page") &&
+            !self.attempt.get("one_off").flag() && !self.attempt.get("personal").flag();
+        let mut row = Json::new();
+        let detail = if waiting {
+            row.set("planned_drain", Json::Flag(true));
+            "Handed back before starting because the computer is draining; queued to continue"
+        } else if resumable {
+            "Paused at the computer's drain time limit; work and session saved, queued to continue"
+        } else {
+            "Stopped at the computer's drain time limit. Held for review"
+        };
+        row.set("yielded", Json::string(detail));
+        if !self.outbox.append("status", &row, now.saturating_mul(1000)) {
+            return Err("cannot record planned hand-back".to_string());
+        }
+        self.admission.yielding = waiting || resumable;
+        Ok(())
+    }
+
     pub fn interrupt(&mut self, now: u64) {
         if self.interrupted || self.sealed { return; }
         self.interrupted = true;
@@ -499,7 +529,20 @@ impl Worker {
 
     pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
         self.revoke_material()?;
+        if self.admission.returned {
+            if self.started || !self.outbox.returned() { return Err("cannot seal returned attempt".to_string()); }
+            self.sealed = true;
+            self.stopping = now + 2000;
+            self.close();
+            return Ok(event("exit", &self.aid, now));
+        }
+        if self.admission.yielding {
+            self.completion.set("outcome", Json::string("interrupted"));
+            self.completion.set("yielded", Json::Flag(true));
+            self.completion.remove("text");
+        }
         if !self.voice.enabled() { self.finish_session()?; }
+        self.finish_source();
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }

@@ -58,8 +58,9 @@ impl Worker {
         self.fail(failure.get("error").text());
         if acted {
             self.completion.remove("limited");
-            if self.attempt.get("capacity_continue").flag() && !self.attempt.get("fallback_side").flag()
-                && turn::sessions::reusable(&self.attempt) && !self.host.session_id().is_empty() {
+            let can_keep = turn::source::side(&self.attempt) ||
+                (!self.attempt.get("fallback_side").flag() && turn::sessions::reusable(&self.attempt));
+            if self.attempt.get("capacity_continue").flag() && can_keep && !self.host.session_id().is_empty() {
                 self.completion.set("continues", Json::Flag(true));
             }
         } else {

@@ -576,6 +576,9 @@ def slow_inputs(root, hub):
     time.sleep(.3)
     (home/'emitted').write_text(str(time.monotonic()))
     delta('one')
+    while not (home/'first-received').exists():
+        time.sleep(.005)
+    delta(' by itself')
     """)
     (root / "fake/pi.py").write_text(script)
     hub.accept.set()
@@ -586,11 +589,17 @@ def slow_inputs(root, hub):
         emitted = float((root / "emitted").read_text())
         assert not hub.read_finished.is_set()
         assert 0 <= hub.first_text_at - emitted < 1
+        (root / "first-received").touch()
+        # No following frame, response or terminal event wakes the collector.
+        wait_for(lambda: len(select(root / "state-test",
+                  "SELECT seq FROM events WHERE kind='delta'")) == 2, proc, 1)
+        assert not hub.read_finished.is_set()
         wait_for(hub.read_finished.is_set, proc)
         (root / "append").touch()
         wait_for(lambda: phase(root / "state-test") == "synced", proc)
     assert hub.launches == ["active"]
-    assert "".join(r["payload"]["text"] for r in hub.rows["active"] if r["kind"] == "delta") == "onetwo"
+    assert [r["payload"]["text"] for r in hub.rows["active"] if r["kind"] == "delta"] == [
+        "one", " by itself", "two"]
     assert hub.completed["active"][0]["outcome"] == "completed"
 
 

@@ -24,7 +24,7 @@
   "src/drive.rs:1620": ["tests/state/run.py", "active checks terminal interruption receipt only for acknowledged provider abort, excluding normal completion and SIGKILL"],
   "src/drive.rs:2824": ["src/delivery/checks.rt", "drain_boundaries joins adjacent compatible fragments, preserving thought, voice, control and thread differences"],
   "src/drive.rs:2889": ["src/delivery/checks.rt", "drain_size combines three multibyte fragments into a 16384-byte row and a second half-sized row"],
-  "src/drive.rs:2904": ["src/delivery/checks.rt", "drain_boundaries includes a following tool in the current commit and stops at poll boundaries, without the extra 50 ms cross-poll wait"],
+  "src/drive.rs:2904": ["src/delivery/checks.rt", "drain_timing and drain_boundaries join later text until the original 50 ms deadline or control, force flush on stop, preserve direct and voice rows"],
   "src/drive.rs:2925": ["src/delivery/checks.rt", "drain_boundaries reopens the journal and compares mixed-kind sequence numbers, text and metadata in arrival order"],
   "src/drive.rs:2983": ["src/delivery/checks.rt", "drain_boundaries checks the joined last text immediately before a persisted interruption diagnostic"],
   "src/drive.rs:3030": ["tests/state/run.py", "failed_drain aborts an event INSERT on a live managed worker, checks pre-failure SQL prefix, then restores the synced journal without another provider launch"],

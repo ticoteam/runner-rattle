@@ -1,0 +1,278 @@
+//! Synthetic runtime probes use a fake tool with a fixture label. Only
+//! typed status fields and normalized model rows reach readiness.
+mod models;
+use crate::json::Json;
+use super::{signal, spawn};
+
+const INTERVAL: u64 = 600_000;
+const CACHE: u64 = 3_600_000;
+const DEADLINE: u64 = 20_000;
+
+#[derive(Default)]
+struct Probe {
+    runtime: String,
+    label: String,
+    scope: String,
+    id: String,
+    listing: bool,
+    kill: bool,
+    wanted: bool,
+    keyed: bool,
+    due: u64,
+    deadline: u64,
+    next_list: u64,
+    frame: Option<Json>,
+    installed: bool,
+    version: String,
+    status: &'static str,
+    listed: Vec<Json>,
+    need_list: bool,
+}
+
+#[derive(Default)]
+pub struct Probes {
+    entries: Vec<Probe>,
+    serial: u64,
+    pub changed: bool,
+}
+
+fn inputs(config: &Json, assignments: &Json, kind: &str, probe: &Json) -> String {
+    let mut data = vec![config.get("default_profile").clone(), probe.get("_login_generation").clone(),
+        probe.get("signed_out").clone(), Json::Flag(probe.get("authenticated").text() == "rejected"),
+        Json::Flag(!probe.get("key").get("source").text().is_empty())];
+    for (name, row) in config.get("profiles").fields() {
+        data.push(Json::string(name));
+        data.push(row.get("dir").clone());
+        data.push(row.get("share_operator").clone());
+    }
+    for bot in assignments.list() {
+        if bot.get("config").get("runtime").text() != kind || bot.get("state").text() == "archived" { continue; }
+        data.push(bot.get("bot").clone());
+        data.push(bot.get("profile").clone());
+        data.push(config.get("bot_profiles").get(bot.get("bot").text()).clone());
+    }
+    Json::List(data).stringify()
+}
+
+impl Probe {
+    fn answer(&mut self, frame: &Json, now: u64) {
+        if self.listing {
+            let rows = models::claude(frame);
+            if !rows.is_empty() { self.listed = rows; }
+            return;
+        }
+        self.installed = frame.get("installed").flag();
+        let version = frame.get("version").text().trim();
+        let valid = version.len() <= 100 && version.bytes().all(|b| b.is_ascii_alphanumeric() ||
+            b".-_+ ()".contains(&b));
+        let version = if valid { version } else { "" };
+        if self.version != version {
+            self.next_list = 0;
+            self.listed.clear();
+        }
+        self.version = version.to_string();
+        self.status = match frame.get("authenticated").text() {
+            "ready" => "ready",
+            "missing" => "missing",
+            "failed" => "failed",
+            _ => "unknown",
+        };
+        if self.runtime == "codex" {
+            let result = frame.get("account_read").get("result");
+            if result.get("requiresOpenaiAuth").flag() && result.has("account") &&
+                matches!(result.get("account"), Json::Null) { self.status = "missing"; }
+        }
+        if self.runtime == "antigravity" {
+            if let Json::Text(text) = frame.get("models_output") {
+                self.status = if text.to_ascii_lowercase().contains("please sign in") { "missing" }
+                    else if text.trim().is_empty() { "unknown" } else { "ready" };
+                self.listed = models::agy(text);
+            } else { self.listed.clear(); }
+        }
+        if !self.installed || self.status != "ready" || self.keyed {
+            self.listed.clear();
+            self.next_list = 0;
+            self.need_list = false;
+        } else if self.runtime == "claude" && now >= self.next_list {
+            self.need_list = true;
+        }
+    }
+}
+
+impl Probes {
+    pub fn configured(&self) -> bool { self.entries.iter().any(|p| p.wanted) }
+
+    pub fn request(&mut self) {
+        for p in &mut self.entries { p.due = 0; }
+    }
+
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json) {
+        for p in &mut self.entries { p.wanted = false; }
+        let mut runtimes = config.get("runtimes").clone();
+        for kind in ["codex", "claude", "antigravity", "pi"] {
+            let row = runtimes.get(kind);
+            let label = row.get("probe").text();
+            if !crate::engine::safe(label) || label.len() > 64 { continue; }
+            let scope = inputs(config, assignments, kind, row);
+            let owner = self.entries.iter().position(|p| p.runtime == kind &&
+                p.label == label && p.scope == scope && !p.kill);
+            let index = match owner {
+                Some(i) => i,
+                None => {
+                    self.entries.push(Probe {
+                        runtime: kind.to_string(), label: label.to_string(), scope,
+                        keyed: !row.get("key").get("source").text().is_empty() ||
+                            row.get("signed_out").flag() || row.get("authenticated").text() == "rejected",
+                        ..Probe::default()
+                    });
+                    self.entries.len() - 1
+                }
+            };
+            let p = &mut self.entries[index];
+            p.wanted = true;
+            let mut updated = row.clone();
+            updated.remove("_probe_models");
+            if !p.status.is_empty() {
+                updated.set("installed", Json::Flag(p.installed));
+                updated.set("version", Json::string(&p.version));
+                if !row.get("signed_out").flag() && row.get("authenticated").text() != "rejected" {
+                    updated.set("authenticated", Json::string(p.status));
+                    if !p.listed.is_empty() { updated.set("_probe_models", Json::List(p.listed.clone())); }
+                }
+            }
+            runtimes.set(kind, updated);
+        }
+        self.entries.retain(|p| p.wanted || !p.id.is_empty());
+        if self.configured() { config.set("runtimes", runtimes); }
+    }
+
+    pub fn tick(&mut self, closing: bool, now: u64, actions: &mut Vec<Json>) {
+        for p in &mut self.entries {
+            if !p.id.is_empty() {
+                if !p.kill && (!p.wanted || now >= p.deadline) {
+                    actions.push(signal(&p.id, "KILL"));
+                    p.kill = true;
+                }
+                continue;
+            }
+            if closing || !p.wanted || (!p.need_list && now < p.due) { continue; }
+            self.serial += 1;
+            p.id = format!("svc-runtime-{}", self.serial);
+            p.deadline = now.saturating_add(DEADLINE);
+            p.listing = std::mem::take(&mut p.need_list);
+            p.frame = None;
+            p.kill = false;
+            if p.listing { p.next_list = now.saturating_add(CACHE); }
+            else { p.due = now.saturating_add(INTERVAL); }
+            let op = if p.listing { "initialize" } else { "probe" };
+            actions.push(spawn(&p.id, "tool", ".", vec![Json::string(op),
+                Json::string(&p.runtime), Json::string(&p.label)]));
+        }
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        let id = event.get("id").text();
+        if id.is_empty() { return; }
+        let Some(p) = self.entries.iter_mut().find(|p| p.id == id) else { return };
+        match event.get("op").text() {
+            "in" => {
+                let line = event.get("line").text();
+                p.frame = Some(if p.frame.is_none() && line.len() <= 65_536 {
+                    Json::parse(line).unwrap_or(Json::Null)
+                } else { Json::Null });
+            }
+            "exit" => {
+                p.id.clear();
+                let frame = p.frame.take().unwrap_or(Json::Null);
+                if !p.wanted { return; }
+                if !p.kill && now < p.deadline && event.get("code").stringify() == "0" &&
+                    frame.get("synthetic").flag() {
+                    p.answer(&frame, now);
+                } else if !p.listing {
+                    p.status = "unknown";
+                    p.installed = false;
+                    p.listed.clear();
+                    p.version.clear();
+                }
+                p.kill = false;
+                self.changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn shutdown(&self, actions: &mut Vec<Json>) {
+        for p in &self.entries {
+            if !p.id.is_empty() { actions.push(signal(&p.id, "KILL")); }
+        }
+    }
+}
+
+pub fn project(config: &Json, probe: &Json, report: &mut Json) {
+    let listed = probe.get("_probe_models").list();
+    if report.get("authenticated").text() == "ready" && models::allowed(listed,
+        config.get("_listed_models").flag(), config.get("_listed_legacy").flag()) {
+        report.set("listed_models", Json::List(listed.to_vec()));
+    }
+}
+
+#[test]
+fn timer_requests_and_profile_changes() {
+    let mut config = Json::parse(r#"{"runtimes":{"claude":{"probe":"fixture"}},"profiles":{"a":{"dir":"profiles/a"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    let mut actions = Vec::new();
+    for pass in 0..=240 {
+        let now = pass * 15_000u64;
+        probes.tick(false, now, &mut actions);
+        if pass % 40 == 0 {
+            assert_eq!(actions.len(), 1);
+            let mut exit = Json::op("exit");
+            exit.set("id", actions[0].get("id").clone());
+            exit.set("code", Json::uint(1));
+            probes.event(&exit, now);
+            actions.clear();
+        } else { assert!(actions.is_empty()); }
+    }
+    probes.request();
+    probes.request();
+    probes.tick(false, CACHE + 15_000, &mut actions);
+    assert_eq!(actions.len(), 1);
+    probes.tick(false, CACHE + 34_999, &mut actions);
+    assert_eq!(actions.len(), 1);
+    probes.tick(false, CACHE + 35_000, &mut actions);
+    assert_eq!(actions.last().unwrap().get("signal").text(), "KILL");
+    let before = inputs(&config, &Json::Null, "claude", &Json::Null);
+    config.set("profiles", Json::parse(r#"{"a":{"dir":"profiles/a","share_operator":true}}"#).unwrap());
+    let shared = inputs(&config, &Json::Null, "claude", &Json::Null);
+    assert_ne!(before, shared);
+    config.set("profiles", Json::parse(r#"{"a":{"dir":"profiles/b","share_operator":true}}"#).unwrap());
+    assert_ne!(shared, inputs(&config, &Json::Null, "claude", &Json::Null));
+}
+
+#[test]
+fn codex_status_and_claude_listing() {
+    let mut probe = Probe { runtime: "codex".to_string(), ..Probe::default() };
+    let mut frame = Json::parse(r#"{"installed":true,"authenticated":"ready","account_read":{"result":{"account":null,"requiresOpenaiAuth":true}}}"#).unwrap();
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "missing");
+    frame.set("account_read", Json::parse(r#"{"error":{"code":-32601}}"#).unwrap());
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "ready");
+    probe.runtime = "claude".to_string();
+    probe.answer(&frame, 0);
+    assert!(probe.need_list);
+    probe.need_list = false;
+    probe.next_list = CACHE;
+    probe.answer(&frame, INTERVAL);
+    assert!(!probe.need_list);
+    probe.answer(&frame, CACHE);
+    assert!(probe.need_list);
+    probe.keyed = true;
+    probe.answer(&frame, CACHE);
+    assert!(!probe.need_list);
+    probe.runtime = "antigravity".to_string();
+    frame.set("models_output", Json::string("Please sign in to view available models."));
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "missing");
+}

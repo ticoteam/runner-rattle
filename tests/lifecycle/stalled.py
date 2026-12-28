@@ -61,8 +61,12 @@ class Handler(BaseHTTPRequestHandler):
 class Stalled(supervisor.Processes):
     def action(self, request):
         assert time.monotonic() < deadline, "stalled lease exercise timed out"
-        if request["op"] == "out" and request["frame"].get("type") == "prompt":
+        frame = None
+        if request["op"] == "out":
+            frame = json.loads(request["encoded"]) if "encoded" in request else request["frame"]
+        if isinstance(frame, dict) and frame.get("type") == "prompt":
             result = super().action(request)
+            prompts.append(request["id"])
             stalled.set()
             assert stopped.wait(5), "no independent renewals during the stalled supervisor call"
             stalled.clear()
@@ -76,6 +80,7 @@ stalled = threading.Event()
 stopped = threading.Event()
 complete = threading.Event()
 during_pause = []
+prompts = []
 supervisor.Processes = Stalled
 deadline = time.monotonic() + 15
 with tempfile.TemporaryDirectory(prefix="runner-rattle-lease-", dir="/tmp") as tmp:
@@ -97,6 +102,7 @@ for line in sys.stdin:
         sys.argv = [sys.argv[0], "--root", tmp, "--binary", str(Path(sys.argv[1]).resolve()), "run"]
         try:
             assert supervisor.main() == 0 and complete.is_set()
+            assert len(prompts) == 1 and stopped.is_set(), "the test must actually block the one Pi prompt"
             assert len(during_pause) >= 3 and all(row == {} for row in during_pause)
         finally:
             server.shutdown()

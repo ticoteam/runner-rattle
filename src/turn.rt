@@ -12,6 +12,7 @@ pub mod environment;
 pub mod voice;
 mod labels;
 pub mod sessions;
+pub mod source;
 
 pub use sessions::{key, remember, session};
 pub use context::pretty;

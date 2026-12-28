@@ -147,6 +147,7 @@ pub struct Outbox {
     broken: bool,
     rows: VecDeque<Row>,
     collecting: Option<drain::Drain>,
+    emitted: bool,
     ack: u64,
     persisted: u64,
     completion: Option<String>,
@@ -176,6 +177,7 @@ impl Outbox {
             broken: false,
             rows: VecDeque::new(),
             collecting: None,
+            emitted: false,
             ack: 0,
             persisted: 0,
             completion: None,
@@ -235,6 +237,7 @@ impl Outbox {
         if batch.iter().any(|(kind, payload)| !public_kind(kind) || !matches!(payload, Json::Object(_))) {
             return false;
         }
+        if !self.end_drain() { return false; }
         self.store_batch(batch, now)
     }
 
@@ -269,7 +272,9 @@ impl Outbox {
             return false;
         }
         for row in entries.list() {
-            self.rows.push_back(Row::new(row, now));
+            let ready = Row::new(row, now);
+            self.emitted |= ready.visible;
+            self.rows.push_back(ready);
         }
         true
     }

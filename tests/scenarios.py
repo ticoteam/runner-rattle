@@ -1,7 +1,9 @@
 """Cross the full hub and fake-child boundary for retry, fallback and lease cases."""
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,7 +32,7 @@ for line in sys.stdin:
     else:
         if prompt == "flood":
             for i in range(1100):
-                emit(type="message_update", assistantMessageEvent={"type":"text_delta", "delta":str(i)})
+                emit(type="message_update", assistantMessageEvent={"type":"text_delta", "delta":f"[fragment:{i:04d}]|"})
         emit(type="message_end", message={"role":"assistant", "content":str(count)})
     emit(type="agent_settled")
 """
@@ -135,8 +137,15 @@ def cases(root, binary):
             assert done["t3"]["fallback"] == "claude"
             assert done["t4"]["outcome"] == "failed" and "fallback" not in done["t4"]
             assert server.blocked
-            deltas = [r["payload"]["text"] for r in server.events["t5"].values() if r["kind"] == "delta"]
-            assert deltas == [str(i) for i in range(1100)]
+            received = list(server.events["t5"].values())
+            database = root / "state-scenario" / "runner.sqlite"
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                durable = [dict(seq=n, kind=k, payload=json.loads(p)) for n, k, p in db.execute(
+                    "SELECT seq,kind,payload FROM events WHERE attempt_id='t5' ORDER BY seq")]
+            assert durable == received and len(durable) == done["t5"]["last_seq"]
+            deltas = [r["payload"]["text"] for r in received if r["kind"] == "delta"]
+            assert all(part.endswith("|") and len(part.encode()) <= 16*1024 for part in deltas)
+            assert "".join(deltas) == "".join(f"[fragment:{i:04d}]|" for i in range(1100))
             assert server.lost and done["t6"]["outcome"] == "interrupted"
             print("Warm handoff, config eviction, fallback, tool fence, backpressure and lost lease passed")
         finally:

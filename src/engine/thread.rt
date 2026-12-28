@@ -3,6 +3,7 @@
 //! the local commit, independent of the stream's terminal outcome.
 use super::{Call, Hub, Json, Worker};
 use crate::turn::sessions;
+mod handoff;
 
 #[derive(Default)]
 pub struct Threads {
@@ -11,6 +12,7 @@ pub struct Threads {
     confirmed: bool,
     notify: String,
     pending: Option<Call>,
+    handoff: handoff::Handoff,
 }
 
 impl Threads {
@@ -67,7 +69,13 @@ impl Worker {
 
     // This request only informs the task of an already-saved id. A failure
     // is harmless since the next start names the saved thread again.
-    pub fn poll_thread(&mut self, hub: &Hub, permitted: bool) -> bool {
+    pub fn poll_thread(&mut self, hub: &Hub, permitted: bool, now: u64) -> bool {
+        if crate::turn::source::side(&self.attempt) {
+            return match self.poll_source(hub, permitted, now) {
+                Ok(waiting) => waiting,
+                Err(reason) => { self.fail(&reason); false }
+            };
+        }
         let state = &mut self.threads;
         if !permitted || self.sealed {
             state.pending = None;

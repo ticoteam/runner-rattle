@@ -1,0 +1,100 @@
+//! Job-specific handoff for synthetic fallback attempts.
+use super::{Json, key, text};
+
+fn epoch(a: &Json) -> Json {
+    let logical = key(a);
+    if matches!(logical.as_str(), "bot" | "public") &&
+        matches!(a.get("bot_session_epoch"), Json::Num(_)) {
+        return Json::List(vec![Json::string(""), a.get("bot_session_epoch").clone()]);
+    }
+    let room = a.get("conversation");
+    let id = super::present(text(room, "root_id"), text(room, "id"));
+    if id.is_empty() || !matches!(a.get("session_epoch"), Json::Num(_)) { return Json::Null; }
+    Json::List(vec![Json::string(id), a.get("session_epoch").clone()])
+}
+
+fn valid(saved: &Json) -> bool {
+    if !matches!(text(saved, "runtime"), "codex" | "claude" | "pi" | "antigravity") ||
+        text(saved, "runtime") != text(saved, "harness") || text(saved, "thread_id").trim().is_empty() {
+        return false;
+    }
+    for (field, max) in [("thread_id", 200), ("model", 200), ("profile", 80), ("reasoning_effort", 80)] {
+        let value = saved.get(field);
+        if !matches!(value, Json::Text(_)) || value.text().chars().count() > max ||
+            value.text().chars().any(|c| c.is_control()) { return false; }
+    }
+    true
+}
+
+pub fn apply(a: &mut Json) {
+    for key in ["_source_scope", "_source_invalid", "_source_epoch", "_save_release"] { a.remove(key); }
+    if matches!(a.get("source_continuation"), Json::Null) { return; }
+    let saved = a.get("source_continuation").clone();
+    let thread = text(&saved, "thread_id");
+    if !valid(&saved) || !crate::engine::safe(text(a, "job_id")) ||
+        (!text(a, "continue_thread").is_empty() && text(a, "continue_thread") != thread) {
+        a.set("_source_invalid", Json::Flag(true));
+        a.set("continue_thread", Json::string("invalid-source"));
+        return;
+    }
+    let mut cfg = a.get("config").clone();
+    if !matches!(cfg, Json::Object(_)) { cfg = Json::new(); }
+    for key in ["runtime", "harness", "model", "reasoning_effort"] {
+        cfg.set(key, saved.get(key).clone());
+    }
+    let mut off = Json::new();
+    off.set("off", Json::Flag(true));
+    cfg.set("fallback", off);
+    cfg.remove("primary_held");
+    cfg.remove("task_model_fallback");
+    a.set("config", cfg);
+    a.set("continue_thread", Json::string(thread));
+}
+
+// Called after login and verified checkout selection. The job scope never
+// doubles as the provider session for the room or its per-model side run.
+pub fn bind(a: &mut Json, cwd: &str) -> bool {
+    if a.get("_source_invalid").flag() { return false; }
+    let saved = a.get("source_continuation");
+    if matches!(saved, Json::Null) { return true; }
+    let current = epoch(a);
+    if text(saved, "profile") != text(a, "profile") ||
+        saved.get("epoch").stringify() != current.stringify() { return false; }
+    let mut scope = format!("source:{}", text(a, "job_id"));
+    let binding = crate::accounts::binding(a);
+    if !binding.is_empty() { scope.push_str(&binding); }
+    if !cwd.is_empty() && std::fs::symlink_metadata(format!("{cwd}/.git")).is_ok_and(|m| m.is_file()) {
+        scope.push_str(":worktree");
+    }
+    a.set("_source_scope", Json::Text(scope));
+    a.set("_source_epoch", current);
+    true
+}
+
+pub fn side(a: &Json) -> bool {
+    a.get("source_continue").flag() && a.get("fallback_side").flag() &&
+        crate::engine::safe(text(a, "job_id")) && !a.get("personal").flag()
+}
+
+pub fn save(a: &Json, session: &str, cwd: &str, dir: &str) -> Result<Json, String> {
+    let cfg = a.get("config");
+    let mut saved = Json::new();
+    for field in ["runtime", "harness", "model", "reasoning_effort"] {
+        saved.set(field, Json::string(text(cfg, field)));
+    }
+    saved.set("thread_id", Json::string(session));
+    saved.set("profile", Json::string(text(a, "profile")));
+    saved.set("epoch", epoch(a));
+    if !valid(&saved) { return Err("invalid fallback session".to_string()); }
+    let mut scoped = a.clone();
+    scoped.set("source_continuation", saved.clone());
+    scoped.remove("fallback_side");
+    apply(&mut scoped);
+    if !bind(&mut scoped, cwd) { return Err("fallback binding unavailable".to_string()); }
+    crate::state::continuity::restore(&scoped, dir)?;
+    if !super::sessions::remember(&scoped, dir, session) {
+        return Err("cannot record fallback".to_string());
+    }
+    crate::state::continuity::save(&scoped, dir)?;
+    Ok(saved)
+}
