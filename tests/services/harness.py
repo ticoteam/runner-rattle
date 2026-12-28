@@ -36,7 +36,7 @@ class Hub(ReplyHandler):
             stop.wait(12)
         elif self.path.endswith("/runner-harness-actions"):
             if self.server.restarting:
-                self.reply(dict(actions=self.server.actions))
+                self.reply(dict(actions=self.server.actions, choices=self.server.choices))
                 return
             action = "unpin" if release.is_set() else "pin"
             request = dict(id=action, action=action, harness="claude-code", synthetic=True)
@@ -64,7 +64,7 @@ def exercise(root, hub):
     hub.restarting = False
     hub.refuse = False
     hub.rows = []
-    policy = dict(managed=True, latest="2.1.321")
+    policy = dict(managed=True, latest="2.1.321", fixture_read_only=True)
     cfg = dict(runner_id="sim", url=f"http://127.0.0.1:{hub.server_port}",
                synthetic_events=True, synthetic_harness=True,
                harness_versions=dict(claude=policy),
@@ -91,11 +91,28 @@ def exercise(root, hub):
 
 def restarts(root, hub):
     hub.restarting = True
+    hub.choices = {}
     path = root / "state-sim" / "_harness_labels.json"
     assert path.stat().st_mode & 0o777 == 0o600
     assert json.loads(path.read_text())["claude"]["pin"] == ""
     config = json.loads((root / "runner.json").read_text())
     config.update(synthetic_events=False, fixture_epoch_s=1700000000)
+
+    def sealed(version):
+        folder = path.parent / ("_fixture-claude-" + version)
+        marker = folder / "version"
+        assert folder.stat().st_mode & 0o777 == 0o500
+        assert marker.stat().st_mode & 0o777 == 0o400
+        assert marker.read_text() == version
+        for target in (marker, folder / "another"):
+            try:
+                target.write_text("fixture")
+            except PermissionError:
+                continue
+            raise AssertionError("fixture version receipt was writable")
+        return folder
+
+    first = sealed("2.1.321")
 
     def check(predicate, requests=()):
         hub.rows, hub.actions = [], requests
@@ -130,6 +147,16 @@ def restarts(root, hub):
     config.update(fixture_epoch_s=1700003610)
     check(lambda row: row["state"] == "idle" and row["version"] == "2.1.400")
     assert "target" not in json.loads(path.read_text())["claude"]
+    assert not first.exists()
+    second = sealed("2.1.400")
+    hub.choices = {"claude-code": False}
+    check(lambda row: not row["installed"] and row["state"] == "idle")
+    assert not second.exists()
+    hub.choices = {}
+    second.mkdir()
+    (second / "unrelated").write_text("kept")
+    check(lambda row: row["state"] == "failed")
+    assert (second / "unrelated").read_text() == "kept"
     moved = root / "other.json"
     path.rename(moved)
     path.symlink_to(moved)
@@ -164,9 +191,36 @@ def retry_schedule(root):
     assert rows[-1]["version"] == "2.1.321" and rows[-1]["source"] == "tools"
 
 
+def search_order(root):
+    def lookup(order, owned=False, available=True):
+        versions = dict(personal="2.1.301")
+        if available:
+            versions["tools"] = "2.1.325"
+        spec = dict(order=order, tools="tools", versions=versions, owned=owned)
+        config = dict(runner_id="sim", synthetic_harness=True,
+                      harness_versions=dict(claude=dict(fixture_search=spec)))
+        request = dict(config=config, assignments=[], events=[dict(op="release", fixture_search=spec)])
+        proc = subprocess.run([binary, "--services"], cwd=root, env=dict(TICO_SYNTHETIC="1"),
+                              input=json.dumps(request) + "\n", text=True,
+                              capture_output=True, timeout=10, check=True)
+        out = json.loads(proc.stdout)
+        report = out["readiness"]["harnesses"]["claude-code"]
+        picked = out["states"][0]["actions"][0]
+        assert (report["version"], report["managed"]) == (picked["version"], picked["managed"])
+        return picked["order"], report["source"]
+
+    assert lookup("personal:system") == ("personal:system:tools", "path")
+    assert lookup("personal:tools") == ("personal:tools", "path")
+    assert lookup("personal:system", True) == ("tools:personal:system", "tools")
+    assert lookup("personal:tools:system:tools", True) == ("tools:personal:system", "tools")
+    assert lookup("personal:tools:system", True, False) == ("tools:personal:system", "path")
+    assert lookup("", True) == ("tools", "tools")
+
+
 with tempfile.TemporaryDirectory(prefix="runner-rattle-harness-", dir="/tmp") as tmp:
     with Fixture(("127.0.0.1", 0), Hub) as server:
         exercise(Path(tmp), server)
         restarts(Path(tmp), server)
         retry_schedule(Path(tmp))
+        search_order(Path(tmp))
 print("Loopback event woke the owner action poll and changed only fixture labels")

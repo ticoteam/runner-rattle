@@ -543,6 +543,28 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
             }
             let was = item.bytes;
             let modified = item.newest;
+            // The task CLI uses one registry lock for every linked checkout
+            // under a workspace. Hold it across all final checks and removal.
+            let _tasks = if item.class == "finished_task_cache" {
+                let workspace = "workspace";
+                let registry = "workspace/.rattle-worktrees";
+                if !matches!(live.get("held"), Json::List(_)) || !matches!(live.get("mounts"), Json::List(_)) ||
+                    !scope.safe(workspace).is_some_and(|m| m.is_dir()) ||
+                    overlaps(live.get("mounts"), registry) || overlaps(live.get("keep"), registry) ||
+                    overlaps(live.get("held"), registry) {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                }
+                let Ok(guard) = crate::worktrees::workspace_guard(&full(workspace)) else {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                };
+                if !scope.safe(registry).is_some_and(|m| m.is_dir()) {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                }
+                Some(guard)
+            } else { None };
             if let Err(reason) = item.check(&scope, live) {
                 add(&mut blocked, item.class, reason, was);
             } else if crate::services::pending_under(config, &full(&item.path)) {

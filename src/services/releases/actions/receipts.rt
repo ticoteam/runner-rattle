@@ -1,0 +1,136 @@
+//! Optional read-only version receipts under the registered synthetic root.
+//! One non-executable marker per copy. Only a previously accepted copy may
+//! be retired and only while its identity and exact contents still match.
+use super::{Json, Row, release};
+use crate::bot_files::regular;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+#[derive(Default)]
+pub(super) struct Receipts {
+    slots: Vec<Slot>,
+}
+
+struct Slot {
+    kind: String,
+    parent: String,
+    parent_id: (u64, u64),
+    stem: String,
+    previous: Option<Copy>,
+    next: Option<Copy>,
+}
+
+impl Slot {
+    fn check_parent(&self) -> Option<()> {
+        let meta = open(&self.parent, true)?.metadata().ok()?;
+        if self.parent_id == (meta.dev(), meta.ino()) { Some(()) } else { None }
+    }
+}
+
+struct Copy {
+    directory: String,
+    version: String,
+    dir_id: (u64, u64),
+    file_id: (u64, u64),
+}
+
+fn open(path: &str, folder: bool) -> Option<File> {
+    let flags = if folder { 0x30000 } else { 0x20800 };
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if folder && meta.is_dir() || !folder && meta.is_file() && meta.nlink() == 1 { Some(file) } else { None }
+}
+
+fn identity(file: &File, bits: u32) -> Option<(u64, u64)> {
+    let meta = file.metadata().ok()?;
+    if meta.mode() & 0o7777 != bits { return None; }
+    Some((meta.dev(), meta.ino()))
+}
+
+impl Copy {
+    fn verify(&self) -> Option<File> {
+        let name = &self.directory;
+        let marker = format!("{name}/version");
+        if regular::text(&marker, 60).ok()? != self.version { return None; }
+        let dir = open(name, true)?;
+        if identity(&dir, 0o500)? != self.dir_id ||
+            identity(&open(&marker, false)?, 0o400)? != self.file_id ||
+            fs::read_dir(name).ok()?.take(2).count() != 1 { return None; }
+        Some(dir)
+    }
+
+    fn acquire(stem: &str, version: &str) -> Option<Copy> {
+        if version.len() > 60 { return None; }
+        release(version)?;
+        let directory = format!("{stem}-{version}");
+        let marker = format!("{directory}/version");
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                let dir = open(&directory, true)?;
+                regular::write(&marker, version.as_bytes(), 60, true).ok()?;
+                let file = open(&marker, false)?;
+                file.set_permissions(Permissions::from_mode(0o400)).ok()?;
+                dir.set_permissions(Permissions::from_mode(0o500)).ok()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            _ => return None,
+        }
+        let dir_id = identity(&open(&directory, true)?, 0o500)?;
+        let file_id = identity(&open(&marker, false)?, 0o400)?;
+        let copy = Copy { directory, version: version.to_string(), dir_id, file_id };
+        copy.verify()?;
+        Some(copy)
+    }
+
+    fn remove(&self) -> Option<()> {
+        let dir = self.verify()?;
+        dir.set_permissions(Permissions::from_mode(0o700)).ok()?;
+        let name = &self.directory;
+        fs::remove_file(format!("{name}/version")).ok()?;
+        fs::remove_dir(name).ok()
+    }
+}
+
+impl Receipts {
+    pub(super) fn open(&mut self, id: &str, config: &Json, rows: &[Row]) -> Option<()> {
+        for row in rows {
+            if config.get("harness_versions").get(&row.kind).get("fixture_read_only").flag() {
+                let kind = row.kind.clone();
+                let parent = format!("state-{id}");
+                let meta = open(&parent, true)?.metadata().ok()?;
+                self.slots.push(Slot {
+                    stem: format!("{parent}/_fixture-{kind}"), kind, parent,
+                    parent_id: (meta.dev(), meta.ino()), previous: None, next: None,
+                });
+            }
+        }
+        self.prepare(rows)?;
+        self.retire(rows)
+    }
+
+    pub(super) fn prepare(&mut self, rows: &[Row]) -> Option<()> {
+        for slot in &mut self.slots {
+            slot.check_parent()?;
+            let row = rows.iter().find(|r| r.kind == slot.kind)?;
+            if let Some(old) = &slot.previous {
+                old.verify()?;
+                if row.managed && !row.hidden && row.version == old.version { continue; }
+            }
+            if row.managed && !row.hidden {
+                slot.next = Some(Copy::acquire(&slot.stem, &row.version)?);
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn retire(&mut self, rows: &[Row]) -> Option<()> {
+        for slot in &mut self.slots {
+            slot.check_parent()?;
+            let row = rows.iter().find(|r| r.kind == slot.kind)?;
+            if slot.next.is_none() && row.managed && !row.hidden { continue; }
+            if let Some(old) = &slot.previous { old.remove()?; }
+            slot.previous = slot.next.take();
+        }
+        Some(())
+    }
+}

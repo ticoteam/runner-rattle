@@ -1038,16 +1038,23 @@ impl Engine {
                     }
                     crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
                         permitted && !w.interrupted, &mut w.completion);
+                    let outcome = w.completion.get("outcome").text();
+                    let settled_stop = s.get("stopped").flag() && w.interrupted && w.started &&
+                        outcome == "interrupted" && s.get("return_reason").text().is_empty() &&
+                        !w.completion.has("fallback") && !w.attempt.get("fallback_side").flag() &&
+                        !crate::turn::sessions::side(&w.attempt) &&
+                        crate::lifecycle::stop_window(now, s.get("deadline_ms").number(), w.stopping,
+                            w.host.settled_codex_stop(), s.get("lost").flag());
                     let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
-                        !s.get("stopped").flag() && !self.stopping &&
-                        !state.get("draining").flag() && w.completion.get("outcome").text() == "completed" &&
+                        !self.stopping && !state.get("draining").flag() &&
+                        (settled_stop || (!s.get("stopped").flag() && outcome == "completed")) &&
                         w.host.quiet_child(&w.child);
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);
                     self.services.limits(&w.attempt, &mut w.completion, now);
                     crate::providers::codex_reset::apply(&self.config, &w.attempt, &mut w.completion,
                         w.recovery.failed_ms, now);
-                    if park && self.config.get("synthetic_afterwatch").flag() && !w.completion.has("fallback") &&
+                    if park && !settled_stop && self.config.get("synthetic_afterwatch").flag() && !w.completion.has("fallback") &&
                         !w.attempt.get("fallback_side").flag() && !crate::turn::sessions::side(&w.attempt) {
                         w.host.allow_late(self.config.get("synthetic_watch_grants"));
                     }

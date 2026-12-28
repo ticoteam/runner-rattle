@@ -1,5 +1,6 @@
 """Only generated fixture names and files are used, including protected names."""
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -182,7 +183,47 @@ def migrated(root):
     print("departed project caches checked, oldest first in bounded passes")
 
 
-for scenario in [decide, ordinary, recheck, daily, migrated]:
+def task_locks(root):
+    prep(root)
+    registry = root / "disk-fixture/workspace/.rattle-worktrees"
+    registry.mkdir(parents=True)
+    cache = make(root, "workspace/tasks/x/checkout/node_modules/payload", "owned")
+    sibling = dict(CLOSED, path="tasks/x/second", task_id="related", owner="bot:b")
+    links = [CLOSED, sibling, CLOSED]
+    request = dict(worktrees=links, live_turns=[])
+    assert check(root, "plan", **request)["candidate_count"] == 1
+    guard = os.open(registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ignored = check(root, "apply", **request)
+        assert ignored["blocked"] == [dict(kind="finished_task_cache", cause="in_use", count=1, bytes=5)]
+        assert cache.read_text() == "owned"
+    finally:
+        os.close(guard)
+    for active in [
+        dict(bot="bot:b", task=dict(id="related"), lane="task:parent"),
+        dict(bot="bot:review", task=dict(id="related"), lane="task:related"),
+        dict(bot="bot:b", lane="main"),
+        dict(bot="bot:a", task=dict(id="other", session_task_id="ticket"), lane="task:other"),
+        dict(bot="unknown", lane="main"),
+    ]:
+        live = dict(BASE, worktrees=links, live_turns=[active])
+        assert check(root, "apply", recheck=live, **request)["freed_bytes"] == 0
+        assert cache.read_text() == "owned"
+    for details in [dict(detail_json='{"cleanup_gave_up":true}'), dict(detail_json=dict(error="hold")),
+                    dict(detail_json="{"), dict(detail_json="{}", detail={})]:
+        live = dict(BASE, worktrees=[CLOSED, dict(sibling, **details)])
+        assert check(root, "apply", recheck=live, **request)["freed_bytes"] == 0
+    # The same registration occurs twice. Taking the shared gate once
+    # prevents self-contention. A different task and owner can keep running.
+    unrelated = dict(bot="bot:other", task=dict(id="unrelated"), lane="task:unrelated")
+    live = dict(BASE, worktrees=links, live_turns=[unrelated])
+    assert check(root, "apply", recheck=live, **request)["freed_bytes"] == 5
+    assert not cache.exists()
+    print("task registry contention, duplicate links, late subtask and reviewer holds passed")
+
+
+for scenario in [decide, ordinary, recheck, daily, migrated, task_locks]:
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temp:
         scenario(Path(temp))
 

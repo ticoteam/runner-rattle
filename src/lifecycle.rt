@@ -5,7 +5,21 @@ mod drain;
 mod follow;
 mod guards;
 pub use guards::{can_control, can_receipt, drain_resume, expired_before_start, new_claim, claim_wait};
-pub use guards::keep_sweep;
+pub use guards::{keep_sweep, stop_window};
+
+#[test]
+fn codex_retirement_window_is_strict() {
+    for now in [0, 1, 2, u64::MAX] {
+        for lease in [0, 1, 2, u64::MAX] {
+            for cutoff in [0, 1, 2, u64::MAX] {
+                for flags in 0..4 {
+                    assert_eq!(stop_window(now, lease, cutoff, flags & 1 != 0, flags & 2 != 0),
+                        flags == 1 && now < lease && now < cutoff);
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn local_sweep_requires_a_settled_answer() {

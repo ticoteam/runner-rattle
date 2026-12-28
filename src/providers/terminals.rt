@@ -25,15 +25,49 @@ struct Pending {
     cursors: Vec<String>,
 }
 
+struct Stop {
+    call: u64,
+    thread: String,
+    turn: String,
+    acknowledged: bool,
+    completed: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Commands {
     open: Vec<Command>,
     tools: Vec<(String, String, String)>,
     pending: Option<Pending>,
+    stop: Option<Stop>,
     overflow: bool,
 }
 
+impl Host {
+    pub(crate) fn settled_codex_stop(&self) -> bool {
+        let Some(stop) = &self.commands.stop else { return false };
+        self.provider == "codex" && self.running && self.interrupted && !self.active && !self.closing &&
+            self.confirmed && self.accepted_turn && !self.command && !self.goal_active &&
+            self.waiting.is_empty() && !self.commands.pending() &&
+            self.session == self.thread && !self.thread.is_empty() && !self.turn.is_empty() &&
+            stop.thread == self.thread && stop.turn == self.turn && stop.acknowledged && stop.completed
+    }
+}
+
 impl Commands {
+    pub(super) fn begin(&mut self) { self.stop = None; }
+
+    pub(super) fn interrupt(&mut self, call: u64, thread: &str, turn: &str) {
+        self.stop = Some(Stop { call, thread: thread.to_string(), turn: turn.to_string(),
+            acknowledged: false, completed: false });
+    }
+
+    pub(super) fn finished(&mut self, params: &Json) {
+        let Some(stop) = &mut self.stop else { return };
+        let turn = params.get("turn");
+        stop.completed = params.get("threadId").text() == stop.thread.as_str() &&
+            turn.get("id").text() == stop.turn.as_str() && turn.get("status").text() == "interrupted";
+    }
+
     pub(super) fn busy(&self) -> bool { self.overflow || !self.open.is_empty() || !self.tools.is_empty() }
     pub(super) fn pending(&self) -> bool { self.pending.is_some() }
 
@@ -147,6 +181,14 @@ pub(super) fn poll(h: &mut Host, out: &mut Vec<Json>) -> bool {
 }
 
 pub(super) fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
+    if let Some(stop) = &mut h.commands.stop {
+        if frame.get("id").number() == stop.call {
+            if matches!(frame.get("error"), Json::Null) && matches!(frame.get("result"), Json::Object(_)) {
+                stop.acknowledged = true;
+            } else { h.commands.stop = None; }
+            return true;
+        }
+    }
     let Some(page) = &mut h.commands.pending else { return false };
     if page.call != frame.get("id").number() { return false; }
     let result = frame.get("result");
@@ -222,6 +264,37 @@ mod tests {
         assert!(h.commands.busy());
         accept(&mut h, r#"{"method":"item/completed","params":{"threadId":"parent","turnId":"later","item":{"type":"collabAgentToolCall","id":"waiter","tool":"wait"}}}"#);
         assert!(!h.commands.busy());
+    }
+
+    #[test]
+    fn only_a_confirmed_interrupted_turn_can_be_retained() {
+        for case in ["confirmed", "wrong-call", "refused", "no-id", "completed", "wrong-thread", "wrong-turn"] {
+            let mut h = start();
+            h.confirmed = true;
+            h.accepted_turn = true;
+            h.session = h.thread.clone();
+            let sent = dispatch(&mut h, &Json::op("interrupt"));
+            let id = sent[0].get("frame").get("id").number();
+            let mut ack = Json::new();
+            ack.set("id", Json::uint(if case == "wrong-call" { id + 1 } else { id }));
+            ack.set(if case == "refused" { "error" } else { "result" }, Json::new());
+            accept(&mut h, &ack.stringify());
+            assert!(!h.settled_codex_stop());
+            let mut turn = tag("status", if case == "completed" { "completed" } else { "interrupted" });
+            if case != "no-id" { turn.set("id", s(if case == "wrong-turn" { "other" } else { "earlier" })); }
+            let mut args = tag("threadId", if case == "wrong-thread" { "other" } else { "parent" });
+            args.set("turn", turn);
+            let mut event = tag("method", "turn/completed");
+            event.set("params", args);
+            accept(&mut h, &event.stringify());
+            assert_eq!(h.settled_codex_stop(), case == "confirmed");
+            if case == "confirmed" {
+                let mut resume = Json::op("turn");
+                resume.set("prompt", s("another"));
+                dispatch(&mut h, &resume);
+                assert!(!h.settled_codex_stop());
+            }
+        }
     }
 
     #[test]

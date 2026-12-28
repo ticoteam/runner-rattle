@@ -1,5 +1,5 @@
-name: Rattle graph (proofs require compiler cache)
-run-name: Rattle graph • see checked job for compilation, proof and test status
+name: Rattle checked build and suites
+run-name: Rattle verification • graph only if checked job skips
 on:
   push:
     branches: [mchusma/runner-rattle]
@@ -87,7 +87,20 @@ jobs:
           key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
           fail-on-cache-miss: true
       - run: bash ci/bazel.sh
-      - run: bash ci/checked.sh
+      - name: Stage compiler and fetch dependencies
+        run: bash ci/checked.sh prepare
+      - name: Build the test crate with proof checking
+        run: bash ci/checked.sh proofs
+      - name: Build the checked application
+        run: bash ci/checked.sh debug
+      - name: Run checked Rattle units
+        run: bash ci/checked.sh unit
+      - name: Build the optimized application
+        run: bash ci/checked.sh optimized
+      - name: Exercise the checked application
+        run: bash ci/checked.sh suite
+      - name: Exercise the optimized application
+        run: bash ci/checked.sh optimized-suite
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

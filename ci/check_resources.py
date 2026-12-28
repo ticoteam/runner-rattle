@@ -12,7 +12,7 @@ assert rows[-1]["phase"] == "expected-exit-7" and rows[-1]["exit_code"] == 7
 lane = os.environ["DIALECT_LANE"]
 expected = {"compile-reaper"}
 if lane == "wire":
-    expected.update(["compile-wire", "wire", "overlap-1", "overlap-10", "overlap-30"])
+    expected.update(["compile-wire", "wire", "disk-traffic", "overlap-1", "overlap-10", "overlap-30"])
 else:
     expected.update(["compile", "suite"])
     if lane == "core":

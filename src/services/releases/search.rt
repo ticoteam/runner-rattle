@@ -1,0 +1,52 @@
+//! Resolve a version from named synthetic slots. Slots are labels with no
+//! connection to filesystem directories or the process environment.
+use crate::json::Json;
+
+pub(super) fn find(spec: &Json) -> Option<Json> {
+    let path = spec.get("order").text();
+    let bin = spec.get("tools").text();
+    let labels = spec.get("versions");
+    let owned = spec.get("owned").flag();
+    if path.len() > 2048 || !crate::engine::safe(bin) || labels.fields().len() > 64 { return None; }
+    let mut slots = Vec::new();
+    if owned { slots.push(bin); }
+    for name in path.split(':') {
+        if name.is_empty() || (owned && name == bin) { continue; }
+        if !crate::engine::safe(name) || slots.len() >= 64 { return None; }
+        slots.push(name);
+    }
+    if !slots.contains(&bin) { slots.push(bin); }
+    let mut result = Json::new();
+    result.set("order", Json::Text(slots.join(":")));
+    for slot in slots {
+        if !labels.has(slot) { continue; }
+        let version = labels.get(slot).text();
+        if version.len() > 60 || super::release(version).is_none() { return None; }
+        result.set("version", Json::string(version));
+        result.set("managed", Json::Flag(slot == bin));
+        break;
+    }
+    Some(result)
+}
+
+pub(super) fn prepare(config: &mut Json) {
+    if !config.get("harness_versions").fields().iter().any(|(_, r)| r.has("fixture_search")) { return; }
+    let mut policies = config.get("harness_versions").clone();
+    let mut probes = config.get("runtimes").clone();
+    if !matches!(probes, Json::Object(_)) { probes = Json::new(); }
+    for (kind, original) in config.get("harness_versions").fields() {
+        if !original.has("fixture_search") || super::defaults(kind).0.is_empty() { continue; }
+        let mut probe = probes.get(kind).clone();
+        if probe.has("probe") { continue; }
+        if !matches!(probe, Json::Object(_)) { probe = Json::new(); }
+        let selected = find(original.get("fixture_search")).unwrap_or(Json::Null);
+        let mut policy = original.clone();
+        policy.set("managed", Json::Flag(selected.get("managed").flag()));
+        policies.set(kind, policy);
+        probe.set("installed", Json::Flag(selected.has("version")));
+        probe.set("version", Json::string(selected.get("version").text()));
+        probes.set(kind, probe);
+    }
+    config.set("harness_versions", policies);
+    config.set("runtimes", probes);
+}

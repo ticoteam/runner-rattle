@@ -1,4 +1,7 @@
 {
+  "src/disk_clean.rs:3363": ["tests/disk/run.py", "task_locks uses a concrete subtask in its parent lane and the linked sibling task"],
+  "src/disk_clean.rs:3614": ["tests/disk/run.py", "task_locks changes the active parent lane or adds another bot reviewing a task in a live recheck snapshot"],
+  "src/disk_clean.rs:3642": ["tests/disk/run.py", "task_locks takes the generated CLI registry flock, checks skipped deletion, then succeeds once released with repeated link names"],
   "src/disk_clean.rs:3694": ["tests/disk/urgent.py", "low-space retry exercises generated Git checkouts with requested done and declined links, queued, reopened, changed and unpushed controls"],
   "src/disk_clean.rs:3750": ["tests/disk/traffic.py", "two generated open session checkouts, idle release stops at synthetic target, already sufficient and changed snapshot controls plus disk heartbeat"],
   "src/disk_clean.rs:5309": ["tests/disk/traffic.py", "actual heartbeat uses distinct synthetic names and device IDs, omits interrupted observations and validates compact projection"],

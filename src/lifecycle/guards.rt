@@ -19,6 +19,20 @@ pub fn keep_sweep(due: bool, reading: bool, pending: bool, offline: bool) -> boo
 }
 
 #[total]
+pub fn stop_window(now: u64, lease: u64, cutoff: u64, confirmed: bool, lost: bool) -> bool
+    ensures leased { result ≡ true → now < lease }
+    ensures prompt { result ≡ true → now < cutoff }
+    ensures settled { result ≡ true → confirmed ≡ true }
+    ensures owner { result ≡ true → lost ≡ false }
+    ensures allowed { now < lease → now < cutoff → confirmed ≡ true → lost ≡ false → result ≡ true }
+{
+    if now >= lease { return false; }
+    if now >= cutoff { return false; }
+    if lost { return false; }
+    confirmed
+}
+
+#[total]
 pub fn current(recorded: u64, live: u64) -> bool
     ensures { result ≡ true → recorded ≡ live }
     ensures matching { recorded ≡ live → result ≡ true }

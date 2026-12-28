@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) struct Store {
     base: u64,
     file: String,
+    receipts: super::receipts::Receipts,
     pub dirty: bool,
     pub blocked: bool,
 }
@@ -87,12 +88,13 @@ impl Store {
             epoch.saturating_sub(now)
         };
         self.file = format!("state-{id}/_harness_labels.json");
-        match std::fs::symlink_metadata(&self.file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            _ => {}
+        if !matches!(std::fs::symlink_metadata(&self.file), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            self.blocked = regular::text(&self.file, regular::SMALL).ok()
+                .and_then(|s| restore(rows, config, &s, self.clock(now))).is_none();
         }
-        self.blocked = regular::text(&self.file, regular::SMALL).ok()
-            .and_then(|s| restore(rows, config, &s, self.clock(now))).is_none();
+        if !self.blocked {
+            self.blocked = self.receipts.open(id, config, rows).is_none();
+        }
     }
 
     pub fn save(&mut self, rows: &[Row]) -> bool {
@@ -101,7 +103,9 @@ impl Store {
         for row in rows {
             if let Some(data) = record(row) { out.set(&row.kind, data); }
         }
-        self.blocked = regular::write(&self.file, out.stringify().as_bytes(), regular::SMALL, false).is_err();
+        self.blocked = self.receipts.prepare(rows).is_none() ||
+            regular::write(&self.file, out.stringify().as_bytes(), regular::SMALL, false).is_err() ||
+            self.receipts.retire(rows).is_none();
         !self.blocked
     }
 }

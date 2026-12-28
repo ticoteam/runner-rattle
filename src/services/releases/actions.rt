@@ -3,6 +3,7 @@
 use super::{Json, defaults, evaluation, installed, release};
 mod state;
 mod checks;
+mod receipts;
 
 #[derive(Default)]
 pub struct Owner {
@@ -245,11 +246,13 @@ impl Owner {
             if off && !row.staged.as_ref().is_some_and(|job| !job.owner.is_empty()) {
                 if !self.asking && !row.busy && !self.unknown && !row.hidden {
                     row.hidden = true;
+                    self.store.dirty = true;
                     self.changed = true;
                 }
                 continue;
             }
             self.changed |= row.hidden;
+            self.store.dirty |= row.hidden;
             row.hidden = false;
             let mut selected = config.get("harness_versions").get(&row.kind).clone();
             if row.managed && row.staged.is_none() && row.checks.step(&selected, clock) {

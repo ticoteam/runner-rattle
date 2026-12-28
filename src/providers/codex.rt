@@ -13,6 +13,7 @@ fn policy(h: &Host) -> Json {
 }
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>) {
+    h.commands.begin();
     if h.running { prompt(h, out); return; }
     h.codex_windows = codex_windows::Windows::default();
     h.start(out, vec![s("app-server")]);
@@ -85,6 +86,9 @@ pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let mut args = tag("threadId", &h.thread);
     h.next_control += 1;
     if h.interrupted {
+        if h.active && h.confirmed && h.accepted_turn && h.waiting.is_empty() && !h.commands.pending() {
+            h.commands.interrupt(h.next_control, &h.thread, &h.turn);
+        }
         args.set("turnId", s(&h.turn));
         send(out, rpc("turn/interrupt", args, h.next_control));
     } else {
@@ -582,6 +586,7 @@ fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
         h.retry_error = p.get("error").clone();
     }
     if !retry && !h.first(format!("terminal:{}", id)) { return; }
+    if !failed { h.commands.finished(p); }
     let state = turn.get("status").text();
     let state = if state.is_empty() { "completed" } else { state };
     let event = if failed { error(p.get("error"), retry) }

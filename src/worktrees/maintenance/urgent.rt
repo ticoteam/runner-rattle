@@ -37,12 +37,8 @@ impl Retry {
             row.get("repo").text() != spec.get("repo").text() || spec.get("repo").text().is_empty() ||
             self.queued.iter().any(|s| s == id) || actions.iter().any(|a| a.get("link_id").text() == id) ||
             rows.iter().filter(|r| r.get("id").text() == id).count() != 1 { return false; }
-        let details = if row.has("detail_json") {
-            let raw = row.get("detail_json").text();
-            if row.has("detail") || raw.len() > 4096 { return false; }
-            let Some(value) = Json::parse(raw) else { return false };
-            value
-        } else { row.get("detail").clone() };
+        if !row.has("detail_json") && !row.has("detail") { return false; }
+        let Some(details) = crate::worktrees::cleanup_detail(row) else { return false };
         if !details.get("cleanup_requested").flag() ||
             (details.has("cleanup_gave_up") && !matches!(details.get("cleanup_gave_up"), Json::Flag(false))) {
             return false;

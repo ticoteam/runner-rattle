@@ -348,6 +348,7 @@
   "src/hosts/codex.rs:4704": ["tests/providers/replay.py","codex_refusal stalled and codex_retry deadline"],
   "src/hosts/codex.rs:4728": ["tests/providers/replay.py","codex_refusal routing and codex_retry delayed routing refusal"],
   "src/hosts/codex.rs:4763": ["tests/providers/replay.py","codex_retry"],
+  "src/hosts/codex.rs:4923": ["tests/providers/interrupted.py","confirmed resumes without relaunch after a stop. Mismatched interrupt IDs or a lost lease require another worker. Synthetic labels clear across both paths"],
   "src/hosts/codex.rs:5000": ["tests/providers/capacity.py","initial receives a terminal error, lists missing commands and issues an empty retry on the same worker. A delayed completion from the first turn is ignored"],
   "src/hosts/codex.rs:5041": ["tests/providers/replay.py","codex_terminals empty, settled, failed, and response races. No timed keeper prune"],
   "src/hosts/codex.rs:5075": ["tests/providers/replay.py","codex_terminals blocks takeover during reconciliation, stale terminal RPC ignored"],

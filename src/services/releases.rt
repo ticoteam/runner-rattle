@@ -3,6 +3,7 @@
 use crate::json::Json;
 mod actions;
 mod catalog;
+mod search;
 
 // Only this literal switch may reach a simulated version check. Manifest
 // settings are inert data, including on the replay path.
@@ -69,6 +70,7 @@ impl Harness {
         }
         config.set("_listed_legacy", Json::Flag(self.legacy));
         if !config.get("synthetic_harness").flag() { return; }
+        search::prepare(config);
         self.owner.configure(config, now);
         let mut policies = config.get("harness_versions").clone();
         if !matches!(policies, Json::Object(_)) { policies = Json::new(); }
@@ -266,6 +268,7 @@ fn evaluation(kind: &str, probe: &Json, policy: &Json) -> Option<Json> {
 
 pub fn inspect(input: &Json) -> Json {
     if input.has("manifests") { return catalog::inspect(input); }
+    if input.has("fixture_search") { return search::find(input.get("fixture_search")).unwrap_or(Json::Null); }
     evaluation(input.get("runtime").text(), input, input).unwrap_or(Json::Null)
 }
 
