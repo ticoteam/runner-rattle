@@ -105,7 +105,7 @@ def exercise(binary, supervisor):
         projects = root / "projects"
         cfg = dict(projects_dir="projects", token="synthetic", runner_id="local", repos={},
                    synthetic_session_checkouts=True, synthetic_events=True, closed_tasks={},
-                   synthetic_session_departures=dict(apply=True, local_batches=True, held=[]),
+                   synthetic_session_departures=dict(apply=True, held=[]),
                    url=f"http://127.0.0.1:{hub.server_port}")
         for bot in ("away", "back", "here"):
             leaf = "repos/" + bot

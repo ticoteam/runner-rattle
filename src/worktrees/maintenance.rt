@@ -13,7 +13,6 @@ pub struct Maintenance {
     attempts: Json,
     backups: Json,
     deferred: bool,
-    refresh_assignments: bool,
 }
 
 // A worker may be using a task's checkout through its session root, its
@@ -35,7 +34,7 @@ impl Maintenance {
     pub fn new() -> Maintenance {
         Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
             listing: None, next: 0, actions: Vec::new(), report: Json::Null,
-            attempts: Json::new(), backups: Json::new(), deferred: false, refresh_assignments: false }
+            attempts: Json::new(), backups: Json::new(), deferred: false }
     }
 
     pub fn loading(&self) -> bool {
@@ -48,16 +47,8 @@ impl Maintenance {
         self.departures.assigned(config, rows, now);
     }
 
-    pub fn guard_assignments(&mut self, config: &Json, blocked: bool) {
-        if blocked && super::departures::local(config) {
-            self.departures.invalidate();
-        }
-    }
-
-    // A full batch consumes the current assignment snapshot. A heartbeat
-    // composed from cached rows must never authorize another removal.
-    pub fn needs_assignments(&mut self) -> bool {
-        std::mem::take(&mut self.refresh_assignments)
+    pub fn guard_assignments(&mut self, blocked: bool) {
+        if blocked { self.departures.invalidate(); }
     }
 
     pub fn accept(&mut self, config: &Json, body: &Json) {
@@ -203,12 +194,8 @@ impl Maintenance {
 
     pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
         if active.is_empty() && self.departures.ready(now) && !self.pending() {
-            if super::departures::local(config) {
-                self.departures.step(config, now);
-                return false;
-            }
-            self.refresh_assignments = self.departures.batch(config, now);
-            return self.refresh_assignments;
+            self.departures.step(config, now);
+            return false;
         }
         if self.review.due(config) {
             self.review.tick(config, hub, active.is_empty());

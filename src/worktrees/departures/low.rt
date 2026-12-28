@@ -92,7 +92,7 @@ fn report(config: &Json) -> String {
 impl Reclaim {
     pub(super) fn arm(&mut self, config: &Json) -> bool {
         let requested = config.get(POLICY).get("low_space").get("target_payload_bytes").number();
-        if self.stopped || requested == 0 || requested > 1 << 40 || !super::local(config) { return false; }
+        if self.stopped || requested == 0 || requested > 1 << 40 { return false; }
         if self.target == 0 {
             // One invocation per generated state directory. Never replay a
             // previously interrupted or completed budget on a later startup.

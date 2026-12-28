@@ -28,12 +28,8 @@ class Assignment(Endpoint):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        bots = ["here"]
-        if hub.report.is_file():
-            if hub.first is None:
-                hub.first = json.loads(hub.report.read_text())
-            bots.append("back")
-        elif not all(path.is_dir() for path in hub.paths):
+        bots = ["here", "back"]
+        if not all(path.is_dir() for path in hub.paths):
             hub.too_early = True
         return self.answer([dict(bot=bot, config=dict(runtime="pi")) for bot in bots])
 
@@ -95,8 +91,8 @@ def exercise(binary, supervisor):
         for mode in ("blind", "malformed", "live"):
             with ThreadingHTTPServer(("127.0.0.1", 0), Assignment) as hub:
                 report = root / f"state-{mode}/departures.json"
-                hub.mode, hub.report, hub.paths = mode, report, list(paths.values())
-                hub.asked, hub.too_early, hub.answers, hub.first = False, False, 0, None
+                hub.mode, hub.paths = mode, list(paths.values())
+                hub.asked, hub.too_early, hub.answers = False, False, 0
                 hub.seen = threading.Event()
                 held = None if mode == "blind" else ["projects/sessions/bot-away/held"]
                 settings.write_text(json.dumps(dict(cfg, runner_id=mode,
@@ -110,10 +106,11 @@ def exercise(binary, supervisor):
                         deadline = time.monotonic() + 24
                         while not report.exists() or json.loads(report.read_text()) != ["away/job10"]:
                             assert runner.poll() is None and time.monotonic() < deadline, (
-                                hub.answers, hub.first, json.loads(report.read_text()) if report.exists() else [])
+                                hub.answers, json.loads(report.read_text()) if report.exists() else [])
                             time.sleep(.03)
-                        assert hub.first == [f"away/job{i:02d}" for i in range(10)]
-                        assert hub.answers >= 3
+                        # Only the failed startup read and its retry. No
+                        # connection is needed to continue with job10.
+                        assert hub.answers == 2
                     else:
                         time.sleep(.2)
                         assert not report.exists() and all(p.is_dir() for p in paths.values())

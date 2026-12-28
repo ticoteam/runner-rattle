@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [core, admission, storage, wire]
+        lane: [core, admission, storage, services, wire]
     if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
     runs-on: ubuntu-24.04
     steps:

@@ -13,11 +13,11 @@ from uuid import uuid4
 from threads import Handler, ROOT
 from wire import validate_completion, validate_events, validate_start
 
-STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link")
+STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "stepbroken", "link")
 CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
-         "broken", "strictbroken", "afterbroken", "last", "command", "schedule", "closed", "stream") + STEPS
+         "broken", "strictbroken", "afterbroken", "last", "command", "schedule", "closed", "stream") + STEPS + ("restoredstep",)
 REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
-         "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
+         "strictbroken": "broken", "afterbroken": "broken", "last": "broken", "restoredstep": "stepbroken"}
 FAKE = r'''
 import json, os, sqlite3, sys, time
 from contextlib import closing
@@ -45,9 +45,9 @@ def finish():
 record("launch")
 emit(id=read("initialize")["id"], result=dict(agentCapabilities=dict(sessionCapabilities=dict(resume={}))))
 emit(id=read("authenticate")["id"], result={})
-renew = case in ("missing", "move", "failed", "race", "afterbroken")
+renew = case in ("missing", "move", "failed", "race", "afterbroken", "restoredstep")
 remote = "second" if case in ("again", "localagain", "owed", "last") or renew else "first"
-if case not in ("missing", "afterbroken"):
+if case not in ("missing", "afterbroken", "restoredstep"):
     resume = read("session/resume")
     assert resume["params"]["sessionId"] == ("first" if renew else remote)
     if renew or case in ("strict", "network"):
@@ -106,7 +106,7 @@ if case in ("command", "schedule"):
     update("agent_message_chunk", content=dict(type="text", text="finished " + case))
     update("usage_update")
     finish()
-if case in ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link"):
+if case in ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "stepbroken", "link"):
     db = folder.parent / "state-acp" / "fixture-agy-first.db"
     def steps(*rows):
         with closing(sqlite3.connect(db)) as connection, connection:
@@ -125,14 +125,17 @@ if case in ("logged", "prior", "early404", "continued", "twice", "refused", "can
         steps((17, b'{"error":{"code":429,"reason":"QUOTA_EXHAUSTED","quotaResetDelay":"5m0s"}}'))
     elif case == "auth":
         steps((17, b"Error 401, Message: fixture-withheld, Status: UNAUTHENTICATED, Details: []"))
+    elif case == "stepbroken":
+        steps((17, b"Error 400, Message: messages.3.content.0.thinking.signature: Field required, Status: INVALID_ARGUMENT, Details: [fixture-withheld]"))
     elif case == "link":
         alias = db.with_suffix(".backup")
         db.rename(alias)
         db.symlink_to(alias)
     elif case != "prior":
         steps((15, b""), (17, missing))
-    answer("start", "first")
-    reason = "cancelled" if case == "cancelled" else "refusal" if case == "auth" else "end_turn"
+    if case != "stepbroken":
+        answer("start", "first")
+    reason = {"cancelled": "cancelled", "auth": "refusal", "stepbroken": "timeout"}.get(case, "end_turn")
     emit(id=request["id"], result=dict(stopReason=reason, usage=dict(inputTokens=100, outputTokens=7)))
     if case in ("continued", "twice", "refused"):
         req = read("session/prompt")
@@ -209,6 +212,9 @@ class Hub(Handler):
             if aid in ("broken", "strictbroken"):
                 receipt = hub.records / (hub.keys["broken"] + ".json")
                 hub.detached.append(json.loads(receipt.read_text()))
+            if aid == "stepbroken":
+                receipt = hub.records / (hub.keys[aid] + ".json")
+                hub.step_detached = json.loads(receipt.read_text())
             hub.done[aid] = data
         self.reply({})
         if len(hub.done) == len(CASES):
@@ -266,7 +272,7 @@ def run(root, binary, hub):
                     "failed": "failed", "network": "failed",
                     "race": "failed", "late": "failed", "logged": "failed", "early404": "failed",
                     "twice": "failed", "refused": "failed", "cancelled": "interrupted", "quota": "failed",
-                    "auth": "failed", "closed": "failed"}.get(case, "completed")
+                    "auth": "failed", "closed": "failed", "stepbroken": "failed"}.get(case, "completed")
         assert row["outcome"] == expected, "ACP outcome " + case
         if case == "strictbroken":
             assert hub.detached == [{"needs_history": True}] * 2
@@ -301,15 +307,18 @@ def run(root, binary, hub):
                 assert row["limit_resets_at"] == "2027-01-01T00:05:00+00:00"
             if case == "auth":
                 assert row["failure"]["code"] == "api_error_401" and not row.get("limited")
+            if case == "stepbroken":
+                assert hub.step_detached == {"needs_history": True}
+                assert "fixture-withheld" not in json.dumps(row)
         assert calls.count("session/prompt") == calls.count("checked") == expected_calls, (
             f"prompt {case}, received {calls.count('session/prompt')}, checked {calls.count('checked')}")
-        assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race", "afterbroken")), "replacement " + case
+        assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race", "afterbroken", "restoredstep")), "replacement " + case
         start, = hub.starts[case]
         validate_start(start)
         local = saved["agent-" + key]
         assert start["thread_id"] == local and (local != hub.keys[key]) == (key == "missing"), "local ID " + case
         receipt = hub.records / (local + ".json")
-        expected_remote = "winner" if key == "race" else "second" if key in ("missing", "move", "failed", "broken") else "first"
+        expected_remote = "winner" if key == "race" else "second" if key in ("missing", "move", "failed", "broken", "stepbroken") else "first"
         assert json.loads(receipt.read_text()) == dict(conversation_id=expected_remote), "remote ID " + case
         assert receipt.stat().st_mode & 0o777 == 0o600
         if case in ("move", "missing", "failed"):
@@ -497,8 +506,10 @@ def wake(binary, woke):
                 time.sleep(.05)
         finally:
             proc.terminate()
-            hub.shutdown()
-            assert proc.wait(timeout=10) == 0
+            try:
+                assert proc.wait(timeout=10) == 0
+            finally:
+                hub.shutdown()
         launches = (hub.folder / "processes").read_text().splitlines()
         if woke is None:
             assert len(launches) == 3 and not hub.posts
@@ -624,8 +635,10 @@ def busy_owner(binary):
                 time.sleep(.05)
         finally:
             proc.terminate()
-            hub.shutdown()
-            assert proc.wait(timeout=10) == 0
+            try:
+                assert proc.wait(timeout=10) == 0
+            finally:
+                hub.shutdown()
         assert hub.removed and hub.reports == [["kept-owner"]]
         assert (hub.folder / "processes").read_text().splitlines() == ["kept-owner", "next-owner"]
         assert len(hub.starts) == 2

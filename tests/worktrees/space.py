@@ -102,7 +102,7 @@ def exercise(binary, supervisor):
                 os.utime(item, (1000 + i, 1000 + i))
         target = estimates["first"] + estimates["second"]
         assert target > estimates["first"] > 0
-        cfg["synthetic_session_departures"] = dict(apply=True, local_batches=True,
+        cfg["synthetic_session_departures"] = dict(apply=True,
             held=["projects/sessions/bot-away/held"], low_space=dict(target_payload_bytes=target))
         settings.write_text(json.dumps(cfg))
         hub.reads, hub.asked = 0, False

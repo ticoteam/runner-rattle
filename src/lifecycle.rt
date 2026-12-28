@@ -5,6 +5,14 @@ mod drain;
 mod follow;
 mod guards;
 pub use guards::{can_control, can_receipt, drain_resume, expired_before_start, new_claim, claim_wait};
+pub use guards::keep_sweep;
+
+#[test]
+fn local_sweep_requires_a_settled_answer() {
+    for mask in 0..16 {
+        assert_eq!(keep_sweep(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+    }
+}
 
 #[test]
 fn post_action_drain_decisions() {

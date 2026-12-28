@@ -342,6 +342,11 @@ impl Engine {
             worktrees::attach_rules(&self.config, &mut attempt);
         }
         let extra = crate::integrations::prepare(&self.config, &attempt);
+        let tool = attempt.get("integrations").get("fixture_tool").flag();
+        let permit_tool = self.config.get("synthetic_tool_relay").flag() &&
+            self.config.get("synthetic_integrations").get("isolated").flag() &&
+            attempt.get("config").get("runtime").text() == "pi" &&
+            crate::events::voice_call(&attempt).is_empty();
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
         let mut spec = attempt.get("config").clone();
@@ -393,6 +398,7 @@ impl Engine {
         if launch.get("runtime").text() == "pi" { launch.remove("reasoning_effort"); }
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
             login, program.unwrap_or(Json::Null),
+            Json::Flag(tool),
             attempt.get("fixture_environment").clone(),
             attempt.get("synthetic_lease").clone(),
             Json::Text(crate::accounts::binding(&attempt)),
@@ -423,6 +429,7 @@ impl Engine {
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
         w.keeper_thread = keeper_thread;
+        w.tool = tool && permit_tool;
         w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
             && !w.attempt.get("config").get("memory_pass").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
@@ -442,7 +449,8 @@ impl Engine {
         if w.attempt.get("_payer_unavailable").flag() {
             w.admission.yielding = true;
             w.completion.set("outcome", Json::string("interrupted"));
-        } else if !plans_ok { w.fail("Invalid synthetic subscription request"); }
+        } else if tool && !permit_tool { w.fail("Synthetic tool requires an isolated Pi fixture"); }
+        else if !plans_ok { w.fail("Invalid synthetic subscription request"); }
         else if let Err(reason) = browser_exit { w.fail(reason); }
         else if let Err(reason) = profile {
             w.fail(&reason);
@@ -537,7 +545,7 @@ impl Engine {
             }
             "assignments" if reply.ok() && matches!(body, Json::List(_)) => {
                 self.assignments = body.clone();
-                // A fresh answer authorizes at most one cleanup batch. Cached
+                // Only a fresh answer can authorize local cleanup. Cached
                 // heartbeat samples cannot renew that permission.
                 self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
                 self.assignment_wait = 1000;
@@ -703,10 +711,9 @@ impl Engine {
             self.events.poll(now);
             // Invalidate the local sweep before it can act, even when an
             // assignment wake is queued behind another maintenance request.
-            let uncertain = self.sync_due || self.has("assignments", "") ||
-                self.events.assignment_pending() ||
-                (self.config.get("synthetic_events").flag() && !self.events.live());
-            self.worktree_maintenance.guard_assignments(&self.config, uncertain);
+            let current = crate::lifecycle::keep_sweep(self.sync_due, self.has("assignments", ""),
+                self.events.assignment_pending(), self.config.get("synthetic_events").flag() && !self.events.live());
+            self.worktree_maintenance.guard_assignments(!current);
             self.services.harness_hint(self.events.live(), self.events.wants("config", None));
             if self.config.has("harness_versions") {
                 let mut active = Vec::new();
@@ -734,7 +741,6 @@ impl Engine {
                     let active: Vec<(&Json, &str)> = self.workers.iter()
                         .map(|w| (&w.attempt, w.cwd.as_str())).collect();
                     if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
-                        self.sync_due |= self.worktree_maintenance.needs_assignments();
                         self.beat = now;
                     }
                 }

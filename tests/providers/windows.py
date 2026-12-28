@@ -92,8 +92,9 @@ class Usage(Handler):
         action = self.path.split("/")[-1]
         if action == "heartbeat":
             stats = row["readiness"]["runtimes"]["codex"]
-            if "weekly" in stats:
-                hub.stats = stats
+            pair = tuple(stats.get(key, {}).get("used_percent") for key in ("five_hour", "weekly"))
+            hub.reports.append((pair, stats))
+            if pair == (45, 30):
                 hub.reported.set()
             return self.reply(dict(subscription_accounts=True, subscription_usage_sources=True,
                                    subscription_usage_attempts=True))
@@ -112,6 +113,7 @@ class Usage(Handler):
 
 def managed(binary, root, hub):
     hub.claimed, hub.reported, hub.done = False, Event(), Event()
+    hub.reports = []
     config = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="limits", synthetic_accounts=True,
                   fixture_epoch_s=1760000000, runtimes=dict(codex=dict(installed=True, authenticated="ready")))
     (root / "runner.json").write_text(json.dumps(config))
@@ -121,15 +123,22 @@ def managed(binary, root, hub):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         assert hub.done.wait(15) and hub.result == "completed"
-        assert hub.reported.wait(10)
-        assert hub.stats["five_hour"]["used_percent"] == 45
-        assert hub.stats["weekly"]["used_percent"] == 30
-        for key in ("five_hour", "weekly"):
-            row = hub.stats[key]
-            assert row["subscription_id"] == "fixture" and row["attempt_id"] == "partial"
+        assert hub.reported.wait(25), ("missing merged windows", [pair for pair, _ in hub.reports])
     finally:
         child.terminate()
         assert child.wait(timeout=10) == 0
+    prior = -1
+    allowed = [(None, None), (20, 30), (45, 30)]
+    for pair, stats in hub.reports:
+        assert pair in allowed, ("unexpected window pair", pair)
+        index = allowed.index(pair)
+        assert index >= prior, ("window regression", allowed[prior], pair)
+        prior = index
+        if pair != (None, None):
+            for key in ("five_hour", "weekly"):
+                row = stats[key]
+                assert row["subscription_id"] == "fixture" and row["attempt_id"] == "partial"
+    assert prior == 2
     print("PASS partial Codex subscription usage and ignored model exhaustion")
 
 

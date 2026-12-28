@@ -11,10 +11,6 @@ mod low;
 const POLICY: &str = "synthetic_session_departures";
 const BATCH: usize = 10;
 
-pub(super) fn local(config: &Json) -> bool {
-    config.get(POLICY).get("local_batches").flag()
-}
-
 struct Batch {
     candidates: Vec<(u64, String, String)>,
     removed: Vec<Json>,
@@ -101,7 +97,7 @@ impl Departures {
             self.protected.push(id);
             self.assigned.push(bot.to_string());
         }
-        self.until = now.saturating_add(if local(config) { 60_000 } else { 2000 });
+        self.until = now.saturating_add(60_000);
     }
 
     pub(super) fn ready(&self, now: u64) -> bool { now < self.until }
@@ -131,7 +127,7 @@ impl Departures {
         Some(candidates)
     }
 
-    fn report(&mut self, config: &Json, now: u64, removed: Vec<Json>) -> bool {
+    fn report(&mut self, config: &Json, now: u64, removed: Vec<Json>) {
         let more = removed.len() == BATCH && !self.reclaim.done();
         if !more {
             self.until = 0;
@@ -140,7 +136,6 @@ impl Departures {
         let report = format!("state-{}/departures.json", config.get("runner_id").text());
         let data = Json::List(removed).stringify();
         let _ = regular::write(&report, data.as_bytes(), 8192, false);
-        more
     }
 
     // Yield to the event and lease scheduler after discovery and between
@@ -168,19 +163,4 @@ impl Departures {
         }
     }
 
-    pub(super) fn batch(&mut self, config: &Json, now: u64) -> bool {
-        self.until = 0;
-        if !self.current(config) { return false; }
-        let Some(candidates) = self.discover(config) else { return false };
-        let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
-        let mut removed = Vec::new();
-        for (age, bot, task) in candidates {
-            if changed(config, &bot, &task, clock.as_secs(), &self.protected) != Some(age) { continue; }
-            if review::remove(config, &bot, &task, POLICY) {
-                removed.push(Json::Text(format!("{bot}/{task}")));
-                if removed.len() == BATCH { break; }
-            }
-        }
-        self.report(config, now, removed)
-    }
 }

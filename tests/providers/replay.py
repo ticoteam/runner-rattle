@@ -2306,7 +2306,7 @@ def acp_timeout(program, case):
             previous = host.frames[-1]
             compare(previous["method"], "session/resume", "active setup")
             compare(host.send("tick", elapsed_ms=90009), [], "early resume timeout")
-            if case in ("silence", "tool"):
+            if case in ("silence", "tool", "question", "permission", "foreign"):
                 host.ack("session/resume", sessionId="remote", configOptions=acp_choices())
                 def update(kind, **values):
                     host.incoming(dict(method="session/update", params=dict(
@@ -2316,9 +2316,26 @@ def acp_timeout(program, case):
                     compare(host.send("tick", elapsed_ms=2200000), [], "running tool held")
                     update("tool_call_update", toolCallId="one", status="completed")
                     end = 3100000
+                elif case in ("question", "permission", "foreign"):
+                    compare(host.send("tick", elapsed_ms=990008), [], "quiet before client request")
+                    method = "session/elicitation" if case == "question" else "session/request_permission"
+                    params = dict(sessionId="other" if case == "foreign" else "remote", message="synthetic",
+                                  options=[dict(kind="allow_once", optionId="one")])
+                    host.incoming(dict(id="ask", method=method, params=params))
+                    response = host.frames[-1]
+                    compare(response.get("id"), "ask", "client request response")
+                    if case == "question":
+                        compare(response["result"]["action"], "cancel", "unattended question")
+                    else:
+                        compare(response["result"]["outcome"]["outcome"],
+                                "cancelled" if case == "foreign" else "selected", "permission scope")
+                    end = 1890008
                 else:
                     end = 990009
                 compare(host.send("tick", elapsed_ms=end - 1), [], "early prompt timeout")
+                host.incoming(dict(method="session/update", params=dict(
+                    sessionId="other", update=dict(sessionUpdate="agent_message_chunk",
+                        content=dict(type="text", text="ignored")))))
                 update("session_info_update")
                 host.send("tick", elapsed_ms=end)
             else:
@@ -2470,7 +2487,7 @@ def main(program, fixtures=None):
                "counts", "question")]
     cases += [("acp/capabilities/" + k, acp_capabilities, k) for k in ("none", "http", "sse")]
     cases += [("acp/timeout/" + k, acp_timeout, k) for k in
-              ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool")]
+              ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool", "permission", "question", "foreign")]
     cases += [("acp/work/" + k, acp_work, k) for k in
               ("command", "schedule", "daemon", "timeout", "past", "settle", "quiet", "interrupt", "exit")]
     cases += [("acp/late/" + k, acp_late, k) for k in

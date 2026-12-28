@@ -157,8 +157,9 @@ impl Host {
     // Only the engine can supply this hub. A parked, stopped or unowned
     // process may still have a listener, but never an upstream call.
     pub(crate) fn poll_gateway(&mut self, hub: Option<&Hub>) {
-        let Some(agent) = &mut self.pi_agent else { return };
         let permitted = self.active && !self.interrupted && !self.closing && hub.is_some();
+        self.poll_tool(if permitted { hub } else { None });
+        let Some(agent) = &mut self.pi_agent else { return };
         if !permitted { agent.revoke(); }
         if let Some(relay) = &mut agent.relay {
             relay.poll(if permitted { hub } else { None });

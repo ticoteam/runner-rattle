@@ -227,9 +227,14 @@ fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
 
 pub(super) fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let params = f.get("params");
-    let ours = h.active && !h.closing && !h.interrupted && !h.session.is_empty() &&
-        params.get("sessionId").text() == h.session.as_str() && h.waiting == "session/prompt";
-    if ours { h.acp_history.work.hear(h.elapsed_ms); }
+    let prompting = h.active && !h.closing && !h.interrupted && h.waiting == "session/prompt";
+    let ours = prompting && !h.session.is_empty() && params.get("sessionId").text() == h.session.as_str();
+    // A client request means the agent is responsive, even if we cannot
+    // grant it. Session ownership still controls the answer.
+    if prompting {
+        h.acp_history.work.hear(h.elapsed_ms);
+        h.acp_history.since = if h.elapsed_ms == 0 { None } else { Some(h.elapsed_ms) };
+    }
     let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", f.get("id").clone())]);
     match f.get("method").text() {
         "session/request_permission" => {

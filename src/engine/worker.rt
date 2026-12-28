@@ -102,6 +102,7 @@ pub struct Worker {
     pub tools_ran: bool,
     pub keep: bool,
     pub keeper_thread: String,
+    pub tool: bool,
     pub watch: bool,
     pub watch_note: String,
 }
@@ -138,6 +139,7 @@ impl Worker {
             capacity: super::capacity::Capacity::default(),
             windows: Vec::new(),
             keeper_thread: String::new(),
+            tool: false,
             fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
         })
     }
@@ -256,6 +258,7 @@ impl Worker {
         self.prepare_material(&mut open)?;
         self.stream.attached(provider);
         self.handle(&open, now)?;
+        self.host.setup_tool(self.tool)?;
         self.host.restore_prompts(std::mem::take(&mut self.recovery.claude_steers));
         Ok(())
     }

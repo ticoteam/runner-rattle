@@ -32,7 +32,7 @@ def exercise(binary, supervisor):
         cfg = dict(runner_id="archives", token="synthetic", projects_dir="projects",
                    repos=dict(away="projects/bot-away"), synthetic_session_checkouts=True, closed_tasks={},
                    url=f"http://127.0.0.1:{hub.server_port}", synthetic_session_archives=True,
-                   synthetic_session_departures=dict(apply=True, local_batches=True, held=[],
+                   synthetic_session_departures=dict(apply=True, held=[],
                        low_space=dict(target_payload_bytes=4096)))
         prefix = "refs/rattle/session-wip/archives/away/"
         keys = ("tracked", "occupied", "untracked", "stale", "unlisted", "linked")

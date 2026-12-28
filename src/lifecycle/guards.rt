@@ -2,6 +2,22 @@
 // releases. A successful check must refer to this exact generation.
 #![dialect(Rattle)]
 
+// A pending refresh invalidates local discovery even when the scheduler
+// must wait before it can start the assignment request.
+#[total]
+pub fn keep_sweep(due: bool, reading: bool, pending: bool, offline: bool) -> bool
+    ensures current_answer { result ≡ true → due ≡ false }
+    ensures settled { result ≡ true → reading ≡ false }
+    ensures quiet { result ≡ true → pending ≡ false }
+    ensures connected { result ≡ true → offline ≡ false }
+    ensures enough { due ≡ false → reading ≡ false → pending ≡ false → offline ≡ false → result ≡ true }
+{
+    if due { return false; }
+    if reading { return false; }
+    if pending { return false; }
+    !offline
+}
+
 #[total]
 pub fn current(recorded: u64, live: u64) -> bool
     ensures { result ≡ true → recorded ≡ live }

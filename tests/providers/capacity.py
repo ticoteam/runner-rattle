@@ -262,8 +262,10 @@ def busy_after_message(enabled):
             assert hub.end.wait(25), ("Claude busy", enabled, hub.index, len(hub.done))
         finally:
             proc.terminate()
-            hub.shutdown()
-            assert proc.wait(timeout=10) == 0
+            try:
+                assert proc.wait(timeout=10) == 0
+            finally:
+                hub.shutdown()
         assert [aid for aid, _ in hub.starts] == hub.order
         for _, row in hub.starts:
             validate_start(row)

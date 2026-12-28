@@ -1,25 +1,28 @@
 //! Disposable loopback listener for the supervised Pi fixture. Only a
-//! fixed model request can reach the existing synthetic Hub. Caller input
+//! fixed model or tool request can reach the existing synthetic Hub. Caller input
 //! never becomes an upstream header, request body, identifier or path.
 use crate::hub::{Hub, Call};
+use crate::json::Json;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 const MAX_REQUEST: usize = 8192;
 const CAPACITY: usize = 8;
+const TOOL_PATH: &str = "/api/v2/tool-proxy/fixture/probe";
 
 pub(super) struct Relay {
     listener: TcpListener,
     label: String,
     peers: Vec<Peer>,
+    tool_generation: Option<u64>,
 }
 
 impl Relay {
     pub(super) fn start() -> Option<Relay> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         listener.set_nonblocking(true).ok()?;
-        Some(Relay { listener, label: String::new(), peers: Vec::new() })
+        Some(Relay { listener, label: String::new(), peers: Vec::new(), tool_generation: None })
     }
 
     pub(super) fn url(&self) -> Option<String> {
@@ -56,9 +59,45 @@ impl Relay {
         }
         let mut i = 0;
         while i < self.peers.len() {
-            if self.peers[i].keep(hub, &self.label) { i += 1; }
+            if self.peers[i].keep(hub, &self.label, self.tool_generation) { i += 1; }
             else { self.peers.swap_remove(i); }
         }
+    }
+}
+
+impl super::Host {
+    pub(crate) fn setup_tool(&mut self, enabled: bool) -> Result<(), String> {
+        let mut env = self.config.get("fixture_env").clone();
+        env.remove("TICO_FIXTURE_TOOL_PORT");
+        env.remove("TICO_FIXTURE_TOOL_LABEL");
+        if enabled {
+            if self.provider != "pi" || !self.config.get("supervised").flag() ||
+                std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+                return Err("Tool fixture unavailable".to_string());
+            }
+            let mut relay = Relay::start().ok_or("Cannot open tool fixture".to_string())?;
+            let port = relay.listener.local_addr().map_err(|_| "Cannot name tool fixture".to_string())?.port();
+            relay.label = crate::engine::id()?;
+            relay.tool_generation = Some(0);
+            self.masks.add(&relay.label);
+            env.set("TICO_FIXTURE_TOOL_PORT", Json::Text(port.to_string()));
+            env.set("TICO_FIXTURE_TOOL_LABEL", Json::string(&relay.label));
+            self.tool_relay = Some(relay);
+        }
+        self.config.set("fixture_env", env);
+        Ok(())
+    }
+
+    pub(super) fn poll_tool(&mut self, hub: Option<&Hub>) {
+        let Some(relay) = &mut self.tool_relay else { return };
+        // Keep the child address and fixture label stable. No in-flight
+        // request can pass from one active turn into its successor.
+        let next = if hub.is_some() { self.turns } else { 0 };
+        if relay.tool_generation != Some(next) {
+            if relay.tool_generation != Some(0) { relay.peers.clear(); }
+            relay.tool_generation = Some(next);
+        }
+        relay.poll(hub);
     }
 }
 
@@ -73,7 +112,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn keep(&mut self, hub: Option<&Hub>, label: &str) -> bool {
+    fn keep(&mut self, hub: Option<&Hub>, label: &str, tool: Option<u64>) -> bool {
         if self.opened.elapsed() >= Duration::from_secs(12) { return false; }
         if self.reply.is_empty() && self.upstream.is_none() {
             let mut buffer = [0u8; 2048];
@@ -82,14 +121,21 @@ impl Peer {
                 Ok(n) => self.bytes.extend_from_slice(&buffer[..n]),
                 Err(error) => return error.kind() == ErrorKind::WouldBlock,
             }
-            let Some(status) = request(&self.bytes, label) else { return true };
+            let Some(status) = request(&self.bytes, label, tool.is_some()) else { return true };
             self.bytes.clear();
-            if self.paused || label.is_empty() || hub.is_none() {
-                self.reply = response(503);
+            if self.paused || label.is_empty() || hub.is_none() || tool == Some(0) {
+                self.reply = response(if tool.is_some() { 401 } else { 503 });
             } else if status != 200 {
                 self.reply = response(status);
             } else if let Some(hub) = hub {
-                self.upstream = Some(hub.fixture_model());
+                self.upstream = if let Some(generation) = tool {
+                    let mut body = Json::new();
+                    body.set("kind", Json::string("tool"));
+                    body.set("generation", Json::uint(generation));
+                    body.set("method", Json::string("POST"));
+                    body.set("path", Json::string(TOOL_PATH));
+                    Some(hub.send("fixture-relay", "", &body.stringify()))
+                } else { Some(hub.fixture_model()) };
             }
         }
         if let Some(upstream) = &mut self.upstream {
@@ -125,7 +171,7 @@ fn response(code: u64) -> Vec<u8> {
 
 // None asks for a further fragment. The fixture accepts exactly {} and
 // reconstructs it locally. No chunked uploads or pipelining are accepted.
-fn request(bytes: &[u8], label: &str) -> Option<u64> {
+fn request(bytes: &[u8], label: &str, tool: bool) -> Option<u64> {
     if bytes.len() > MAX_REQUEST { return Some(413); }
     let Some(end) = bytes.windows(4).position(|slice| slice == b"\r\n\r\n") else {
         return if bytes.len() == MAX_REQUEST { Some(413) } else { None };
@@ -134,16 +180,18 @@ fn request(bytes: &[u8], label: &str) -> Option<u64> {
     let mut lines = head.split("\r\n");
     let mut line = lines.next().unwrap_or("").split(' ');
     if line.next() != Some("POST") { return Some(405); }
-    if line.next() != Some("/gateway/chat/completions") { return Some(404); }
+    let path = if tool { TOOL_PATH } else { "/gateway/chat/completions" };
+    if line.next() != Some(path) { return Some(404); }
     if line.next() != Some("HTTP/1.1") || line.next().is_some() { return Some(400); }
     let mut auth = false;
     let mut sized = false;
-    let expected = format!("Bearer {label}");
+    let header = if tool { "X-Fixture" } else { "Authorization" };
+    let expected = if tool { label.to_string() } else { format!("Bearer {label}") };
     for row in lines {
         let Some((key, value)) = row.split_once(':') else { return Some(400) };
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
             !value.bytes().all(|b| (32..=126).contains(&b)) { return Some(400); }
-        if key.eq_ignore_ascii_case("Authorization") {
+        if key.eq_ignore_ascii_case(header) {
             if auth || label.is_empty() || value.trim() != expected.as_str() { return Some(401); }
             auth = true;
         } else if key.eq_ignore_ascii_case("Content-Length") {
@@ -162,12 +210,13 @@ fn request(bytes: &[u8], label: &str) -> Option<u64> {
 fn partial_head_waits_and_invalid_frames_cannot_reach_hub() {
     let prefix = "POST /gateway/chat/completions HTTP/1.1\r\nAuthorization: Bearer demo\r\nContent-Length: 2\r\n";
     let frame = format!("{prefix}\r\n{{}}");
-    for pos in 0..frame.len() { assert_eq!(request(&frame.as_bytes()[..pos], "demo"), None); }
-    assert_eq!(request(frame.as_bytes(), "demo"), Some(200));
-    assert_eq!(request(frame.as_bytes(), "other"), Some(401));
+    for pos in 0..frame.len() { assert_eq!(request(&frame.as_bytes()[..pos], "demo", false), None); }
+    assert_eq!(request(frame.as_bytes(), "demo", false), Some(200));
+    assert_eq!(request(frame.as_bytes(), "other", false), Some(401));
+    assert_eq!(request(frame.as_bytes(), "demo", true), Some(404));
     for extra in ["Content-Length: 2", "Transfer-Encoding: chunked", " invalid: x"] {
         let invalid = format!("{prefix}{extra}\r\n\r\n{{}}");
-        assert_eq!(request(invalid.as_bytes(), "demo"), Some(400));
+        assert_eq!(request(invalid.as_bytes(), "demo", false), Some(400));
     }
-    assert_eq!(request(&vec![32; MAX_REQUEST], "demo"), Some(413));
+    assert_eq!(request(&vec![32; MAX_REQUEST], "demo", false), Some(413));
 }

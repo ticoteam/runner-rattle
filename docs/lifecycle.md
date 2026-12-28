@@ -92,6 +92,10 @@ The [retirement tracker](../src/engine/retiring.rt) removes a handle from consid
 
 An additional case gives the runner one synthetic turn label. A different bot needs the label held by an idle Pi process. The fixture holds its exit receipt for two renewals and requires the next process to launch only after that receipt, with the same label. This checks scheduler ownership. No operating system user is created or changed.
 
+### Synthetic tool on a warm process
+
+The [managed fixture](../tests/lifecycle/tool.py) enables `synthetic_tool_relay` and `synthetic_integrations.isolated` on its runner. Only a fake Pi attempt explicitly selecting `integrations.fixture_tool` can receive the generated local port and label. The same child keeps them through both turns. Requests during a turn cause the runner to construct a fixed probe for its existing loopback hub with a per-turn generation. While parked the listener returns 401. The test checks that a redirect, an unrecognized label, another path, a query and a different request body cannot reach an unintended endpoint. The callback carries no child-supplied headers, label or payload. Only a literal POST of `{}` is supported. Real tool credentials, upstream proxying, open streams, arbitrary request bodies and the full shared pool remain outside this exercise.
+
 ### Pending completion lease regression
 
 At [the reference renewal incident](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lease.rs#L1-L6) the last model output preceded acceptance. [Settlement](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/execute/turn.rs#L2297-L2382) waits for the completion operation before retiring renewal. The rewrite dropped a registration at host release. A distinct uploading phase now preserves it, including fallback to the ordinary scheduler if the renewal thread disconnects. A terminal outbox transition retires it. An attempt restored for upload alone does not acquire a new lease.
