@@ -303,6 +303,24 @@ folder behind. The optional `synthetic_background_fetch` flag applies to
 missing checkouts only. Existing checkouts still refresh synchronously.
 No external repository or network transport participates.
 
+For [the interrupted clone case](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L2183),
+both clone paths retain an open handle to the generated staging directory.
+Before placement and removal they compare its device and inode with the path.
+Cleanup targets the clone child and removes its parent only when empty.
+The fixture delays a real clone receipt, substitutes a directory or fills the
+destination, then checks the unrelated files. A separate case starts with a
+partial clone on disk. An old directory has no surviving ownership handle,
+so the runner skips it and tries a new name. This preserves leftovers for
+review and can exhaust the 64 attempts at reserving a stage. These checks
+do not protect against replacing the inner clone within the owned directory
+or a concurrent writer racing the last check. An empty source gives a generic
+failure. These additional checks await execution.
+
+The [turn-start shortcut](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L4233)
+for an already published upstream remains a gap. There is no general task
+branch publication at startup. The removal guard independently checks for
+commits outside the base checkout's history and retains the task branch.
+
 ### Interrupted session creation
 
 [The managed timeout control](../tests/worktrees/interrupted_add.py) gives the first real Git add a two-second deadline in its test wrapper only. A generated filter observes the locked Git registration, reciprocal pointer and requested branch while checkout is still writing. The normal process supervisor stops that Git process group. Git handles removal of its own unfinished worktree on TERM. A sibling locked worktree with an edit must survive.

@@ -1,15 +1,14 @@
 //! Clone missing checkouts beside the heartbeat. The supervisor owns the Git
 //! child. Its exit wakes a heartbeat, which checks and places the result.
-use super::{Fetches, files, place};
+use super::{Fetches, Stage, files, place};
 use crate::{json::Json, process};
-use std::fs;
 
 pub(super) struct Download {
     id: String,
     bot: String,
     source: String,
     dest: String,
-    dir: String,
+    stage: Stage,
     sync: bool,
     code: Option<u64>,
 }
@@ -19,36 +18,36 @@ impl Download {
         self.bot == bot && self.source == source && self.dest == dest
     }
 
-    /// Place a finished clone, or leave nothing behind.
+    /// Place a finished clone and clean up only our own temporary folder.
     pub(super) fn finish(self) -> Option<String> {
         let parent = match self.dest.rsplit_once('/') {
             Some((parent, _)) => files::safe(parent, false),
             None => true,
         };
         let revision = if self.code == Some(0) && parent {
-            place(&self.source, &format!("{}/repo", self.dir), &self.dest, self.sync)
+            place(&self.source, &self.stage, &self.dest, self.sync)
         } else { None };
-        self.discard();
+        self.stage.cleanup(revision.is_some());
         revision
     }
 
     pub(super) fn discard(self) {
-        if files::safe(&self.dir, false) { let _ = fs::remove_dir_all(self.dir.as_str()); }
+        self.stage.cleanup(false);
     }
 }
 
 impl Fetches {
     pub(super) fn begin(&mut self, bot: &str, source: &str, dest: &str, sync: bool) -> bool {
-        let Some(dir) = self.reserve(source, dest) else { return false; };
+        let Some(stage) = self.reserve(source, dest) else { return false; };
         let id = format!("svc-fetch-{}", self.serial);
-        let target = format!("{}{}/repo", "../".repeat(source.split('/').count()), dir);
+        let target = stage.target(source);
         let mut request = Json::op("clone");
         request.set("id", Json::string(&id));
         request.set("cwd", Json::string(source));
         request.set("args", Json::List(["clone", "-q", "--no-local", "--", ".", target.as_str()]
             .iter().map(|arg| Json::string(arg)).collect()));
         let download = Download { id, bot: bot.to_string(), source: source.to_string(),
-            dest: dest.to_string(), dir, sync, code: None };
+            dest: dest.to_string(), stage, sync, code: None };
         if process::exchange(&request).is_err() {
             download.discard();
             return false;
@@ -89,7 +88,8 @@ fn only_a_known_exit_ends_a_download_and_wakes_once() {
     for id in ["svc-fetch-1", "svc-fetch-2"] {
         fetches.downloads.push(Download { id: id.to_string(), bot: "slow".to_string(),
             source: "source".to_string(), dest: "bot-slow".to_string(),
-            dir: ".rattle-fetch/stage-0".to_string(), sync: true, code: None });
+            stage: Stage { dir: String::new(), handle: std::fs::File::open(".").unwrap() },
+            sync: true, code: None });
     }
     let mut e = Json::op("exit");
     e.set("id", Json::string("svc-fetch-3"));

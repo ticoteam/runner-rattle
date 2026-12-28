@@ -4,7 +4,7 @@ use crate::{json::Json, process};
 use super::files;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 mod download;
 mod divergence;
@@ -215,13 +215,38 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
     process::git(cwd, args.iter().map(|s| s.to_string()).collect()).ok()
 }
 
-fn copy(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
-    let relative = format!("{}{}", "../".repeat(source.split('/').count()), stage);
-    git(source, &["clone", "-q", "--no-local", "--", ".", &relative])?;
-    place(source, stage, dest, sync)
+// A clone may finish after the temporary directory has moved. Keep an
+// open handle so a new directory cannot inherit the same inode meanwhile.
+struct Stage {
+    dir: String,
+    handle: fs::File,
 }
 
-fn place(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
+impl Stage {
+    fn owns(&self) -> bool {
+        if !files::safe(&self.dir, false) { return false; }
+        let Ok(here) = fs::symlink_metadata(&self.dir) else { return false; };
+        let Ok(held) = self.handle.metadata() else { return false; };
+        here.is_dir() && held.dev() == here.dev() && held.ino() == here.ino()
+    }
+
+    fn target(&self, source: &str) -> String {
+        format!("{}{}/repo", "../".repeat(source.split('/').count()), self.dir)
+    }
+
+    fn cleanup(self, placed: bool) {
+        if !self.owns() { return; }
+        let repo = format!("{}/repo", self.dir);
+        if !placed && files::safe(&repo, false) { let _ = fs::remove_dir_all(repo); }
+        // Preserve any other files that have appeared next to the clone.
+        if self.owns() { let _ = fs::remove_dir(self.dir); }
+    }
+}
+
+fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> {
+    let repo = format!("{}/repo", owner.dir);
+    let stage = repo.as_str();
+    if !owner.owns() || !files::safe(stage, false) { return None; }
     git(stage, &["remote", "remove", "origin"])?;
     let head = git(stage, &["rev-parse", "--verify", "HEAD"])?;
     let revision = head.trim();
@@ -231,6 +256,7 @@ fn place(source: &str, stage: &str, dest: &str, sync: bool) -> Option<String> {
         return None;
     }
     if sync && (!path_ok(source) || !stamp(stage, source, revision)) { return None; }
+    if !owner.owns() || fs::symlink_metadata(dest).is_ok() { return None; }
     fs::rename(stage, dest).ok()?;
     Some(revision.to_string())
 }
@@ -253,13 +279,15 @@ impl Fetches {
     }
 
     fn acquire(&mut self, source: &str, dest: &str, sync: bool) -> Option<String> {
-        let dir = self.reserve(source, dest)?;
-        let revision = copy(source, &format!("{}/repo", dir), dest, sync);
-        let _ = fs::remove_dir_all(dir.as_str());
+        let stage = self.reserve(source, dest)?;
+        let target = stage.target(source);
+        let revision = git(source, &["clone", "-q", "--no-local", "--", ".", &target])
+            .and_then(|_| place(source, &stage, dest, sync));
+        stage.cleanup(revision.is_some());
         revision
     }
 
-    fn reserve(&mut self, source: &str, dest: &str) -> Option<String> {
+    fn reserve(&mut self, source: &str, dest: &str) -> Option<Stage> {
         if !files::relative(source) || source.split('/').any(|part| part == ".")
             || !files::safe(&format!("{}/.git", source), false) || !files::relative(dest)
             || dest.starts_with(".rattle-") || dest.split('/').any(|p| p == ".git")
@@ -272,7 +300,11 @@ impl Fetches {
         for _ in 0..64 {
             self.serial += 1;
             let dir = format!(".rattle-fetch/stage-{}", self.serial);
-            if fs::create_dir(dir.as_str()).is_ok() { return Some(dir); }
+            if fs::create_dir(dir.as_str()).is_ok() {
+                let handle = fs::File::open(&dir).ok()?;
+                let stage = Stage { dir, handle };
+                return stage.owns().then_some(stage);
+            }
         }
         None
     }

@@ -80,7 +80,13 @@ def host():
             end = time.monotonic() + 20
             while (root / "hold").exists() and not cancelled() and time.monotonic() < end:
                 time.sleep(.01)
-        return capture(proc, cancelled, *args, **options)
+        result = capture(proc, cancelled, *args, **options)
+        if proc.args[1] == "clone" and (root / "hold-receipt").exists():
+            trace("clone", "finished")
+            end = time.monotonic() + 15
+            while (root / "hold-receipt").exists() and not cancelled() and time.monotonic() < end:
+                time.sleep(.01)
+        return result
 
     supervisor.Processes.action = observed
     supervisor.git_capture = held
@@ -167,6 +173,7 @@ class Fixture:
         try:
             if hasattr(self, "proc"):
                 (self.root / "hold").unlink(missing_ok=True)
+                (self.root / "hold-receipt").unlink(missing_ok=True)
                 self.proc.terminate()
                 code = self.proc.wait(timeout=10)
                 self.hub.events.put(None)
@@ -466,6 +473,49 @@ def slow(binary):
     print("slow local downloads beside the heartbeat, placement and failure answer passed")
 
 
+def interrupted_clone(binary):
+    """Never reuse a partial stage or discard its replacement on late exit."""
+    failed = "Could not fetch a complete local bot checkout"
+    for case in ("restart", "replacement", "occupied"):
+        with Fixture(binary, "clone-" + case, ["demo"], "pi", synthetic_background_fetch=True,
+                     bot_sources=dict(demo="projects/source")) as f:
+            head = f.seed("source")
+            staging = f.root / ".rattle-fetch"
+            old = staging / "stage-1"
+            (old / "repo/.git").mkdir(parents=True)
+            draft = old / "unfinished"
+            draft.write_bytes(b"preserve interrupted state")
+            dest = f.root / "projects/bot-demo"
+            gate = f.root / "hold-receipt"
+            gate.touch()
+            f.start()
+            wait(lambda: f.traced("clone finished") == 1, lambda: f.hub.bots[-1:])
+            stage, = [p for p in staging.iterdir() if p != old]
+            assert (stage / "repo/AGENT.md").is_file() and not dest.exists()
+            if case == "replacement":
+                stage.rename(f.root / "moved")
+                stage.mkdir()
+                (stage / "unrelated").write_bytes(b"keep")
+            elif case == "occupied":
+                dest.mkdir()
+                (dest / "unrelated").write_bytes(b"keep")
+            gate.unlink()
+            if case == "replacement":
+                wait(lambda: f.says("demo", "problems", failed), lambda: f.hub.bots[-1:])
+                assert not dest.exists() and (stage / "unrelated").read_bytes() == b"keep"
+                assert (f.root / "moved/repo/AGENT.md").is_file()
+            else:
+                wait(lambda: not stage.exists(), lambda: f.hub.bots[-1:])
+                if case == "occupied":
+                    assert (dest / "unrelated").read_bytes() == b"keep" and not (dest / ".git").exists()
+                else:
+                    assert f.revision("bot-demo") == head and (dest / "AGENT.md").is_file()
+                    assert (dest / ".git/rattle-managed").read_text() == f"projects/source\n{head}\n"
+            assert draft.read_bytes() == b"preserve interrupted state"
+            assert f.traced("clone start") == 1
+    print("interrupted clone, late stage replacement and occupied destination passed")
+
+
 def divergence(binary):
     leaf, source = "bot-demo", "source"
     with Fixture(binary, "divergence", ["demo"], "pi", repos=dict(demo="projects/bot-demo"),
@@ -506,6 +556,7 @@ def exercise(binary):
     dirty(binary)
     divergence(binary)
     slow(binary)
+    interrupted_clone(binary)
 
 
 if __name__ == "__main__":
