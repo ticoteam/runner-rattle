@@ -2,6 +2,7 @@
 // more rows. All deadlines are monotonic microseconds in the current process.
 mod bounds;
 mod checks;
+mod drain;
 mod journal;
 mod workload;
 
@@ -145,6 +146,7 @@ pub struct Outbox {
     unreported_burst: bool,
     broken: bool,
     rows: VecDeque<Row>,
+    collecting: Option<drain::Drain>,
     ack: u64,
     persisted: u64,
     completion: Option<String>,
@@ -173,6 +175,7 @@ impl Outbox {
             unreported_burst: false,
             broken: false,
             rows: VecDeque::new(),
+            collecting: None,
             ack: 0,
             persisted: 0,
             completion: None,
@@ -272,6 +275,7 @@ impl Outbox {
     }
 
     pub fn finish(&mut self, completion: &Json) -> bool {
+        if !self.end_drain() { return false; }
         if self.closed() || self.completion.is_some() || !matches!(completion, Json::Object(_)) {
             return false;
         }

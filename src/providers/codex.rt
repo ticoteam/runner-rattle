@@ -127,6 +127,17 @@ fn select_thread(h: &mut Host, out: &mut Vec<Json>) {
 }
 
 fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    if h.goal_check.is_some_and(|(id, _)| frame.get("id").number() == id) {
+        h.goal_check = None;
+        if h.interrupted || !h.goal_active || h.closing { return; }
+        let goal = frame.get("result").get("goal");
+        if !null(frame.get("error")) { goal_failed(h, out); }
+        else if !matches!(goal, Json::Object(_)) { goal_ended(h, out, "cleared", ""); }
+        else if crate::turn::goals::human(goal.get("objective")).text() != h.goal.get("expected").text() {
+            goal_ended(h, out, "stopped", "The native goal changed");
+        } else if !goal_status(h, out, goal) { goal_failed(h, out); }
+        return;
+    }
     let key = frame.get("id").number().to_string();
     if h.steer_ids.has(&key) && h.active {
         let msg = frame.get("error").get("message").text();
@@ -335,6 +346,10 @@ fn expired(details: &Json) -> Json {
 }
 
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if h.goal_check.is_some_and(|(_, start)| h.elapsed_ms.saturating_sub(start) >= 120000) {
+        goal_failed(h, out);
+        return;
+    }
     if let Some(start) = h.compact_since {
         if h.elapsed_ms.saturating_sub(start) >= 540000 {
             h.error = "the compaction did not finish in time".to_string();
@@ -504,6 +519,39 @@ fn ended(h: &mut Host, out: &mut Vec<Json>, p: &Json, failed: bool) {
     if !retry && id == h.turn.as_str() { h.active = false; h.retry_since = None; }
 }
 
+fn goal_failed(h: &mut Host, out: &mut Vec<Json>) {
+    h.goal_check = None;
+    h.goal_active = false;
+    h.active = false;
+    publish(out, &h.thread, &h.turn, failure("The native goal could not be verified"));
+    h.stop(out, true);
+}
+
+fn goal_ended(h: &mut Host, out: &mut Vec<Json>, state: &str, note: &str) {
+    h.goal_active = false;
+    publish(out, &h.thread, "", obj(vec![("kind", s("goal")), ("status", s(state)), ("note", s(note))]));
+}
+
+fn goal_status(h: &mut Host, out: &mut Vec<Json>, goal: &Json) -> bool {
+    let raw = goal.get("status").text();
+    let state = match raw {
+        "completed" | "complete" => "met",
+        "blocked" => "paused",
+        "usageLimited" | "budgetLimited" | "budget_limited" => "stopped",
+        "active" | "paused" | "met" | "stopped" => raw,
+        _ => return false,
+    };
+    h.goal_check = None;
+    h.goal_active = state == "active";
+    let note = goal.get("note").text();
+    let note = if note.is_empty() && state == "stopped" { raw } else { note };
+    let waiting = crate::turn::goals::waiting(&h.answer);
+    let note = if matches!(state, "met" | "paused") && !waiting.is_empty() { waiting.as_str() } else { note };
+    publish(out, &h.thread, "", obj(vec![("kind", s("goal")), ("status", s(state)),
+        ("note", s(note)), ("objective", crate::turn::goals::human(goal.get("objective")))]));
+    true
+}
+
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let method = frame.get("method").text();
     if method.is_empty() { response(h, out, frame); return; }
@@ -577,26 +625,18 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     }
     match method {
         "thread/goal/cleared" if thread == h.thread.as_str() => {
-            h.goal_active = false;
-            publish(out, thread, "", obj(vec![("kind", s("goal")), ("status", s("cleared")), ("note", s(""))]));
+            // A resume snapshot may describe an older goal revision.
+            // Keep the stream moving while the provider verifies it.
+            if h.goal_active && h.goal.has("expected") && !h.interrupted && !h.closing {
+                if h.goal_check.is_none() {
+                    h.next_control += 1;
+                    h.goal_check = Some((h.next_control, h.elapsed_ms));
+                    send(out, rpc("thread/goal/get", tag("threadId", thread), h.next_control));
+                }
+            } else { goal_ended(h, out, "cleared", ""); }
         }
         "thread/goal/updated" if thread == h.thread.as_str() => {
-            let goal = p.get("goal");
-            let raw = goal.get("status").text();
-            let state = match raw {
-                "completed" | "complete" => "met",
-                "blocked" => "paused",
-                "usageLimited" | "budgetLimited" | "budget_limited" => "stopped",
-                "active" | "paused" | "met" | "stopped" => raw,
-                _ => return,
-            };
-            h.goal_active = state == "active";
-            let note = goal.get("note").text();
-            let note = if note.is_empty() && state == "stopped" { raw } else { note };
-            let waiting = crate::turn::goals::waiting(&h.answer);
-            let note = if state == "met" && !waiting.is_empty() { waiting.as_str() } else { note };
-            publish(out, thread, "", obj(vec![("kind", s("goal")), ("status", s(state)),
-                ("note", s(note)), ("objective", crate::turn::goals::human(goal.get("objective")))]));
+            goal_status(h, out, p.get("goal"));
         }
         "thread/started" => {
             let info = p.get("thread");

@@ -3,6 +3,13 @@
 use super::*;
 use super::labels::*;
 
+#[test]
+fn prompt_json_separators() {
+    let text = r#"{"a": [1, "é"], "b": {"c": null}}"#;
+    let Some(document) = Json::parse(text) else { panic!("invalid test input") };
+    assert_eq!(pretty(&document), text);
+}
+
 pub fn pretty(v: &Json) -> String {
     match v {
         Json::List(rows) => {

@@ -6,7 +6,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
 const LIMIT: u64 = 8_388_608;
 
-fn requests(directory: &str) -> Option<Vec<Json>> {
+pub(super) fn requests(directory: &str) -> Option<Vec<Json>> {
     if !files::safe(directory, false) { return None; }
     let path = format!("{directory}/artifact-intake.json");
     match fs::symlink_metadata(&path) {
@@ -45,7 +45,8 @@ fn save(directory: &str, entries: &[Json]) -> bool {
 fn request(root: &str, attempt: &Json) -> Json {
     let mut row = Json::new();
     row.set("root", Json::string(root));
-    for field in ["id", "bot"] { row.set(field, attempt.get(field).clone()); }
+    row.set("id", attempt.get("id").clone());
+    row.set("bot", Json::string(attempt.get("bot").text().trim_start_matches("bot:")));
     if attempt.get("synthetic_pushed").flag() { row.set("synthetic_pushed", Json::Flag(true)); }
     let skip = attempt.get("skip_files").list().iter().filter(|p| document(p.text())).cloned().collect();
     row.set("skip_files", Json::List(skip));
@@ -181,11 +182,14 @@ impl Intake {
         !self.blocked
     }
 
-    pub fn enqueue(&mut self, directory: &str, root: &str, attempt: &Json) {
-        if !self.open(directory) || self.entries.iter().any(|r| r.get("root").text() == root &&
-            r.get("bot").text() == attempt.get("bot").text() && r.get("id").text() == attempt.get("id").text()) { return; }
+    pub fn enqueue(&mut self, directory: &str, root: &str, attempt: &Json) -> bool {
+        if !self.open(directory) { return false; }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if self.entries.iter().any(|r| r.get("root").text() == root &&
+            r.get("bot").text() == bot && r.get("id").text() == attempt.get("id").text()) { return true; }
         self.entries.push(request(root, attempt));
         self.blocked = !save(directory, &self.entries);
+        !self.blocked
     }
 
     pub fn advance(&mut self, directory: &str, records: &[Json]) -> Option<Vec<Json>> {

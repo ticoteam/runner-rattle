@@ -214,7 +214,11 @@ class Pipes:
                     frame = self.pending.get()
                     if frame is None:
                         break
-                    send(stream, frame)
+                    if isinstance(frame, tuple):
+                        stream.write(frame[0] + "\n")
+                        stream.flush()
+                    else:
+                        send(stream, frame)
         except BrokenPipeError:
             pass
         finally:
@@ -429,7 +433,13 @@ class Processes:
             if req["provider"] == "job":
                 return dict(pid=proc.worker_pid)
         elif op == "out":
-            self.pipes[key].offer(req["frame"])
+            if "encoded" in req:
+                line = req["encoded"]
+                if not isinstance(line, str) or "\n" in line or "\r" in line:
+                    raise ValueError("expected one provider record")
+                self.pipes[key].offer((line,))
+            else:
+                self.pipes[key].offer(req["frame"])
         elif op == "close":
             if key in self.live:
                 self.pipes[key].offer(None)

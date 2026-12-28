@@ -8,6 +8,7 @@ mod claude;
 mod codex;
 mod context;
 pub mod failure;
+mod goal_log;
 mod guards;
 mod mcp;
 pub mod meter;
@@ -38,6 +39,9 @@ pub struct Host {
     accepted_turn: bool,
     goal: Json,
     goal_active: bool,
+    goal_check: Option<(u64, u64)>,
+    goal_log: goal_log::Reader,
+    claude_held: Option<bool>,
     command: bool,
     task_declined: bool,
     codex_totals: Json,
@@ -82,6 +86,9 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn line(&self, frame: &Json) -> String {
+        if self.provider == "claude" { crate::turn::pretty(frame) } else { frame.stringify() }
+    }
     pub fn task_declined(&self) -> bool { self.task_declined }
     pub fn prestart(&self) -> bool { self.prestart }
     pub fn prepared_id(&self) -> &str {
@@ -160,7 +167,10 @@ impl Host {
             closing: false, interrupted: false, active: false, confirmed: false,
             prestart: false, thread_requested: false, prepared: false, setup_since: None,
             steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
-            goal: Json::Null, goal_active: false, command: false, task_declined: false, codex_totals: Json::new(),
+            goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
+            goal_log: goal_log::Reader::default(),
+            claude_held: None,
+            codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
@@ -188,6 +198,7 @@ impl Host {
         self.goal = if req.has("goal") { req.get("goal").clone() }
             else if self.turns == 0 { self.config.get("goal").clone() } else { Json::Null };
         self.command = req.get("command").flag();
+        self.goal_check = None;
         self.task_declined = false;
         self.goal_active = self.goal.has("action") && !matches!(self.goal.get("action").text(), "pause" | "clear");
         self.acp_wait.clear();
@@ -434,6 +445,7 @@ fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         return;
     }
     h.interrupted = op == "interrupt";
+    if h.interrupted { h.goal_check = None; }
     match h.provider.as_str() {
         "claude" => claude::control(h, out, req),
         "pi" => pi::control(h, out, req),
@@ -510,8 +522,9 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
                     }
                 } else { h.setup_since = Some(h.elapsed_ms); }
             }
-            if h.active && h.provider == "codex" { codex::tick(h, &mut out); }
+            if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
+            if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
         }
         "interrupt" | "steer" | "background" => control(h, req, &mut out),
         "timeout" if h.interrupted && h.active => h.stop(&mut out, true),
@@ -536,7 +549,8 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
     if !h.prestart && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
-        h.pi_clear.is_none() && h.compact_since.is_none() { return Vec::new(); }
+        h.pi_clear.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
+        !(h.active && h.goal_log.enabled()) { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

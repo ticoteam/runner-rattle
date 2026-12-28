@@ -1,0 +1,73 @@
+//! Optional transcript fixture under the disposable state root. Reading
+//! records is independent of child stdin and never follows a link.
+use super::{Host, Json, emit};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const WINDOW: usize = 262144;
+
+#[derive(Default)]
+pub struct Reader {
+    path: String,
+    offset: u64,
+    skip: bool,
+    next: u64,
+}
+
+impl Reader {
+    fn open(&self) -> Option<(File, u64)> {
+        if self.path.is_empty() { return None; }
+        let file = OpenOptions::new().read(true).custom_flags(0x20800).open(self.path.as_str()).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 { return None; }
+        Some((file, meta.len()))
+    }
+
+    pub fn enabled(&self) -> bool { !self.path.is_empty() }
+
+    pub fn poll(&mut self, now: u64, last: bool, out: &mut Vec<Json>) {
+        if !last && now < self.next { return; }
+        self.next = now.saturating_add(250);
+        let Some((mut file, end)) = self.open() else { return };
+        if end <= self.offset {
+            if end < self.offset { self.skip = false; }
+            self.offset = end;
+            return;
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() { return; }
+        let mut bytes = Vec::new();
+        let limit = (end - self.offset).min(WINDOW as u64);
+        if file.take(limit).read_to_end(&mut bytes).is_err() { return; }
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'\n' { continue; }
+            let record = &bytes[start..i];
+            start = i + 1;
+            if self.skip { self.skip = false; continue; }
+            let Ok(body) = std::str::from_utf8(record) else { continue };
+            let Some(frame) = Json::parse(body) else { continue };
+            if frame.get("isSidechain").flag() { continue; }
+            if let Some(event) = crate::turn::goals::claude(&frame) { emit(out, event); }
+        }
+        // Discard overlong lines through their newline, never parse a
+        // suffix of one as a new event. Leave a short partial line unread.
+        if start == 0 && bytes.len() == WINDOW {
+            self.skip = true;
+            start = WINDOW;
+        }
+        self.offset += start as u64;
+    }
+}
+
+pub fn begin(h: &mut Host) {
+    h.goal_log = Reader::default();
+    if !h.config.get("synthetic_goal_log").flag() || !h.config.get("supervised").flag() ||
+        !h.goal.has("goal_id") || !super::acp_store::conversation(&h.thread) { return; }
+    let home = h.config.get("home").text();
+    let Ok(root) = fs::canonicalize(".") else { return };
+    let Ok(directory) = fs::canonicalize(home) else { return };
+    if !directory.starts_with(&root) { return; }
+    h.goal_log.path = format!("{home}/fixture-goal-{}.ndjson", h.thread);
+    if let Some((_, end)) = h.goal_log.open() { h.goal_log.offset = end; }
+}

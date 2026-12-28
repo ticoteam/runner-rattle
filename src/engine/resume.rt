@@ -22,7 +22,7 @@ pub struct Recovery {
 impl Worker {
     pub fn compact_first(&self) -> bool {
         crate::turn::sessions::compact_first(&self.attempt) && self.attempt.get("resumed").flag() &&
-            !self.attempt.get("message").get("refs").has("command") &&
+            !crate::turn::command(&self.attempt) &&
             !self.attempt.get("continuing").flag() && self.attempt.get("continue_thread").text().is_empty() &&
             !self.attempt.get("fallback_side").flag() && !self.interrupted &&
             matches!(self.attempt.get("config").get("runtime").text(),

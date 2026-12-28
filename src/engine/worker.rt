@@ -209,6 +209,8 @@ impl Worker {
     pub(super) fn begin(&mut self, now: u64) -> Result<(), String> {
         let mut begin = Json::op("turn");
         begin.set("goal", self.goal.request());
+        let command = turn::command(&self.attempt);
+        begin.set("command", Json::Flag(command));
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
         let prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id());
         if !self.host.session_id().is_empty() && self.recovery.cache.metadata.is_some() {
@@ -227,7 +229,7 @@ impl Worker {
             begin.set("instructions", Json::string(&self.recovery.cache.instructions));
             begin.set("turn_text", Json::string(&self.recovery.cache.turn_text));
         }
-        if !self.watch_note.is_empty() {
+        if !self.watch_note.is_empty() && !command {
             let prompt = format!("{}\n\n{}", self.watch_note, begin.get("prompt").text());
             begin.set("prompt", Json::Text(prompt));
         }
@@ -254,6 +256,7 @@ impl Worker {
     }
 
     fn actions(&mut self, actions: Vec<Json>, exit: bool, now: u64) -> Result<(), String> {
+        if self.host.task_declined() { self.goal.declined(); }
         let mut rows = Vec::new();
         for mut action in actions {
             match action.get("op").text() {
@@ -355,9 +358,14 @@ impl Worker {
                 }
                 "error" => return Err(action.get("error").text().to_string()),
                 _ => {
-                    if self.stream.enabled() && action.get("op").text() == "out" {
-                        let values = self.trace_masks();
-                        self.stream.frame("out", &action.get("frame").stringify(), &values);
+                    if action.get("op").text() == "out" {
+                        let line = self.host.line(action.get("frame"));
+                        if self.stream.enabled() {
+                            let values = self.trace_masks();
+                            self.stream.frame("out", &line, &values);
+                        }
+                        action.remove("frame");
+                        action.set("encoded", Json::Text(line));
                     }
                     action.set("id", Json::string(&self.child));
                     action.set("cwd", Json::string(&self.cwd));
@@ -393,7 +401,7 @@ impl Worker {
                 events.push((category, payload));
             }
         }
-        if !self.outbox.append_batch(&events, now * 1000) { return Err("journal append failed".to_string()); }
+        if !self.outbox.stage(events, now * 1000) { return Err("journal append failed".to_string()); }
         if self.voice.enabled() {
             if exit { self.voice.exited(now, &mut self.completion); }
             return Ok(());

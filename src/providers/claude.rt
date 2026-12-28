@@ -50,6 +50,9 @@ fn args(h: &Host) -> Vec<Json> {
 }
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    goal_log::begin(h);
+    h.claude_held = None;
+    h.children = Json::new();
     let warm = h.running;
     if !warm {
         // A new process may have restored a different transcript balance.
@@ -86,6 +89,19 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
 pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
     let uuid = id(h, req);
     if req.get("op").text() == "steer" {
+        let mut foreground = Vec::new();
+        for (key, tool) in h.tools.fields() {
+            if matches!(tool.get("tool").text(), "Agent" | "Task") &&
+                null(tool.get("parent_id")) && !tool.get("background").flag() {
+                foreground.push(key.clone());
+            }
+        }
+        foreground.sort();
+        for key in foreground {
+            let request = obj(vec![("subtype", s("background_tasks")), ("tool_use_id", s(&key))]);
+            let request_id = id(h, &Json::Null);
+            send(out, obj(vec![("type", s("control_request")), ("request_id", s(&request_id)), ("request", request)]));
+        }
         send_user(out, &uuid, req.get("prompt").text(), true);
         if !h.session.is_empty() && h.config.get("supervised").flag() {
             h.steer_ids.set(&uuid, obj(vec![("uuid", s(&uuid)), ("prompt", req.get("prompt").clone())]));
@@ -124,16 +140,18 @@ fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json) {
     let input = block.get("input");
     let mut event = obj(vec![("kind", s("tool")), ("status", s("started")), ("tool", s(name)),
         ("item_id", s(id)), ("parent_id", nullable(parent))]);
+    if input.get("run_in_background").flag() || name == "Monitor" {
+        event.set("background", Json::Flag(true));
+    }
     let mut summary = String::new();
     if name == "Bash" {
         let command = input.get("command").text();
         summary = program(command);
         shell_labels(&mut event, command);
-        if input.get("run_in_background").flag() { event.set("background", Json::Flag(true)); }
     } else if name == "Agent" || name == "Task" {
         event.set("subagent", obj(vec![("id", s(id)), ("parent_id", nullable(parent)),
             ("type", input.get("subagent_type").clone()), ("model", input.get("model").clone()), ("status", s("started"))]));
-    } else {
+    } else if !name.starts_with("mcp__") {
         for key in ["file_path", "path", "pattern"] {
             if !input.get(key).text().is_empty() {
                 summary = input.get(key).text().to_string();
@@ -165,34 +183,51 @@ fn tool_finished(h: &mut Host, out: &mut Vec<Json>, id: &str, state: &str, count
     emit(out, event);
 }
 
+fn moved(h: &mut Host, out: &mut Vec<Json>, id: &str) {
+    let mut event = h.tools.get(id).clone();
+    if null(&event) || event.get("background").flag() { return; }
+    event.set("background", Json::Flag(true));
+    h.tools.set(id, event.clone());
+    event.remove("subagent");
+    event.set("status", s("backgrounded"));
+    emit(out, event);
+}
+
 fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let id = f.get("tool_use_id").text();
     let task = f.get("task_id").text();
     match f.get("subtype").text() {
         "init" => {
-            if h.confirmed || f.get("session_id").text().trim().is_empty() { return; }
-            h.session = f.get("session_id").text().to_string();
+            let session = f.get("session_id").text();
+            // Each init is observable, even a repeat. A later id cannot
+            // replace the first confirmed one on the same process.
+            if session.trim().is_empty() || (h.confirmed && session != h.session.as_str()) { return; }
+            h.session = session.to_string();
             h.confirmed = true;
             emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
         }
         "task_started" => {
-            h.children.set(task, s(id));
-            let mut event = h.tools.get(id).clone();
-            if f.get("is_backgrounded").flag() && !null(&event) && !event.get("background").flag() {
-                event.set("background", Json::Flag(true));
-                h.tools.set(id, event.clone());
-                event.remove("subagent");
-                event.set("status", s("backgrounded"));
-                emit(out, event);
-            }
+            if !task.is_empty() && !id.is_empty() { h.children.set(task, s(id)); }
+            if f.get("is_backgrounded").flag() { moved(h, out, id); }
+        }
+        "task_updated" if f.get("patch").get("is_backgrounded").flag() => {
+            let key = h.children.get(task).text().to_string();
+            moved(h, out, &key);
+        }
+        "background_tasks_changed" => {
+            h.claude_held = Some(f.get("tasks").list().iter().any(|item|
+                !item.get("ambient").flag() && !item.get("awaited").flag()));
+            release(h, out);
         }
         "task_notification" => {
-            let state = if f.get("status").text() == "completed" { "completed" } else { "failed" };
+            let state = match f.get("status").text() {
+                "completed" => "completed",
+                "failed" | "error" => "failed",
+                _ => "interrupted",
+            };
             let key = if id.is_empty() { h.children.get(task).text().to_string() } else { id.to_string() };
             tool_finished(h, out, &key, state, f.get("usage"));
-            if !h.pending.is_empty() && !background_running(h) && !h.config.get("keep").flag() {
-                h.stop(out, false);
-            }
+            release(h, out);
         }
         _ => {}
     }
@@ -238,6 +273,7 @@ fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
 }
 
 fn background_running(h: &Host) -> bool {
+    if let Some(held) = h.claude_held { return held; }
     h.tools.fields().iter().any(|(_, tool)| tool.get("background").flag())
 }
 
@@ -253,7 +289,12 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
     let mut marker = f.clone();
     marker.set("meter_boundary", n(h.requests.len() as u64));
     h.pending.push(marker);
-    if background_running(h) || f.get("queued_turn_count").number() > 0 { return; }
+    release(h, out);
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(last) = h.pending.last() else { return };
+    if background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
     if (h.config.get("keep").flag() || (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
         !h.interrupted && h.error.is_empty() {
         exited(h, out, false);
@@ -261,6 +302,7 @@ fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
 }
 
 pub fn exited(h: &mut Host, out: &mut Vec<Json>, nonzero: bool) {
+    h.goal_log.poll(h.elapsed_ms, true, out);
     usage::settle(h, out);
     if h.interrupted { complete(h, out); return; }
     if !h.error.is_empty() {
@@ -292,9 +334,13 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
         "stream_event" => stream(h, out, parent, f.get("event")),
         "assistant" => assistant(h, out, parent, msg, f.get("error").text()),
         "user" => {
+            let launched = f.get("tool_use_result").get("status").text() == "async_launched" &&
+                msg.get("content").list().iter().filter(|item| item.get("type").text() == "tool_result").count() == 1;
             for block in msg.get("content").list() {
                 let id = block.get("tool_use_id").text();
-                if block.get("type").text() == "tool_result" && !h.tools.get(id).get("background").flag() {
+                if block.get("type").text() != "tool_result" { continue; }
+                if launched && !block.get("is_error").flag() { moved(h, out, id); }
+                else if !h.tools.get(id).get("background").flag() || block.get("is_error").flag() {
                     let state = if block.get("is_error").flag() { "failed" } else { "completed" };
                     tool_finished(h, out, id, state, &Json::Null);
                 }

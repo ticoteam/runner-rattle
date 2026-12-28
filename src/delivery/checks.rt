@@ -401,6 +401,93 @@ fn interrupted_prefix(directory: &str) {
     assert!(replay.reply(1, &mut load, 200, &Json::Null));
 }
 
+fn stage(log: &mut Outbox, kind: &str, payload: Json) -> bool {
+    log.begin_drain();
+    log.stage(vec![(kind.to_string(), payload)], 10)
+}
+
+fn drain_boundaries(directory: &str) {
+    let mut log = Outbox::open(directory, "drained").unwrap();
+    for (value, field, extra) in [
+        ("northern ", "", ""), ("lights", "", ""),
+        ("plan", "delta_kind", "thought"), ("ning", "delta_kind", "thought"),
+        ("next", "thread_id", "a"), ("item", "thread_id", "b"),
+        ("say", "voice_turn", "v"), ("again", "voice_turn", "v"),
+        ("pre", "turn_id", "x"), ("fix", "turn_id", "x"),
+    ] {
+        let mut row = text(value);
+        if !field.is_empty() { row.set(field, Json::string(extra)); }
+        assert!(stage(&mut log, "delta", row));
+    }
+    assert!(stage(&mut log, "tool", text("lookup")));
+    assert_eq!(log.last_seq(), 8);
+    assert!(stage(&mut log, "delta", text("remaining")));
+    assert_eq!(log.last_seq(), 8);
+    assert!(log.end_drain());
+    assert_eq!(log.last_seq(), 9);
+    assert!(stage(&mut log, "delta", text("new poll")));
+    for kind in ["message", "tokens", "delta", "diagnostic", "status"] {
+        assert!(stage(&mut log, kind, text(kind)));
+    }
+    for value in ["be", "fore"] { assert!(stage(&mut log, "delta", text(value))); }
+    let mut receipt = Json::new();
+    receipt.set("interruption_complete", Json::Flag(true));
+    assert!(stage(&mut log, "diagnostic", receipt));
+    assert!(log.end_drain());
+    drop(log);
+    let mut restored = Outbox::open(directory, "drained").unwrap();
+    let req = restored.next(20, &Load::new(), true).unwrap();
+    let body = Json::parse(&req.body).unwrap();
+    let rows = body.get("events").list();
+    let expected = [("delta","northern lights"), ("delta","planning"), ("delta","next"),
+        ("delta","item"), ("delta","say"), ("delta","again"), ("delta","prefix"),
+        ("tool","lookup"), ("delta","remaining"), ("delta","new poll"),
+        ("message","message"), ("tokens","tokens"), ("delta","delta"),
+        ("diagnostic","diagnostic"), ("status","status"), ("delta","before"), ("diagnostic","")];
+    assert_eq!(rows.len(), expected.len());
+    for (i, (kind, value)) in expected.into_iter().enumerate() {
+        assert_eq!(rows[i].get("seq").number(), 1 + i as u64);
+        assert_eq!(rows[i].get("kind").text(), kind);
+        assert_eq!(rows[i].get("payload").get("text").text(), value);
+    }
+    assert!(rows[16].get("payload").get("interruption_complete").flag());
+    assert_eq!(rows[1].get("payload").get("delta_kind").text(), "thought");
+}
+
+fn drain_size() {
+    let mut log = Outbox::fresh("cap");
+    let part = "é".repeat(4096);
+    for _ in 0..3 { assert!(stage(&mut log, "delta", text(&part))); }
+    assert!(log.end_drain());
+    assert_eq!(log.last_seq(), 2);
+    let req = log.next(20, &Load::new(), true).unwrap();
+    let body = Json::parse(&req.body).unwrap();
+    let events = body.get("events").list();
+    assert_eq!(events[0].get("payload").get("text").text().len(), 16 * 1024);
+    assert_eq!(events[1].get("payload").get("text").text(), part.as_str());
+    let mut speech = Outbox::fresh("voice");
+    speech.voice = true;
+    for _ in 0..3 { assert!(stage(&mut speech, "delta", text("piece"))); }
+    assert_eq!(speech.last_seq(), 3);
+}
+
+fn drain_failure(directory: &str) {
+    let mut log = Outbox::open(directory, "rejected").unwrap();
+    assert!(log.append("status", &text("kept"), 0));
+    let path = format!("{directory}/rejected.outbox");
+    log.file = Some(fs::File::open(path.as_str()).unwrap());
+    assert!(stage(&mut log, "delta", text("unwritten")));
+    assert!(!stage(&mut log, "tool", text("unwritten control")));
+    assert!(log.failed());
+    assert!(!log.append("message", &text("later"), 12));
+    assert_eq!(log.last_seq(), 1);
+    drop(log);
+    let mut reopened = Outbox::open(directory, "rejected").unwrap();
+    assert_eq!(reopened.last_seq(), 1);
+    let req = reopened.next(20, &Load::new(), true).unwrap();
+    assert!(req.body.contains("kept") && !req.body.contains("unwritten"));
+}
+
 fn retention(directory: &str) {
     let history = format!("{}/history", directory);
     let mut load = Load::new();
@@ -429,6 +516,9 @@ pub fn run(directory: &str) {
     event_shape(directory);
     interrupted_prefix(directory);
     journal_fault(directory);
+    drain_boundaries(directory);
+    drain_size();
+    drain_failure(directory);
     retention(directory);
     println!("delivery selftest passed");
 }

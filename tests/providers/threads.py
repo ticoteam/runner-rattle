@@ -12,6 +12,7 @@ from threading import Event, Thread
 from wire import validate_start, validate_completion
 
 ROOT = Path(__file__).resolve().parents[2]
+GOAL = dict(status="active", objective="case objective", updated_at="one", id="case-goal")
 # provider, thread at /started, confirmed thread expected at hub, persisted thread, RunSession.why
 CASES = {
     "changed": ("claude", "reserved", "real", "real", "none_saved"),
@@ -26,6 +27,11 @@ CASES = {
     "nofork": ("pi", "reserved", None, "reserved", "fresh"),
     "replace": ("codex", "old", "new", "new", "not_found"),
     "unconfirmed": ("codex", "old", None, "old", "not_found"),
+    "review": ("codex", "old", None, "old", None),
+    "compact": ("codex", "old", None, "old", None),
+    "unsupported": ("codex", "new", None, "new", "none_saved"),
+    "supported": ("codex", "new", None, "new", None),
+    "managed": ("codex", "new", None, None, "none_saved"),
 }
 
 FIXTURE = r'''
@@ -44,7 +50,41 @@ def rpc(method):
     assert req["method"] == method
     return req["id"]
 
-if case in ("replace", "unconfirmed"):
+if case in ("review", "compact"):
+    emit(id=rpc("initialize"), result={})
+    rpc("initialized")
+    emit(id=rpc("thread/resume"), result=dict(thread=dict(id="old")))
+    req = read()
+    if case == "review":
+        assert req["method"] == "review/start"
+        assert req["params"] == dict(threadId="old", target=dict(type="custom", instructions="only notes"))
+        emit(id=req["id"], result=dict(turn=dict(id="rev")))
+        emit(method="turn/started", params=dict(threadId="old", turn=dict(id="rev")))
+        emit(method="turn/completed", params=dict(threadId="old", turn=dict(id="rev", status="completed")))
+    else:
+        assert req["method"] == "thread/compact/start"
+        assert req["params"] == dict(threadId="old")
+        emit(id=req["id"], result={})
+elif case in ("unsupported", "supported", "managed"):
+    emit(id=rpc("initialize"), result={})
+    rpc("initialized")
+    method = "thread/resume" if case == "supported" else "thread/start"
+    emit(id=rpc(method), result=dict(thread=dict(id="new")))
+    goal = rpc("thread/goal/set")
+    if case == "managed":
+        emit(id=goal, error=dict(message="invalid value for `sandbox_mode`: `WorkspaceWrite` is not in the allowed set [ReadOnly]"))
+    else:
+        if case == "unsupported":
+            emit(id=goal, error=dict(message="unknown operation"))
+        else:
+            emit(id=goal, result=dict(goal=dict(status="active")))
+        emit(id=rpc("turn/start"), result=dict(turn=dict(id="work")))
+        emit(method="turn/started", params=dict(threadId="new", turn=dict(id="work")))
+        if case == "supported":
+            emit(method="thread/goal/updated", params=dict(threadId="new", goal=dict(
+                status="completed", objective="case objective")))
+        emit(method="turn/completed", params=dict(threadId="new", turn=dict(id="work", status="completed")))
+elif case in ("replace", "unconfirmed"):
     emit(id=rpc("initialize"), result={})
     rpc("initialized")
     req = read()
@@ -64,7 +104,9 @@ if case in ("replace", "unconfirmed"):
 elif case == "nofork":
     assert "--resume" not in sys.argv and "--fork-session" not in sys.argv
     assert sys.argv[sys.argv.index("--session-id") + 1] == "reserved"
-    assert read()["type"] == "prompt"
+    req = read()
+    assert req["type"] == "prompt"
+    emit(type="response", command="prompt", id=req["id"], success=True)
     emit(type="message_end", message=dict(role="assistant", content="done"))
     emit(type="agent_settled")
 else:
@@ -88,7 +130,7 @@ sys.stdin.read()
 
 
 def agent(case):
-    return "agent-" + ("decline" if case == "afterdecline" else case)
+    return "agent-" + {"afterdecline": "decline", "supported": "unsupported"}.get(case, case)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -103,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        self.reply([])
+        self.reply(dict(goal=GOAL) if self.path.endswith("/goal") else [])
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -123,6 +165,11 @@ class Handler(BaseHTTPRequestHandler):
                 attempt["fork_thread"] = "source"
             if case.startswith("fresh"):
                 attempt["fresh_session"] = True
+            if case in ("compact", "review"):
+                text = "/compact keep notes" if case == "compact" else "/review only notes"
+                attempt.update(compact_first=True, message=dict(body=text, refs=dict(command=case)))
+            if case in ("unsupported", "supported", "managed"):
+                attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])), run_failure=True)
             self.reply(dict(attempt=attempt))
         elif action == "events":
             self.reply(dict(ack_seq=data["events"][-1]["seq"]))
@@ -148,7 +195,7 @@ def run(root, binary, hub):
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("CREATE TABLE sessions(bot TEXT NOT NULL, conversation TEXT NOT NULL, runtime TEXT NOT NULL, "
                    "thread TEXT NOT NULL, PRIMARY KEY(bot,conversation,runtime))")
-        for case in ("freshonce", "forkonce", "replace", "unconfirmed"):
+        for case in ("freshonce", "forkonce", "replace", "unconfirmed", "review", "compact"):
             db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (agent(case), "bot", CASES[case][0], "old"))
     cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="test", projects_dir="projects",
                token="synthetic", keep_warm=False, capacity=1, features=dict(attempt_thread=True))
@@ -179,7 +226,10 @@ def run(root, binary, hub):
             assert calls[1][1:] == ({"thread_id": confirmed}, "thread:" + case), "confirmation " + case
         row = hub.done[case]
         validate_completion(row)
-        assert row["outcome"] == ("failed" if case == "unconfirmed" else "completed"), "outcome " + case
+        expected = "failed" if case in ("unconfirmed", "managed") else "completed"
+        assert row["outcome"] == expected, "outcome " + case
+        if case == "managed":
+            assert row["failure"]["code"] == "codex_requirements"
         assert row["session"]["why"] == reason, "session " + case
         assert saved.get(agent(case)) == kept, "persistence " + case
         print("PASS provider thread", case)

@@ -39,7 +39,12 @@ class Outage(Endpoint):
         if path in ("runners/heartbeat", "jobs/claim") and not h.loaded:
             h.premature = True
         if path == "runners/heartbeat":
+            h.recent = json.loads(raw)["readiness"].get("recent_errors")
             return self.answer(dict(turns_at_once=1))
+        if path == "runners/errors":
+            h.errors.append(json.loads(raw))
+            self.send_error(404)
+            return
         if path == "jobs/claim" and not h.claimed:
             h.claimed = True
             return self.answer(dict(attempt=dict(id="job", bot="demo", prompt="synthetic",
@@ -71,6 +76,12 @@ def check(root, h):
     cmd = [sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
            "--root", root, "--binary", Path(sys.argv[1]).resolve(), "run"]
     h.events, h.posts = [], []
+    h.errors, h.recent = [], []
+    store = root / "state-offline"
+    store.mkdir(mode=0o700)
+    for i, line in enumerate(["41 src/engine.rt", "41 src/engine.rt", "18 /fixture/dependency.rs",
+                               "2 src/../outside.rt", "74 src/json.rt"]):
+        (store / f"fault-{i}").write_text(line + "\n")
     h.failed, h.delivered = Event(), Event()
     h.starts = h.reads = 0
     h.restarted = h.claimed = h.premature = False
@@ -101,6 +112,10 @@ def check(root, h):
         assert json.loads(answer)["text"] == "onetwo"
         assert h.starts == 1 and not h.premature
     assert len(h.posts) >= 3 and len(set(h.posts)) == 1
+    assert h.errors == [dict(version="dev", panics=[dict(file="src/engine.rt", line=41),
+                         dict(file="", line=0), dict(file="src/json.rt", line=74)])]
+    assert not list(store.glob("fault-*"))
+    assert h.recent and h.recent[0].endswith("Z assignments failed (503)")
     assert h.posts[0][0] == "complete:job" and h.reads >= 4
     assert [e["seq"] for e in h.events] == list(range(1, json.loads(answer)["last_seq"]+1))
     assert (root / "starts").read_text().count("started") == 1

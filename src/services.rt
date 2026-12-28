@@ -97,8 +97,11 @@ impl Services {
     }
 
     pub fn running(&self) -> Json { self.jobs.running() }
-    pub fn completed(&mut self, config: &Json, attempt: &Json) {
-        self.artifacts.completed(config, attempt);
+    pub fn completed(&mut self, config: &Json, attempt: &Json, cwd: &str) -> Result<(), String> {
+        self.artifacts.completed(config, attempt, cwd)
+    }
+    pub fn defer_personal(&mut self, root: &str, bot: &str, room: &str, aid: &str) {
+        self.artifacts.defer(root, bot, room, aid);
     }
     pub fn readiness_changed(&mut self) -> bool {
         self.accounts.changed() | self.optional.changed() | self.sizes.collect() |
@@ -202,6 +205,7 @@ impl Services {
         self.sizes.check(config, now_ms);
         self.now = now_ms;
         self.artifacts.tick(config, hub, self.now);
+        self.artifacts.cleanup(config, self.now);
         self.side.preserve(config);
         let mut index = 0;
         while index < self.pending.len() {

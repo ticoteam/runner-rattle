@@ -142,6 +142,11 @@ class Hub(Endpoint):
                 hub.thread = body.get("thread_id")
                 hub.starting.set()
                 hub.accept.wait(8)
+            if operation == "inputs" and hub.slow_inputs and not hub.read_started.is_set():
+                hub.read_started.set()
+                time.sleep(2)
+                hub.read_finished.set()
+                return self.answer({})
             if operation == "renew" and hub.lose.is_set():
                 hub.lost.set()
                 self.send_response(403)
@@ -150,6 +155,11 @@ class Hub(Endpoint):
                 self.wfile.write(b"{}")
                 return
             if operation == "events":
+                if hub.slow_inputs and not hub.first_text.is_set() and any(
+                        row["kind"] == "delta" for row in body["events"]):
+                    hub.first_text_at = time.monotonic()
+                    hub.first_text.set()
+                    time.sleep(.05)
                 if aid == "gap":
                     return self.refusal(409, "event_gap")
                 if aid == "pressure" and body["events"][0]["seq"] == 1301 and not hub.received.is_set():
@@ -524,6 +534,66 @@ def stalled_ack(root, hub):
     assert in_flight(state) == 0
 
 
+def failed_drain(root, hub):
+    state = root / "state-test"
+    query = "SELECT seq,kind,payload FROM events WHERE attempt_id='active' ORDER BY seq"
+    hub.accept.set()
+    with running(root) as proc:
+        wait_for(lambda: any(r["kind"] == "delta" for r in hub.rows.get("active", [])), proc)
+        prefix = select(state, query)
+        assert [json.loads(raw)["text"] for _, kind, raw in prefix if kind == "delta"] == ["one"]
+        with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+            db.execute("CREATE TRIGGER fixture_refusal BEFORE INSERT ON events WHEN NEW.kind='delta' "
+                       "BEGIN SELECT RAISE(ABORT,'simulated write failure'); END")
+        (root / "append").touch()
+        assert proc.wait(timeout=12) != 0
+        assert select(state, query) == prefix and phase(state) == "running"
+        assert in_flight(state) == 1 and not hub.completed
+        with contextlib.closing(sqlite3.connect(state / "runner.sqlite")) as db:
+            db.execute("DROP TRIGGER fixture_refusal")
+    # The transaction failed after the file journal was synced. Restart must
+    # restore the missing batch before sealing an interrupted result.
+    with running(root) as proc:
+        wait_for(lambda: phase(state) == "synced", proc)
+    rows = select(state, query)
+    assert rows[:len(prefix)] == prefix
+    assert [json.loads(raw)["text"] for _, kind, raw in rows if kind == "delta"] == ["one", "two"]
+    unique = {}
+    for event in hub.rows["active"]:
+        assert unique.setdefault(event["seq"], event) == event
+    assert [dict(seq=n, kind=k, payload=json.loads(p)) for n, k, p in rows] == list(unique.values())
+    result, = hub.completed["active"]
+    assert result["outcome"] == "interrupted" and result["last_seq"] == len(rows)
+    assert in_flight(state) == 0 and hub.launches == ["active"]
+    assert (root / "starts").read_text().count("started") == 1
+
+
+def slow_inputs(root, hub):
+    hub.read_started, hub.read_finished, hub.first_text = (threading.Event() for _ in range(3))
+    script = PI.replace("    delta('one')", """
+    while not (home/'received-input-request').exists():
+        time.sleep(.005)
+    time.sleep(.3)
+    (home/'emitted').write_text(str(time.monotonic()))
+    delta('one')
+    """)
+    (root / "fake/pi.py").write_text(script)
+    hub.accept.set()
+    with running(root) as proc:
+        wait_for(hub.read_started.is_set, proc)
+        (root / "received-input-request").touch()
+        wait_for(hub.first_text.is_set, proc)
+        emitted = float((root / "emitted").read_text())
+        assert not hub.read_finished.is_set()
+        assert 0 <= hub.first_text_at - emitted < 1
+        wait_for(hub.read_finished.is_set, proc)
+        (root / "append").touch()
+        wait_for(lambda: phase(root / "state-test") == "synced", proc)
+    assert hub.launches == ["active"]
+    assert "".join(r["payload"]["text"] for r in hub.rows["active"] if r["kind"] == "delta") == "onetwo"
+    assert hub.completed["active"][0]["outcome"] == "completed"
+
+
 def session_changes(root, hub):
     import sqlite_bridge
     state = root / "state-test"
@@ -675,6 +745,7 @@ def exercise(root, hub, case):
     hub.claimed, hub.launches, hub.rows, hub.completed = False, [], {}, {}
     hub.transfers = []
     hub.session_job = None
+    hub.slow_inputs = case == "slow-inputs"
     hub.stall = case if case in ("stall", "stall-crash") else None
     hub.features = dict(run_timings=case in ("complete", "loss"), run_timings_turn=case == "complete")
     hub.starting, hub.accept = threading.Event(), threading.Event()
@@ -691,6 +762,10 @@ def exercise(root, hub, case):
             legacy_wire(root, hub)
         elif hub.stall:
             stalled_ack(root, hub)
+        elif hub.slow_inputs:
+            slow_inputs(root, hub)
+        elif case == "drain-failure":
+            failed_drain(root, hub)
         elif case == "sessions":
             session_changes(root, hub)
         elif case == "pressure":
@@ -711,7 +786,7 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tempora
     storage_guards(Path(temporary))
 
 for scenario in ("complete", "crash", "import", "loss", "refresh", "legacy-wire", "stall", "stall-crash",
-                 "sessions", "aborted", "pressure"):
+                 "sessions", "aborted", "pressure", "slow-inputs", "drain-failure"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(temporary), server, scenario)

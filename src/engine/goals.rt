@@ -29,6 +29,15 @@ impl Goal {
     pub fn request(&self) -> Json { self.row.clone() }
     pub fn ready(&self) -> bool { self.ready }
 
+    pub fn declined(&mut self) {
+        // A plain prompt can carry an objective. It cannot confirm the
+        // revision or leave the worker waiting for an autonomous turn.
+        self.row.remove("stamp");
+        self.enabled = false;
+        self.pending = None;
+        self.between = false;
+    }
+
     pub fn event(&mut self, event: &mut Json) {
         let record = event.get("record").text().to_string();
         if event.get("tried").flag() && (record.is_empty() || !self.tried.contains(&record)) {
@@ -41,7 +50,7 @@ impl Goal {
             event.set("goal_id", self.row.get("goal_id").clone());
             event.set("revision", self.row.get("revision").clone());
         }
-        if event.get("status").text() == "met" {
+        if matches!(event.get("status").text(), "met" | "paused") {
             let waiting = goals::waiting(event.get("note").text());
             if !waiting.is_empty() {
                 event.set("status", Json::string("paused"));

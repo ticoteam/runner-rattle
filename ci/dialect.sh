@@ -25,12 +25,14 @@ if [[ ${DIALECT_LANE:-all} == wire ]]; then
     done
     exit "$failed"
 fi
-python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
-python3 ci/resources.py unit "$out/unit" --test-threads=1
+if [[ ${DIALECT_LANE:-all} == core || ${DIALECT_LANE:-all} == all ]]; then
+    python3 ci/resources.py compile-unit rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
+    python3 ci/resources.py unit "$out/unit" --test-threads=1
+fi
 python3 ci/resources.py compile rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
 failed=0
 python3 ci/resources.py suite bash ci/test.sh "$out/runner" "$PWD/reference" || failed=1
-if [[ ${PACE_CONTROL:-false} == true ]]; then
+if [[ ${PACE_CONTROL:-false} == true && ${DIALECT_LANE:-all} == core ]]; then
     for size in 1 10 30 0; do
         python3 ci/resources.py "elapsed-$size" python3 ci/paced.py "$out/runner" "$size" adaptive 1 || failed=1
     done

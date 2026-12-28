@@ -1,4 +1,7 @@
 {
+  "src/util.rs:317": ["src/turn/context.rt", "prompt_json_separators exercises Python separators and non-ASCII data, shared with Claude outbound frames"],
+  "src/panics.rs:97": ["tests/outage.py", "location-only records on next heartbeat, deduplication, dependency suppression, old hub refusal and restart. Unit bounds_and_repeat_interval covers time and count limits"],
+  "src/util.rs:306": ["src/accounts/credits.rt", "numeric epoch to UTC, positive and negative offsets, leap day on 1970 to 2099 account clock"],
   "src/capture.rs:194": ["tests/flight/stream.py", "both sides of synthetic Pi IPC, JSON and text masking, refusal before completion"],
   "src/capture.rs:241": ["tests/flight/stream.py", "one 5000001-byte provider line skipped, marker counted, later settlement retained"],
   "src/lines.rs:89": ["tests/pipes.py", "adapter framing at CRLF, UTF-8 and upper bound with invalid stream termination"],

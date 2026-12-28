@@ -31,7 +31,9 @@ From 11:53 through 11:57 UTC I traced the pinned `execute.rs`, `drive.rs`, `goal
 
 The worker rechecks a goal control's revision using the loopback hub before starting a child. A superseded control completes locally. Codex can set, pause, clear and continue a goal across native turns. Claude receives its task prompt directly behind its goal command. The worker attaches the goal ID and revision to lifecycle rows. It handles selected blocked, stopped and waiting statuses. The claim tests use `--turn` operations `goal`, `session_status` and `session_finish`. Supervised and protocol tests are in [providers.md](providers.md).
 
-Limitations include cross-attempt continuation counts, transcript polling for missed Claude records, waiting markers embedded in quoted prose, inline retry of a failed resume, native goal replacement during fallback, delayed clearing after a pause, goal retries after lease loss and recovery of an interrupted turn with no terminal event. The local retry counts have per-attempt caps. Native and replayed provider results alone cannot prove behavior on a live deployment.
+Limitations include cross-attempt continuation counts, transcript polling for missed Claude records, native goal replacement during fallback, delayed clearing after a pause, goal retries after lease loss and recovery of an interrupted turn with no terminal event. The local retry counts have per-attempt caps. Native and replayed provider results alone cannot prove behavior on a live deployment.
+
+At 13:32 UTC I added quoted and escaped waiting markers and the older goal suffix to the renderer. The `waiting_lines` test covers the reported reason and objective length. A declined task goal can still run as an ordinary prompt. It leaves the revision unsaved, so a subsequent task turn can set the native goal again. See `tests/providers/threads.py`.
 
 [Diagnostic run 52290006207](https://github.com/ticoteam/runner-rattle/actions/runs/52290006207) passed the first goal controls, supervised goal continuation and revision gate, turn checks and provider replay on the shared Rust syntax subset.
 

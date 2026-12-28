@@ -113,13 +113,15 @@ fn fixture_config(config: &str) -> bool {
                               "ignorecase", "precomposeunicode", "symlinks"],
                 "[extensions]" => &["objectformat", "refstorage"],
                 "[user]" => &["name", "email"],
-                _ if item.starts_with("[remote \"") => &["url", "fetch", "mirror"],
+                _ if item.starts_with("[remote \"") => &["url", "fetch", "mirror", "tagopt"],
                 _ if item.starts_with("[branch \"") => &["remote", "merge"],
                 _ => return false,
             };
         } else {
-            let Some((key, _)) = item.split_once('=') else { return false };
+            let Some((key, value)) = item.split_once('=') else { return false };
             if !allowed.contains(&key.trim()) { return false; }
+            // Git mirror clones can record the no-tags fetch policy.
+            if key.trim() == "tagopt" && value.trim() != "--no-tags" { return false; }
         }
     }
     true

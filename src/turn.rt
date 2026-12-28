@@ -127,6 +127,11 @@ pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
     None
 }
 
+pub fn command(a: &Json) -> bool {
+    let refs = a.get("message").get("refs");
+    yes(refs.get("command")) && !yes(refs.get("goal_action"))
+}
+
 pub fn prompt(attempt: &Json) -> String {
     let message = attempt.get("message");
     if yes(message.get("refs").get("command")) { return text(message, "body").to_string(); }

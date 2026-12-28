@@ -1,0 +1,67 @@
+//! A single provider poll supplies rows already waiting at its boundary.
+//! Coalesce only before assigning durable sequence numbers.
+use super::{Json, Outbox, public_kind};
+
+const CAP: usize = 16 * 1024;
+
+#[derive(Default)]
+pub(super) struct Drain {
+    first: u64,
+    events: Vec<(String, Json)>,
+}
+
+fn fragment(payload: &Json) -> Option<&str> {
+    if payload.has("voice_turn") { return None; }
+    if let Json::Text(text) = payload.get("text") { return Some(text); }
+    None
+}
+
+fn combine(prior: &mut Json, value: &Json) -> bool {
+    let Some(a) = fragment(prior) else { return false };
+    let Some(b) = fragment(value) else { return false };
+    if a.len().saturating_add(b.len()) > CAP || prior.fields().len() != value.fields().len() {
+        return false;
+    }
+    for (key, field) in prior.fields() {
+        if key != "text" && (!value.has(key) || field.stringify() != value.get(key).stringify()) {
+            return false;
+        }
+    }
+    let text = format!("{a}{b}");
+    prior.set("text", Json::Text(text));
+    true
+}
+
+impl Outbox {
+    pub(crate) fn begin_drain(&mut self) {
+        if self.collecting.is_none() && !self.voice { self.collecting = Some(Drain::default()); }
+    }
+
+    pub(crate) fn stage(&mut self, events: Vec<(String, Json)>, now: u64) -> bool {
+        if self.closed() || self.completion.is_some() || self.broken { return false; }
+        let Some(batch) = &mut self.collecting else { return self.append_batch(&events, now) };
+        if events.iter().any(|(kind, row)| !public_kind(kind) || !matches!(row, Json::Object(_))) {
+            return false;
+        }
+        if batch.events.is_empty() { batch.first = now; }
+        let mut flush = false;
+        for (kind, row) in events {
+            if kind == "delta" && fragment(&row).is_some() {
+                if let Some((previous, payload)) = batch.events.last_mut() {
+                    if previous.as_str() == "delta" && combine(payload, &row) { continue; }
+                }
+            } else {
+                flush = true;
+            }
+            batch.events.push((kind, row));
+        }
+        // Include a following control in the same durable transaction. Never
+        // hold it until the next poll, even if that poll would be immediate.
+        !flush || self.end_drain()
+    }
+
+    pub(crate) fn end_drain(&mut self) -> bool {
+        let Some(batch) = self.collecting.take() else { return true };
+        batch.events.is_empty() || self.append_batch(&batch.events, batch.first)
+    }
+}

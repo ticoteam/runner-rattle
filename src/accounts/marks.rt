@@ -1,0 +1,86 @@
+//! Owner-only operator sign-out labels in a disposable registration.
+//! One locked event loop serializes updates from all fake login children.
+use super::{Json, runtime};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+#[derive(Default)]
+pub struct Marks {
+    directory: String,
+    labels: Vec<String>,
+}
+
+fn parse(text: &str) -> Vec<String> {
+    let Some(Json::List(rows)) = Json::parse(text) else { return Vec::new() };
+    if rows.iter().any(|v| !runtime(v.text())) { return Vec::new(); }
+    let mut names: Vec<String> = rows.iter().map(|v| v.text().to_string()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn read(directory: &str) -> Option<Vec<String>> {
+    let path = format!("{directory}/_signed_out.json");
+    if !crate::services::files::file(&path) { return None; }
+    let file = OpenOptions::new().read(true).custom_flags(0x20000 | 0x800).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 1024 { return None; }
+    let mut data = String::new();
+    file.take(1025).read_to_string(&mut data).ok()?;
+    Some(parse(&data))
+}
+
+fn save(directory: &str, names: &[String]) -> bool {
+    if !crate::services::files::safe(directory, false) { return false; }
+    let path = format!("{directory}/_signed_out.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        _ => return false,
+    }
+    let data = Json::List(names.iter().map(|v| Json::string(v)).collect()).stringify();
+    let tmp = format!("{directory}/_signed_out-{}.tmp", std::process::id());
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return false };
+    let ok = file.write_all(data.as_bytes()).is_ok() && file.sync_all().is_ok() &&
+        fs::rename(&tmp, path).is_ok() && File::open(directory).and_then(|f| f.sync_all()).is_ok();
+    if !ok { let _ = fs::remove_file(tmp); }
+    ok
+}
+
+impl Marks {
+    pub fn open(&mut self, config: &Json) {
+        let id = config.get("runner_id").text();
+        if std::env::args().nth(1).as_deref() != Some("run") || !crate::engine::safe(id) ||
+            std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" { return; }
+        self.directory = format!("state-{id}");
+        self.labels = read(&self.directory).unwrap_or_default();
+    }
+
+    pub fn has(&self, name: &str) -> bool { self.labels.iter().any(|r| r == name) }
+
+    pub fn set(&mut self, name: &str, signed_out: bool) -> bool {
+        if !runtime(name) { return false; }
+        if self.has(name) == signed_out { return true; }
+        let mut updated = self.labels.clone();
+        if signed_out {
+            updated.push(name.to_string());
+            updated.sort();
+        } else {
+            updated.retain(|v| v != name);
+        }
+        if !self.directory.is_empty() && !save(&self.directory, &updated) { return false; }
+        self.labels = updated;
+        true
+    }
+}
+
+#[test]
+fn signout_labels_are_scoped_and_validated() {
+    assert!(parse("bad").is_empty());
+    assert!(parse(r#"["codex",false]"#).is_empty());
+    assert_eq!(parse(r#"["codex","codex"]"#).len(), 1);
+    let mut marks = Marks::default();
+    assert!(marks.set("claude", true) && marks.set("pi", true));
+    assert!(marks.set("pi", false) && !marks.has("pi") && marks.has("claude"));
+}

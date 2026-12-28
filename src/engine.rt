@@ -12,6 +12,7 @@ mod goals;
 mod voice;
 mod material;
 mod diagnostics;
+mod faults;
 mod negotiation;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
@@ -71,6 +72,7 @@ struct Engine {
     published: Json,
     negotiation: negotiation::Negotiation,
     diagnostics: diagnostics::Queue,
+    faults: faults::HealthLog,
     watches: crate::afterwatch::Watches,
     health: crate::health::Health,
     page: Json,
@@ -133,6 +135,7 @@ impl Engine {
             body.set("profiles", self.config.get("account_profiles").clone());
         }
         let mut readiness = services::readiness(&self.config, &self.assignments);
+        self.faults.report(&mut readiness);
         self.disk_maintenance.report(&self.config, &mut readiness);
         body.set("readiness", readiness);
         body.set("compute_running", self.services.running());
@@ -144,6 +147,10 @@ impl Engine {
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
         self.negotiation.begin(body, now);
         self.post_heartbeat(now);
+        if let Some(payload) = self.faults.drain(&self.directory, now) {
+            let call = self.hub.send("runners/errors", "", &payload);
+            schedule(&mut self.requests, "faults", "", call, now);
+        }
         self.beat = now + if self.events.live() { 60_000 } else { 10_000 };
     }
 
@@ -300,7 +307,11 @@ impl Engine {
             reply.body = Json::new();
         }
         let body = &reply.body;
+        if !reply.ok() && !matches!(r.purpose, "faults" | "inputs") {
+            self.faults.failed(r.purpose, reply.status);
+        }
         match r.purpose {
+            "faults" => {}
             "heartbeat" if reply.ok() => {
                 let mut grants = Json::new();
                 for key in ["voice_inputs_v1", "relay_hints_v1"] {
@@ -579,7 +590,7 @@ impl Engine {
                     w.stream.submit(&self.hub, &w.aid, s.get("lost").flag());
                     if w.completion.get("outcome").text() == "completed" &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
-                        self.services.completed(&self.config, &w.attempt);
+                        self.services.completed(&self.config, &w.attempt, &w.cwd)?;
                     }
                     self.services.account_end(&w.aid, park, now);
                     self.lifecycle.apply(&finished);
@@ -607,10 +618,13 @@ impl Engine {
             if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
             w.upload(&self.hub, &mut self.load, now * 1000);
             if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
-            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") &&
-                !crate::services::pending_under(&self.config, &w.cwd) {
-                worktrees::clear_personal(&self.config, &w.bot,
-                    worktrees::room(&w.attempt), &w.aid)?;
+            if w.exited && w.outbox.closed() && w.cwd.starts_with(".rattle-personal/") {
+                let room = worktrees::room(&w.attempt);
+                if crate::services::pending_under(&self.config, &w.cwd) {
+                    self.services.defer_personal(&w.cwd, &w.bot, room, &w.aid);
+                } else {
+                    worktrees::clear_personal(&self.config, &w.bot, room, &w.aid)?;
+                }
             }
         }
         let before = self.workers.len();
@@ -660,9 +674,16 @@ impl Engine {
                     w.completion.set("outcome", Json::string("completed"));
                     continue;
                 }
+                w.outbox.begin_drain();
                 if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
             }
         }
+        // Flush every owner, including when another owner's journal failed.
+        let mut saved = true;
+        for worker in &mut self.workers {
+            if !worker.outbox.end_drain() || worker.outbox.failed() { saved = false; }
+        }
+        if !saved { return Err("cannot persist provider output".to_string()); }
         Ok(())
     }
 }
@@ -709,6 +730,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         .map_err(|_| "cannot open runner lock".to_string())?;
     lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
     let mut config = crate::cli::locked(path, id)?;
+    faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
     worktrees::sweep_personal(&config)?;
     let _flight = crate::flight::begin(&directory);
@@ -719,9 +741,13 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     // settles. The updater observes claimed/running throughout reconciliation.
     // A failed read still permits replay. Admission waits for a valid list.
     let initial = hub.blocking("runners/assignments", "");
+    let mut faults = faults::HealthLog::default();
     let assignments = if initial.ok() && matches!(initial.body, Json::List(_)) {
         initial.body
-    } else { Json::Null };
+    } else {
+        faults.failed("assignments", if initial.ok() { 400 } else { initial.status });
+        Json::Null
+    };
     let mut workers = Vec::new();
     for aid in recovery {
         if !crate::state::refresh(&directory, &aid)? { continue; }
@@ -743,6 +769,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),
         diagnostics: diagnostics::Queue::new(),
+        faults,
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         load: delivery::Load::new(), claim: None, lanes: true, places: false,
         ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,

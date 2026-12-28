@@ -12,19 +12,22 @@ pub fn objective(raw: &str) -> String {
 }
 
 pub fn human(value: &Json) -> Json {
-    if let Some(shorter) = value.text().strip_suffix(CLAUSE) {
+    let legacy = "Also done for now: the only work left is waiting on someone or something else (an answer, a review or merge, another bot, a deploy, a set time) and the last message says \"Waiting on: <what>\". Don't poll for it: a reply, a task answer, a watcher or a routine wakes the bot.";
+    if let Some(shorter) = value.text().strip_suffix(CLAUSE).or_else(|| value.text().strip_suffix(legacy)) {
         Json::string(shorter.trim_end())
     } else { value.clone() }
 }
 
 pub fn waiting(raw: &str) -> String {
     for line in raw.lines() {
-        let line = line.trim().trim_matches(|c| matches!(c, '*' | '_' | '\'' | '"' | ' '));
-        if line.to_lowercase().starts_with("waiting on:") {
-            let what = line[11..].trim_matches(|c| matches!(c, '*' | '_' | '\'' | '"' | ' ' | '\\'));
-            if !what.is_empty() && !what.starts_with('<') {
-                return format!("Waiting on: {}", what.chars().take(300).collect::<String>());
-            }
+        let Some(i) = line.to_ascii_lowercase().find("waiting on:") else { continue };
+        let unescaped = line[i + 11..].replace("\\\"", "\"");
+        let phrase = if line[..i].ends_with('"') {
+            if let Some((left, _)) = unescaped.rsplit_once('"') { left } else { &unescaped }
+        } else { unescaped.as_str() };
+        let what = phrase.trim().trim_end_matches('\\').trim_matches(|c| matches!(c, '*' | '_' | '\'' | ' '));
+        if !what.is_empty() && !what.starts_with('<') {
+            return format!("Waiting on: {}", what.chars().take(300).collect::<String>());
         }
     }
     String::new()
@@ -47,6 +50,7 @@ pub fn request(a: &Json, prior: &Json) -> Json {
     if text(goal, "status") != "active" || gid.is_empty() || yes(refs.get("command")) { return req; }
     req.set("goal_id", Json::string(gid));
     req.set("revision", goal.get("updated_at").clone());
+    req.set("expected", goal.get("objective").clone());
     let stamp = format!("{}@{}", gid, text(goal, "updated_at"));
     if gid == task && stamp.as_str() != prior.text() {
         req.set("action", Json::string("task"));
@@ -54,6 +58,17 @@ pub fn request(a: &Json, prior: &Json) -> Json {
         req.set("stamp", Json::Text(stamp));
     } else { req.set("action", Json::string("continue")); }
     req
+}
+
+#[test]
+fn waiting_lines() {
+    assert_eq!(waiting("done\n\nWaiting on: **Ana's review**"), "Waiting on: Ana's review");
+    assert_eq!(waiting(r#"the bot said \"Waiting on: the deploy\" so"#), "Waiting on: the deploy");
+    assert_eq!(waiting("Waiting on: <what>"), "");
+    assert_eq!(waiting("日 \"WAITING ON: CI\" later"), "Waiting on: CI");
+    assert_eq!(human(&Json::Text(objective("ship"))).text(), "ship");
+    let long = "x".repeat(3990);
+    assert_eq!(objective(&long), long);
 }
 
 pub fn claude(f: &Json) -> Option<Json> {

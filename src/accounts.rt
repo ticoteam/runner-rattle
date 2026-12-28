@@ -1,6 +1,7 @@
 // Synthetic account relay. Only a fixture can opt into the service, and a
 // successful child exit still requires an explicit verified status frame.
 mod report;
+mod marks;
 mod credits;
 pub(crate) use report::stamp;
 mod plans;
@@ -135,6 +136,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Accounts {
+    marks: marks::Marks,
     enabled: bool,
     now: u64,
     epoch: u64,
@@ -161,6 +163,7 @@ impl Accounts {
     pub fn initialize(&mut self, config: &Json) {
         if self.enabled || !config.get("synthetic_accounts").flag() { return; }
         self.enabled = true;
+        self.marks.open(config);
         self.epoch = config.get("fixture_epoch_s").number();
         self.primary = config.get("default_profile").text().to_string();
         for (kind, probe) in config.get("runtimes").fields() {
@@ -175,7 +178,8 @@ impl Accounts {
     fn observe(&mut self, kind: &str, name: &str, fixture: &Json) {
         let i = self.ensure(kind, name);
         let row = &mut self.rows[i];
-        row.signed = fixture.get("authenticated").text() == "ready" || fixture.get("verified").flag();
+        row.signed = (!name.is_empty() || !self.marks.has(kind)) &&
+            (fixture.get("authenticated").text() == "ready" || fixture.get("verified").flag());
         row.account = report::account(kind, fixture);
         row.usage = report::windows(fixture, self.epoch.saturating_add(self.now / 1000));
         self.changed = true;
@@ -330,6 +334,7 @@ impl Accounts {
             }
             let mut values = row.project(now);
             if row.profile.is_empty() {
+                global.set("signed_out", Json::Flag(self.marks.has(&row.runtime)));
                 for field in ["account", "weekly", "five_hour", "authenticated"] { global.remove(field); }
                 for (key, value) in values.fields() { global.set(key, value.clone()); }
             } else {

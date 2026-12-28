@@ -89,6 +89,21 @@ The coordinator reported a clean hosted diagnostic at `8c20ea7` with the new adm
 
 At 13:17 UTC I added four supervised refusal cases to `side.py`. A pre-start 401 has no acknowledged start. A managed policy failure on a fallback preserves the spent primary login's limit. Another case leaves a third provider available after two segments have already charged tokens. The fixture records every launched provider to detect an unwanted third invocation.
 
+[Diagnostic run 52303162760](https://github.com/ticoteam/runner-rattle/actions/runs/52303162760) passed the ACP receipt and session recovery cases on `43c8758`. These checks exercise the shared Rust syntax subset. They give no evidence of a native checked Rattle build.
+
+At 13:26 UTC I traced `execute.rs:288–346`, `execute/turn.rs:495–515,748–798` and `hosts/mod.rs:1464–1472,1547–1549`. The local journal is updated before a changed confirmation is sent to the loopback hub. A failed advisory update does not lose that receipt. The next attempt can name the saved thread. A release job can keep a first thread, and a one-off job leaves its existing conversation alone. Only Claude uses native fork arguments.
+
+| Synthetic case in `tests/providers/threads.py` | Assertions |
+| --- | --- |
+| changed, decline, afterdecline | Exact order of start, changed confirmation and completion, the idempotency key, ignored late confirmation, failed update, next resume |
+| same, silent | Suppress duplicate or absent confirmation |
+| freshfirst, freshonce, forkfirst, forkonce, nofork | Preserve existing receipt, persist the first, inspect Claude arguments, start fresh on Pi |
+| replace, unconfirmed | Name the old ID until Codex confirms its replacement, preserve it after refusal |
+| review, compact | Send only the native request on a command turn, including with automatic compaction configured |
+| unsupported, supported, managed | Fall back to a plain task prompt on declined goal setup, retry the objective on a later turn, suppress any second start after policy rejection |
+
+At 13:32 UTC I changed the native command and goal paths after reading `execute.rs:890–966`, `hosts/native.rs`, `hosts/codex.rs:2498–2535,2675–2721` and `drive.rs:580–611`. An explicit compact command ends on RPC acceptance. Automatic pre-turn compaction still waits for the completion event. A refused task goal setup can send the plain prompt, including when a model limitation caused the refusal. To avoid resending work, this implementation limits the fallback to rejection of the goal setup RPC before prompt delivery. The pinned launcher also catches errors in the following turn start. `native_controls` covers twelve protocol cases. `goal_clear` covers asynchronous verification of an unversioned clear, superseding updates, absent and changed objectives, failures, interruption and timeout.
+
 ### Remaining gaps
 
 The host only models synthetic settings. Unverified areas include version-dependent switches, live identity and credential handling, MCP grant rotation, dynamic model catalogs and gateway configuration, process isolation and transcript fingerprint checks, full crash cleanup, resource limits, recovery classification for complex shell syntax, compaction race ordering and stale RPCs lacking IDs. Request usage covers replayed cache reporting. Loading real prior balances, reconciling interleaved subagent requests and the third-provider stop under a live failure remain open. Auth and quota handling cover selected structured errors, with incomplete retry, reset and capacity heuristics. The supervisor must prevent stale children from feeding a newer allocation. The guard contracts alone do not establish overall protocol safety or liveness.

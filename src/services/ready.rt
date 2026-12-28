@@ -272,6 +272,9 @@ fn report(config: &Json, assignment: &Json) -> Json {
     } else if !status.get("data_problem").text().is_empty() {
         row.set("data_problem", status.get("data_problem").clone());
         problems.push(status.get("data_problem").clone());
+    } else if profile.is_empty() && status.get("signed_out").flag() {
+        auth = "missing";
+        problems.push(Json::string("Runtime sign-in is not ready"));
     } else if auth == "rejected" || config.get("rejected").get(bot).flag() ||
         (runtime == "pi" && profile.is_empty() && config.get("account_rejections").get(bot).flag()) {
         auth = "failed";

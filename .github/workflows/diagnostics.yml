@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [core, wire]
+        lane: [core, admission, storage, wire]
     if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
     runs-on: ubuntu-24.04
     steps:
@@ -35,7 +35,9 @@ jobs:
           PACE_CONTROL: ${{ contains(github.event.head_commit.message, '[pace-check]') }}
         run: bash ci/dialect.sh
       - name: Verify phase accounting and expected failure capture
-        if: always() && matrix.lane == 'core'
+        if: always()
+        env:
+          DIALECT_LANE: ${{ matrix.lane }}
         run: python3 ci/check_resources.py
       - name: Reject skipped, incomplete, failed or duplicate study rounds
         if: always() && matrix.lane == 'core'

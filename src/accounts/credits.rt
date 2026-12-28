@@ -2,6 +2,17 @@
 //! remain local. All comparisons use UTC seconds on the 1970–2099 clock.
 use super::{Json, report::{ordinary, stamp}};
 
+#[test]
+fn iso_clock_offsets() {
+    let t = 1_760_000_000;
+    assert_eq!(stamp(t).as_deref(), Some("2025-10-09T08:53:20+00:00"));
+    for s in ["2025-10-09T08:53:20Z", "2025-10-09T10:53:20+02:00", "2025-10-09T05:23:20-03:30"] {
+        assert_eq!(timestamp(s), Some(t));
+    }
+    assert_eq!(timestamp("2024-02-29T00:00:00Z"), Some(1709164800));
+    assert_eq!(timestamp("2025-02-29T00:00:00Z"), None);
+}
+
 fn timestamp(value: &str) -> Option<u64> {
     if !value.is_ascii() || value.len() < 20 || value.len() > 40 { return None; }
     for (i, byte) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {

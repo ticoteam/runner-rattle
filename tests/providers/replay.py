@@ -442,6 +442,164 @@ def native_goals(program, provider):
         compare(host.events[-1]["kind"], "turn_completed", "clear fallback")
 
 
+def claude_goal_log(program, case):
+    with fake(program, "claude", supervised=True, keep=True, synthetic_goal_log=True, thread_id="sample") as host:
+        log = host.folder / "fixture-goal-sample.ndjson"
+
+        def line(name, side=False):
+            return (json.dumps(dict(type="goal_status", uuid=name, isSidechain=side)) + "\n").encode()
+
+        def append(data):
+            with log.open("ab") as f:
+                f.write(data)
+            log.chmod(0o600)
+
+        def scan(t, expected):
+            host.send("tick", elapsed_ms=t)
+            compare([e["record"] for e in host.events if e["kind"] == "goal"], expected,
+                    "incremental transcript")
+
+        if case == "prior":
+            append(line("prior"))
+        host.send("turn", prompt="demo", goal=dict(action="continue", goal_id="case"))
+        scan(0, [])
+        if case == "symlink":
+            other = host.folder / "other"
+            other.write_bytes(line("linked"))
+            other.chmod(0o600)
+            log.symlink_to(other)
+            scan(500, [])
+            return
+        if case == "oversize":
+            append(b"x" * 262144 + line("suffix") + line("next"))
+            scan(500, [])
+            scan(1000, ["next"])
+            return
+        if case == "prior":
+            log.write_bytes(b"")
+            scan(500, [])
+            append(line("first"))
+            scan(1000, ["first"])
+            return
+        append(line("side", True) + b"not json\n" + line("a") + line("b")[:13])
+        scan(500, ["a"])
+        scan(1000, ["a"])
+        append(line("b")[13:] + line("c")[:4])
+        scan(1500, ["a", "b"])
+        append(line("c")[4:])
+        host.incoming(dict(type="result", result="done"))
+        scan(2000, ["a", "b", "c"])
+        check(any(e["kind"] == "turn_completed" for e in host.events), "final transcript read")
+
+
+def claude_held(program, case):
+    with fake(program, "claude", keep=True) as host:
+        host.send("turn", prompt="begin")
+        task = dict(task_type="local_agent", task_id="a")
+        if case in ("ambient", "awaited"):
+            task[case] = True
+        state = dict(type="system", subtype="background_tasks_changed")
+        host.incoming(dict(state, tasks=[task]))
+        host.incoming(dict(type="result", result="one"))
+        if case not in ("ambient", "awaited"):
+            check(not any(e["kind"] == "turn_completed" for e in host.events), "background hold")
+            if case == "follow":
+                host.send("steer", prompt="question")
+                compare(host.frames[-1]["priority"], "next", "followup during hold")
+                host.incoming(dict(type="result", result="two"))
+            host.incoming(dict(state, tasks=[]))
+        compare([e["text"] for e in host.events if e["kind"] == "message" and e.get("final")],
+                ["two" if case == "follow" else "one"], "settled answer")
+        compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "exactly one settlement")
+
+
+def claude_steer(program, case):
+    with fake(program, "claude", keep=True) as host:
+        host.send("turn", prompt="main")
+
+        def start(key, name, parent=None, **inputs):
+            block = dict(type="tool_use", id=key, name=name, input=inputs)
+            host.incoming(dict(type="assistant", parent_tool_use_id=parent, message=dict(content=[block])))
+
+        def done(key, launch=False):
+            msg = dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=key)]))
+            if launch:
+                msg["tool_use_result"] = dict(status="async_launched")
+            host.incoming(msg)
+
+        start("z", "Agent")
+        start("a", "Task")
+        start("shell", "Bash")
+        start("nested", "Agent", "z")
+        start("already", "Agent", run_in_background=True)
+        start("past", "Agent")
+        done("past")
+        host.incoming(dict(type="system", subtype="task_started", task_id="child", tool_use_id="z"))
+        host.send("steer", prompt="follow")
+        moves = [f["request"]["tool_use_id"] for f in host.frames if f["type"] == "control_request"]
+        compare(moves, ["a", "z"], "top-level agents only")
+        compare(host.frames[-1]["priority"], "next", "steer last")
+        if case == "launch_first":
+            done("z", True)
+        host.incoming(dict(type="system", subtype="task_updated", task_id="child", patch=dict(is_backgrounded=True)))
+        if case != "launch_first":
+            done("z", case != "plain")
+        host.incoming(dict(type="system", subtype="task_notification", tool_use_id="already", status="completed"))
+        host.incoming(dict(type="result", result="ok"))
+        check(not any(e["kind"] == "turn_completed" for e in host.events), "agent ended too soon")
+        end = dict(type="system", subtype="task_notification", task_id="child", status="failed")
+        if case != "task_id":
+            end["tool_use_id"] = "z"
+        host.incoming(end)
+        rows = [e for e in host.events if e.get("item_id") == "z" and e["kind"] == "tool"]
+        compare([e["status"] for e in rows], ["started", "backgrounded", "failed"], "agent status")
+        compare(rows[-1]["subagent"]["status"], "failed", "failed background task")
+        check(any(e["kind"] == "turn_completed" for e in host.events), "held after notification")
+
+
+def goal_clear(program, case):
+    with fake(program, "codex") as host:
+        host.send("turn", prompt="demo", goal=dict(action="continue", expected="objective"))
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="demo"))
+        host.ack("turn/start", turn=dict(id="first"))
+        host.incoming(dict(method="turn/started", params=dict(threadId="demo", turn=dict(id="first"))))
+        clear = dict(method="thread/goal/cleared", params=dict(threadId="demo"))
+        if case == "interrupted":
+            host.send("interrupt")
+        host.incoming(clear)
+        if case == "interrupted":
+            check(not any(f.get("method") == "thread/goal/get" for f in host.frames), "query after interruption")
+            return
+        check(not any(e["kind"] == "goal" for e in host.events), "unverified clear")
+        request = host.frames[-1]
+        compare(request["method"], "thread/goal/get", "verify native goal")
+        compare(request["params"], dict(threadId="demo"), "goal scope")
+        compare(host.incoming(clear), [], "duplicate clear")
+        goal = dict(objective="objective", status=case)
+        if case == "changed":
+            goal = dict(objective="another task", status="active")
+        if case == "absent":
+            goal = None
+        if case == "race":
+            host.incoming(dict(method="thread/goal/updated", params=dict(
+                threadId="demo", goal=dict(objective="objective", status="complete"))))
+            goal = None
+        if case == "timeout":
+            host.send("tick", elapsed_ms=120000)
+        elif case == "error":
+            host.incoming(dict(id=request["id"], error=dict(message="fixture error")))
+        else:
+            host.ack("thread/goal/get", goal=goal)
+        if case in ("timeout", "error", "unknown"):
+            compare(host.events[-1]["kind"], "turn_failed", "failed verification")
+            return
+        statuses = [e["status"] for e in host.events if e["kind"] == "goal"]
+        compare(statuses, [{"active": "active", "blocked": "paused", "changed": "stopped",
+                            "absent": "cleared", "race": "met", "usageLimited": "stopped"}[case]],
+                "reconciled native status")
+
+
 def native_controls(program, case):
     if case in ("antigravity", "pi"):
         with fake(program, case) as host:
@@ -459,17 +617,19 @@ def native_controls(program, case):
     commands = {"custom": "/review only staged files", "compact": " /compact keep notes ",
                 "ordinary": "/review", "unknown": "/model test"}
     with fake(program, "codex") as host:
-        if case in ("unsupported", "managed"):
+        if case in ("unsupported", "managed", "other_refusal"):
             host.send("turn", prompt="ordinary task", goal=dict(action="task", objective="demo"))
         else:
             host.send("turn", prompt=commands.get(case, "/review"), command=case != "ordinary")
         host.ack("initialize")
         host.ack("thread/start", thread=dict(id="demo"))
         frame = host.frames[-1]
-        if case in ("unsupported", "managed"):
+        if case in ("unsupported", "managed", "other_refusal"):
             compare(frame["method"], "thread/goal/set", "task objective")
             error = "unsupported operation" if case == "unsupported" else (
                 "invalid value for `sandbox_mode`: `WorkspaceWrite { roots: [marker] }` is not in the allowed set [ReadOnly]")
+            if case == "other_refusal":
+                error = "goal mode unavailable for the selected model"
             host.incoming(dict(id=frame["id"], error=dict(message=error)))
             if case == "managed":
                 check(not any(r["method"] == "turn/start" for r in host.frames), "policy retried")
@@ -969,9 +1129,15 @@ def main(program, fixtures=None):
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
+    cases += [("claude/goal_log/" + k, claude_goal_log, k) for k in ("partial", "prior", "oversize", "symlink")]
+    cases += [("claude/steer/" + k, claude_steer, k) for k in ("launch_first", "update_first", "plain", "task_id")]
+    cases += [("claude/held/" + k, claude_held, k) for k in ("ambient", "awaited", "follow", "ordinary")]
     cases += [("native_controls/" + k, native_controls, k) for k in
               ("antigravity", "pi", "pi_command", "custom", "compact", "ordinary", "unknown", "unsupported",
-               "managed", "review", "missing")]
+               "managed", "review", "missing", "other_refusal")]
+    cases += [("goal_clear/" + k, goal_clear, k) for k in
+              ("active", "blocked", "changed", "absent", "race", "usageLimited", "interrupted",
+               "error", "unknown", "timeout")]
     cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
     cases += [("codex/compact/" + k, codex_compact, k) for k in
               ("early", "item", "interrupted", "timeout", "exit")]

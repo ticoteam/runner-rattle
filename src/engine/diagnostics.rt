@@ -12,6 +12,7 @@ std::thread_local! {
 pub struct Capture {
     masks: Vec<String>,
     open: Json,
+    tasks: Json,
 }
 
 fn rendered(value: &Json) -> String {
@@ -26,13 +27,15 @@ fn rendered(value: &Json) -> String {
 impl Capture {
     pub fn new(a: &Json) -> Capture {
         let masks = a.get("redact_values").list().iter().map(|v| v.text().to_string()).collect();
-        Capture { masks, open: Json::new() }
+        Capture { masks, open: Json::new(), tasks: Json::new() }
     }
 
     fn begin(&mut self, id: &str, name: &str, args: &Json, values: &[String]) {
         if id.is_empty() || self.open.fields().len() >= 128 { return; }
         let body = args.get("command").text();
-        let command = if body.is_empty() { args.stringify() } else { body.to_string() };
+        let command = if matches!(name, "Agent" | "Task") || name.starts_with("mcp__") {
+            String::new()
+        } else if body.is_empty() { args.stringify() } else { body.to_string() };
         let entry = tool(id, name, &command, "", &Json::Null, values);
         self.open.set(id, entry);
     }
@@ -53,6 +56,9 @@ impl Capture {
                         "tool_use" => self.begin(part.get("id").text(), part.get("name").text(), part.get("input"), values),
                         "tool_result" => {
                             let failed = part.get("is_error").flag();
+                            let id = part.get("tool_use_id").text();
+                            if !failed && (frame.get("tool_use_result").get("status").text() == "async_launched" ||
+                                self.tasks.fields().iter().any(|(_, call)| call.text() == id)) { continue; }
                             if let Some(row) = self.end(part.get("tool_use_id").text(), failed,
                                 rendered(part.get("content")), part.get("exit_code"), values) {
                                 rows.push(row);
@@ -60,6 +66,24 @@ impl Capture {
                         }
                         _ => {}
                     }
+                }
+            }
+            "system" if frame.get("subtype").text() == "task_started" => {
+                let task = frame.get("task_id").text();
+                let call = frame.get("tool_use_id");
+                if !task.is_empty() && self.open.has(call.text()) && self.tasks.fields().len() < 128 {
+                    self.tasks.set(task, call.clone());
+                }
+            }
+            "system" if frame.get("subtype").text() == "task_notification" => {
+                let task = frame.get("task_id").text();
+                let mut id = frame.get("tool_use_id").text().to_string();
+                if id.is_empty() { id = self.tasks.get(task).text().to_string(); }
+                self.tasks.remove(task);
+                let failed = matches!(frame.get("status").text(), "failed" | "error");
+                if self.open.has(&id) {
+                    if let Some(row) = self.end(&id, failed, frame.get("summary").text().to_string(),
+                        &Json::Null, values) { rows.push(row); }
                 }
             }
             "tool_execution_start" => self.begin(frame.get("toolCallId").text(),
@@ -96,6 +120,27 @@ impl Capture {
         }
         rows
     }
+}
+
+#[test]
+fn background_failure_gets_the_declared_task_without_its_prompt() {
+    let mut capture = Capture::new(&Json::Null);
+    let masks = vec!["fixture-mask".to_string()];
+    for line in [
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c","name":"Agent","input":{"prompt":"fixture work"}}]}}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"c"}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}"#,
+    ] {
+        assert!(capture.inspect(&Json::parse(line).unwrap(), &masks).is_empty());
+    }
+    let frame = Json::parse(r#"{"type":"system","subtype":"task_notification","status":"failed","task_id":"a","summary":"fixture-mask"}"#).unwrap();
+    let rows = capture.inspect(&frame, &masks);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("item_id").text(), "c");
+    assert_eq!(rows[0].get("tool").text(), "Agent");
+    assert_eq!(rows[0].get("command").text(), "");
+    assert!(!rows[0].stringify().contains("fixture"));
+    assert!(capture.inspect(&frame, &masks).is_empty());
 }
 
 impl Worker {

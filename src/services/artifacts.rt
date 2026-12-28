@@ -239,6 +239,8 @@ fn endpoint(row: &Json) -> String {
 
 #[derive(Default)]
 pub struct Outbox {
+    deferred: Vec<(String, String, String, String)>,
+    cleanup_due: u64,
     intake: intake::Intake,
     directory: String,
     mirror: Option<storage::Mirror>,
@@ -250,6 +252,40 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    pub fn defer(&mut self, root: &str, bot: &str, room: &str, aid: &str) {
+        if self.deferred.iter().any(|(path, _, _, id)| path == root && id == aid) { return; }
+        self.deferred.push((root.to_string(), bot.to_string(), room.to_string(), aid.to_string()));
+    }
+
+    pub fn cleanup(&mut self, config: &Json, now: u64) {
+        if self.deferred.is_empty() || now < self.cleanup_due { return; }
+        self.cleanup_due = now.saturating_add(100);
+        let (root, bot, room, aid) = self.deferred.remove(0);
+        if pending_under(config, &root) {
+            self.deferred.push((root, bot, room, aid));
+        } else {
+            // The worktree lock protects the final owner and inode check.
+            // A replacement belongs to another attempt and must be kept.
+            let _ = crate::worktrees::clear_personal(config, &bot, &room, &aid);
+        }
+    }
+
+    fn recover_rooms(&mut self, config: &Json) {
+        let prefix = format!(".rattle-personal/{}/", config.get("runner_id").text());
+        let mut rooms = Vec::new();
+        let intake = intake::requests(&self.directory).unwrap_or_default();
+        for row in intake.iter().chain(self.records.iter().filter(|r|
+            matches!(r.get("phase").text(), "date" | "upload" | "report"))) {
+            let root = row.get("root").text();
+            let Some(pair) = root.strip_prefix(prefix.as_str()) else { continue };
+            let Some((bot, room)) = pair.split_once('/') else { continue };
+            if bot != row.get("bot").text() || room.contains('/') { continue; }
+            let aid = row.get(if row.has("attempt") { "attempt" } else { "id" }).text();
+            if safe(aid) { rooms.push((root.to_string(), bot.to_string(), room.to_string(), aid.to_string())); }
+        }
+        for (root, bot, room, aid) in rooms { self.defer(&root, &bot, &room, &aid); }
+    }
+
     fn load(&mut self, config: &Json) -> bool {
         if !self.directory.is_empty() { return !self.blocked && config.get("synthetic_files").flag(); }
         if !self.read(config) { return false; }
@@ -279,6 +315,7 @@ impl Outbox {
             } else { self.records.push(row); }
         }
         self.mirror = Some(storage::Mirror::default());
+        self.recover_rooms(config);
         self.blocked = false;
         if !self.records.is_empty() { self.save(); }
         !self.blocked
@@ -335,15 +372,22 @@ impl Outbox {
         }
     }
 
-    pub fn completed(&mut self, config: &Json, attempt: &Json) {
-        let bot = attempt.get("bot").text();
+    pub fn completed(&mut self, config: &Json, attempt: &Json, cwd: &str) -> Result<(), String> {
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let aid = attempt.get("id").text();
-        if !safe(bot) || !safe(aid) || matches!(attempt.get("make_page").get("task"), Json::Object(_)) ||
-            !self.load(config) { return; }
-        let root = files::repo(config, bot);
+        if !config.get("synthetic_files").flag() || !safe(bot) || !safe(aid) ||
+            matches!(attempt.get("make_page").get("task"), Json::Object(_)) { return Ok(()); }
+        // An unmapped ordinary turn may run in projects_dir. Only publish
+        // from the bot's own inferred directory in that case.
+        let root = if attempt.get("personal").flag() || config.get("repos").has(bot) {
+            cwd.to_string()
+        } else { files::repo(config, bot) };
         if root == "." || !files::safe(&root, false) ||
-            fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_ok() { return; }
-        self.intake.enqueue(&self.directory, &root, attempt);
+            fs::symlink_metadata(format!("{root}/.tico-make-page-attempt")).is_ok() { return Ok(()); }
+        if !self.load(config) || !self.intake.enqueue(&self.directory, &root, attempt) {
+            return Err("cannot journal publication scan".to_string());
+        }
+        Ok(())
     }
 
     fn answer(&mut self, reply: Reply, now: u64) {

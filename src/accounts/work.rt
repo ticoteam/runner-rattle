@@ -198,6 +198,22 @@ impl Accounts {
             if job.stage == "new" {
                 if closed { job.stage = "done"; continue; }
                 if available == 0 { continue; }
+                if job.kind == "sign_out" && job.profile.is_empty() {
+                    if !self.marks.set(&job.runtime, true) {
+                        job.stage = "report";
+                        continue;
+                    }
+                    // An old refresh cannot undo a sign-out, even when the
+                    // child has not yet acknowledged it.
+                    let row = &mut self.rows[job.owner];
+                    row.generation += 1;
+                    job.generation = row.generation;
+                    row.signed = false;
+                    row.account = Json::Null;
+                    row.usage = Json::Null;
+                    row.rejected_until = 0;
+                    self.changed = true;
+                }
                 available -= 1;
                 let limit = if job.kind == "sign_out" { 60_000 } else if job.login() { 900_000 } else { 15_000 };
                 job.until = now.saturating_add(limit);
@@ -227,6 +243,9 @@ impl Accounts {
                             entry.usage = Json::Null;
                         }
                         self.changed = true;
+                    } else if job.login() && job.profile.is_empty() && job.kind != "sign_out" &&
+                        !self.marks.set(&job.runtime, false) {
+                        job.verified = false;
                     } else if job.login() {
                         let entry = &mut self.rows[job.owner];
                         entry.generation += 1;
@@ -235,6 +254,9 @@ impl Accounts {
                         entry.account = if entry.signed { job.account.clone() } else { Json::Null };
                         entry.usage = Json::Null;
                         entry.rejected_until = 0;
+                        if entry.signed && entry.runtime == "pi" && entry.profile.is_empty() {
+                            self.rejected.clear();
+                        }
                         self.changed = true;
                     } else if job.kind == "refresh" && job.subscription.is_empty() &&
                         job.result.get("state").text() == "succeeded" {
