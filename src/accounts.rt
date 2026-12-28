@@ -603,6 +603,7 @@ pub fn request(input: &Json) -> Json {
             "limit" => {
                 let mut reply = event.get("completion").clone();
                 accounts.limits(event.get("attempt"), &mut reply, now);
+                crate::providers::failure::negotiate(event.get("attempt"), None, &mut reply);
                 actions.push(reply);
             }
             "select" => {

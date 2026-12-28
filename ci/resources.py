@@ -25,6 +25,11 @@ def run(label, command, *, stdout=None):
     elapsed = (time.perf_counter_ns() - start) / 1e9
     proc.returncode = os.waitstatus_to_exitcode(status)
     row = metrics(usage, elapsed)
+    # Only the public test entry point. Never serialize arguments or cwd.
+    if len(command) >= 2 and isinstance(command[1], str):
+        entry = Path(command[1])
+        if entry.parts[:1] == ("tests",) and ".." not in entry.parts and entry.suffix in (".py", ".sh"):
+            row["fixture"] = entry.as_posix()
     row.update(phase=label, exit_code=proc.returncode, revision=os.environ["GITHUB_SHA"],
                run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                architecture=platform.machine(), cores=os.cpu_count(),

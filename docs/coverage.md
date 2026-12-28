@@ -61,3 +61,20 @@ Use one ledger row for each [pinned execution test](https://github.com/ticoteam/
 ## D82 inventory checkpoint
 
 [8304079](https://github.com/ticoteam/runner-rattle/actions/runs/52350682410) counted 1,561 reference tests. There are 1,296 partial fixture links, 256 individual gaps within mapped areas, six gaps without a module mapping and three fresh-install exclusions. No checked pass count is inferred. The six unmapped cases cover pending-bot credential migration, reference resolution, TLS fallback, a Docker cleanup path, a repeated-checkout benchmark and panic propagation. These remain open. The detailed per-test reasons, pinned links and candidate modules are in the reference-inventory artifact.
+
+## Hosted execution records
+
+The checked job now joins its pinned inventory with process exit records
+from the same revision and run. See `fixture-evidence.jsonl` and
+`fixture-summary.json` in the resources-checked artifact. Each reference
+row retains its original scope and an independent result for each binary.
+A passing fixture means every observed invocation of that script succeeded.
+Several references can point to one invocation. Counts are reference rows,
+not independently proven assertions. An imported module without a direct
+invocation and a unit test inside the compiled crate have no direct
+script record. A skipped stage supplies no successes.
+
+Accounts, lifecycle and service scripts now record nested process costs
+and keep running independent cases after an earlier failure. Their parent
+measurements already include those children. Do not sum parent and child
+rows. The job remains red after any failure.

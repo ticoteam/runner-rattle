@@ -128,6 +128,11 @@ jobs:
       - name: Exercise the optimized application
         if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
         run: bash ci/checked.sh optimized-suite
+      - name: Link the pinned inventory to observed fixture outcomes
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          python3 ci/resources.py inventory python3 ci/inventory.py reference/runner-rs
+          python3 ci/resources.py evidence python3 ci/fixture_evidence.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
