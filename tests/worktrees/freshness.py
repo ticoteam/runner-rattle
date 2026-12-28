@@ -48,6 +48,7 @@ PI = SEEN + r'''
 for line in sys.stdin:
     if json.loads(line).get("type") == "prompt":
         record()
+        (root / ("prompt-" + plan["name"])).write_text(json.loads(line)["message"])
         print(json.dumps(dict(type="message_end", message=dict(role="assistant", content="ok"))), flush=True)
         print(json.dumps(dict(type="agent_settled")), flush=True)
 '''
@@ -189,13 +190,17 @@ class Fixture:
         self.hub.events.put((dict(kind=kind, bots=list(bots)), sent))
         assert sent.wait(5)
 
-    def turn(self, name, bot, generation, expected, write=False, actor="human:fixture"):
+    def turn(self, name, bot, generation, expected, write=False, actor="human:fixture", shared=False):
         """Run one turn alone. Return the files its child found at the start."""
         self.markers[name] = expected
         (self.root / "plan.json").write_text(json.dumps(dict(name=name, folder="bot-" + bot, write=write)))
+        config = dict(runtime=self.runtime)
+        if shared:
+            config["shared"] = True
         self.hub.requested = dict(
             id=name, bot=bot, lane="main", generation=generation, lease_seconds=90, prompt="fixture",
-            config=dict(runtime=self.runtime), conversation=dict(id="c-" + name, kind="chat", room_key="chat:" + name),
+            config=config,
+            conversation=dict(id="c-" + name, kind="chat", room_key="chat:" + name),
             message=dict(id="request-" + name, body="fixture", from_actor=actor))
         self.notify("work", bot)
         wait(lambda: name in self.hub.done, lambda: (name, self.proc.poll(), self.hub.done))
@@ -461,10 +466,45 @@ def slow(binary):
     print("slow local downloads beside the heartbeat, placement and failure answer passed")
 
 
+def divergence(binary):
+    leaf, source = "bot-demo", "source"
+    with Fixture(binary, "divergence", ["demo"], "pi", repos=dict(demo="projects/bot-demo"),
+                 bot_sources=dict(demo="projects/source"), synthetic_turn_fetch=True) as f:
+        seed = f.seed(source)
+        git(f.root, source, "clone", "-q", "--no-local", "--", ".", "../" + leaf)
+        git(f.root, leaf, "remote", "remove", "origin")
+        tree = f.root / "projects" / leaf
+        marker = tree / ".git/rattle-managed"
+        marker.write_text(f"projects/source\n{seed}\n")
+        for folder in (leaf, source):
+            (f.root / "projects" / folder / "AGENT.md").write_text(folder + "\n")
+            git(f.root, folder, "commit", "-qam", "synthetic-change-" + folder)
+        local, peer = f.revision(leaf), f.commit(source, "notes.md")
+        f.start()
+        wait(lambda: f.hub.bots, lambda: f.hub.bots)
+        for name in ("own", "shared"):
+            f.turn(name, "demo", name, FIRST, shared=name == "shared")
+            prompt = (f.root / ("prompt-" + name)).read_text()
+            if name == "own":
+                assert "checkout bot-demo has diverged" in prompt
+                assert "Local-only commits 1. Source-only commits 2. Both sides changed AGENT.md." in prompt
+                assert prompt.index("has diverged") < prompt.index("You are ")
+            else:
+                assert "has diverged" not in prompt
+            assert "synthetic-change-" not in prompt
+            assert f.revision(leaf) == local and f.revision(source) == peer
+            assert marker.read_text() == f"projects/source\n{seed}\n"
+            assert (tree / "AGENT.md").read_bytes() == b"bot-demo\n"
+            assert not (tree / "notes.md").exists()
+            assert not any((tree / ".git" / part).exists() for part in ("rebase-merge", "rebase-apply", "MERGE_HEAD"))
+    print("divergent owned checkout named in turn prompt and suppressed for shared turn")
+
+
 def exercise(binary):
     published(binary)
     busy(binary)
     dirty(binary)
+    divergence(binary)
     slow(binary)
 
 

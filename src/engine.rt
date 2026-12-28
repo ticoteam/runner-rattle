@@ -314,7 +314,7 @@ impl Engine {
             }
         }
         let fetch = if !disposable && self.workers.is_empty() && self.parked.is_empty() {
-            self.services.before_turn(&mut self.config, &self.assignments, &attempt, now)
+            self.services.before_turn(&mut self.config, &self.assignments, &mut attempt, now)
         } else { None };
         if matches!(fetch, Some((true, _))) { self.beat = now; }
         self.services.display(&self.config, &mut attempt);

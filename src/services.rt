@@ -161,7 +161,7 @@ impl Services {
     pub fn account_keepers(&mut self, parked: &Json) { self.accounts.keepers(parked); }
     pub fn hint(&mut self) { self.side.hinted = true; }
     pub fn pushed(&mut self, bots: Vec<String>) { self.fetches.pushed(bots); }
-    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64)
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &mut Json, now: u64)
         -> Option<(bool, &'static str)> {
         if self.jobs.closing || self.busy() || self.resident() != 0 { return None; }
         self.fetches.before_turn(config, assignments, attempt, now)

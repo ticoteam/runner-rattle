@@ -333,7 +333,7 @@ The supervisor supplies capped object reads, Git object writes via temporary inp
 
 For gittests.rs 2934 the managed worker records its claim time and requires a provider allocation. At completion the last successful desired answer controls `run_pushes`. For fixtures without update polling, the runner uses the configured or heartbeat features. When enabled it combines claim links with a fresh listing scoped to the bot and task. The listing wait is asynchronous and capped at three seconds. A failed listing still permits claimed paths. A ready registration, linked checkout and matching current branch are required. Only exact push records on the origin branch or a same-name upstream count. The runner omits empty results and journals the completion before delivery.
 
-The pending tests/worktrees/push_credits.py cases use real fixture pushes to a disposable bare peer, a separate clone, a sibling worktree, changed desired answers, duplicate paths and a lost completion receipt. A unit test covers the inclusive start and a future cutoff. Counts are capped at 1,000 per path with up to 128 distinct paths. This implementation reads Git's files backend with a 1 MiB limit per reflog. Other backends, older logs beyond that limit and unregistered checkouts are unsupported. Like the reference, the second-resolution branch log cannot identify a different writer pushing the same branch during the same second.
+The tests/worktrees/push_credits.py cases use real fixture pushes to a disposable bare peer, a separate clone, a sibling worktree, changed desired answers, duplicate paths and a lost completion receipt. A unit test covers the inclusive start and a future cutoff. Counts are capped at 1,000 per path with up to 128 distinct paths. This implementation reads Git's files backend with a 1 MiB limit per reflog. Other backends, older logs beyond that limit and unregistered checkouts are unsupported. Like the reference, the second-resolution branch log cannot identify a different writer pushing the same branch during the same second.
 
 ### Open task after a move
 
@@ -347,7 +347,7 @@ moved checkout. Pressure retries still require their separate closed-task
 authorization. Disk classification accepts the string when the snapshot
 identifies the current runner. Legacy boolean disk fixtures remain supported.
 
-The pending managed test in tests/worktrees/moved.py uses generated Git
+The managed test in tests/worktrees/moved.py uses generated Git
 worktrees and a loopback hub. It checks clean removal, refusal without local
 approval, an ordinary open task, a move naming the same runner, committed
 WIP storage and a conflicting backup. A closed local task has only an
@@ -355,3 +355,24 @@ ignored file. The runner never pushes these branches to an external
 repository. The WIP ref holds committed history only. Local drafts, including
 ignored content, prevent removal even after a successful backup. This
 preserves the original checkout in cases where the pin saves and removes it.
+
+The [28ceb1f storage diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52387324167/job/162042771090)
+passed both the moved-task cases and all eight push attribution cases.
+
+### Divergence on an owned checkout
+
+The follow-up to [gittests.rs 2130](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/gittests.rs#L2130)
+uses the previous local sync marker as a common ancestor. After a failed
+turn refresh, it compares up to 32 linear commits per side and removes
+their shared prefix. A turn-specific prompt names the bot checkout and
+the two remaining counts. It can identify a conflicting AGENT.md by
+comparing the three blob IDs. It omits commit text and machine paths.
+The managed fixture in tests/worktrees/freshness.py checks a one-versus-two
+divergence, a shared turn without the notice, untouched branch tips and
+an unchanged checkout. Execution is pending.
+
+This diagnostic applies to generated main-branch checkouts with a
+separate local source. It skips ambiguous ancestry, missing markers,
+shallow history and non-main turns. It does not merge, rebase, instruct
+the agent to push, or diagnose arbitrary conflicting files. A writer
+outside the checkout gates can still change the tips after inspection.

@@ -1,4 +1,5 @@
 {
+  "src/gittests.rs:2130": ["tests/worktrees/freshness.py","partial, bounded owned checkout divergence in managed Pi prompt, suppressed on shared turns"],
   "src/gittests.rs:2043": ["tests/worktrees/call_memory.py","main lane disjoint note appends in a sealed pair, no task rebase"],
   "src/gittests.rs:2934": ["tests/worktrees/push_credits.py","managed push attribution on registered branches, files reflogs and lost receipt"],
   "src/gittests.rs:1681": ["tests/worktrees/freshness.py","partial, opted-in idle fast-forward preserves unrelated unstaged text, no divergent merge"],

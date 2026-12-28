@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
 mod download;
+mod divergence;
 mod publication;
 
 struct Failure {
@@ -287,7 +288,7 @@ impl Fetches {
         }
     }
 
-    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &Json, now: u64)
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &mut Json, now: u64)
         -> Option<(bool, &'static str)> {
         if !config.get("sync_bots").flag() || !config.get("synthetic_turn_fetch").flag() ||
             attempt.get("make_page").has("task") ||
@@ -338,6 +339,9 @@ impl Fetches {
             warnings.remove(bot);
         } else {
             warnings.set(bot, Json::string("Local checkout kept. Could not safely fast-forward to its source."));
+            if let Some(problem) = divergence::notice(attempt, folder, &source) {
+                attempt.set("repo_sync_problem", Json::Text(problem));
+            }
         }
         config.set("sync_problems", warnings);
         Some((true, if fetched { "fetched_first" } else { "fetch_skipped" }))

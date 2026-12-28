@@ -1,0 +1,89 @@
+//! Diagnose an owned checkout without fetching another ref or changing a tree.
+use super::{git, marked, path_ok, Json};
+
+fn history(rows: &str, anchor: &str) -> Option<Vec<String>> {
+    let mut commits = Vec::new();
+    let mut parent = "";
+    for line in rows.lines() {
+        let (id, next) = line.split_once(' ')?;
+        if id.len() != anchor.len() || next.len() != anchor.len() ||
+            !id.bytes().chain(next.bytes()).all(|b| b.is_ascii_hexdigit()) ||
+            (!commits.is_empty() && id != parent) || commits.len() >= 32 {
+            return None;
+        }
+        commits.push(id.to_string());
+        parent = next;
+    }
+    if parent != anchor || commits.is_empty() { return None; }
+    commits.reverse();
+    Some(commits)
+}
+
+fn line(folder: &str, anchor: &str) -> Option<Vec<String>> {
+    let admin = std::path::Path::new(folder).join(".git");
+    if !admin.is_dir() || admin.join("info/grafts").try_exists().ok()? ||
+        admin.join("shallow").try_exists().ok()? ||
+        git(folder, &["symbolic-ref", "-q", "HEAD"])?.trim() != "refs/heads/main" ||
+        !git(folder, &["rev-parse", "--symbolic-full-name", "--glob=refs/replace/*"])?.trim().is_empty() {
+        return None;
+    }
+    history(&git(folder, &["rev-list", "--parents", "--max-count=33",
+        "HEAD", "--not", anchor])?, anchor)
+}
+
+fn difference(left: &[String], right: &[String]) -> Option<usize> {
+    let common = left.iter().zip(right.iter()).take_while(|(a, b)| a == b).count();
+    if common == left.len() || common == right.len() { None } else { Some(common) }
+}
+
+fn instruction(folder: &str, head: &str) -> Option<String> {
+    git(folder, &["rev-parse", "--verify", &format!("{head}:AGENT.md")])
+}
+
+pub(super) fn notice(attempt: &Json, folder: &str, source: &str) -> Option<String> {
+    let cfg = attempt.get("config");
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    if folder == source || !path_ok(folder) || !path_ok(source) || folder != format!("projects/bot-{bot}") ||
+        !matches!(attempt.get("lane").text(), "" | "main") || attempt.get("personal").flag() ||
+        cfg.get("memory_pass").flag() || cfg.get("shared").flag() ||
+        !cfg.get("shared_from").text().is_empty() || !attempt.get("task").get("id").text().is_empty() {
+        return None;
+    }
+    let _local = crate::repositories::guard(folder).ok()?;
+    let _peer = crate::repositories::guard(source).ok()?;
+    let anchor = marked(source, folder)?;
+    let local = line(folder, &anchor)?;
+    let peer = line(source, &anchor)?;
+    let common = difference(&local, &peer)?;
+    let base = if common == 0 { &anchor } else { &local[common - 1] };
+    let left = local.last()?;
+    let right = peer.last()?;
+    // Never import arbitrary paths, messages or Git errors into a prompt.
+    let detail = match (instruction(folder, base), instruction(folder, left), instruction(source, right)) {
+        (Some(a), Some(b), Some(c)) if a != b && a != c && b != c => " Both sides changed AGENT.md.",
+        _ => "",
+    };
+    if git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != left.as_str() ||
+        git(source, &["rev-parse", "--verify", "HEAD"])?.trim() != right.as_str() ||
+        marked(source, folder)? != anchor { return None; }
+    Some(format!("Your checkout bot-{bot} has diverged from its source. Local-only commits {}. Source-only commits {}.{detail} Keep both histories intact and review the differences before editing.",
+        local.len() - common, peer.len() - common))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_sided_updates_are_not_divergence() {
+        let left = history("cc bb\nbb aa\n", "aa").unwrap();
+        let right = history("ee dd\ndd bb\nbb aa\n", "aa").unwrap();
+        assert_eq!(difference(&left, &right), Some(1));
+        assert_eq!(difference(&left, &left), None);
+        assert_eq!(difference(&left[..1], &right), None);
+        assert_eq!(difference(&right, &left[..1]), None);
+        assert!(history("cc bb aa\n", "aa").is_none());
+        assert!(history("cc bb\ndd aa\n", "aa").is_none());
+        assert!(history("cc bb\n", "aa").is_none());
+    }
+}
