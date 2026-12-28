@@ -5,6 +5,7 @@ mod inputs;
 mod goals;
 mod voice;
 mod material;
+mod diagnostics;
 mod negotiation;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
@@ -61,9 +62,12 @@ struct Engine {
     assignments: Json,
     published: Json,
     negotiation: negotiation::Negotiation,
+    diagnostics: diagnostics::Queue,
     page: Json,
     services: services::Services,
     repositories: crate::repositories::Manager,
+    worktree_maintenance: worktrees::Maintenance,
+    disk_maintenance: crate::disk::Maintenance,
     events: crate::events::Events,
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
@@ -99,10 +103,13 @@ impl Engine {
             if report.has(name) { body.set(name, report.get(name).clone()); }
         }
         self.repositories.report(&mut body);
+        self.worktree_maintenance.report(&mut body);
         if self.config.has("account_profiles") {
             body.set("profiles", self.config.get("account_profiles").clone());
         }
-        body.set("readiness", services::readiness(&self.config, &self.assignments));
+        let mut readiness = services::readiness(&self.config, &self.assignments);
+        self.disk_maintenance.report(&self.config, &mut readiness);
+        body.set("readiness", readiness);
         body.set("compute_running", self.services.running());
         self.lifecycle.update_fields(&mut body);
         let mut cfg = self.config.clone();
@@ -140,7 +147,7 @@ impl Engine {
     }
 
     fn claim(&mut self, now: u64, blocked: bool) -> Result<(), String> {
-        if self.repositories.loading() && self.claim.is_none() { return Ok(()); }
+        if (self.repositories.loading() || self.worktree_maintenance.loading()) && self.claim.is_none() { return Ok(()); }
         if !self.ready || now < self.next_claim || self.has("claim", "") { return Ok(()); }
         if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
         if self.claim.is_none() {
@@ -239,6 +246,7 @@ impl Engine {
                 if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
                 self.services.listed(body);
+                self.worktree_maintenance.accept(&self.config, body);
                 self.ready = true;
             }
             "heartbeat" => {
@@ -315,6 +323,8 @@ impl Engine {
     }
 
     fn advance(&mut self, now: u64) -> Result<(), String> {
+        self.diagnostics.poll(&self.hub, &self.directory, now,
+            self.config.get("features").get("run_diagnostics").flag());
         let mut i = 0;
         while i < self.requests.len() {
             if let Some(reply) = self.requests[i].call.poll() {
@@ -330,6 +340,10 @@ impl Engine {
                 if self.events.take(key) { self.services.account_hint(key); }
             }
             self.services.pushed(self.events.pushed());
+            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() {
+                let changed = self.worktree_maintenance.tick(&self.config, &self.hub, now);
+                if self.disk_maintenance.tick(&self.config, now) || changed { self.beat = now; }
+            }
             if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
                 self.repositories.tick(&mut self.config, &self.hub, now) {
                 self.beat = now;
@@ -518,9 +532,12 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     let mut runner = Engine {
         events: crate::events::Events::new(&config),
         repositories: crate::repositories::Manager::new(),
+        worktree_maintenance: worktrees::Maintenance::new(),
+        disk_maintenance: crate::disk::Maintenance::new(),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),
+        diagnostics: diagnostics::Queue::new(),
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         load: delivery::Load::new(), claim: None, lanes: true, places: false,
         ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,

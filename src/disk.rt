@@ -2,6 +2,8 @@
 // process holds and assignments are supplied by the synthetic machine.
 mod sweep;
 mod git;
+mod maintenance;
+pub use maintenance::Maintenance;
 use crate::json::Json;
 
 const GB: u64 = 1_073_741_824;

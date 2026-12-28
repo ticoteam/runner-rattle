@@ -463,6 +463,33 @@ def skill_root(program, provider):
             compare(args[args.index(key) + 1], path, "skill path")
 
 
+def codex_compact(program, case):
+    with fake(program, "codex", supervised=True) as host:
+        host.send("turn", prompt="/compact")
+        host.ack("initialize")
+        host.ack("thread/start", thread=dict(id="demo"))
+        if case == "early":
+            host.incoming(dict(method="thread/compacted", params=dict(threadId="demo")))
+            check(not host.events, "compaction notification before acknowledgement")
+        host.ack("thread/compact/start")
+        if case != "early":
+            check(not host.events, "premature compaction")
+        if case == "item":
+            host.incoming(dict(method="item/completed", params=dict(threadId="demo",
+                               item=dict(type="contextCompaction"))))
+        elif case == "interrupted":
+            host.incoming(dict(method="turn/completed", params=dict(threadId="demo",
+                               turn=dict(status="interrupted"))))
+        elif case == "timeout":
+            compare(host.send("tick", elapsed_ms=539999), [], "early compaction timeout")
+            host.send("tick", elapsed_ms=540000)
+        elif case == "exit":
+            host.send("exit", code=-9, stderr="out of memory is not established")
+            compare(host.events[0]["error"], "Process exited (signal 9)", "opaque signal reason")
+        want = "turn_completed" if case in ("early", "item") else "turn_failed"
+        compare([e["kind"] for e in host.events if e["kind"].startswith("turn_")], [want], "compact outcome")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -471,6 +498,8 @@ def main(program, fixtures=None):
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
+    cases += [("codex/compact/" + k, codex_compact, k) for k in
+              ("early", "item", "interrupted", "timeout", "exit")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

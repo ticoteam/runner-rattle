@@ -110,12 +110,14 @@ impl Accounts {
             (matches!(kind, "usage" | "recheck") && sub.is_empty()) ||
             !matches!(kind, "sign_in" | "sign_out" | "switch" | "remove" | "connect" | "refresh" | "usage" | "recheck") ||
             self.jobs.iter().any(|job| job.request == request && job.kind == kind) { return; }
+        let present = self.rows.iter().any(|r| r.profile == name && !r.removed);
         let owner = self.ensure(rt, name);
         if self.jobs.iter().any(|j| j.owner == owner && !j.finished() && j.login()) { return; }
         self.serial += 1;
         let generation = self.rows[owner].generation;
-        let denied = (kind == "refresh" && name.is_empty() && sub.is_empty()) ||
-            (kind == "remove" && name.is_empty());
+        let denied = (kind == "refresh" && sub.is_empty() && (name.is_empty() || !present)) ||
+            (kind == "remove" && (name.is_empty() || self.primary == name || !present));
+        if !present { self.rows[owner].removed = true; }
         self.jobs.push(Work {
             id: format!("svc-auth-{}", self.serial), request: request.to_string(), kind: kind.to_string(),
             profile: name.to_string(), runtime: rt.to_string(), subscription: sub.to_string(),
@@ -211,20 +213,31 @@ impl Accounts {
                 job.stage = "confirming";
             }
             if job.stage == "report" {
-                let entry = &mut self.rows[job.owner];
                 if !job.committed && job.verified && job.kind != "connect" {
-                    if entry.generation != job.generation {
+                    if self.rows[job.owner].generation != job.generation {
                         job.verified = false;
+                    } else if job.kind == "remove" {
+                        for entry in &mut self.rows {
+                            if entry.profile != job.profile { continue; }
+                            entry.generation += 1;
+                            entry.signed = false;
+                            entry.removed = true;
+                            entry.account = Json::Null;
+                            entry.usage = Json::Null;
+                        }
+                        self.changed = true;
                     } else if job.login() {
+                        let entry = &mut self.rows[job.owner];
                         entry.generation += 1;
-                        entry.signed = !matches!(job.kind.as_str(), "sign_out" | "remove");
+                        entry.signed = job.kind != "sign_out";
+                        entry.removed = false;
                         entry.account = if entry.signed { job.account.clone() } else { Json::Null };
                         entry.usage = Json::Null;
                         entry.rejected_until = 0;
                         self.changed = true;
                     } else if job.kind == "refresh" && job.subscription.is_empty() &&
                         job.result.get("state").text() == "succeeded" {
-                        entry.usage = job.result.clone();
+                        self.rows[job.owner].usage = job.result.clone();
                         self.changed = true;
                     }
                 }

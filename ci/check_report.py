@@ -1,0 +1,72 @@
+"""Synthetic rejection and reduction controls. None are observations."""
+from pathlib import Path
+import json
+import os
+import tempfile
+import report
+
+assert __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
+sha, run = os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"]
+info = dict(head_sha=sha, run_attempt=1, created_at="2026-01-01T00:00:00Z", html_url="fixture")
+jobs = []
+
+
+def emit(path, **row):
+    with path.open("a") as out:
+        out.write(json.dumps(row) + "\n")
+
+
+def worker(kind, index):
+    label = f"{kind}-{index}"
+    folder = Path("samples") / f"study-{label}-1"
+    folder.mkdir(parents=True)
+    times = dict(started_at="2026-01-01T00:00:12Z", completed_at="2026-01-01T00:00:18Z", conclusion="success")
+    steps = ["Restore pinned compiler"]
+    if label == "cold-1":
+        steps.append("Save first cold worker outputs")
+    if kind == "warm":
+        steps.append("Restore matching baseline")
+    jobs.append(dict(name=f"{kind} / {label}", id=len(jobs), created_at="2026-01-01T00:00:10Z",
+                     steps=[dict(name=s, **times) for s in steps], labels=["ubuntu-24.04"], **times))
+    emit(folder / "summary.json", revision=sha, system="x86_64", run=run, kind=kind, round=index,
+         compiler_sha256="dummy", binaries=[dict(mode=m, size=1, build_id="a") for m in ("debug", "optimized")])
+    phase = folder / "phases.jsonl"
+    common = dict(exit_code=0, revision=sha, flavor="checked-study", cache=kind)
+    if kind != "runtime":
+        for build in report.BUILDS:
+            emit(phase, **common, phase=build, round=str(index), wall_s=index * 0.5)
+        return
+    for r in range(1, 6):
+        emit(folder / "pacer.jsonl", mode="startup", round=r, elapsed_us=1)
+        for size, policy in report.LOADS + [(0, "adaptive")]:
+            for mode in ("sim", "wall") if size else ():
+                emit(folder / "pacer.jsonl", mode=mode, round=r, turns=size, policy=policy, elapsed_us=1)
+            emit(phase, **common, phase=f"http-{size}-{policy}" if size else "idle", round=str(r))
+            emit(folder / f"elapsed-{size}-{policy}-{r}.json", **common, turns=size, round=r, policy=policy,
+                 exact_hub_equality=True, checked_at_rest=True, idle_s=60, beats=1, claims=1,
+                 first_generated_samples=size, control_generated_samples=10*size, rows=2012*size,
+                 deltas=2000*size, runner={}, adapter={}, hub={})
+
+
+with tempfile.TemporaryDirectory() as directory:
+    os.chdir(directory)
+    for kind in ("cold", "warm"):
+        for i in range(1, 6):
+            worker(kind, i)
+    worker("runtime", 1)
+    result = report.collect(info, jobs, {})
+    assert not result["errors"] and "INCOMPLETE" not in report.render(result)
+    assert result["groups"]["cold/noop"]["wall_s"]["median"] == 1.5
+    assert result["groups"]["warm/job"]["created_to_start_s"]["median"] == 2
+    jobs[0]["conclusion"] = "skipped"
+    (Path("samples") / "study-runtime-1-1" / "elapsed-30-adaptive-2.json").unlink()
+    bad = report.collect(info, jobs, {})
+    assert bad["errors"] and "INCOMPLETE" in report.render(bad)
+    assert "cold/noop" not in bad["groups"] and "http/30/adaptive" not in bad["groups"]
+    for rows in ([(1, {})] * 5, [(i, {"exit_code": i == 3}) for i in range(1, 6)]):
+        try:
+            report.reduce_group(rows)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid group")
+print("Synthetic report controls passed. No measurements from these fixtures.")

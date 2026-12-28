@@ -204,13 +204,21 @@ for path in paths:
         ignored_here = bool(re.search(r"#\s*\[\s*ignore\b", attributes + (preceding[0] if preceding else "")))
         ignored += int(ignored_here)
         row.update(name=name, ignored=ignored_here, asynchronous=bool(re.search(r"\basync\b", attributes)))
+        row["related_scenario"] = None
+        row["area_test_hint"] = row["test_candidate"]
+        if row["status"] == "omitted-fresh-install":
+            row["checked_result"] = "skipped"
+        else:
+            # A module link alone does not establish even partial coverage.
+            row["status"] = "individual-gap" if row["candidate"] else "unmapped-gap"
+            row["test_candidate"] = None
         if path in REVIEWED:
             cases = REVIEWED[path]
             fixture = next((fn for fn, lines in cases.items() if row["line"] in lines), None)
             row["related_scenario"] = fixture
             row["status"] = "partial-fixture" if fixture else "individual-gap"
-            if not fixture:
-                row["test_candidate"] = None
+            if fixture:
+                row["test_candidate"] = row["area_test_hint"]
         if name.startswith("$"):
             gaps.append(dict(row, reason="macro-test-template"))
         tests.append(row)
@@ -260,7 +268,8 @@ omissions = [
          references=special["mail"], candidate=None, test_candidate=None, checked_result="skipped",
          upgrade_gap="Existing installations retain retired local mail data and connector artifacts."),
 ]
-tables = dict(files=files, tests=tests, features=features, platforms=guards, manifests=manifests,
+test_gaps = [row for row in tests if row["status"] in ("individual-gap", "unmapped-gap")]
+tables = dict(files=files, tests=tests, test_gaps=test_gaps, features=features, platforms=guards, manifests=manifests,
               cli=cli, omissions=omissions, extraction_gaps=gaps)
 for name, rows in tables.items():
     save(name, rows)

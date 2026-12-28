@@ -25,6 +25,7 @@ Paths below refer to the reference runner's src directory. Local cases are in te
 | Reference area | Local evidence | Status |
 | --- | --- | --- |
 | jobs.rs, wire.rs | `jobs` persists the start before spawning. A second process recovers the assignment as interrupted and a third resends the same completion after a failed post. Other cases cover normal log and exit, memory limits, kill and cleanup. | Initial diagnostic passed, checked build pending |
+| jobs.rs | `loopback` computes the expected start UUID in the fixture and checks both HTTP request keys. | [Hosted diagnostic passed](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085), checked build pending |
 | watchers.rs | `watchers` covers quoted arguments, 30 second scans, timeouts, event validation, redaction, exclusive scheduling, onboarding and retry. `loopback` checks actual file rollback after a refused report. | Initial diagnostic passed, checked build pending |
 | sidejobs.rs | `side` covers importer filtering and push hints, disabling on 403, Close eligibility, failure reporting, retry and stop escalation. Mail and calendar remain server services. | Initial diagnostic passed, checked build pending |
 | readiness.rs, perbot.rs, declared_access.rs, mcp.rs | `readiness` covers profile separation, old file names, legacy Antigravity configuration, subscription override, drift, grant name reporting, MCP checks and deduplicated mail requests. | Initial diagnostic passed, checked build pending |

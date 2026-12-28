@@ -76,6 +76,7 @@ pub fn cli(config: &mut Json, kind: &str, name: &str, op: &str) -> Result<Json, 
 struct Entry {
     profile: String,
     runtime: String,
+    removed: bool,
     generation: u64,
     signed: bool,
     account: Json,
@@ -113,12 +114,13 @@ pub struct Accounts {
     pending: [bool; 3],
     pub plans: plans::Plans,
     rejected: Vec<(String, u64, u64)>,
+    primary: String,
 }
 
 impl Accounts {
     fn ensure(&mut self, kind: &str, name: &str) -> usize {
         if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
-        self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0,
+        self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,
             signed: false, account: Json::Null, usage: Json::Null, rejected_until: 0 });
         self.rows.len() - 1
     }
@@ -127,6 +129,7 @@ impl Accounts {
         if self.enabled || !config.get("synthetic_accounts").flag() { return; }
         self.enabled = true;
         self.epoch = config.get("fixture_epoch_s").number();
+        self.primary = config.get("default_profile").text().to_string();
         for (kind, probe) in config.get("runtimes").fields() {
             if !runtime(kind) { continue; }
             self.observe(kind, "", probe);
@@ -219,6 +222,13 @@ impl Accounts {
         let mut profiles = Json::new();
         for row in &self.rows {
             let mut global = object(runtimes.get(&row.runtime));
+            if row.removed {
+                let mut group = object(global.get("profiles"));
+                group.remove(&row.profile);
+                global.set("profiles", group);
+                runtimes.set(&row.runtime, global);
+                continue;
+            }
             let mut values = row.project(now);
             if row.profile.is_empty() {
                 for field in ["account", "weekly", "five_hour", "authenticated"] { global.remove(field); }

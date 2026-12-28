@@ -4,6 +4,8 @@
 mod storage;
 mod git;
 mod rooms;
+mod maintenance;
+pub use maintenance::Maintenance;
 pub use rooms::{personal, clear_personal, sweep_personal};
 pub(crate) use git::rebuildable;
 
@@ -83,6 +85,7 @@ pub fn assigned(config: &Json, bot: &str, task: &str) -> Answer<String> {
     }
     let (key, base) = repo(config, bot)?;
     storage::identity(&base)?;
+    let _gate = crate::repositories::guard(&base)?;
     if task.is_empty() {
         return Ok(base);
     }
@@ -133,7 +136,9 @@ fn initialize(config: &Json, task: &str, key: &str, base: &str, attached: bool, 
         target = previous;
     }
     let mut row = Json::new();
-    row.set("link_id", Json::Text(format!("{}-{}", task, key)));
+    let link = spec.get("link_id").text();
+    if !link.is_empty() && !storage::component(link) { return Err("Invalid task link".to_string()); }
+    row.set("link_id", if link.is_empty() { Json::Text(format!("{}-{}", task, key)) } else { Json::string(link) });
     row.set("repo", Json::string(key));
     row.set("task_id", Json::string(task));
     row.set("path", Json::Text(rel));
@@ -217,7 +222,7 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
     if !storage::component(task) || config.get("bot").text().is_empty() {
         return Err("Task worktrees need a bot and task".to_string());
     }
-    if !matches!(op, "add" | "attach" | "setup" | "inspect" | "remove" | "restore") {
+    if !matches!(op, "add" | "attach" | "setup" | "inspect" | "remove" | "restore" | "backup") {
         return Err("Unknown task worktree operation".to_string());
     }
     let root = storage::workspace(config)?;
@@ -228,6 +233,7 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         repo(config, value)?
     };
     storage::identity(&base)?;
+    let _gate = crate::repositories::guard(&base)?;
     let marker = storage::marker(&root, task, &key)?;
     let mut row = match storage::read(&marker)? {
         Some(previous) => previous,
@@ -239,6 +245,12 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         }
     };
     verify(&row, task, &key, &base)?;
+    let spec = config.get("worktrees").get(&key);
+    if spec.has("link_id") && (spec.get("link_id").text() != row.get("link_id").text()
+        || spec.get("path").text() != row.get("path").text()
+        || spec.get("branch").text() != row.get("branch").text()) {
+        return Err("Saved worktree differs from the authorized link".to_string());
+    }
     let rel = row.get("path").text().to_string();
     let branch = row.get("branch").text().to_string();
     let path = storage::place(&root, &base, &rel)?;
@@ -246,6 +258,20 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
     let present = storage::exists(&path)?;
     if op == "attach" && value != rel.as_str() {
         return Err("Task already linked to a different worktree".to_string());
+    }
+    if op == "backup" {
+        if !config.get("synthetic_backup").flag() || row.get("checkout_state").text() != "ready" {
+            return Err("Local backup unavailable".to_string());
+        }
+        let info = git::inspect(&base, &path, &branch)?;
+        if info.get("operation_in_progress").flag() { return Err("Git operation in progress".to_string()); }
+        if info.get("unpushed").number() > 0 {
+            let revision = info.get("head").text();
+            git::backup(&base, task, revision, row.get("backup_head").text())?;
+            row.set("backup_head", Json::string(revision));
+            storage::store(&root, &marker, &row)?;
+        }
+        return Ok(report(row, &path, &info));
     }
     if op == "inspect" {
         if !present {
@@ -267,7 +293,15 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
             return Err("Task worktree does not exist".to_string());
         }
         if op == "restore" {
-            let sha = git::head(&base, &format!("refs/heads/{}", branch))?;
+            let sha = match git::head(&base, &format!("refs/heads/{}", branch)) {
+                Ok(id) => id,
+                Err(err) => {
+                    if !config.get("synthetic_backup").flag() || !row.has("backup_head") { return Err(err); }
+                    let id = git::head(&base, &git::backup_ref(task)?)?;
+                    if id != row.get("backup_head").text() { return Err("Backup revision changed".to_string()); }
+                    id
+                }
+            };
             row.set("expected_head", Json::string(&sha));
             row.set("checkout_target", Json::Text(sha));
             state(&mut row, "initializing");

@@ -57,10 +57,22 @@ pub struct Host {
     questions: String,
     error: String,
     compacted: bool,
+    compact_since: Option<u64>,
 }
 
 impl Host {
     pub fn session_id(&self) -> &str { self.session.as_str() }
+    pub fn lend_masks(&mut self, masks: &[String]) -> Vec<String> {
+        let mut all: Vec<String> = self.config.get("redact_values").list().iter()
+            .map(|v| v.text().to_string()).collect();
+        for mask in masks {
+            if !all.contains(mask) { all.push(mask.clone()); }
+        }
+        if !masks.is_empty() {
+            self.config.set("redact_values", Json::List(all.iter().map(|v| s(v)).collect()));
+        }
+        all
+    }
     pub fn is_active(&self) -> bool { self.active }
 
     pub fn supports_steer(&self) -> bool {
@@ -100,7 +112,7 @@ impl Host {
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
             pending: Vec::new(), answer: String::new(), message_id: String::new(),
-            questions: String::new(), error: String::new(), compacted: false,
+            questions: String::new(), error: String::new(), compacted: false, compact_since: None,
         }
     }
 
@@ -108,6 +120,7 @@ impl Host {
         self.active = true;
         self.interrupted = false;
         self.compacted = false;
+        self.compact_since = None;
         self.steer_ids = Json::new();
         self.recorded.clear();
         self.refused.clear();
@@ -322,8 +335,8 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let code = req.get("code");
     let stderr = req.get("stderr").text().trim();
     let detail = if stderr.is_empty() { h.error.trim() } else { stderr };
-    let mut text = format!("Process exited (exit code {})", code.stringify());
-    if !detail.is_empty() { text.push_str(": "); text.push_str(detail); }
+    let mut text = crate::flight::diagnostics::reason(code);
+    if !h.config.get("supervised").flag() && !detail.is_empty() { text.push_str(": "); text.push_str(detail); }
     let mut event = failure(&text);
     event.set("process_exit", Json::Flag(true));
     event.set("exit_code", code.clone());
@@ -366,7 +379,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if h.retry_since.is_none() && h.pi_clear.is_none() { return Vec::new(); }
+    if h.retry_since.is_none() && h.pi_clear.is_none() && h.compact_since.is_none() { return Vec::new(); }
     dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
 }
 

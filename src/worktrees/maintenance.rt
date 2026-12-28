@@ -1,0 +1,139 @@
+// Opt-in loopback worktree actions. The hub can request only locally approved
+// links. Every operation takes the same workspace and Git gates as the CLI.
+use super::{Json, command, storage};
+use crate::hub::{Call, Hub};
+
+pub struct Maintenance {
+    listing: Option<Call>,
+    next: u64,
+    actions: Vec<Json>,
+    report: Json,
+    attempts: Json,
+    backups: Json,
+}
+
+impl Maintenance {
+    pub fn new() -> Maintenance {
+        Maintenance { listing: None, next: 0, actions: Vec::new(), report: Json::Null,
+            attempts: Json::new(), backups: Json::new() }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.listing.is_some() && (!self.actions.is_empty() || matches!(self.report, Json::Null))
+    }
+
+    pub fn accept(&mut self, config: &Json, body: &Json) {
+        let links = config.get("synthetic_worktree_links");
+        for action in body.get("worktree_actions").list() {
+            let link = action.get("link_id").text();
+            if !links.has(link) || self.actions.len() >= 256 { continue; }
+            self.actions.retain(|a| a.get("link_id").text() != link);
+            self.actions.push(action.clone());
+            self.next = 0;
+        }
+    }
+
+    pub fn report(&self, body: &mut Json) {
+        if matches!(self.report, Json::List(_)) {
+            body.set("worktrees", self.report.clone());
+        }
+    }
+
+    fn one(&mut self, config: &Json, listed: &Json, now: u64) -> Option<Json> {
+        let id = listed.get("id").text();
+        let spec = config.get("synthetic_worktree_links").get(id);
+        let task = listed.get("task_id").text();
+        let bot = listed.get("owner").text().strip_prefix("bot:")?;
+        let repo = spec.get("repo").text();
+        if !storage::component(id) || !storage::component(task) || !storage::component(bot)
+            || bot != spec.get("bot").text() || task != spec.get("task_id").text()
+            || !config.get("repos").has(repo) || spec.get("path").text().is_empty()
+            || spec.get("branch").text().is_empty()
+            || listed.get("path").text() != spec.get("path").text()
+            || listed.get("branch").text() != spec.get("branch").text() { return None; }
+        let mut local = config.clone();
+        local.set("task", Json::string(task));
+        local.set("bot", Json::string(bot));
+        let mut policy = spec.clone();
+        policy.set("link_id", Json::string(id));
+        let mut worktrees = Json::new();
+        worktrees.set(repo, policy);
+        local.set("worktrees", worktrees);
+        let invoke = |op: &str| command(&local, &[op.to_string(), repo.to_string()]);
+        let details = listed.get("detail");
+        let closed = matches!(listed.get("task_status").text(), "closed" | "done" | "declined")
+            || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag();
+        if let Some(action) = self.actions.iter().find(|a| a.get("link_id").text() == id) {
+            let op = match action.get("action").text() {
+                "prepare" if !closed => "add",
+                "restore" if !closed => "restore",
+                "remove" if closed => "remove",
+                _ => "",
+            };
+            let retry = self.attempts.get(id);
+            let generation = action.get("cleanup_retry_generation").text();
+            let explicit = !generation.is_empty() && generation != retry.get("generation").text();
+            let valid = generation.is_empty() || (op == "remove" && details.get("delete_requested").flag()
+                && generation == details.get("cleanup_retry_generation").text());
+            if !op.is_empty() && valid && (explicit || now >= retry.get("due").number()) {
+                if invoke(op).is_ok() {
+                    self.attempts.remove(id);
+                } else {
+                    let count = if explicit { 1 } else { retry.get("count").number().saturating_add(1) };
+                    let mut fail = Json::new();
+                    let delay = (300_000u64 << (count-1).min(7)).min(21_600_000);
+                    fail.set("due", Json::uint(now.saturating_add(delay)));
+                    fail.set("count", Json::uint(count));
+                    fail.set("generation", Json::string(generation));
+                    self.attempts.set(id, fail);
+                }
+            }
+        }
+        let mut result = Json::new();
+        result.set("link_id", Json::string(id));
+        result.set("state", Json::string("unknown"));
+        result.set("branch", Json::Null);
+        if let Json::Text(updated) = listed.get("updated") {
+            if updated.len() <= 40 { result.set("record_updated", Json::string(updated)); }
+        }
+        if let Ok(row) = invoke("inspect") {
+            for key in ["state", "branch", "checkout_state", "setup_pending", "dirty", "operation_in_progress"] {
+                if row.has(key) { result.set(key, row.get(key).clone()); }
+            }
+            if row.has("head") {
+                result.set("last_commit", row.get("head").clone());
+                result.set("ahead", row.get("unpushed").clone());
+            }
+            if config.get("synthetic_backup").flag() && !closed && row.get("state").text() == "present"
+                && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
+                && now >= self.backups.get(id).number() {
+                let success = invoke("backup").is_ok();
+                let delay = if success { 300_000 } else { 3_600_000 };
+                self.backups.set(id, Json::uint(now.saturating_add(delay)));
+            }
+        }
+        if self.attempts.has(id) {
+            result.set("error", Json::string("Worktree action failed, history kept"));
+        }
+        Some(result)
+    }
+
+    pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64) -> bool {
+        if config.get("synthetic_worktree_links").fields().is_empty() || now < self.next { return false; }
+        if self.listing.is_none() { self.listing = Some(hub.send("runners/me/worktrees", "", "")); }
+        let Some(call) = &mut self.listing else { return false };
+        let Some(reply) = call.poll() else { return false };
+        self.listing = None;
+        self.next = now.saturating_add(10_000);
+        if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
+        let mut reports = Vec::new();
+        for link in reply.body.get("worktrees").list() {
+            if let Some(row) = self.one(config, link, now) { reports.push(row); }
+        }
+        self.actions.clear();
+        let rows = Json::List(reports);
+        let changed = rows.stringify() != self.report.stringify();
+        self.report = rows;
+        changed
+    }
+}

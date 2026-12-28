@@ -1,6 +1,7 @@
 //! Flight telemetry. Phase names are a closed vocabulary. No command lines,
 //! model output, grant values or local paths are in a flight row.
 mod redaction;
+pub mod diagnostics;
 mod report;
 
 pub use redaction::{redact, tail};

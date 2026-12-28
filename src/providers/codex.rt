@@ -141,7 +141,12 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             h.waiting.clear();
         }
         "thread/goal/set" if h.goal_active => begin_prompt(h, out),
-        "thread/goal/set" | "thread/goal/clear" | "thread/compact/start" => {
+        "thread/compact/start" => {
+            h.waiting.clear();
+            h.compact_since = Some(h.elapsed_ms);
+            if h.compacted || !h.error.is_empty() { compact_end(h, out); }
+        }
+        "thread/goal/set" | "thread/goal/clear" => {
             publish(out, &h.thread, &h.turn, obj(vec![("kind", s("turn_completed")), ("status", s("completed"))]));
             h.active = false;
             h.waiting.clear();
@@ -225,7 +230,23 @@ fn error(err: &Json, retry: bool) -> Json {
     event
 }
 
+fn compact_end(h: &mut Host, out: &mut Vec<Json>) {
+    let event = if h.error.is_empty() {
+        obj(vec![("kind", s("turn_completed")), ("status", s("completed"))])
+    } else { failure(&h.error) };
+    publish(out, &h.thread, &h.turn, event);
+    h.active = false;
+    h.compact_since = None;
+}
+
 pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if let Some(start) = h.compact_since {
+        if h.elapsed_ms.saturating_sub(start) >= 540000 {
+            h.error = "the compaction did not finish in time".to_string();
+            compact_end(h, out);
+        }
+        return;
+    }
     let Some(start) = h.retry_since else { return };
     if h.elapsed_ms.saturating_sub(start) < 600000 || h.interrupted || h.closing { return; }
     h.retry_since = None;
@@ -383,6 +404,24 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let p = frame.get("params");
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
+    if h.active && thread == h.thread.as_str() &&
+       (h.waiting == "thread/compact/start" || h.compact_since.is_some()) {
+        let end = method == "thread/compacted" || method == "turn/completed" ||
+            (method == "item/completed" && p.get("item").get("type").text() == "contextCompaction");
+        if end && !h.compacted && h.error.is_empty() {
+            let done = p.get("turn");
+            match done.get("status").text() {
+                "failed" => {
+                    let why = done.get("error").get("message").text();
+                    h.error = if why.is_empty() { "the compaction failed".to_string() } else { why.to_string() };
+                }
+                "interrupted" => h.error = "the compaction was interrupted".to_string(),
+                _ => h.compacted = true,
+            }
+            if h.compact_since.is_some() { compact_end(h, out); }
+        }
+        return;
+    }
     if h.waiting != "initialize" && h.children.has(thread) {
         if h.children.get(thread).text() != h.turn.as_str() || !h.active { return; }
         if !matches!(method, "item/started" | "item/completed") ||

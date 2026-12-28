@@ -1,0 +1,92 @@
+//! Bounded diagnostics for disposable child processes only.
+use super::{redact, Json};
+
+const REDACTED: &str = "[redacted]";
+const OVERSIZED: &str = "[oversized stderr line omitted]";
+
+fn shaped(word: &str) -> bool {
+    let token = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let long = token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric() ||
+        matches!(b, b'+' | b'=' | b'_' | b'-'));
+    let lower = token.to_ascii_lowercase();
+    if long { return true; }
+    for prefix in ["sk", "pk", "xai", "gsk", "ghp", "github_pat"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.len() >= 7 && (rest.starts_with('-') || rest.starts_with('_')) { return true; }
+        }
+    }
+    false
+}
+
+fn private(line: &str) -> bool {
+    if line.contains('\u{fffd}') || line.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r')) {
+        return true;
+    }
+    let lower = line.to_lowercase();
+    for label in ["bearer ", "bearer\t", "basic ", "basic\t", "://", "/users/", "/home/", "/tmp/"] {
+        if lower.contains(label) { return true; }
+    }
+    for key in ["password", "token", "api_key", "api-key", "api key", "apikey", "secret", "authorization"] {
+        for rest in lower.split(key).skip(1) {
+            let rest = rest.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\'' | '"'));
+            if rest.starts_with(':') || rest.starts_with('=') {
+                return true;
+            }
+        }
+    }
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '=')))
+        .any(shaped)
+}
+
+pub fn clean(text: &str, values: &[String]) -> String {
+    let masked = redact(text, values);
+    let lines: Vec<&str> = masked.lines().map(|line| if private(line) { REDACTED } else { line }).collect();
+    lines.join("\n")
+}
+
+// Retain whole lines only. A partial or malformed encoded value must never
+// be exposed after clipping. The supervisor may already have cut the front.
+pub fn stderr(text: &str, values: &[String]) -> String {
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    let scrubbed = redact(text, values);
+    let count = if text.len() >= 131072 { scrubbed.lines().count() } else { 0 };
+    for (i, line) in scrubbed.lines().rev().take(200).enumerate() {
+        let row = if line.len() > 8192 { OVERSIZED }
+            else if private(line) || i + 1 == count { REDACTED }
+            else { line };
+        if bytes + row.len() + 1 > 65536 { break; }
+        bytes += row.len() + 1;
+        kept.push(row);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+fn failed_tail(cleaned: &str) -> String {
+    let text = cleaned.trim_end();
+    let mut start = text.len().saturating_sub(4096);
+    if start > 0 {
+        while !text.is_char_boundary(start) { start += 1; }
+        if let Some(pos) = text[start..].find('\n') { start += pos + 1; }
+    }
+    let mut tail: Vec<&str> = text[start..].lines().rev().take(40).collect();
+    tail.reverse();
+    tail.join("\n")
+}
+
+pub fn tool(id: &str, name: &str, command: &str, output: &str, code: &Json, values: &[String]) -> Json {
+    let mut row = Json::new();
+    row.set("item_id", Json::Text(clean(id, values).chars().take(256).collect()));
+    row.set("tool", Json::Text(clean(name, values).chars().take(128).collect()));
+    row.set("command", Json::Text(clean(command.trim(), values).chars().take(1000).collect()));
+    row.set("exit_code", if matches!(code, Json::Num(_)) { code.clone() } else { Json::Null });
+    row.set("output_tail", Json::Text(failed_tail(&clean(output, values))));
+    row
+}
+
+pub fn reason(code: &Json) -> String {
+    let number = match code { Json::Num(value) => value.as_str(), _ => "unknown" };
+    if let Some(signal) = number.strip_prefix('-') { format!("Process exited (signal {signal})") }
+    else { format!("Process exited (exit code {number})") }
+}

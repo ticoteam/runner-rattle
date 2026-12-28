@@ -126,6 +126,7 @@ def verify(root, hub, row, size):
                 values = latencies.setdefault(f"{name}_{origin}", [])
                 values.extend(hub.arrivals[aid][i] - lane[origin][i] for i in indices)
     for key, values in latencies.items():
+        row[key + "_p50_us"] = rank(values, 50)
         row[key + "_p95_us"] = rank(values)
         row[key + "_samples"] = len(values)
         row[key + "_raw_us"] = values

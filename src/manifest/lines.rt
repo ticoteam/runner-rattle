@@ -85,6 +85,54 @@ fn multiline(raw: &[&str], offset: &mut usize, column: usize, marker: &str) -> O
     Some(out)
 }
 
+fn flow(raw: &[&str], offset: &mut usize, body: &str) -> Option<String> {
+    let mut value = body;
+    while let Some(rest) = value.strip_prefix("- ") { value = rest.trim_start(); }
+    if let Some(colon) = separator(value, b':') { value = value[colon + 1..].trim_start(); }
+    if value.starts_with('&') {
+        if let Some((_, tail)) = value.split_once(' ') { value = tail.trim_start(); }
+    }
+    if !value.starts_with('[') && !value.starts_with('{') { return Some(body.to_string()); }
+    let mut stack = Vec::new();
+    let mut line = value;
+    let mut out = body[..body.len() - value.len()].to_string();
+    loop {
+        let mut quote = 0;
+        let mut escaped = false;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if quote != 0 {
+                if escaped { escaped = false; }
+                else if b == b'\\' && quote == b'"' { escaped = true; }
+                else if b == quote {
+                    if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') { i += 1; }
+                    else { quote = 0; }
+                }
+            } else {
+                match b {
+                    b'#' if boundary => break,
+                    b'"' | b'\'' if boundary || matches!(bytes[i - 1], b'[' | b'{' | b',' | b':') => quote = b,
+                    b'[' => stack.push(b']'),
+                    b'{' => stack.push(b'}'),
+                    b']' | b'}' if stack.pop() != Some(b) => return None,
+                    _ => {}
+                }
+                if stack.len() > 64 { return None; }
+            }
+            i += 1;
+        }
+        if quote != 0 { return None; }
+        out.push_str(line[..i].trim_end());
+        if stack.is_empty() { return Some(out); }
+        out.push(' ');
+        line = raw.get(*offset)?.trim_start();
+        *offset += 1;
+    }
+}
+
 pub fn read(text: &str) -> Option<Vec<Line>> {
     let raw: Vec<&str> = text.lines().collect();
     let mut offset = 0;
@@ -111,7 +159,8 @@ pub fn read(text: &str) -> Option<Vec<Line>> {
                 continue;
             }
         }
-        push(&mut lines, column, body);
+        let joined = flow(&raw, &mut offset, body)?;
+        push(&mut lines, column, &joined);
     }
     Some(lines)
 }

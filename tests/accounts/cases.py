@@ -18,7 +18,8 @@ week = dict(windowDurationMins=10080, usedPercent=90.5, resetsAt=epoch + 86400)
 usage = dict(verified=True, synthetic=True, rateLimits=dict(
     primary=week, secondary=dict(week, windowDurationMins=300, usedPercent=100)))
 config = dict(synthetic_accounts=True, fixture_epoch_s=epoch,
-              runtimes=dict(codex=dict(installed=True, profiles=dict(demo=dict(authenticated="missing")))))
+              runtimes=dict(codex=dict(installed=True, profiles=dict(
+                  demo=dict(authenticated="missing"), other=dict(authenticated="ready")))))
 login = dict(synthetic=True, runtime="codex", profile="demo", id="fixture", kind="switch")
 tick = {"op": "tick"}
 
@@ -74,6 +75,11 @@ def session():
     assert failure[-1]["actions"][0]["body"]["state"] == "failed"
     limited = run(tick, answer("refresh", dict(refreshes=[login])), tick, dict(tick, at_ms=15_000))
     assert any(a.get("signal") == "KILL" for a in limited[-1]["actions"])
+    remove = dict(login, kind="remove", profile="other")
+    rows = run(tick, answer("logins", dict(logins=[remove])), tick, *finish,
+               answer("result", dict(state="finishing"), child=child), tick)
+    assert [p["name"] for p in rows[5]["profiles"]] == ["demo", "other"]
+    assert [p["name"] for p in rows[7]["profiles"]] == ["demo"]
 
 
 def plans():

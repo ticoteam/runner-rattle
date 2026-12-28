@@ -18,7 +18,7 @@ import sys, time
 if sys.argv[1] == 'blocked':
     time.sleep(60)
 else:
-    sys.stderr.buffer.write(b'z' * 200000 + b'final')
+    sys.stderr.buffer.write(b'z' * 200000 + b'\\nfinal')
     for line in sys.stdin:
         print(line.strip(), flush=True)
 """)
@@ -39,8 +39,7 @@ else:
                 if e["op"] == "in":
                     incoming.append(int(e["line"]))
                 else:
-                    assert e["code"] == 0 and len(e["stderr"]) == 131072
-                    assert e["stderr"].endswith("final")
+                    assert e["code"] == 0 and e["stderr"] == "final"
         assert incoming == list(range(12))
         host.action(dict(op="signal", id="blocked", signal="KILL"))
         while host.live:

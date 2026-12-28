@@ -1,0 +1,81 @@
+name: Checked measurement worker
+on:
+  workflow_call:
+    inputs:
+      kind:
+        required: true
+        type: string
+      sample:
+        required: true
+        type: number
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: ${{ inputs.kind }}-${{ inputs.sample }}
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CACHE_STATE: ${{ inputs.kind }}
+      STUDY_ROUND: ${{ inputs.sample }}
+      MEASURE_FLAVOR: checked-study
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            runner-rs
+            runner_support
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - name: Restore pinned compiler
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Restore matching baseline
+        if: inputs.kind == 'warm'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v1-${{ github.run_id }}-${{ github.sha }}
+          fail-on-cache-miss: true
+      - name: Record machine and provision swap
+        run: |
+          grep -qw avx2 /proc/cpuinfo
+          grep MemTotal /proc/meminfo
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\):'
+          sudo fallocate -l 16G /swap-rattle
+          sudo chmod 600 /swap-rattle
+          sudo mkswap /swap-rattle
+          sudo swapon /swap-rattle
+      - name: Fetch and verify Bazel
+        run: python3 ci/resources.py launcher bash ci/bazel.sh
+      - name: Measure checked revision
+        run: python3 ci/study.py
+      - name: Save first cold worker outputs
+        if: inputs.kind == 'cold' && inputs.sample == 1
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v1-${{ github.run_id }}-${{ github.sha }}
+      - name: Retain observations including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: study-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}
+          path: measurements/
+          if-no-files-found: error

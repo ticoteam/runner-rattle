@@ -95,6 +95,35 @@ pub fn plain(raw: &str) -> Json {
     Json::string(raw)
 }
 
+fn double_quote(token: &str) -> Option<String> {
+    if let Some(Json::Text(value)) = Json::parse(token) { return Some(value); }
+    if token.len() < 2 || !token.ends_with('"') { return None; }
+    let mut chars = token[1..token.len() - 1].chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c == '"' { return None; }
+        if c != '\\' { out.push(c); continue; }
+        let code = chars.next()?;
+        let value = match code {
+            '0' => '\0', 'a' => '\u{7}', 'b' => '\u{8}', 't' => '\t', 'n' => '\n',
+            'v' => '\u{b}', 'f' => '\u{c}', 'r' => '\r', 'e' => '\u{1b}',
+            ' ' | '"' | '/' | '\\' => code,
+            'N' => '\u{85}', '_' => '\u{a0}', 'L' => '\u{2028}', 'P' => '\u{2029}',
+            'x' | 'u' | 'U' => {
+                let count = if code == 'x' { 2 } else if code == 'u' { 4 } else { 8 };
+                let mut point = 0u32;
+                for _ in 0..count {
+                    point = point * 16 + chars.next()?.to_digit(16)?;
+                }
+                char::from_u32(point)?
+            }
+            _ => return None,
+        };
+        out.push(value);
+    }
+    Some(out)
+}
+
 pub fn scalar(raw: &str) -> Option<Json> {
     let (tag, token) = if raw.starts_with('!') {
         let end = raw.find(' ')?;
@@ -104,10 +133,7 @@ pub fn scalar(raw: &str) -> Option<Json> {
     };
     let quoted = token.starts_with('"') || token.starts_with('\'');
     let text = if token.starts_with('"') {
-        match Json::parse(token)? {
-            Json::Text(s) => s,
-            _ => return None,
-        }
+        double_quote(token)?
     } else if token.starts_with('\'') {
         if token.len() < 2 || !token.ends_with('\'') { return None; }
         token[1..token.len() - 1].replace("''", "'")

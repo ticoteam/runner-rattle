@@ -22,9 +22,16 @@ with tempfile.TemporaryDirectory() as directory:
         if mode == "wall":
             args.append(directory)
     start = time.perf_counter_ns()
-    output = subprocess.check_output(args, timeout=180)
+    child = subprocess.run(args, stdout=subprocess.PIPE)
+    output = child.stdout
     elapsed_us = (time.perf_counter_ns() - start) / 1000
     cost = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if child.returncode:
+        print(json.dumps(dict(mode=mode, round=int(os.environ.get("DELIVERY_ROUND", "1")),
+                              turns=int(sys.argv[3]) if mode != "startup" else None,
+                              policy=sys.argv[4] if mode != "startup" else None,
+                              exit_code=child.returncode, **metrics(cost, elapsed_us / 1e6))), flush=True)
+        child.check_returncode()
 
 if mode == "startup":
     assert output.strip() == b"delivery"

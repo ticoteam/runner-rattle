@@ -1,0 +1,63 @@
+name: Checked comparison
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['ci/study.baseline']
+permissions:
+  contents: read
+jobs:
+  cold:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5]
+    uses: ./.github/workflows/study-worker.yml
+    with:
+      kind: cold
+      sample: ${{ matrix.sample }}
+  warm:
+    needs: cold
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5]
+    uses: ./.github/workflows/study-worker.yml
+    with:
+      kind: warm
+      sample: ${{ matrix.sample }}
+  runtime:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    uses: ./.github/workflows/study-worker.yml
+    with:
+      kind: runtime
+      sample: 1
+  report:
+    needs: [cold, warm, runtime]
+    if: always() && github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Collect this attempt including failed workers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p samples
+          gh run download "$GITHUB_RUN_ID" -p "study-*-$GITHUB_RUN_ATTEMPT" -D samples
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "$endpoint" --jq '{created_at,head_sha,html_url,run_attempt}' > run.json
+          gh api "$endpoint/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > jobs.json
+          gh api "$endpoint/timing" > timing.json || echo '{}' > timing.json
+      - name: Require complete five-round cohorts
+        run: python3 ci/report.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: comparison-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: warn

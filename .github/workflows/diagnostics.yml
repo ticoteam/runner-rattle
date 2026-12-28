@@ -30,6 +30,9 @@ jobs:
       - name: Verify phase accounting and expected failure capture
         if: always()
         run: python3 ci/check_resources.py
+      - name: Reject skipped, incomplete, failed or duplicate study rounds
+        if: always()
+        run: python3 ci/check_report.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

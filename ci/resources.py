@@ -18,9 +18,9 @@ def metrics(usage, seconds):
                 major_faults=usage.ru_majflt, minor_faults=usage.ru_minflt)
 
 
-def run(label, command):
+def run(label, command, *, stdout=None):
     start = time.perf_counter_ns()
-    proc = subprocess.Popen(command)
+    proc = subprocess.Popen(command, stdout=stdout)
     _, status, usage = os.wait4(proc.pid, 0)
     elapsed = (time.perf_counter_ns() - start) / 1e9
     proc.returncode = os.waitstatus_to_exitcode(status)

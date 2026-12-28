@@ -1,6 +1,7 @@
 //! One private SQLite database per registration. The supervisor binds values
 //! to a closed set of statements and returns rows from the last statement.
 pub mod continuity;
+pub mod diagnostics;
 mod imports;
 mod recovery;
 pub use imports::{close_pending, import_cursor, import_phase};
@@ -34,6 +35,12 @@ fn query(directory: &str, name: &str, params: Vec<Json>) -> Result<Vec<Json>, St
 pub fn claim(directory: &str, attempt: &Json) -> Result<(), String> {
     let mut receipt = attempt.clone();
     receipt.remove("attempt_credential");
+    receipt.remove("redact_values");
+    if receipt.get("config").has("redact_values") {
+        let mut config = receipt.get("config").clone();
+        config.remove("redact_values");
+        receipt.set("config", config);
+    }
     query(directory, "insert", vec![attempt.get("id").clone(),
         Json::Text(receipt.stringify()), Json::string("claimed")])?;
     Ok(())

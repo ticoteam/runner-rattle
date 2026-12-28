@@ -1,0 +1,40 @@
+// Optional heartbeat maintenance for sealed disposable disk fixtures only.
+// Timestamps are from the synthetic machine. The scheduler uses monotonic ms.
+use super::{Json, handle, sweep, compact};
+
+pub struct Maintenance {
+    next: u64,
+    low: u64,
+    daily: u64,
+    last: Json,
+}
+
+impl Maintenance {
+    pub fn new() -> Maintenance { Maintenance { next: 0, low: 0, daily: 0, last: Json::Null } }
+
+    pub fn tick(&mut self, config: &Json, now: u64) -> bool {
+        if !config.get("synthetic_disk").flag() || now < self.next { return false; }
+        self.next = now.saturating_add(10_000);
+        let Some(mut input) = sweep::fixture_request() else { return false };
+        if !matches!(input.get("op").text(), "apply" | "plan") { return false; }
+        if self.low > input.get("last_low").number() { input.set("last_low", Json::uint(self.low)); }
+        if self.daily > input.get("last_daily").number() { input.set("last_daily", Json::uint(self.daily)); }
+        let report = handle(&input, true);
+        let stamp = input.get("now").number();
+        match report.get("mode").text() {
+            "low" => self.low = stamp,
+            "daily" => self.daily = stamp,
+            _ => return false,
+        }
+        let changed = report.stringify() != self.last.stringify();
+        self.last = report;
+        changed
+    }
+
+    pub fn report(&self, config: &Json, readiness: &mut Json) {
+        if matches!(self.last, Json::Object(_)) {
+            let report = if config.get("compact_disk").flag() { compact(&self.last) } else { self.last.clone() };
+            readiness.set("disk_cleanup", report);
+        }
+    }
+}

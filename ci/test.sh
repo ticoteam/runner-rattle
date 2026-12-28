@@ -21,6 +21,7 @@ python3 ci/resources.py integration python3 tests/integration.py "$bin" || fail=
 python3 ci/resources.py negotiation python3 tests/negotiation.py "$bin" || fail=1
 python3 ci/resources.py services bash tests/services/run.sh "$bin" || fail=1
 python3 ci/resources.py flight python3 tests/flight/check.py "$bin" || fail=1
+python3 ci/resources.py diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1
 python3 ci/resources.py integrations python3 tests/integrations/check.py "$bin" || fail=1
 python3 ci/resources.py scenarios python3 tests/scenarios.py "$bin" || fail=1
 python3 ci/resources.py restart python3 tests/restart.py "$bin" || fail=1

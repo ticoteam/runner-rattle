@@ -195,6 +195,15 @@ pub fn parse(text: &str) -> Option<Json> {
 }
 
 #[test]
+fn manifest_multiline_flow() {
+    let doc = parse("tools: [\n  {service: demo, # service\n    can: [read,\n          write]},\n]\nlabel: \"\\x41\\U00000042\"").unwrap();
+    assert_eq!(tools_of(&doc).list()[0].get("can").list()[1].text(), "write");
+    assert_eq!(doc.get("label").text(), "AB");
+    assert!(parse("tools: [\n  {service: demo]\n]").is_none());
+    assert!(parse("name: \"\\x0z\"").is_none());
+}
+
+#[test]
 fn manifest_legacy_tools_and_watchers() {
     let input = "name: demo\nwatchers:\n  - name: ping\n    enabled: off\n    every: 10m\naccess:\n  - {service: queue, can: [read]}";
     let doc = parse(input).unwrap();

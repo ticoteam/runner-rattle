@@ -91,6 +91,7 @@ class Pipes:
         self.closed = threading.Event()
         self.pending = queue.Queue(maxsize=64)
         self.tail = bytearray()
+        self.truncated = False
         self.stderr = threading.Thread(target=self.drain, daemon=True)
         self.stderr.start()
         threading.Thread(target=self.write, daemon=True).start()
@@ -99,6 +100,7 @@ class Pipes:
         stream = self.proc.stderr.buffer
         while chunk := stream.read1(16384):
             self.tail.extend(chunk)
+            self.truncated |= len(self.tail) > 131072
             del self.tail[:-131072]
 
     def write(self):
@@ -147,8 +149,12 @@ class Processes:
             pipes.pending.put_nowait(None)
         except queue.Full:
             pass
-        pipes.stderr.join()
-        self.events.put(dict(op="exit", id=key, code=code, stderr=pipes.tail.decode("utf8", "replace")))
+        pipes.stderr.join(timeout=.1)
+        tail = bytes(pipes.tail)
+        if pipes.truncated:
+            # Never forward a partial first line after truncation.
+            tail = tail.partition(b"\n")[2]
+        self.events.put(dict(op="exit", id=key, code=code, stderr=tail.decode("utf8", "replace")))
 
     def action(self, req):
         op, key = req["op"], req.get("id", "")
@@ -176,6 +182,15 @@ class Processes:
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
             if fixture_git(self.root, cwd, args):
                 pass
+            elif len(args) == 4 and args[0] == "update-ref":
+                location = cwd.relative_to(self.root).parts
+                if not ((location == ("worktree-source",) or
+                         (len(location) >= 2 and location[0] == "projects"))
+                        and re.fullmatch(r"refs/rattle/wip/[a-zA-Z0-9_-]{1,100}", args[1])
+                        and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args[2])
+                        and int(args[2], 16) and len(args[2]) == len(args[3])
+                        and re.fullmatch(r"[0-9a-f]+", args[3])):
+                    raise ValueError("expected conditional local fixture backup")
             elif sync or advance:
                 marker = cwd / ".git" / "rattle-managed"
                 if (not cwd.name.startswith("bot-") or marker.is_symlink() or

@@ -111,6 +111,12 @@ def run(root):
     config["task_busy"] = True
     call("remove", "bot", ok=False)
     config["task_busy"] = False
+    git(tree, "update-index", "--assume-unchanged", "--", "tracked")
+    (tree / "tracked").write_text("hidden edit")
+    call("remove", "bot", ok=False)
+    assert (tree / "tracked").read_text() == "hidden edit"
+    git(tree, "update-index", "--no-assume-unchanged", "--", "tracked")
+    (tree / "tracked").write_text("before")
     (tree / "loose").write_text("keep")
     call("remove", "bot", ok=False)
     assert (tree / "loose").read_text() == "keep"
@@ -144,6 +150,22 @@ def run(root):
     call("remove", "bot", ok=False)
     assert (tree / "tracked").read_text() == "after"
     assert (repo / "tracked").read_text() == "before"
+    call("backup", "bot", ok=False)
+    config["synthetic_backup"] = True
+    ref = "refs/rattle/wip/task1"
+    revision = git(tree, "rev-parse", "HEAD")
+    assert call("backup", "bot")["backup_head"] == revision
+    assert git(repo, "rev-parse", ref) == revision
+    # A different writer moved the local checkpoint. A stale marker cannot
+    # overwrite that writer's value or restore its unrelated revision.
+    git(repo, "update-ref", ref, head, revision)
+    call("backup", "bot", ok=False)
+    assert git(repo, "rev-parse", ref) == head
+    git(repo, "update-ref", ref, revision, head)
+    git(repo, "worktree", "remove", "--", str(tree))
+    git(repo, "branch", "-D", setup["branch"])
+    assert call("restore", "bot")["head"] == revision
+    assert (tree / "tracked").read_text() == "after"
     other = projects / "manual"
     git(repo, "worktree", "add", "-q", "-b", "external", str(other))
     attached = call("attach", "manual", "--task", "task2")
@@ -186,3 +208,7 @@ def run(root):
 
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as directory:
     run(Path(directory))
+
+
+import maintenance
+maintenance.exercise(BINARY, HOST)

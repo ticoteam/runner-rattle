@@ -197,6 +197,7 @@ impl Worker {
         open.set("home", s(&self.directory));
         open.set("keep", Json::Flag(true));
         open.set("voice", Json::Flag(true));
+        open.set("supervised", Json::Flag(true));
         self.prepare_material(&mut open)?;
         self.handle(&open, now)?;
         self.speak(now, "", primer)
