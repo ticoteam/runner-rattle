@@ -15,6 +15,7 @@ mod worktrees;
 mod cli;
 mod flight;
 mod integrations;
+mod disk;
 
 use json::Json;
 use std::io::{self, BufRead, Write};
@@ -38,6 +39,7 @@ fn main() {
         "--services" => lines(services::request),
         "--turn" => lines(turn::request),
         "--flight" => lines(flight::request),
+        "--disk" => lines(disk::request),
         "--integrations" => lines(integrations::request),
         "--provider" => {
             let mut host = providers::Host::new();

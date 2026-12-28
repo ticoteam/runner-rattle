@@ -35,6 +35,19 @@ impl Hub {
     }
 
     pub fn send(&self, path: &str, key: &str, body: &str) -> Call {
+        self.begin(path, key, body, "/api/v2/")
+    }
+
+    pub fn sidecar(&self, path: &str, body: &str) -> Call {
+        let name = match path {
+            "/status" if body.is_empty() => "status",
+            "/update" if !body.is_empty() => "update",
+            _ => "",
+        };
+        self.begin(name, "", body, "/")
+    }
+
+    fn begin(&self, path: &str, key: &str, body: &str, prefix: &str) -> Call {
         let mut call = Call {
             socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
         };
@@ -45,7 +58,7 @@ impl Hub {
         let method = if body.is_empty() { "GET" } else { "POST" };
         let id = if key.is_empty() { String::new() } else { format!("Idempotency-Key: {key}\r\n") };
         let port = self.port;
-        let head = format!("{method} /api/v2/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAuthorization: Bearer synthetic\r\n{id}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAuthorization: Bearer synthetic\r\n{id}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
         call.bytes = head.into_bytes();
         call.bytes.extend_from_slice(body.as_bytes());
         if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {

@@ -30,6 +30,7 @@ pub struct Lifecycle {
     follower: Follower,
     processes: u64,
     pending: bool,
+    job_hold: bool,
 }
 
 impl Lifecycle {
@@ -39,7 +40,7 @@ impl Lifecycle {
             start_places: config.get("start_places").flag(), attempts: Vec::new(),
             keeper: Keeper::new(number_or(config, "keep_limit", 8)),
             drain: Drain::default(), follower: Follower::new(config),
-            processes: 0, pending: false,
+            processes: 0, pending: false, job_hold: false,
         }
     }
 
@@ -64,7 +65,7 @@ impl Lifecycle {
     }
 
     fn tick(&mut self) {
-        self.drain.update(self.follower.modern && self.follower.draining(), self.now);
+        self.drain.update(!self.job_hold && self.follower.modern && self.follower.draining(), self.now);
         for attempt in &mut self.attempts {
             attempt.tick(self.now, &mut self.drain, self.follower.timeout);
         }
@@ -79,8 +80,10 @@ impl Lifecycle {
                 self.capacity = number_or(event, "capacity", self.capacity);
                 self.start_places |= event.get("start_places").flag();
                 self.drain.confirm(event, self.now);
-                for id in event.get("end_ran").list() {
-                    self.keeper.by_owner(id.text(), true, false);
+                for field in ["end_kept", "end_ran"] {
+                    for id in event.get(field).list() {
+                        self.keeper.by_owner(id.text(), true, false);
+                    }
                 }
                 return self.follower.event(op, event, self.now);
             }
@@ -144,7 +147,7 @@ impl Lifecycle {
         out.set("turns_running", Json::uint(running));
         out.set("handed_back", Json::uint(self.drain.handed_back));
         out.set("draining", Json::Flag(self.drain.active(self.now) || self.follower.draining()));
-        out.set("restart_ready", Json::Flag(restarting && !self.busy()));
+        out.set("restart_ready", Json::Flag(restarting && !self.busy() && !self.job_hold));
         self.follower.observe(out);
         self.keeper.observe(out);
     }
@@ -157,11 +160,12 @@ impl Lifecycle {
         let mut ok = now >= self.now;
         if ok {
             self.now = now;
+            if let Json::Flag(hold) = event.get("job_hold") { self.job_hold = *hold; }
             self.tick();
             if op == "check" {
                 self.processes = event.get("processes").number();
                 self.pending = event.get("pending_claim").flag();
-                if !self.drain.stopping() {
+                if !self.drain.stopping() && !self.job_hold {
                     let busy = self.busy();
                     update_block = self.follower.check(now, busy);
                 }
@@ -170,7 +174,7 @@ impl Lifecycle {
             }
             self.tick();
         }
-        let blocked = update_block || self.follower.blocks(self.now) ||
+        let blocked = update_block || self.follower.running() || (!self.job_hold && self.follower.blocks(self.now)) ||
             self.drain.active(self.now) || self.pending || self.full();
         if ok && op == "check" && !blocked {
             self.follower.record_claim();

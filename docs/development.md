@@ -13,3 +13,19 @@ All times UTC on 2026-12-28. The target is a full development runner. Results st
 ## Accounting
 
 Use the thread goal counter as an inclusive observation with unknown breakdown until independently reconciled. No raw sessions, accounts or usage logs belong here. First checked compile, first working turn, complete parity, final elapsed time, cumulative agent hours, wait totals, cold and warm samples, billed time, and change-study costs remain unmeasured. Track original Rust results separately through the comparison coordinator. The retry change stays deferred until the baseline is frozen.
+
+## Diagnostic milestones on December 28
+
+These times are from the hosted logs in UTC. The temporary compiler was rustc 1.100.1. The checks exercise the shared syntax subset. All corresponding Rattle verdicts are pending.
+
+| Time | Revision and evidence | What changed |
+| --- | --- | --- |
+| 11:23:28 | [a93548c](https://github.com/ticoteam/runner-rattle/actions/runs/52284665324) | First supplemental compile and run. Delivery self-test and SIGKILL replay passed. EveryState matched all seven host and three drain schedules. Six isolated broken invariants returned 12 and the bad race trace returned 20. The isolated NeverParkWhileTurnStillRunning invariant still holds in the upstream broken model. |
+| 11:26 | [b5cd53e](https://github.com/ticoteam/runner-rattle/actions/runs/52285139962) | Four provider reuse checks, ten normalized full replays and fourteen legacy event snapshots passed. The hosts select operations in Rattle. The Python replay driver supplies frames and compares them without displaying payloads. |
+| 11:32 | [c104083](https://github.com/ticoteam/runner-rattle/actions/runs/52286064506) | Bazel resolved dependencies in a separate external module. The workflow showed green despite missing the compiler. The following change renamed the workflow and added a prominent graph-only summary. |
+| 11:34:08 | [0c1a79e](https://github.com/ticoteam/runner-rattle/actions/runs/52286288644) | First working diagnostic turns. Three fake Pi processes covered concurrent claims, exclusivity, a lost claim response, failed uploads, an interruption and shutdown. The four public prompt snapshots, Git task setup and personal room checks passed. |
+| 11:35–11:36 | [3c44e2c](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) | Twelve unit cases plus synthetic job recovery, side-job restart, rollback of watcher files after a failed report, and flight checks passed. The [initial inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52286610040) counted 1,561 test attributes with 508 unmapped, 1,050 tentative mappings and three permitted skips. |
+| 11:36 | [Draft review](https://github.com/ticoteam/runner-rattle/pull/1) | The GitHub app returned 403 for draft creation. The authenticated GitHub CLI opened the same draft on the assigned branch. This cost less than one minute, estimated. |
+| 11:40 | [d102ae2 inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52287284215) | The second mapping assigned candidate areas to another 26 tests. These remain pending individual verification. No reference test was promoted to a pass by this change. |
+
+At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seconds. The counter is cumulative. The three workers continued on subsequent assignments. Provider work expanded into prompts and optional integrations, lifecycle work into manifests and job handling, and delivery work into worktrees, disk cleanup and source inventory. Coordinator guidance replaced the original worker selection, clarified shared benchmark parameters, and reserved the separate Rust baseline for centralized measurement. No human intervention count is inferred from automated messages.

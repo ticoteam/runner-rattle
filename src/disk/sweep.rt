@@ -1,0 +1,377 @@
+use super::{Counter, DAY, Json, add, counters, folder_state, listed};
+use std::fs::{self, File, Metadata};
+use std::os::unix::fs::MetadataExt;
+
+// No caller-provided path is opened. Every file lives under this fixture
+// inside the private temporary directory created by the integration harness.
+const ROOT: &str = "disk-fixture";
+const LIMIT: usize = 2_000_000;
+
+fn full(relative: &str) -> String {
+    format!("{}/{}", ROOT, relative)
+}
+
+fn owned() -> Option<File> {
+    let cwd = fs::canonicalize(".").ok()?;
+    let name = cwd.to_str()?.strip_prefix("/tmp/runner-rattle-")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let here = fs::metadata(".").ok()?;
+    if here.mode() & 0o077 != 0 {
+        return None;
+    }
+    let fixture = fs::symlink_metadata(ROOT).ok()?;
+    if !fixture.is_dir() || fixture.uid() != here.uid() || fixture.dev() != here.dev() {
+        return None;
+    }
+    let seal = fs::symlink_metadata("disk-fixture/.synthetic").ok()?;
+    if !seal.is_file() || seal.uid() != here.uid() || seal.nlink() != 1 || seal.len() > 64 {
+        return None;
+    }
+    if fs::read_to_string("disk-fixture/.synthetic").ok()?.as_str() != "disposable-disk-fixture-v1" {
+        return None;
+    }
+    let guard = File::open(ROOT).ok()?;
+    guard.try_lock().ok()?;
+    Some(guard)
+}
+
+struct Scope {
+    owner: u32,
+    device: u64,
+    now: u64,
+    low: bool,
+}
+
+impl Scope {
+    // Only ordinary same-volume entries, through a chain of real directories.
+    fn safe(&self, path: &str) -> Option<Metadata> {
+        let mut prefix = ROOT.to_string();
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            prefix.push('/');
+            prefix.push_str(part);
+            let m = fs::symlink_metadata(prefix.as_str()).ok()?;
+            if m.uid() != self.owner || m.dev() != self.device || m.is_symlink() {
+                return None;
+            }
+        }
+        fs::symlink_metadata(prefix.as_str()).ok()
+    }
+
+    fn children(&self, path: &str) -> Option<Vec<String>> {
+        if !self.safe(path)?.is_dir() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for item in fs::read_dir(full(path)).ok()? {
+            if names.len() >= LIMIT {
+                return None;
+            }
+            names.push(item.ok()?.file_name().to_str()?.to_string());
+        }
+        names.sort();
+        Some(names)
+    }
+
+    fn regular(&self, path: &str) -> bool {
+        match self.safe(path) {
+            Some(info) => info.is_file() && info.nlink() == 1,
+            None => false,
+        }
+    }
+
+    fn rebuildable(&self, path: &str, leaf: &str) -> bool {
+        if leaf == "node_modules" || leaf.starts_with("pytest-of-")
+            || (leaf.starts_with("tmp") && leaf.contains("pytest"))
+            || self.regular(&format!("{}/pyvenv.cfg", path)) {
+            return true;
+        }
+        let tag = format!("{}/CACHEDIR.TAG", path);
+        let Some(info) = self.safe(&tag) else { return false };
+        if !info.is_file() || info.nlink() != 1 || info.len() > 4096 {
+            return false;
+        }
+        match fs::read_to_string(full(&tag)) {
+            Ok(data) => data.starts_with("Signature: 8a477f597d28d172789f06886806bc55"),
+            Err(_) => false,
+        }
+    }
+}
+
+fn protected(leaf: &str) -> bool {
+    let folded = leaf.to_lowercase();
+    let n = folded.as_str();
+    if matches!(n, "cookies" | "login data" | "local state" | ".credentials.json" | "auth.json"
+        | "hosts.yml" | ".ssh" | ".netrc" | ".npmrc" | ".git-credentials" | ".gitconfig"
+        | ".codex" | ".claude" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
+        | ".azure" | ".kube" | "runner.json" | ".rattle-worktrees" | ".rattle-personal")
+        || n.starts_with(".env") || n.starts_with("credentials") || n.starts_with("id_")
+        || n.starts_with(".antigravity") || n.starts_with("state-") {
+        return true;
+    }
+    for extension in [".whl", ".crate", ".tgz", ".tar.gz", ".zip", ".rlib", ".rmeta", ".d"] {
+        if n.ends_with(extension) {
+            return false;
+        }
+    }
+    n.contains("token") || n.ends_with(".pem") || n.ends_with(".key")
+}
+
+fn overlaps(items: &Json, path: &str) -> bool {
+    for entry in items.list() {
+        let value = entry.text();
+        if value.is_empty() || path == value || path.starts_with(format!("{}/", value).as_str())
+            || value.starts_with(format!("{}/", path).as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+struct Item {
+    class: &'static str,
+    path: String,
+    owner: String,
+    bytes: u64,
+    newest: u64,
+    inode: u64,
+}
+
+impl Item {
+    fn new(class: &'static str, path: String, owner: &str) -> Item {
+        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0 }
+    }
+
+    fn check(&mut self, scope: &Scope, snapshot: &Json) -> Result<(), &'static str> {
+        if !matches!(snapshot.get("held"), Json::List(_)) || !matches!(snapshot.get("mounts"), Json::List(_)) {
+            return Err("unknown_usage");
+        }
+        if overlaps(snapshot.get("keep"), &self.path) {
+            return Err("protected");
+        }
+        if overlaps(snapshot.get("mounts"), &self.path) {
+            return Err("mounted");
+        }
+        if self.class == "finished_task_cache" && folder_state(snapshot, &self.owner) != "closed" {
+            return Err("task_active");
+        }
+        if self.class == "orphaned_bot_data" && (!matches!(snapshot.get("assigned"), Json::List(_))
+            || listed(snapshot.get("assigned"), &self.owner)) {
+            return Err("assigned");
+        }
+        let identity = scope.safe(&self.path).ok_or("unreadable")?;
+        if self.inode != 0 && self.inode != identity.ino() {
+            return Err("changed");
+        }
+        self.inode = identity.ino();
+        self.bytes = 0;
+        self.newest = 0;
+        let mut left = vec![self.path.clone()];
+        let mut visited = 0;
+        while let Some(path) = left.pop() {
+            visited += 1;
+            if visited + left.len() > LIMIT {
+                return Err("too_many_entries");
+            }
+            let label = path.split('/').last().unwrap_or("");
+            if protected(label) {
+                return Err("credential_name");
+            }
+            let meta = fs::symlink_metadata(full(&path)).map_err(|_| "unreadable")?;
+            if meta.dev() != scope.device {
+                return Err("mounted");
+            }
+            if meta.uid() != scope.owner {
+                return Err("foreign_owner");
+            }
+            self.newest = self.newest.max(meta.mtime().max(0) as u64);
+            if meta.is_file() && meta.nlink() == 1 {
+                self.bytes = self.bytes.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                let names = scope.children(&path).ok_or("unreadable")?;
+                let mut bare = 0;
+                for name in names {
+                    if name == ".git" {
+                        return Err("git_checkout");
+                    }
+                    if matches!(name.as_str(), "HEAD" | "objects" | "refs") {
+                        bare += 1;
+                    }
+                    left.push(format!("{}/{}", path, name));
+                }
+                if bare == 3 {
+                    return Err("git_checkout");
+                }
+            } else {
+                return Err("live_file");
+            }
+        }
+        if overlaps(snapshot.get("held"), &self.path) {
+            return Err("in_use");
+        }
+        let age = match self.class {
+            "tmp" if scope.low => 14_400,
+            "tmp" | "orphaned_bot_data" => DAY,
+            _ => 0,
+        };
+        if age > 0 && self.newest >= scope.now.saturating_sub(age) {
+            return Err("recent");
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> bool {
+        let path = full(&self.path);
+        let Ok(meta) = fs::symlink_metadata(path.as_str()) else { return false };
+        if meta.ino() != self.inode {
+            return false;
+        }
+        if meta.is_file() {
+            return fs::remove_file(path.as_str()).is_ok();
+        }
+        meta.is_dir() && fs::remove_dir_all(path.as_str()).is_ok()
+    }
+}
+
+fn task_caches(scope: &Scope, req: &Json) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Some(tasks) = scope.children("workspace/tasks") else { return out };
+    for folder in tasks {
+        if folder.starts_with('.') || folder_state(req, &folder) != "closed" {
+            continue;
+        }
+        let mut queue = vec![(format!("workspace/tasks/{}", folder), 0)];
+        while let Some((parent, depth)) = queue.pop() {
+            let Some(children) = scope.children(&parent) else { continue };
+            // No remote Git activity is allowed in the experiment. A checkout
+            // which would need a publication check is conservatively retained.
+            if children.iter().any(|s| s.as_str() == ".git") {
+                continue;
+            }
+            for name in children {
+                let path = format!("{}/{}", parent, name);
+                if protected(&name) || !scope.safe(&path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                if scope.rebuildable(&path, &name) {
+                    out.push(Item::new("finished_task_cache", path, &folder));
+                } else if depth < 5 {
+                    queue.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn discover(scope: &Scope, req: &Json) -> Vec<Vec<Item>> {
+    let mut groups = Vec::new();
+    if scope.low {
+        groups.push(task_caches(scope, req));
+    }
+    let mut temps = Vec::new();
+    for leaf in scope.children("tmp").unwrap_or_default() {
+        if !leaf.starts_with('.') && !leaf.starts_with("tico-") {
+            temps.push(Item::new("tmp", format!("tmp/{}", leaf), ""));
+        }
+    }
+    groups.push(temps);
+    let mut departed = Vec::new();
+    for leaf in scope.children("workspace").unwrap_or_default() {
+        let Some(stem) = leaf.strip_suffix(".data") else { continue };
+        if stem.starts_with("emp-") || stem.starts_with("bot-") {
+            departed.push(Item::new("orphaned_bot_data", format!("workspace/{}", leaf), stem));
+        }
+    }
+    groups.push(departed);
+    let mut caches = Vec::new();
+    for suffix in [
+        ".cache/pip", ".cache/uv", ".cache/pypoetry/cache", ".npm/_cacache",
+        ".cache/yarn", ".yarn/berry/cache", ".local/share/pnpm/store",
+        ".cache/node-gyp", ".cargo/registry/cache", ".cargo/registry/src",
+        ".cargo/git/checkouts", ".cache/go-build", "go/pkg/mod/cache/download",
+        ".gradle/caches", ".m2/repository", ".cache/bazel", ".cache/sccache", ".cache/ccache",
+    ] {
+        let path = format!("home/{}", suffix);
+        if scope.safe(&path).is_some_and(|m| m.is_dir()) {
+            caches.push(Item::new("home_cache", path, ""));
+        }
+    }
+    groups.push(caches);
+    groups
+}
+
+fn plan(scope: &Scope, req: &Json, blocked: &mut Vec<Counter>) -> Vec<Item> {
+    let mut result = Vec::new();
+    for group in discover(scope, req) {
+        let mut safe = Vec::new();
+        for mut item in group {
+            match item.check(scope, req) {
+                Ok(()) => {
+                    if item.bytes > 0 || item.class != "home_cache" {
+                        safe.push(item);
+                    }
+                }
+                Err(reason) => add(blocked, item.class, reason, item.bytes),
+            }
+        }
+        safe.sort_by(|a, b| {
+            if a.class == "tmp" { a.newest.cmp(&b.newest) } else { b.bytes.cmp(&a.bytes) }
+        });
+        result.extend(safe);
+    }
+    result
+}
+
+pub fn run(req: &Json, policy: &Json) -> Option<Json> {
+    let _guard = owned()?;
+    let metadata = fs::metadata(ROOT).ok()?;
+    let scope = Scope {
+        owner: metadata.uid(), device: metadata.dev(), now: req.get("now").number(),
+        low: policy.get("mode").text() == "low",
+    };
+    let mut blocked = Vec::new();
+    let mut classes = Vec::new();
+    let mut out = policy.clone();
+    let mut freed = 0u64;
+    let before = req.get("free_bytes").number();
+    let todo = plan(&scope, req, &mut blocked);
+    out.set("candidate_count", Json::uint(todo.len() as u64));
+    let mut planned = Vec::new();
+    for item in &todo {
+        add(&mut planned, item.class, "", item.bytes);
+    }
+    out.set("planned", counters(planned, false));
+    if req.get("op").text() == "apply" {
+        let live = req.get("recheck");
+        for mut item in todo {
+            if before.saturating_add(freed) >= policy.get("target").number() {
+                break;
+            }
+            let was = item.bytes;
+            let modified = item.newest;
+            if let Err(reason) = item.check(&scope, live) {
+                add(&mut blocked, item.class, reason, was);
+            } else if was != item.bytes || modified != item.newest || !item.remove() {
+                add(&mut blocked, item.class, "changed", was);
+            } else {
+                add(&mut classes, item.class, "", was);
+                freed = freed.saturating_add(was);
+            }
+        }
+    }
+    let after = before.saturating_add(freed);
+    out.set("free_before_bytes", Json::uint(before));
+    out.set("free_after_bytes", Json::uint(after));
+    out.set("freed_bytes", Json::uint(freed));
+    out.set("still_low", Json::Flag(after < policy.get("low_bytes").number()));
+    out.set("classes", counters(classes, false));
+    if !blocked.is_empty() {
+        out.set("blocked", counters(blocked, true));
+    }
+    Some(out)
+}

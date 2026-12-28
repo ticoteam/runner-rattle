@@ -77,6 +77,8 @@ impl Services {
     pub fn resident(&self) -> u64 { self.side.resident() }
     pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() }
 
+    pub fn holds_restart(&self) -> bool { self.jobs.holds() }
+
     pub fn close(&mut self, closed: bool) -> bool {
         self.jobs.closing = closed;
         self.jobs.holds()
@@ -126,11 +128,19 @@ impl Services {
                 event.set("id", action.get("id").clone());
                 event.set("tag", action.get("tag").clone());
                 self.pending.push(Pending { call, event });
-            } else if process::exchange(&action).is_err() && op == "spawn" {
-                let mut event = Json::op("exit");
-                event.set("id", action.get("id").clone());
-                event.set("code", Json::uint(127));
-                self.event(&event);
+            } else {
+                match process::exchange(&action) {
+                    Ok(reply) if op == "spawn" && action.get("provider").text() == "job" => {
+                        self.jobs.spawned(action.get("id").text(), reply.get("pid").number());
+                    }
+                    Err(_) if op == "spawn" => {
+                        let mut event = Json::op("exit");
+                        event.set("id", action.get("id").clone());
+                        event.set("code", Json::uint(127));
+                        self.event(&event);
+                    }
+                    _ => {}
+                }
             }
         }
     }

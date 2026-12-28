@@ -4,7 +4,7 @@
 
 | Reference in runner-rs/src/manifest.rs | Local tests | Status |
 | --- | --- | --- |
-| yaml_reads_into_json_with_the_old_names_as_fallbacks | manifest_legacy_tools_and_watchers, manifest_yaml_scalars | Pending checked build |
-| plain_scalars_resolve_as_pyyaml_reads_yaml_1_1 | manifest_yaml_scalars, manifest_merge_and_multiline | Pending checked build |
+| yaml_reads_into_json_with_the_old_names_as_fallbacks | manifest_legacy_tools_and_watchers, manifest_yaml_scalars | [Hosted rustc diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) passed, checked build pending |
+| plain_scalars_resolve_as_pyyaml_reads_yaml_1_1 | manifest_yaml_scalars, manifest_merge_and_multiline | [Hosted rustc diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) passed, checked build pending |
 
 Limits are 1 MiB of source, nesting depth 64, 4,096 anchors and 4 MiB of serialized anchor and alias copies. The parser stops at the end of the first document. This is a bounded manifest reader. It lacks a complete YAML grammar, including multiline flow collections, complex keys, some block scalar indentation and folding rules, and YAML-specific double-quoted escape sequences. Scalar Python display for nested collections uses compact JSON. No local environment or credential is read.

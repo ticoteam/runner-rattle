@@ -250,7 +250,13 @@ impl Watchers {
                 let mut masks: Vec<String> = config.get("watcher_redactions").list().iter()
                     .map(|v| v.text().to_string()).collect();
                 masks.sort_by(|a, b| b.len().cmp(&a.len()));
-                actions.push(spawn(&id, "watcher", &folder, spec.args.clone()));
+                let mut request = spawn(&id, "watcher", &folder, spec.args.clone());
+                let mut env = Json::new();
+                env.set("TICO_WATCHER", Json::string(&spec.name));
+                env.set("TICO_WATCHER_STATE", Json::Text(format!(".state/{}", spec.name)));
+                env.set("HUB_BOT", Json::string(bot));
+                request.set("env", env);
+                actions.push(request);
                 self.live.push(Watch {
                     id, key, bot: bot.to_string(), spec, before, began: now, code: None,
                     timed_out: false, report_sent: false, done: false, bytes: 0,

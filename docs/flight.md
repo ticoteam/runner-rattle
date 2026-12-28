@@ -1,6 +1,6 @@
 # Flight and redaction
 
-From 11:31 to 11:35 UTC on 2026-12-28, the provider worker implemented local flight records, summary rendering and synthetic grant masking. Run `python3 tests/flight/check.py BINARY` in the trusted CI workflow. The script makes its own temporary state, invokes `--flight` and reports fixed labels only. Verification pending.
+From 11:31 to 11:35 UTC on 2026-12-28, the provider worker implemented local flight records, summary rendering and synthetic grant masking. Run `python3 tests/flight/check.py BINARY` in the trusted CI workflow. The script makes its own temporary state, invokes `--flight` and reports fixed labels only. [Diagnostic run 52286609970](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) passed the common syntax checks. Native Rattle verification remains open.
 
 | Reference | Scope | Test |
 | --- | --- | --- |

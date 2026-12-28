@@ -1,12 +1,22 @@
-//! Simulated relay lifecycle. Consume a fake response stream only while
+//! Synthetic relay lifecycle. Consume a fake response stream only while
 //! the lease is current and the endpoint is a named loopback fixture.
 use super::*;
+use crate::hub::Hub;
+use std::time::Duration;
 
 pub fn run(req: &Json) -> Json {
     let kind = text(req, "kind");
     if !matches!(kind, "gateway" | "tool" | "browser_exit") { return error("unknown_relay"); }
     if !local_url(text(req, "endpoint")) { return error("nonlocal_endpoint"); }
     if kind == "gateway" && !req.get("isolated").flag() { return error("not_isolated"); }
+    let mut hub = None;
+    if req.get("fixture_handoff").flag() {
+        if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+            return error("fixture_disabled");
+        }
+        let Ok(local) = Hub::new(text(req, "endpoint")) else { return error("invalid_origin") };
+        hub = Some(local);
+    }
     let mut active = false;
     let mut paused = false;
     let mut generation = 0;
@@ -24,7 +34,7 @@ pub fn run(req: &Json) -> Json {
                 "resume" => paused = false,
                 "release" => active = false,
                 "call" if !paused => {
-                    reports.push(call(kind, action));
+                    reports.push(call(kind, action, hub.as_ref()));
                     continue;
                 }
                 _ => { reports.push(error("unavailable")); continue; }
@@ -38,7 +48,7 @@ pub fn run(req: &Json) -> Json {
     status(true, "results", Json::List(reports))
 }
 
-fn call(kind: &str, action: &Json) -> Json {
+fn call(kind: &str, action: &Json, hub: Option<&Hub>) -> Json {
     let path = text(action, "path");
     let method = text(action, "method");
     let allowed = match kind {
@@ -52,12 +62,35 @@ fn call(kind: &str, action: &Json) -> Json {
         _ => false,
     };
     if !allowed { return error("refused"); }
-    let code = action.get("status").number();
+    if let Some(client) = hub {
+        // The target route is fixed. In particular, no caller-provided URL,
+        // destination header, credential or model input enters the POST.
+        let mut request = Json::new();
+        request.set("generation", action.get("generation").clone());
+        request.set("kind", s(kind));
+        if kind == "browser_exit" {
+            request.set("port", action.get("port").clone());
+        } else {
+            request.set("path", s(path));
+            request.set("method", s(method));
+        }
+        let mut pending = client.send("fixture-relay", "", &request.stringify());
+        loop {
+            if let Some(reply) = pending.poll() {
+                return response(reply.status, reply.body.get("chunks"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    response(action.get("status").number(), action.get("chunks"))
+}
+
+fn response(code: u64, chunks: &Json) -> Json {
     if code >= 300 && code < 400 { return error("redirect_refused"); }
     if code < 200 || code >= 300 { return error("upstream_failed"); }
     let mut result = status(true, "status", Json::uint(code));
     let mut bytes = 0u64;
-    for chunk in action.get("chunks").list() { bytes = bytes.saturating_add(chunk.text().len() as u64); }
+    for chunk in chunks.list() { bytes = bytes.saturating_add(chunk.text().len() as u64); }
     result.set("bytes", Json::uint(bytes));
     result
 }

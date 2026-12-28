@@ -28,6 +28,11 @@ struct Job {
     log: String,
     stopped: bool,
     docker: bool,
+    pid: u64,
+    resident: u64,
+    sample_at: u64,
+    disk: u64,
+    disk_at: u64,
     holds: bool,
 }
 
@@ -37,6 +42,7 @@ impl Job {
             id: id.to_string(), cwd: String::new(), child, at: String::new(), stage: "fetch", next: 0,
             started: 0, heard: 0, spec: Json::Null, receipt: Json::Null, log: String::new(),
             stopped: false, docker: false, holds: false,
+            pid: 0, resident: 0, sample_at: 0, disk: 0, disk_at: 0,
         }
     }
 
@@ -147,7 +153,12 @@ impl Job {
 
     fn monitor(&mut self, config: &Json, now: u64, disk: &str, actions: &mut Vec<Json>) {
         let elapsed = now.saturating_sub(self.started);
-        let used = config.get("job_usage").get(&self.id).get("memory").number();
+        let usage = config.get("job_usage").get(&self.id);
+        if now >= self.sample_at {
+            self.resident = files::resident(self.pid);
+            self.sample_at = now.saturating_add(5000);
+        }
+        let used = if usage.has("memory") { usage.get("memory").number() } else { self.resident };
         if self.stopped {
             self.finish("stopped", Json::Null, "Stopped", "");
         } else if now.saturating_sub(self.heard) >= 1_500_000 {
@@ -269,6 +280,13 @@ pub struct Jobs {
 
 impl Jobs {
     pub fn listed(&mut self, listed: &Json) {
+        for id in files::stale() {
+            if uuid(&id) && !self.rows.iter().any(|j| j.id == id) &&
+                !listed.list().iter().any(|v| v.get("id").text() == id) {
+                files::forget_dir(&id);
+                files::forget(&id);
+            }
+        }
         for job in &mut self.rows {
             job.stopped |= !listed.list().iter().any(|entry| {
                 let stamp = entry.get("assigned_at").text();
@@ -305,6 +323,12 @@ impl Jobs {
         Json::List(out)
     }
 
+    pub fn spawned(&mut self, child: &str, pid: u64) {
+        for job in &mut self.rows {
+            if job.child == child { job.pid = pid; }
+        }
+    }
+
     pub fn event(&mut self, event: &Json, now: u64) {
         for job in &mut self.rows {
             if event.get("id").text() == job.child { job.event(event, now); }
@@ -313,7 +337,7 @@ impl Jobs {
 
     // Under disk pressure stop only one job. Prefer largest quota excess,
     // then a Docker user and finally the largest folder.
-    fn offender(&self, config: &Json) -> (String, &'static str) {
+    fn offender(&mut self, config: &Json, now: u64) -> (String, &'static str) {
         let disk = config.get("disk");
         let free = disk.get("free_bytes").number();
         if !disk.has("free_bytes") || (free >= 8_589_934_592 &&
@@ -323,9 +347,14 @@ impl Jobs {
         }
         let mut winner = String::new();
         let mut best = (0u64, false, 0u64);
-        for job in &self.rows {
+        for job in &mut self.rows {
             if job.stage != "running" { continue; }
-            let bytes = config.get("job_usage").get(&job.id).get("disk").number();
+            let usage = config.get("job_usage").get(&job.id);
+            if !usage.has("disk") && now >= job.disk_at {
+                job.disk = files::disk(&job.id);
+                job.disk_at = now.saturating_add(120_000);
+            }
+            let bytes = if usage.has("disk") { usage.get("disk").number() } else { job.disk };
             let excess = if job.spec.has("disk_gb") {
                 bytes.saturating_sub(units(job.spec.get("disk_gb"), 1_073_741_824.0))
             } else { 0 };
@@ -340,7 +369,7 @@ impl Jobs {
 
     pub fn tick(&mut self, config: &Json, now: u64, actions: &mut Vec<Json>) {
         self.rows.retain(|j| j.stage != "done");
-        let (offender, kind) = self.offender(config);
+        let (offender, kind) = self.offender(config, now);
         let mut docker = self.rows.iter().any(|j| j.docker && j.stage != "ready");
         for job in &mut self.rows {
             if job.stage == "running" {

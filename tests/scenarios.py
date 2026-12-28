@@ -94,10 +94,13 @@ class Scenario(BaseHTTPRequestHandler):
                 hub.finished.set()
         elif path.endswith("/renew"):
             if path == "attempts/t6/renew":
-                hub.lost = True
+                hub.lost = time.monotonic()
                 self.answer({"error": {"code": "stale_lease"}}, 409)
             else:
                 self.answer({"lease_seconds": 90})
+        elif path == "attempts/t6/inputs" and hub.lost and time.monotonic() - hub.lost > 0.25:
+            hub.errors.append("requested input after lease loss")
+            self.answer({})
         else:
             self.answer({})
 

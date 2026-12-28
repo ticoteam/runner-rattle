@@ -182,6 +182,12 @@ def updates():
     assert not waits[2]["pending"] and waits[3]["pending"]
     assert waits[6]["state"] == "blocked" and waits[6]["retry_ms"] == 1_320_000
     assert waits[7]["pending"]
+    held = run([
+        op("heartbeat", job_hold=True), op("check", job_hold=True),
+        op("check", job_hold=False), op("check"),
+    ], **update)
+    assert not held[1]["blocked"] and held[1]["draining"] and held[1]["posts"] == 0
+    assert held[2]["blocked"] and held[3]["posts"] == 1
     print("Lifecycle version, updates, claims, deferrals and hold recovery passed")
 
 
@@ -220,6 +226,8 @@ def attempts():
         op("tick", "a", at_ms=239_999), op("tick", "a", at_ms=240_000),
     ])
     assert states[3]["draining"] and not states[6]["return_reason"] and states[7]["return_reason"] == "capped"
+    lost_waiting = run([op("claim", "w"), op("renew", "w", status=409), op("start", "w")], refused=(2,))
+    assert lost_waiting[1]["stopped"] and lost_waiting[1]["lost"]
     print("Lifecycle renewal, stop, salvage, restart, burst and worker ownership passed")
 
 

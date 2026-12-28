@@ -275,6 +275,15 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     let p = frame.get("params");
     let thread = p.get("threadId").text();
     let turn = p.get("turnId").text();
+    // After RPC negotiation this host owns one root thread. The legacy
+    // notification-only stream has no thread/start response and may span
+    // several provider turns, so it is scoped by its notifications instead.
+    if h.waiting != "initialize" && !thread.is_empty() && !h.children.has(thread) {
+        if thread != h.thread.as_str() { return; }
+        let id = if turn.is_empty() { p.get("turn").get("id").text() } else { turn };
+        if !id.is_empty() && id == h.prior_turn.as_str() { return; }
+        if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
+    }
     match method {
         "thread/started" => {
             let info = p.get("thread");

@@ -1,0 +1,18 @@
+# Optional integrations
+
+The provider worker traced these call sites from 11:35 UTC on 2026-12-28. Run `python3 tests/integrations/check.py BINARY` on the trusted worker. Its synthetic requests go through `--integrations` and `--provider`. Diagnostic verdict pending. The fake browser and relays use in-memory events, and the search observer sees supplied process records only. These checks cannot validate an actual desktop, browser, process tree or network transport.
+
+| Pinned caller and contract | Implementation | Test and gap |
+| --- | --- | --- |
+| main.rs browser startup, runner.rs heartbeat, browser/host.rs and verbs.rs | integrations/browser.rt | browser tests profile validity, page navigation, stale element references, 15 minute idle expiry and 8 open profiles. No Chrome, DevTools, live page script, login, clipboard, screenshot, transfer or account handling. |
+| main.rs screen status, runner.rs readiness, env.rs turn display | integrations.rt | screen tests local override, cloud default, explicit off, 1440 by 900 synthetic display and control admission. No Xvfb, x11vnc, websocket stream, socket allocation or input. |
+| runner.rs background searches::run_loop | integrations/searches.rt | search tests two samples at least 20 seconds apart with 20 percent IO pressure, by-turn ancestry, search scopes, shallow exemptions, recycled PID and zombies. TERM is a candidate record only. No process enumeration, signal or live pressure polling. |
+| execute/turn.rs gateway handoff and admission, env.rs scoped tool leases and browser exit | integrations/relays.rt | relays tests pause, resume, release, stale generation, isolation, method, route, port and redirect filters. No traffic, credentials, tunnel or model calls. |
+| mcp.rs provider projection and hosts/{codex,claude,pi}.rs | providers/mcp.rt | prepare tests environment placeholders in Codex configuration, Claude arguments, Pi deferred descriptors and remote rejection. Pi descriptor persistence and project MCP merging require further work. The fake ACP session deliberately starts without MCP endpoints. |
+| runner.rs relays::poll | separate synthetic service controls | No login, token refresh, credential import, package installation or owner account interaction. |
+
+## Fixture inputs
+
+The config's `synthetic_integrations` holds explicit test endpoints. The claim's `integrations` object selects features. The scheduler merges prepared MCP rows with assignment rows. A server must use HTTP on 127.0.0.1 with an unprivileged port and a simple path. No operator environment or provider settings are inspected. The preparation result also carries placeholder environment entries and problem codes for the test boundary. Actual injection and failure handling need separate supervisor coverage.
+
+The browser fixture supplies named pages and commands. Only role labels, generated references and page numbers return to the caller. The search fixture supplies a workspace, runner PID and a timeline of process records. Relay calls use a synthetic generation number and simulated status and body chunks, reporting only byte counts. Screen control requires both a fixture authorization flag and a control session. These flags stand for the hub's decision in tests and are unsuitable as access control in production.

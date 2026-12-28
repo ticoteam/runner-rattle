@@ -238,14 +238,17 @@ def legacy(program, path):
 
 
 def session(program, provider):
-    with fake(program, provider, keep=True) as host:
+    with fake(program, provider, keep=True, redact_values=["synthetic-mask-value"]) as host:
         host.send("turn", prompt="first")
         if provider == "pi":
             compare(host.frames[0]["type"], "prompt", "pi prompt")
+            host.incoming({"type": "message_update", "assistantMessageEvent":
+                          {"type": "text_delta", "delta": "synthetic-mask-value"}})
+            compare(host.events[-1]["text"], "••••", "event masking")
             host.send("steer", prompt="follow")
             compare(host.frames[-1], {"type": "steer", "message": "follow"}, "pi steer")
             host.incoming({"type": "agent_end"})
-            check(len(host.events) == 1, "premature completion")
+            check(len(host.events) == 2, "premature completion")
             host.incoming({"type": "agent_settled"})
         elif provider == "antigravity":
             host.ack("initialize")
@@ -265,15 +268,24 @@ def session(program, provider):
         compare(sum(e["kind"] == "turn_completed" for e in host.events), 1, "terminal count")
         host.send("turn", prompt="second", effort="high" if provider == "pi" else "")
         compare(len(host.args), 1, "warm process count")
+        count = len(host.events)
         if provider == "pi":
             compare(host.frames[-2], {"type": "set_thinking_level", "level": "high"}, "pi effort")
+            host.send("in", turn_number=1, frame={"type": "agent_settled"})
         if provider == "claude":
             check(host.events[-1]["warm"], "warm Claude")
+            host.incoming({"type": "result", "session_id": "unrelated", "result": "wrong"})
         if provider == "codex":
             compare(host.frames[-1]["params"]["threadId"], "saved", "codex thread")
+            host.incoming({"method": "turn/completed", "params": {"threadId": "saved",
+                          "turn": {"id": "first", "status": "completed"}}})
             host.ack("turn/start", turn={"id": "second"})
+            host.incoming({"method": "item/agentMessage/delta", "params": {
+                "threadId": "saved", "turnId": "first", "delta": "wrong"}})
         if provider == "antigravity":
             compare(host.frames[-1]["params"]["sessionId"], "saved", "ACP session")
+            host.incoming({"id": host.frames[-2]["id"], "result": {"stopReason": "end_turn"}})
+        compare(len(host.events), count, "stale response")
         host.send("interrupt")
         last = host.frames[-1]
         actual = last.get("method", last.get("type"))

@@ -55,6 +55,8 @@ AREAS = {
     "services": ("src/services.rt", "tests/services/run.sh"),
     "flight": ("src/flight.rt", "tests/flight/check.py"),
     "redaction": ("src/flight/redaction.rt", "tests/flight/check.py"),
+    "disk": ("src/disk.rt", "tests/disk/run.py"),
+    "integrations": ("src/integrations.rt", "tests/integrations/check.py"),
 }
 NAMES = {
     "worktrees": "worktrees gitcred gittests",
@@ -69,6 +71,8 @@ NAMES = {
     "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access",
     "flight": "flight",
     "redaction": "redact",
+    "disk": "disk_clean",
+    "integrations": "browser browser_exit screen gateway_relay searches tool_relay mcp",
 }
 INDEX = {name: area for area, names in NAMES.items() for name in names.split()}
 

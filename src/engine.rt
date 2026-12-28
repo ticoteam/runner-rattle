@@ -189,6 +189,7 @@ impl Engine {
                 let mut tick = body.clone();
                 tick.set("op", Json::string("heartbeat"));
                 tick.set("sent_ms", Json::uint(r.sent));
+                tick.set("job_hold", Json::Flag(self.services.holds_restart()));
                 tick.set("at_ms", Json::uint(now));
                 let limit = body.get("turns_at_once").number();
                 tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.config.get("capacity").clone() });
@@ -231,7 +232,12 @@ impl Engine {
             _ => {
                 let Some(w) = self.workers.iter_mut().find(|w| w.aid == *aid && !w.sealed) else { return Ok(()) };
                 match r.purpose {
-                    "inputs" if reply.ok() => w.control(body, now, &self.hub, &mut self.requests),
+                    "inputs" if reply.ok() => {
+                        let current = self.lifecycle.apply(&event("observe", aid, now));
+                        if !current.get("lost").flag() && !current.get("stopped").flag() {
+                            w.control(body, now, &self.hub, &mut self.requests);
+                        }
+                    }
                     "place" if reply.ok() && body.get("reserved").flag() => {
                         w.attempt.set("start_reserved", Json::Flag(true));
                         w.next_start = now;
@@ -274,6 +280,7 @@ impl Engine {
         }
         if !self.stopping { self.services.tick(&self.config, &self.assignments, &self.hub, now); }
         let mut check = event("check", "", now);
+        check.set("job_hold", Json::Flag(self.services.holds_restart()));
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
         let state = self.lifecycle.apply(&check);
@@ -319,7 +326,7 @@ impl Engine {
                         w.exited = true;
                     }
                     self.next_claim = now;
-                } else {
+                } else if !s.get("lost").flag() {
                     drive(w, &self.hub, &mut self.requests, now);
                 }
             }

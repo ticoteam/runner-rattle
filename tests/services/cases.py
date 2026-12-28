@@ -215,6 +215,34 @@ def jobs(root):
     print("Services durable job assignment, interrupted run, log, limit and receipt retry passed")
 
 
+def pressure(root):
+    other = "862b32a1-4716-4cc8-b78e-8ffeb35ef853"
+    second = dict(job, id=other, disk_gb=2, restartable=True)
+    first = dict(job, disk_gb=1)
+    low = dict(config, disk=dict(total_bytes=100 * 2**30, free_bytes=2**30),
+               job_usage={jid: dict(disk=3 * 2**30), other: dict(disk=2**30)})
+    begin = [
+        event("beat", compute_jobs=[listed, dict(listed, id=other)]), tick(),
+        answer("fetch", first), answer("fetch", second, child="svc-job-2"), tick(),
+        answer("start", {}), answer("start", {}, child="svc-job-2"), tick(),
+    ]
+    states = run(root, [*begin, tick(5_000), tick(10_000), event("exit", "svc-job-1", code=-9),
+                        tick(11_000), answer("end", {}), event("shutdown")], settings=low)["states"]
+    assert len(states[7]["actions"]) == 2
+    assert states[8]["actions"] == [dict(op="signal", id="svc-job-1", signal="KILL")]
+    assert not states[9]["actions"]
+    assert states[11]["actions"][0]["body"]["failure_kind"] == "disk_quota"
+    # An authoritative empty job list reclaims stale state after a runner exit.
+    run(root, [event("beat", compute_jobs=[])])
+    assert not (root / "jobs" / other).exists()
+    assert not (root / "job-records" / f"{other}.json").exists()
+    closed = run(root, [*begin[:4], event("close", closed=True), tick(),
+                        event("close", closed=False), tick(), event("shutdown")])["states"]
+    assert not closed[5]["actions"] and len(closed[7]["actions"]) == 2
+    run(root, [event("beat", compute_jobs=[])])
+    print("Services disk pressure, stale cleanup and admission barrier passed")
+
+
 def side(root):
     rows = run(root, [
         event("beat", relay_hints_v1=True), tick(),
@@ -305,7 +333,9 @@ assert not Path('.git/FETCH_HEAD').exists()
 print('job-log')
 """)
     (root / "fake" / "watcher.py").write_text(
-        "from pathlib import Path\nPath('.state/queue/cursor').write_text('after')\nprint('watch-log')")
+        "from pathlib import Path\nimport os\nassert os.environ['HUB_BOT'] == 'demo'\n"
+        "assert os.environ['TICO_WATCHER'] == 'queue'\n"
+        "(Path(os.environ['TICO_WATCHER_STATE']) / 'cursor').write_text('after')\nprint('watch-log')")
     cursor = repo / ".state" / "queue" / "cursor"
     cursor.write_text("before")
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -343,5 +373,6 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-services-", dir="/tmp") a
     watchers(root)
     archives(root)
     jobs(root)
+    pressure(root)
     side(root)
     loopback(root, repository)

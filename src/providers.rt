@@ -29,6 +29,7 @@ pub struct Host {
     waiting: String,
     turns: u64,
     turn: String,
+    prior_turn: String,
     prompt: String,
     seen: Vec<String>,
     tools: Json,
@@ -52,7 +53,7 @@ impl Host {
             thread: String::new(), effort: String::new(), running: false,
             closing: false, interrupted: false, active: false, confirmed: false,
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
-            acp_init: Json::Null, acp_options: Json::Null, acp_step: 0,
+            acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             prompt: String::new(), seen: Vec::new(), tools: Json::new(),
             children: Json::new(), requests: Vec::new(), streams: Json::new(),
             pending: Vec::new(), answer: String::new(), message_id: String::new(),
@@ -65,6 +66,7 @@ impl Host {
         self.interrupted = false;
         self.compacted = false;
         self.turns += 1;
+        self.prior_turn = self.turn.clone();
         self.turn = format!("turn-{}", self.turns);
         self.prompt = req.get("prompt").text().to_string();
         self.answer.clear();
@@ -236,7 +238,11 @@ fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     if !h.running { return; }
+    if req.has("turn_number") && req.get("turn_number").number() != h.turns { return; }
     let frame = req.get("frame");
+    let sid = frame.get("session_id").text();
+    if h.provider == "claude" && h.turns > 1 && !sid.is_empty() && !h.session.is_empty() &&
+        sid != h.session.as_str() { return; }
     match h.provider.as_str() {
         "codex" => codex::receive(h, out, frame),
         "claude" if h.active => claude::receive(h, out, frame),
@@ -281,7 +287,23 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "close" => h.stop(&mut out, true),
         _ => reject(&mut out, "unsupported operation"),
     }
+    let granted = h.config.get("redact_values").list();
+    if !granted.is_empty() {
+        let values: Vec<String> = granted.iter().map(|v| v.text().to_string()).collect();
+        for action in &mut out {
+            if action.get("op").text() == "event" { mask(action, &values); }
+        }
+    }
     out
+}
+
+fn mask(value: &mut Json, values: &[String]) {
+    match value {
+        Json::Text(raw) => *raw = crate::flight::redact(raw, values),
+        Json::List(items) => { for item in items { mask(item, values); } }
+        Json::Object(fields) => { for (_, field) in fields { mask(field, values); } }
+        _ => {}
+    }
 }
 
 #[test]

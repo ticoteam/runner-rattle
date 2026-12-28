@@ -1,0 +1,152 @@
+// Disk pressure and cleanup of disposable fixtures. Snapshots of the volume,
+// process holds and assignments are supplied by the synthetic machine.
+mod sweep;
+use crate::json::Json;
+
+const GB: u64 = 1_073_741_824;
+const DAY: u64 = 86_400;
+
+pub fn low_mark(total: u64) -> u64 {
+    (total / 100 * 15).max(10 * GB).min(total / 4).min(40 * GB)
+}
+
+fn threshold(req: &Json) -> Json {
+    let total = req.get("total_bytes").number();
+    let free = req.get("free_bytes").number();
+    let low = low_mark(total);
+    let daily = total / 100 * 35;
+    let now = req.get("now").number();
+    let mut out = Json::new();
+    out.set("low_bytes", Json::uint(low));
+    out.set("sweep_bytes", Json::uint(daily));
+    let mut mode = "idle";
+    if free < low {
+        if !req.has("last_low") || now.saturating_sub(req.get("last_low").number()) >= 1800 {
+            mode = "low";
+            out.set("target", Json::uint(low.saturating_add(5 * GB)));
+        }
+    } else if free < daily {
+        if !req.has("last_daily") || now.saturating_sub(req.get("last_daily").number()) >= DAY {
+            mode = "daily";
+            out.set("target", Json::uint(daily));
+        }
+    }
+    out.set("mode", Json::string(mode));
+    out
+}
+
+fn listed(items: &Json, value: &str) -> bool {
+    items.list().iter().any(|item| item.text() == value)
+}
+
+// Group every task link by the first directory below tasks. The most
+// restrictive owner wins. A missing listing never counts as a finished task.
+fn folder_state(snapshot: &Json, folder: &str) -> &'static str {
+    let mut rank = 0;
+    for link in snapshot.get("worktrees").list() {
+        let mut path = link.get("path").text().split('/');
+        if path.next() != Some("tasks") || path.next() != Some(folder) {
+            continue;
+        }
+        let bot = link.get("owner").text().strip_prefix("bot:").unwrap_or("");
+        let task = link.get("task_id").text();
+        let details = if link.has("detail") { link.get("detail") } else { link };
+        let finished = matches!(link.get("task_status").text(), "done" | "closed" | "declined")
+            || link.get("bot_state").text() == "archived"
+            || details.get("delete_requested").flag() || details.get("left_behind").flag();
+        let priority = if bot.is_empty() || task.is_empty() {
+            3
+        } else if link.get("busy").flag() || listed(snapshot.get("busy_bots"), bot)
+            || listed(snapshot.get("busy_tasks"), task) {
+            4
+        } else if !finished {
+            2
+        } else if details.get("cleanup_gave_up").flag() || !details.get("error").text().is_empty()
+            || details.get("error").flag() {
+            3
+        } else {
+            1
+        };
+        if priority > rank {
+            rank = priority;
+        }
+    }
+    match rank {
+        1 => "closed",
+        2 => "open",
+        3 => "kept",
+        4 => "running",
+        _ => "unknown",
+    }
+}
+
+fn compact(report: &Json) -> Json {
+    let mut small = report.clone();
+    small.remove("volumes");
+    small.remove("blocked");
+    let mut list = Vec::new();
+    for row in report.get("classes").list() {
+        let mut entry = row.clone();
+        entry.remove("reclaimed_bytes");
+        list.push(entry);
+    }
+    small.set("classes", Json::List(list));
+    small
+}
+
+struct Counter {
+    kind: String,
+    cause: String,
+    bytes: u64,
+    count: u64,
+}
+
+fn add(tally: &mut Vec<Counter>, kind: &str, cause: &str, bytes: u64) {
+    for row in tally.iter_mut() {
+        if row.kind == kind && row.cause == cause {
+            row.bytes = row.bytes.saturating_add(bytes);
+            row.count += 1;
+            return;
+        }
+    }
+    tally.push(Counter { kind: kind.to_string(), cause: cause.to_string(), bytes, count: 1 });
+}
+
+fn counters(mut rows: Vec<Counter>, blocked: bool) -> Json {
+    if blocked {
+        rows.sort_by(|a, b| (b.bytes, b.count).cmp(&(a.bytes, a.count)));
+        rows.truncate(5);
+    }
+    let mut values = Vec::new();
+    for item in rows {
+        let mut row = Json::new();
+        row.set("kind", Json::Text(item.kind));
+        row.set("count", Json::uint(item.count));
+        row.set("bytes", Json::uint(item.bytes));
+        if blocked {
+            row.set("cause", Json::Text(item.cause));
+        }
+        values.push(row);
+    }
+    Json::List(values)
+}
+
+pub fn request(req: &Json) -> Json {
+    match req.get("op").text() {
+        "folder" => Json::string(folder_state(req, req.get("folder").text())),
+        "compact" => compact(req.get("report")),
+        "threshold" => threshold(req),
+        "plan" | "apply" => {
+            if !matches!(req.get("total_bytes"), Json::Num(_))
+                || !matches!(req.get("free_bytes"), Json::Num(_)) || req.get("now").number() == 0 {
+                return Json::op("missing_volume");
+            }
+            let policy = threshold(req);
+            if policy.get("mode").text() == "idle" {
+                return policy;
+            }
+            sweep::run(req, &policy).unwrap_or_else(|| Json::op("refused"))
+        }
+        _ => Json::op("unsupported"),
+    }
+}

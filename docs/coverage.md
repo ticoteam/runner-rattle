@@ -4,6 +4,8 @@ The target is [runner-rs at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4
 
 ## Reading the inventory
 
+The [first hosted inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52286610040) found 225 tracked paths, 6,639 declarations, 286 manifest key paths, 176 platform predicates and 1,561 test attributes. It resolved all 1,561 source names, including 33 ignored tests. The first mapping had 1,050 area candidates, 508 unmatched tests and three explicit mail omissions. The largest unmatched source was disk_clean.rs with 59 declarations, followed by follow.rs with 27 and gateway_relay.rs with 22. Newer mappings include synthetic disk and gateway cases. They do not change the first run or establish any individual pass.
+
 | Artifact | Evidence and limits |
 | --- | --- |
 | summary.json | Counts discovered on this run, ignored tests and unresolved attributes. An unknown pass count stays null. |
@@ -31,6 +33,8 @@ The source scan masks comments, character literals and strings. It records sourc
 | Flight diagnostics and redaction | [Flight](../src/flight.rt), [diagnostic checks](../tests/flight/check.py) | Use only synthetic grant labels and strings. Production telemetry is excluded. |
 | Upload pressure, streamed delivery, restart and retained history | [Delivery notes](delivery.md), [checks](../tests/delivery/test.sh), [workload](../tests/delivery/run.sh) | File format, scheduling and synthetic hub differences are documented separately. |
 | Worktrees, cleanup, rooms, task assignment and Git fixture | [Worktree notes](worktrees.md), [local Git test](../tests/worktrees/run.py) | Only synthetic local repositories. No remote publication, token exchange or operator secrets. |
+| Disk pressure, aging and cache removal | [Disk notes](disk.md), [fixture checks](../tests/disk/run.py) | Disposable filesystem fixtures and supplied machine readings only. |
+| Browser, screen, search, relay and MCP | [Integration notes](integrations.md), [fixture checks](../tests/integrations/check.py) | Real desktops, account access, live traffic and operator configuration are excluded. |
 | Release and drain model schedules | [Lifecycle notes](lifecycle.md), [model checks](../tests/lifecycle/run.sh) | Preserve the seven release and three drain schedules, model verdicts and broken controls separately. |
 | Other files and tests | Review each unassigned source location in the generated ledgers. | Every unverified row remains open. |
 

@@ -274,7 +274,7 @@ pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
         if row.get("checkout_state").text() != "initializing" {
             return Err("Missing worktree is not resumable. Use restore".to_string());
         }
-        if config.has("free_bytes") && config.get("free_bytes").number() < 5_000_000_000 {
+        if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
             return Err("Insufficient disk for worktree".to_string());
         }
         storage::store(&root, &marker, &row)?;

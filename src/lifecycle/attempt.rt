@@ -58,7 +58,7 @@ impl Attempt {
         if !self.active {
             return;
         }
-        if self.lost && self.turn != "ended" && now >= self.salvage_until {
+        if self.lost && (!self.started || (self.turn != "ended" && now >= self.salvage_until)) {
             self.stop_reason = "Computer lost or heartbeat stopped (execution lease expired)".to_string();
             self.stopped = true;
         }

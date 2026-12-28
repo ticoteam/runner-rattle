@@ -2,7 +2,7 @@
 
 The implementation in [worktrees.rt](../src/worktrees.rt) uses only generated local repositories under a private temporary root. The [supervisor](../supervisor.py) executes constrained Git subprocesses. The reference surfaces are [worktrees.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees.rs), [its CLI](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/worktrees/cli.rs) and [sessions.rs](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/sessions.rs).
 
-Only run `python3 tests/worktrees/run.py "$binary"` on a trusted GitHub-hosted ubuntu-24.04 x64 workflow. The fixture creates a private temporary root, an isolated Git environment and a repository with one synthetic commit. It never contacts an upstream. Checked Rattle outcomes remain unknown.
+Only run `python3 tests/worktrees/run.py "$binary"` on a trusted GitHub-hosted ubuntu-24.04 x64 workflow. The fixture creates a private temporary root, an isolated Git environment and a repository with one synthetic commit. It never contacts an upstream. The [hosted shared-syntax diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52286609970) passed its worktree, credential and personal room cases. This result applies only to that revision. Checked Rattle outcomes remain unknown.
 
 ## Coverage and gaps
 

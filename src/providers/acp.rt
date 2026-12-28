@@ -222,7 +222,7 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
 }
 
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
-    if !line.is_empty() && h.error.len() < 4096 {
+    if null(f) && !line.is_empty() && h.error.len() < 4096 {
         if !h.error.is_empty() { h.error.push('\n'); }
         h.error.push_str(line);
     }
