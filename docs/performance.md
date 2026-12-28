@@ -197,3 +197,31 @@ while all children wait. Full-command wait4 measurements include teardown,
 child time, block I/O and context switches. HTTP samples account separately
 for hub, adapter including SQLite, and runner. See the phase exits in the
 worker artifacts. No shared Pi pilot times enter this study.
+
+### First complete checked results on 2026-12-28
+
+[5b4aea1](https://github.com/ticoteam/runner-rattle/actions/runs/52350396187/job/161916685087)
+passed the complete job on Ubuntu 24.04 x86-64 with four cores and
+16,367,500 KiB RAM. The job queued for 3 seconds and ran for 2,991 seconds
+from 17:44:33 to 18:34:24 UTC. This is a single warm standard-library
+observation. It precedes [the independent five-round study](https://github.com/ticoteam/runner-rattle/actions/runs/52359842170).
+All listed commands exited zero. The [resource records](results/d81-checked.jsonl)
+also include I/O, context switches, faults and selected nested phases.
+
+| Phase | Wall s | User s | System s | Average cores | Peak process KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| External reaper build | 1.08 | 0.06 | 0.04 | 0.09 | 28,580 |
+| Dependency fetch | 32.94 | 34.93 | 3.28 | 1.16 | 580,028 |
+| Restored standard library | 6.25 | 19.72 | 1.28 | 3.36 | 518,416 |
+| Test crate with proofs | 233.27 | 756.03 | 26.93 | 3.36 | 12,383,412 |
+| Checked application | 276.85 | 804.74 | 34.36 | 3.03 | 10,321,948 |
+| Unit target including build work | 282.08 | 865.06 | 39.45 | 3.21 | 12,624,084 |
+| Optimized application | 499.66 | 1,467.91 | 61.63 | 3.06 | 10,576,280 |
+| Checked functional suite | 793.56 | 63.43 | 36.81 | 0.13 | 113,276 |
+| Optimized functional suite | 796.00 | 65.49 | 37.95 | 0.13 | 114,564 |
+
+These are wait4 command measurements, including waited descendants. The
+suite exercises real delays and includes the hub, fake providers, adapters,
+Git, test harness and model checker. Its wall time cannot measure the
+runner's throughput or the effect of optimization. The tests and source at
+this revision predate D82 and later changes.

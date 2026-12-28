@@ -32,5 +32,7 @@ This cannot attribute an independent simultaneous kill, distinguish a mixed
 set precisely or certify which task created a given process. The afterwatch
 fixture uses generated PIDs, a synthetic Claude answer, recorded shell exits,
 a double fork, session separation and a bystander outside the owned tree.
-The cutoff without a PID receipt differs from pausing discovery itself. These
-scenarios still require hosted execution.
+The cutoff without a PID receipt differs from pausing discovery itself.
+The [D106 diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52359268863/job/161946703330)
+passed the managed cases and reaper checks on Linux. Checked results for this
+change are pending.

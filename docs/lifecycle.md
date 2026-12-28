@@ -181,3 +181,13 @@ diagnostics in a disposable update log. Pending hosted verification.
 Neither the updater nor a service manager runs. The tests do not exercise the
 process lock probe, parser selection between checkouts, detached process
 survival or real repair.
+
+### Checked model checkpoint
+
+[5b4aea1](https://github.com/ticoteam/runner-rattle/actions/runs/52350396187/job/161916685087)
+ran both checked application variants through the seven CodexReleaseHost
+and three RunnerUpdateDrain schedules. All ten fixed schedules returned
+zero. Six broken invariant checks returned 12 and the broken decide-race
+schedule returned 20. NeverParkWhileTurnStillRunning also holds under the
+broken configuration and returned zero as expected. These finite model
+checks are separate from compilation proofs and synthetic process tests.
