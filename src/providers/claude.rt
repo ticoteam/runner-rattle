@@ -306,7 +306,38 @@ fn working(h: &mut Host) {
     }
 }
 
+// EOF on the output pipe and process exit are distinct. Only exit ends
+// this turn. Keep waiting for final status so a missing session can be
+// recovered and an already successful response survives the stop.
+#[derive(Clone, Copy)]
+pub(super) enum Closed {
+    Waiting(u64),
+    Terminating(u64),
+    Killed,
+}
+
+pub(super) fn eof(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.running || h.claude_eof.is_some() { return; }
+    h.stop(out, false);
+    h.claude_eof = Some(Closed::Waiting(h.elapsed_ms.saturating_add(5000)));
+}
+
 pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if let Some(state) = h.claude_eof {
+        let signal = match state {
+            Closed::Waiting(at) if h.elapsed_ms >= at => {
+                h.claude_eof = Some(Closed::Terminating(h.elapsed_ms.saturating_add(10000)));
+                "TERM"
+            }
+            Closed::Terminating(at) if h.elapsed_ms >= at => {
+                h.claude_eof = Some(Closed::Killed);
+                "KILL"
+            }
+            _ => return,
+        };
+        out.push(obj(vec![("op", s("signal")), ("signal", s(signal))]));
+        return;
+    }
     echo::tick(h, out);
     if !h.active || h.interrupted || h.closing { return; }
     if let Some(started) = h.claude_limit_at {
@@ -317,6 +348,28 @@ pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
             exited(h, out, false);
         }
     }
+}
+
+#[test]
+fn closed_output_waits_for_exit_and_escalates_once() {
+    let mut h = Host::new();
+    h.provider = "claude".to_string();
+    h.running = true;
+    h.active = true;
+    let mut eof = Json::op("eof");
+    eof.set("elapsed_ms", n(100));
+    assert_eq!(dispatch(&mut h, &eof)[0].get("op").text(), "close");
+    assert!(!h.supports_steer());
+    assert!(super::tick(&mut h, 5099).is_empty());
+    assert!(dispatch(&mut h, &eof).is_empty());
+    assert_eq!(super::tick(&mut h, 5100)[0].get("signal").text(), "TERM");
+    assert!(super::tick(&mut h, 15099).is_empty());
+    assert_eq!(super::tick(&mut h, 15100)[0].get("signal").text(), "KILL");
+    assert!(super::tick(&mut h, 30000).is_empty());
+    let mut exit = Json::op("exit");
+    exit.set("code", Json::Num("-9".to_string()));
+    assert!(dispatch(&mut h, &exit).iter().any(|row| row.get("frame").get("process_exit").flag()));
+    assert!(h.claude_eof.is_none());
 }
 
 fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {

@@ -79,6 +79,10 @@ pub fn personal_for_turn(config: &Json, attempt: &Json) -> Answer<String> {
 }
 
 pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
+    for_attempt(config, attempt, false)
+}
+
+pub fn for_attempt(config: &Json, attempt: &Json, idle: bool) -> Answer<String> {
     let bot = attempt.get("bot").text().trim_start_matches("bot:");
     let root = storage::workspace(config)?;
     let settings = attempt.get("config");
@@ -157,6 +161,10 @@ pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
     local.set("worktrees", worktrees);
     local.set("task", Json::string(task));
     local.set("bot", Json::string(bot));
+    if idle && owner == bot && !settings.get("memory_pass").flag() && !attempt.get("personal").flag() &&
+        !attempt.has("burst_repository") {
+        super::capacity::prepare(config, bot, task)?;
+    }
     // Never run in the main checkout when creation or verification failed.
     command(&local, &["add".to_string(), registration.to_string()])?;
     let path = assigned(&local, registration, task)?;

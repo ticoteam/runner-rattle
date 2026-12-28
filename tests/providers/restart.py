@@ -25,6 +25,8 @@ CASES = {
     "mismatch": ("codex", 1, None),
     "requirements": ("codex", 1, None),
     "restore": ("claude", 1, "not_found"),
+    "eofdone": ("claude", 1, None),
+    "eofmissing": ("claude", 1, "not_found"),
     "required": ("claude", 1, None),
     "transcript": ("codex", 1, None),
     "replacement": ("codex", 0, "resume_failed"),
@@ -47,6 +49,12 @@ def emit(**fields):
 def incoming():
     return json.loads(sys.stdin.readline())
 
+def linger():
+    import signal
+    os.close(1)
+    while True:
+        signal.pause()
+
 def rpc(method):
     req = incoming()
     assert req["method"] == method
@@ -67,7 +75,7 @@ if case == "pi":
     record("prompt")
     emit(type="message_end", message=dict(role="assistant", content="done"))
     emit(type="agent_settled")
-elif case in ("restore", "required"):
+elif case in ("restore", "required", "eofdone", "eofmissing"):
     resumed = "--resume" in sys.argv
     option = "--resume" if resumed else "--session-id"
     assert sys.argv[sys.argv.index(option)+1] == "original"
@@ -85,11 +93,15 @@ elif case in ("restore", "required"):
             if not resumed:
                 emit(type="user", isReplay=True, uuid=steer["uuid"])
             record(name)
-    if resumed:
+    if resumed and case != "eofdone":
         emit(type="result", is_error=True, errors=["No conversation found with session ID: original"])
+        if case == "eofmissing":
+            linger()
         sys.exit(1)
     emit(type="system", subtype="init", session_id="original")
     emit(type="result", result="done")
+    if case == "eofdone":
+        linger()
 elif case == "claude":
     assert sys.argv[sys.argv.index("--resume")+1] == "original"
     record("resume")
@@ -225,7 +237,7 @@ def run(root, binary, server):
     child = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        check(server.end.wait(45), f"session recovery stopped at case {server.index}")
+        check(server.end.wait(65), f"session recovery stopped at case {server.index}")
         child.terminate()
         check(child.wait(timeout=10) == 0, "session recovery shutdown")
     finally:
@@ -252,13 +264,17 @@ def run(root, binary, server):
         if case == "restore":
             expected = ["resume", "prompt", "first", "second", "new", "prompt", "first", "second"]
             check(server.receipts == ["first", "second"], "follow-up receipts")
+        if case == "eofmissing":
+            expected = ["resume", "prompt", "new", "prompt"]
+        if case in ("eofmissing", "eofdone"):
+            check(row["text"] == "done", "successful output after pipe close")
         trace = root / "fake" / (case + ".actions")
         check(trace.exists() and trace.read_text().splitlines() == expected, "session actions " + case)
         status = {"cannotstart": "failed", "continued": "interrupted", "mismatch": "interrupted",
                   "requirements": "failed", "required": "interrupted", "transcript": "failed"}.get(case, "completed")
         check(row["outcome"] == status, "session outcome " + case)
         check(row["session"]["why"] == why, "session reason " + case)
-        replacement = (fresh and case not in ("cannotstart", "restore")) or case == "transcript"
+        replacement = (fresh and case not in ("cannotstart", "restore", "eofmissing")) or case == "transcript"
         key = "agent-transcript" if case == "replacement" else "agent-" + case
         check(saved[key] == ("replacement" if replacement else "original"), "saved thread " + case)
         if case == "requirements":

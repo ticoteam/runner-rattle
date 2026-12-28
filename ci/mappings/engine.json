@@ -1,4 +1,6 @@
 {
+  "src/runner.rs:2406": ["tests/handback.py", "503 replay during shutdown with original key and bytes, 422 on planned_drain, one synced interrupted hand-back"],
+  "src/runner.rs:2456": ["tests/reserved.py", "managed routine saturation and human start under a fixed hard limit"],
   "src/turn_limits.rs:800": ["src/isolation/scope.rt", "machine thresholds in a synthetic fixture, including a zero CPU count"],
   "src/turn_limits.rs:812": ["src/isolation/scope.rt", "synthetic percentage and size overrides, quota opt-out and invalid values"],
   "src/turn_limits.rs:862": ["tests/turn_limits.py", "derive the synthetic unit from a filtered claim and the launched PID"],

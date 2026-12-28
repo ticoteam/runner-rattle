@@ -70,6 +70,7 @@ pub struct Host {
     goal_log: goal_log::Reader,
     claude_held: Option<bool>,
     claude_limit_at: Option<u64>,
+    claude_eof: Option<claude::Closed>,
     progress: progress::Progress,
     echo: echo::Echo,
     emitted: Vec<String>,
@@ -207,6 +208,7 @@ impl Host {
             goal_log: goal_log::Reader::default(),
             claude_held: None,
             claude_limit_at: None,
+            claude_eof: None,
             progress: progress::Progress::default(),
             echo: echo::Echo::default(),
             emitted: Vec::new(),
@@ -290,6 +292,9 @@ impl Host {
         self.closing = false;
         self.rpc = 0;
         let mut action = obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]);
+        if self.provider == "claude" && self.config.get("supervised").flag() {
+            action.set("observe_eof", Json::Flag(true));
+        }
         if !self.config.get("fixture_env").fields().is_empty() {
             action.set("env", self.config.get("fixture_env").clone());
         }
@@ -535,6 +540,7 @@ fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 
 fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
     let lost = h.prestart && h.allocated();
+    h.claude_eof = None;
     h.pi_agent = None;
     h.running = false;
     h.closing = false;
@@ -547,7 +553,11 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
         return;
     }
     if !h.active { return; }
-    if h.provider == "claude" { claude::exited(h, out, req.get("code").number() != 0); }
+    if h.provider == "claude" {
+        // The supervisor uses negative exit codes for terminating signals.
+        let nonzero = matches!(req.get("code"), Json::Num(code) if code != "0");
+        claude::exited(h, out, nonzero);
+    }
     if h.provider == "antigravity" && h.acp_history.work.holding { acp::spent(h, out); }
     if !h.active { return; }
     if h.interrupted { complete(h, out); return; }
@@ -579,7 +589,7 @@ fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
 pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
     let mut out = Vec::new();
     if req.has("turn_number") && req.get("turn_number").number() != h.turns &&
-        matches!(req.get("op").text(), "tick" | "in" | "exit" | "timeout") { return out; }
+        matches!(req.get("op").text(), "tick" | "in" | "eof" | "exit" | "timeout") { return out; }
     h.elapsed_ms = h.elapsed_ms.max(req.get("elapsed_ms").number());
     match req.get("op").text() {
         "open" => open(h, req, &mut out),
@@ -594,6 +604,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
         "unheard" if h.parked() && h.provider == "antigravity" => acp_late::refused(h, &mut out),
         "in" if h.parked() => park::receive(h, &mut out, req.get("frame")),
         "in" => receive(h, req, &mut out),
+        "eof" if h.provider == "claude" => claude::eof(h, &mut out),
         "tick" if h.parked() => park::expire(h, &mut out),
         "tick" => {
             if h.prestart && !h.waiting.is_empty() && h.allocated() {
@@ -606,7 +617,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
             }
             if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
             if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
-            if h.active && h.provider == "claude" { claude::tick(h, &mut out); }
+            if h.provider == "claude" && (h.active || h.claude_eof.is_some()) { claude::tick(h, &mut out); }
             if h.active && h.provider == "antigravity" { acp::tick(h, &mut out); }
             if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
         }
@@ -630,7 +641,7 @@ pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
 
 pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
     h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
-    if !h.prestart && !h.pausing() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+    if !h.prestart && !h.pausing() && h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
         h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
         !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
             h.claude_limit_at.is_some())) { return Vec::new(); }

@@ -92,6 +92,10 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub(crate) fn returning_before_start(&self) -> bool {
+        self.drain.active(self.now)
+    }
+
     pub(crate) fn preparing(&self, handle: u64) -> bool {
         self.attempts.iter().any(|a| a.active && a.prepared(&self.keeper) == Some(handle))
     }

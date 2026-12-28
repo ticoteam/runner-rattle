@@ -1,7 +1,9 @@
 """Compare managed and operator thread IDs over fresh supervised processes."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -149,11 +151,15 @@ else:
 """
 
 
-def step(root, hub, runtime, aid, plan, session):
+def step(root, hub, runtime, aid, plan, session, injected=None, fence=None):
     hub.sent, hub.reads, hub.beats = False, 0, []
     hub.done = threading.Event()
     hub.job = dict(id=aid, bot="sample", thread_id=aid, lease_seconds=60, prompt=aid,
                    config=dict(runtime=runtime), run_session=True)
+    if injected:
+        hub.job["_profile_binding"] = injected
+    if fence is not None:
+        hub.job["session_fence"] = fence
     if plan:
         hub.job["subscriptions"] = [dict(synthetic=True, runtime=runtime, id=plan)]
     if runtime == "antigravity":
@@ -193,6 +199,38 @@ def step(root, hub, runtime, aid, plan, session):
     assert json.loads(trace.read_text()) == [mode, session], aid
 
 
+def profiles(root, hub):
+    # A hub-provided binding cannot redirect the local lookup. Changing a
+    # registration to share the operator leaves the isolated session alone.
+    config = root / "runner.json"
+    spec = json.loads(config.read_text())
+    directory = "profiles/work"
+    spec["default_profile"] = "work"
+    signatures = {shared: hashlib.sha256(json.dumps([directory, shared]).encode()).hexdigest()
+                  for shared in (True, False)}
+    for shared, aid, expected, fence in [
+        (False, "own", "own", 0),
+        (True, "shared", "shared", 0),
+        (False, "own-again", "own", 0),
+        (True, "shared-again", "shared", 0),
+        (False, "cleared", "cleared", 1),
+        (True, "survived", "shared", 0),
+    ]:
+        spec["profiles"] = dict(work=dict(dir=directory, share_operator=shared))
+        config.write_text(json.dumps(spec))
+        step(root, hub, "codex", aid, "", expected, signatures[not shared], fence)
+    db = sqlite3.connect(f"file:{root / 'state-switch/runner.sqlite'}?mode=ro", uri=True)
+    try:
+        entries = db.execute("SELECT conversation,thread FROM sessions WHERE bot=? AND runtime=?",
+                             ("sample", "codex")).fetchall()
+    finally:
+        db.close()
+    keys = {thread: json.loads(name.removeprefix("scoped:"))[2] for name, thread in entries
+            if thread in ("cleared", "shared")}
+    assert keys == {"cleared": ["work", signatures[False]], "shared": ["work", signatures[True]]}
+    print("Managed profile bindings matched Python digests and isolated sharing and fences", flush=True)
+
+
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -210,6 +248,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
                 step(directory, server, runtime, "second", "beta", "second" if runtime == "codex" else "first")
                 step(directory, server, runtime, "again", "", "local")
                 step(directory, server, runtime, "return", "alpha", "first")
+                if runtime == "codex":
+                    profiles(directory, server)
                 if runtime == "antigravity":
                     for failure in ("disabled", "invalid", "refused"):
                         step(directory, server, runtime, failure, "beta", "")

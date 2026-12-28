@@ -19,7 +19,7 @@ mod review;
 mod turns;
 mod rules;
 pub use rules::attach_rules;
-pub use turns::{for_turn, lane, personal_for_turn};
+pub use turns::{for_attempt, for_turn, lane, personal_for_turn};
 pub use maintenance::Maintenance;
 pub use rooms::{personal, page, clear_personal, sweep_personal};
 pub(crate) use rooms::Receipt;

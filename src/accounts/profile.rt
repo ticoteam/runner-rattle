@@ -5,6 +5,24 @@ use crate::bot_files::regular;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+// Freeze the local directory and sharing choice before recording the claim.
+// Match Python's JSON separator so existing binding digests remain comparable.
+pub(crate) fn bind(config: &Json, attempt: &mut Json) -> Result<(), String> {
+    attempt.remove("_profile_binding");
+    let name = attempt.get("_selected_profile").text();
+    if name.is_empty() || !config.get("synthetic_accounts").flag() { return Ok(()); }
+    let row = config.get("profiles").get(name);
+    let directory = row.get("dir");
+    if directory.text() != format!("profiles/{name}") || attempt.get("profile").text() != name {
+        return Err("synthetic profile changed before preparation".to_string());
+    }
+    let value = format!("[{}, {}]", directory.stringify(), row.get("share_operator").flag());
+    let digest = crate::turn::skills::digest(&value)
+        .ok_or_else(|| "cannot bind the synthetic profile".to_string())?;
+    attempt.set("_profile_binding", Json::Text(digest));
+    Ok(())
+}
+
 pub(crate) struct Profile {
     pub directory: String,
     name: String,

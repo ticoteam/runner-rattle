@@ -110,10 +110,15 @@ pub fn scope(a: &Json, logical: &str) -> String {
         text(cfg, "model")
     } else { "" };
     let runtime = present(text(cfg, "runtime"), text(a, "provider"));
-    let mut parts = Vec::new();
-    for part in [text(a, "bot"), runtime, text(a, "profile"), room, logical, side] {
-        parts.push(Json::string(part));
-    }
+    let name = Json::string(text(a, "profile"));
+    let digest = text(a, "_profile_binding");
+    // A legacy string cannot alias a registered pair, even when it
+    // contains JSON punctuation. Apply this to source continuations too.
+    let profile = if digest.is_empty() { name } else {
+        Json::List(vec![name, Json::string(digest)])
+    };
+    let mut parts = vec![Json::string(text(a, "bot")), Json::string(runtime), profile,
+        Json::string(room), Json::string(logical), Json::string(side)];
     if !logical.starts_with("source:") {
         let binding = binding(a);
         if !binding.is_empty() { parts.push(Json::Text(binding)); }

@@ -448,16 +448,18 @@ class Processes:
                         GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
                         TICO_SYNTHETIC="1")
 
-    def output(self, key, proc, pipes):
+    def output(self, key, proc, pipes, observe_eof):
         try:
             for line in records(pipes.chunks(proc.stdout)):
                 self.events.put(dict(op="in", id=key, line=line))
+            if observe_eof and not pipes.exited.is_set():
+                self.events.put(dict(op="eof", id=key))
         except ValueError:
             # A failed stream is unusable. End only this child's process tree.
             proc.send_signal(signal.SIGUSR2)
 
-    def monitor(self, key, proc, pipes):
-        output = threading.Thread(target=self.output, args=(key, proc, pipes), daemon=True)
+    def monitor(self, key, proc, pipes, observe_eof):
+        output = threading.Thread(target=self.output, args=(key, proc, pipes, observe_eof), daemon=True)
         output.start()
         code = proc.wait()
         pipes.exited.set()
@@ -651,7 +653,8 @@ class Processes:
             proc = launch(self.root, cwd, script, req["args"], env, record, scope_pid)
             self.live[key] = proc
             self.pipes[key] = Pipes(proc)
-            threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
+            observe = req["provider"] == "claude" and req.get("observe_eof") is True
+            threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key], observe), daemon=True).start()
             if req["provider"] == "job" or scope_pid:
                 return dict(pid=proc.worker_pid)
         elif op == "out":

@@ -93,7 +93,8 @@ fn advance(a: &Json, dir: &str, address: &Address) -> Result<(), String> {
             let Some(entry) = Json::parse(encoded) else { continue };
             let parts = entry.list();
             if parts.len() >= 6 && parts.get(6).map(|v| v.text()) == target.get(6).map(|v| v.text()) &&
-                [0usize, 2, 3, 4].iter().all(|&i|
+                parts[2].stringify() == target[2].stringify() &&
+                [0usize, 3, 4].iter().all(|&i|
                 matches!(&parts[i], Json::Text(_)) && parts[i].text() == target[i].text()) {
                 targets.push(s(name));
             }

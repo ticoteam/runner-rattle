@@ -218,7 +218,21 @@ impl Engine {
         let mut lease = event("claim", aid, now);
         if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
         let mismatch = admission::mismatch(attempt.get("config"));
-        let preparation = self.lifecycle.register(&lease, !mismatch && attempt.has("start_reservation_seconds"))?;
+        let preparation = self.lifecycle.register(&lease,
+            !self.stopping && !mismatch && attempt.has("start_reservation_seconds"))?;
+        if self.stopping || self.lifecycle.returning_before_start() {
+            // An ambiguous claim may already hold a lease. Resolve it even
+            // during shutdown, without preparing a checkout or a provider.
+            if replay { attempt.remove("start_reserved"); }
+            crate::state::claim(&self.directory, &attempt)?;
+            let mut w = Worker::new(attempt, &self.directory, String::new(), false)?;
+            w.claimed = now;
+            w.mark("claimed", now);
+            w.hand_back(now, true)?;
+            w.interrupt(now);
+            self.workers.push(w);
+            return Ok(());
+        }
         if mismatch {
             // Keep the lease and deliver a durable runner failure without
             // preparing a checkout, account, place, or provider process.
@@ -249,6 +263,10 @@ impl Engine {
                 attempt.set("_selected_profile", Json::string(name));
             }
         }
+        let profile = match crate::accounts::profile::bind(&self.config, &mut attempt) {
+            Ok(()) => profile,
+            Err(message) => Err(message),
+        };
         let billing = crate::providers::meter::selected_billing(&self.config, &attempt);
         attempt.set("_billing", billing);
         if replay { attempt.remove("start_reserved"); }
@@ -295,7 +313,7 @@ impl Engine {
         } else if attempt.get("personal").flag() {
             worktrees::personal_for_turn(&self.config, &attempt)
         } else {
-            worktrees::for_turn(&self.config, &attempt)
+            worktrees::for_attempt(&self.config, &attempt, self.workers.is_empty() && self.parked.is_empty())
         }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
             .and_then(|path| {
                 if !relationship { checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?; }
@@ -1051,14 +1069,16 @@ impl Engine {
                         self.parked[i].parked_frame("in", Json::parse(row.get("line").text()), now, &mut self.watches)?;
                     } else { self.watches.late(&self.parked[i].owner, row.get("line").text()); }
                 }
-                if row.get("op").text() == "exit" {
+                if matches!(row.get("op").text(), "exit" | "eof") {
                     let old = self.parked.remove(i);
+                    if row.get("op").text() == "eof" { old.stop(); }
                     self.lifecycle.apply(&event("end_ran", &old.owner, now));
                 }
                 continue;
             }
             if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
                 let mut req = row.clone();
+                if row.get("op").text() == "eof" { req.set("elapsed_ms", Json::uint(now)); }
                 if let Some(frame) = Json::parse(row.get("line").text()) { req.set("frame", frame); }
                 if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
                     req.get("frame").get("type").text() == "fixture_background_kept" {

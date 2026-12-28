@@ -17,6 +17,13 @@ adapter = Path(__file__).resolve().parents[1] / "supervisor.py"
 
 
 class Hub(Endpoint):
+    def error_reply(self, status, detail):
+        body = json.dumps(dict(error=dict(code="validation", detail=detail))).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def refuse(self, code):
         body = json.dumps(dict(error=dict(code=code, detail="fixture"))).encode()
         self.send_response(409)
@@ -31,6 +38,15 @@ class Hub(Endpoint):
             h.alive.set()
             return self.answer(dict(turns_at_once=1, start_places=True))
         if self.path.endswith("/jobs/claim"):
+            if h.mode == "lost_claim":
+                h.claims.append((self.headers["Idempotency-Key"], data))
+                if len(h.claims) == 1:
+                    h.entered.set()
+                    assert h.release.wait(10)
+                    return self.error_reply(503, "no answer")
+                if len(h.claims) == 2:
+                    return self.answer(dict(attempt=dict(id="demo", bot="demo", start_reserved=True)))
+                return self.answer({})
             if not h.claimed:
                 h.claimed = True
                 attempt = dict(id="demo", bot="demo", lease_seconds=120, start_reserved=True,
@@ -54,6 +70,10 @@ class Hub(Endpoint):
             return self.answer(dict(started=True))
         elif self.path.endswith("/events"):
             rows = json.loads(data)["events"]
+            if h.mode == "lost_claim":
+                h.batches.append(rows)
+                if len(h.batches) == 1:
+                    return self.error_reply(422, "body.events.0.payload.planned_drain: Extra inputs are not permitted")
             h.events.extend(rows)
             return self.answer(dict(ack_seq=rows[-1]["seq"]))
         elif self.path.endswith("/complete"):
@@ -78,6 +98,7 @@ for line in sys.stdin:
     server.mode, server.claimed = mode, False
     server.entered, server.release, server.alive = Event(), Event(), Event()
     server.events, server.starts, server.completed = [], [], []
+    server.claims, server.batches = [], []
     server.places = server.extra_claims = 0
     Thread(target=server.serve_forever, daemon=True).start()
     stop = mode in ("accepted", "start_wait", "ambiguous")
@@ -90,6 +111,25 @@ for line in sys.stdin:
     worker = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
     try:
         assert server.entered.wait(10), mode
+        if mode == "lost_claim":
+            worker.terminate()
+            time.sleep(.3)
+            assert worker.poll() is None and current() is None
+            server.release.set()
+            assert worker.wait(timeout=15) == 0
+            first, replay = server.claims
+            assert first[0] and first == replay
+            assert server.places == 0 and not server.starts and not (root / "actions").exists()
+            (old,), (accepted,) = server.batches
+            assert old["kind"] == "status" and old["seq"] == 1
+            assert old["payload"].pop("planned_drain") is True
+            assert old == accepted and accepted["payload"]["yielded"]
+            result, = server.completed
+            assert result["outcome"] == "interrupted" and result["yielded"] and result["last_seq"] == 1
+            phase, saved = current()
+            assert phase == "synced" and json.loads(saved)["yielded"]
+            print("PASS lost claim replay on stop, identical bytes and key, single hand-back after 422", flush=True)
+            return
         if stop:
             worker.terminate()
             time.sleep(.3)
@@ -141,7 +181,7 @@ for line in sys.stdin:
     print("Held start settled", mode, flush=True)
 
 
-for mode in ("payer_wait", "burst_draining", "start_wait", "accepted", "ambiguous"):
+for mode in ("lost_claim", "payer_wait", "burst_draining", "start_wait", "accepted", "ambiguous"):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as scratch, \
             ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
         run(Path(scratch), server, mode)

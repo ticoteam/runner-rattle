@@ -1,5 +1,5 @@
 //! Admission limits for a new sibling. Existing checkouts need no new slot.
-use super::{Answer, storage};
+use super::{Answer, Json, review, storage};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
@@ -31,6 +31,40 @@ fn siblings(root: &str, bot: &str, task: &str) -> Answer<Vec<(i64, i64, String)>
 pub(super) fn require(root: &str, bot: &str, task: &str) -> Answer<()> {
     if siblings(root, bot, task)?.len() >= LIMIT {
         return Err("This bot already has 30 session worktrees and no verified free slot".to_string());
+    }
+    Ok(())
+}
+
+// Called only when the scheduler has no other worker or parked provider.
+// The normal add path counts the siblings again under its workspace lock.
+pub(super) fn prepare(config: &Json, bot: &str, task: &str) -> Answer<()> {
+    let policy = config.get("synthetic_session_cap");
+    if !policy.get("apply").flag() || config.get("projects_dir").text() != "projects" ||
+        !config.get("synthetic_session_checkouts").flag() || config.get("task_busy").flag() ||
+        !review::valid(bot) || !review::valid(task) || !config.get("repos").has(bot) ||
+        (config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120) ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return Ok(());
+    }
+    let destination = format!("projects/sessions/bot-{bot}/{task}");
+    if storage::exists(&destination)? { return Ok(()); }
+    let mut occupied = siblings("projects", bot, task)?;
+    // A single removal must suffice. Never clear a series of old checkouts
+    // to accommodate one claim or delete while the inventory is uncertain.
+    if occupied.len() != LIMIT { return Ok(()); }
+    occupied.sort();
+    for (_, _, candidate) in occupied {
+        if !review::valid(&candidate) || !config.get("closed_tasks").get(&candidate).flag() ||
+            policy.get("held").list().iter().any(|row| row.text() == candidate) {
+            continue;
+        }
+        let marker = storage::marker("projects", &candidate, bot)?;
+        let Some(row) = storage::read(&marker)? else { continue };
+        if row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+            row.has("release_slot") || row.has("retention_slot") || row.has("synthetic_recovery") {
+            continue;
+        }
+        if review::remove(config, bot, &candidate, "synthetic_session_cap") { break; }
     }
     Ok(())
 }

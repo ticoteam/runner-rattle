@@ -131,6 +131,8 @@
   "src/turn_sweep.rs:1399": ["tests/isolation/sweep.py", "sweep_decisions checks counts, five item limit, ordered ties and program-only log names"],
   "src/turn_sweep.rs:1300": ["tests/reap/run.py", "keep preserves the adopted process until natural exit"],
   "src/gittests.rs:816": ["tests/worktrees/notes.py", "run-stamped local task memory commit reaches its own checkout only, no shared upstream or lane merge"],
+  "src/gittests.rs:922": ["tests/worktrees/capacity.py", "oldest eligible clean closed session at cap, held and dirty siblings preserved, explicit same-head restore without dirty eviction"],
+  "src/gittests.rs:1139": ["tests/worktrees/capacity.py", "an unowned parked sibling retains its draft during creation, reuse, cleanup and restore of the associated checkout"],
   "src/gittests.rs:1303": ["tests/worktrees/capacity.py", "30 empty leftovers and a parked folder consume no capacity, the 31st real checkout is refused"],
   "src/gittests.rs:1320": ["tests/worktrees/capacity.py", "reuse a real session below the 5 GiB allocation floor, create a new session only at the boundary"],
   "src/gittests.rs:1496": ["tests/worktrees/run.py", "inspect and reuse on a local base without upstream"],

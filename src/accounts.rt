@@ -284,6 +284,7 @@ impl Accounts {
         let mut identity = Json::new();
         let kind = attempt.get("config").get("runtime").text();
         identity.set("shared", Json::Flag(shared));
+        if attempt.has("_profile_binding") { identity.set("binding", attempt.get("_profile_binding").clone()); }
         identity.set("generation", generations.get(kind).clone());
         if !binding(attempt).is_empty() {
             let subscription = attempt.get("synthetic_subscription");
