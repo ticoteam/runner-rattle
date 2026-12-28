@@ -1,0 +1,19 @@
+// The same identity test fences stale updater observations and stale keeper
+// releases. A successful check must refer to this exact generation.
+#![dialect(Rattle)]
+
+#[total]
+pub fn current(recorded: u64, live: u64) -> bool
+    ensures { result ≡ true → recorded ≡ live }
+{
+    recorded == live
+}
+
+// A burst lease never shortens an already confirmed run window.
+#[total]
+pub fn extend(old: u64, offered: u64) -> u64
+    ensures retained { old ≤ result }
+    ensures accepted { offered ≤ result }
+{
+    if old < offered { offered } else { old }
+}

@@ -1,0 +1,204 @@
+// One serialized owner per runner. Split operations expose the boundaries
+// where external calls can complete out of order.
+mod attempt;
+mod drain;
+mod follow;
+mod guards;
+mod keeper;
+mod version;
+
+use crate::json::Json;
+use attempt::Attempt;
+use drain::Drain;
+use follow::Follower;
+use keeper::Keeper;
+
+fn number_or(obj: &Json, key: &str, fallback: u64) -> u64 {
+    match obj.get(key) {
+        Json::Num(_) => obj.get(key).number(),
+        _ => fallback,
+    }
+}
+
+pub struct Lifecycle {
+    now: u64,
+    capacity: u64,
+    start_places: bool,
+    attempts: Vec<Attempt>,
+    keeper: Keeper,
+    drain: Drain,
+    follower: Follower,
+    processes: u64,
+    pending: bool,
+}
+
+impl Lifecycle {
+    pub fn new(config: &Json) -> Self {
+        Self {
+            now: 0, capacity: number_or(config, "capacity", 1),
+            start_places: config.get("start_places").flag(), attempts: Vec::new(),
+            keeper: Keeper::new(number_or(config, "keep_limit", 8)),
+            drain: Drain::default(), follower: Follower::new(config),
+            processes: 0, pending: false,
+        }
+    }
+
+    pub fn can_recover(&self, aid: &str) -> bool {
+        !self.attempts.iter().any(|a| a.active && a.id == aid)
+    }
+
+    fn active(&self) -> u64 {
+        self.attempts.iter().filter(|a| a.active).count() as u64
+    }
+
+    fn busy(&self) -> bool {
+        self.processes > 0 || self.pending || self.active() > 0
+    }
+
+    fn full(&self) -> bool {
+        let active = self.active();
+        if self.start_places {
+            return active >= self.capacity.saturating_mul(2);
+        }
+        self.processes.max(active) >= self.capacity
+    }
+
+    fn tick(&mut self) {
+        self.drain.update(self.follower.modern && self.follower.draining(), self.now);
+        for attempt in &mut self.attempts {
+            attempt.tick(self.now, &mut self.drain, self.follower.timeout);
+        }
+        self.keeper.prune(self.now, self.drain.stopping());
+    }
+
+    fn dispatch(&mut self, op: &str, event: &Json) -> bool {
+        let aid = event.get("aid").text();
+        match op {
+            "observe" | "tick" | "recover" => return true,
+            "heartbeat" => {
+                self.capacity = number_or(event, "capacity", self.capacity);
+                self.start_places |= event.get("start_places").flag();
+                self.drain.confirm(event, self.now);
+                for id in event.get("end_ran").list() {
+                    self.keeper.by_owner(id.text(), true, false);
+                }
+                return self.follower.event(op, event, self.now);
+            }
+            "burst" => self.drain.confirm(event, self.now),
+            "shutdown" => self.drain.stop(self.now),
+            "claim" => {
+                if aid.is_empty() || !self.can_recover(aid) {
+                    return false;
+                }
+                self.pending = false;
+                self.drain.confirm(event, self.now);
+                self.attempts.push(Attempt::new(event, self.now));
+            }
+            "end_ran" | "background" => {
+                self.keeper.by_owner(aid, op == "end_ran", event.get("busy").flag());
+            }
+            "poll_begin" | "poll_end" | "endpoint" | "defer_begin" | "defer_end" => {
+                return self.follower.event(op, event, self.now);
+            }
+            _ => {
+                let i = match self.attempts.iter().position(|a| a.id == aid) {
+                    Some(value) => value,
+                    None => return false,
+                };
+                if op == "start" || op == "acknowledged" {
+                    let thread = &self.attempts[i].thread;
+                    if !thread.is_empty() && self.attempts.iter().any(|a|
+                        a.id != aid && a.thread == *thread && a.lane_busy()
+                    ) {
+                        return false;
+                    }
+                }
+                return self.attempts[i].event(op, event, self.now, &mut self.keeper, &mut self.drain);
+            }
+        }
+        true
+    }
+
+    fn observe(&self, out: &mut Json, aid: &str) {
+        let mut due = Vec::new();
+        let mut returns = Vec::new();
+        let mut running = 0u64;
+        for a in &self.attempts {
+            if a.id == aid {
+                a.observe(out, self.now);
+            }
+            if a.due(self.now) {
+                due.push(Json::string(&a.id));
+            }
+            if a.active && !a.returning.is_empty() {
+                returns.push(Json::string(&a.id));
+            } else if a.active && a.started {
+                running += 1;
+            }
+        }
+        let restarting = self.follower.restart.is_some() || self.drain.stopping();
+        out.set("active", Json::uint(self.active()));
+        out.set("capacity", Json::uint(self.capacity));
+        out.set("renew_due", Json::List(due));
+        out.set("return_due", Json::List(returns));
+        out.set("turns_running", Json::uint(running));
+        out.set("handed_back", Json::uint(self.drain.handed_back));
+        out.set("draining", Json::Flag(self.drain.active(self.now) || self.follower.draining()));
+        out.set("restart_ready", Json::Flag(restarting && !self.busy()));
+        self.follower.observe(out);
+        self.keeper.observe(out);
+    }
+
+    pub fn apply(&mut self, event: &Json) -> Json {
+        let op = event.get("op").text();
+        let now = number_or(event, "at_ms", self.now);
+        let mut out = Json::new();
+        let mut update_block = false;
+        let mut ok = now >= self.now;
+        if ok {
+            self.now = now;
+            self.tick();
+            if op == "check" {
+                self.processes = event.get("processes").number();
+                self.pending = event.get("pending_claim").flag();
+                if !self.drain.stopping() {
+                    let busy = self.busy();
+                    update_block = self.follower.check(now, busy);
+                }
+            } else {
+                ok = self.dispatch(op, event);
+            }
+            self.tick();
+        }
+        let blocked = update_block || self.follower.blocks(self.now) ||
+            self.drain.active(self.now) || self.pending || self.full();
+        if ok && op == "check" && !blocked {
+            self.follower.record_claim();
+        }
+        if ok && op == "recover" {
+            let mut ids = Vec::new();
+            for aid in event.get("attempts").list() {
+                if !aid.text().is_empty() && self.can_recover(aid.text()) {
+                    ids.push(aid.clone());
+                }
+            }
+            out.set("recoverable", Json::List(ids));
+        }
+        out.set("ok", Json::Flag(ok));
+        out.set("blocked", Json::Flag(blocked));
+        self.observe(&mut out, event.get("aid").text());
+        self.attempts.retain(|a| a.active);
+        out
+    }
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut machine = Lifecycle::new(input);
+    let mut states = Vec::new();
+    for event in input.get("events").list() {
+        states.push(machine.apply(event));
+    }
+    let mut result = Json::new();
+    result.set("states", Json::List(states));
+    result
+}

@@ -1,0 +1,223 @@
+use crate::json::Json;
+use super::{drain::Drain, keeper::Keeper, number_or};
+
+// A live worker can outlast its lease. Recovery, output salvage and the
+// process handoff have different boundaries, so keep them separate.
+pub struct Attempt {
+    pub id: String,
+    pub thread: String,
+    inputs: String,
+    pub active: bool,
+    pub started: bool,
+    pub lost: bool,
+    pub stopped: bool,
+    stop_reason: String,
+    pub returning: &'static str,
+    resumable: bool,
+    next_renew: u64,
+    deadline: u64,
+    salvage_until: u64,
+    handle: u64,
+    phase: &'static str,
+    turn: &'static str,
+    wait: Option<u64>,
+    generation: u64,
+}
+
+fn deadline(event: &Json, at: u64, margin: u64) -> u64 {
+    let span = number_or(event, "lease_seconds", 60).saturating_sub(margin);
+    at.saturating_add(span.saturating_mul(1000))
+}
+
+impl Attempt {
+    pub fn new(event: &Json, now: u64) -> Self {
+        Self {
+            id: event.get("aid").text().to_string(),
+            thread: event.get("thread").text().to_string(),
+            inputs: event.get("inputs").text().to_string(),
+            active: true, started: false, lost: false, stopped: false, stop_reason: String::new(),
+            returning: "", resumable: !event.get("cannot_resume").flag(),
+            next_renew: now.saturating_add(10_000), deadline: deadline(event, now, 15),
+            salvage_until: 0, handle: 0, phase: "waiting", turn: "ended",
+            wait: None, generation: 0,
+        }
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        self.active && !self.lost && now >= self.next_renew
+    }
+
+    pub fn return_once(&mut self, reason: &'static str, drain: &mut Drain) {
+        if self.returning.is_empty() {
+            self.returning = reason;
+            drain.handed_back += 1;
+        }
+    }
+
+    pub fn tick(&mut self, now: u64, drain: &mut Drain, limit: Option<u64>) {
+        if !self.active {
+            return;
+        }
+        if self.lost && self.turn != "ended" && now >= self.salvage_until {
+            self.stop_reason = "Computer lost or heartbeat stopped (execution lease expired)".to_string();
+            self.stopped = true;
+        }
+        if drain.active(now) {
+            if !self.started {
+                self.return_once("waiting", drain);
+            } else if drain.capped(now, limit, self.resumable) {
+                let reason = if self.resumable { "capped" } else { "held" };
+                self.return_once(reason, drain);
+            }
+        }
+    }
+
+    fn renew(&mut self, event: &Json, now: u64) -> bool {
+        if self.lost {
+            return false;
+        }
+        let status = number_or(event, "status", 200);
+        self.next_renew = now.saturating_add(10_000);
+        if status == 0 || status == 429 || (500..600).contains(&status) {
+            return true;
+        }
+        if !(200..300).contains(&status) {
+            self.lost = true;
+            self.salvage_until = now.saturating_add(10_000);
+            return true;
+        }
+        self.deadline = deadline(event, number_or(event, "sent_ms", now).min(now), 10);
+        if event.get("stop").flag() {
+            self.stopped = true;
+            let reason = event.get("stop_reason").text();
+            if !reason.is_empty() {
+                self.stop_reason = reason.to_string();
+            }
+        }
+        true
+    }
+
+    fn start(&mut self, keeper: &mut Keeper, ack: bool, lend: bool, now: u64) -> bool {
+        if self.started {
+            return true;
+        }
+        if self.lost || self.stopped || (!ack && (!self.returning.is_empty() || now >= self.deadline)) {
+            return false;
+        }
+        self.returning = "";
+        self.handle = keeper.acquire(&self.thread, &self.inputs, lend);
+        self.phase = "running";
+        self.turn = "running";
+        self.started = true;
+        true
+    }
+
+    fn release(&mut self, keeper: &mut Keeper, event: &Json, now: u64) -> bool {
+        if self.phase != "running" {
+            return false;
+        }
+        if self.thread.is_empty() || event.get("holds_token").flag() || event.get("compacted").flag()
+            || event.get("invalid_home").flag() || self.turn == "running" {
+            self.phase = "stopping";
+            return true;
+        }
+        if self.turn == "interrupted" {
+            let deadline = self.wait.unwrap_or(now.saturating_add(15_000));
+            self.wait = Some(deadline);
+            if now >= deadline {
+                self.phase = "stopping";
+            }
+            return true;
+        }
+        if self.lost {
+            self.phase = "stopping";
+        } else if event.get("blank_failed").flag() {
+            keeper.kill(self.handle);
+            self.phase = "done";
+        } else {
+            self.generation = keeper.park(
+                &self.id, &self.thread, &self.inputs, self.handle, event.get("background").flag(), now,
+            );
+            self.phase = "releasing";
+        }
+        true
+    }
+
+    fn settle(&mut self, keeper: &mut Keeper) -> bool {
+        if self.phase != "releasing" {
+            return false;
+        }
+        if self.lost {
+            keeper.retract(&self.thread, self.generation);
+        }
+        self.phase = "done";
+        true
+    }
+
+    fn finish(&mut self, keeper: &mut Keeper, event: &Json, now: u64, exit: bool) {
+        self.turn = "ended";
+        if self.phase == "running" && !exit {
+            self.release(keeper, event, now);
+        }
+        if self.phase == "releasing" {
+            self.settle(keeper);
+        }
+        if self.phase == "running" || self.phase == "stopping" {
+            keeper.kill(self.handle);
+        }
+        if exit {
+            keeper.by_owner(&self.id, true, false);
+        }
+        self.phase = "done";
+        self.active = false;
+    }
+
+    pub fn event(&mut self, op: &str, event: &Json, now: u64, keeper: &mut Keeper, drain: &mut Drain) -> bool {
+        if !self.active {
+            return false;
+        }
+        match op {
+            "start" | "acknowledged" => {
+                return self.start(keeper, op == "acknowledged", !event.get("lend_failed").flag(), now);
+            }
+            "renew" => return self.renew(event, now),
+            "cannot_resume" => self.resumable = false,
+            "refused_burst_start" => {
+                drain.refuse();
+                self.return_once("waiting", drain);
+            }
+            "interrupt" if self.phase == "running" && self.turn == "running" => self.turn = "interrupted",
+            "turn_end" if self.started => self.turn = "ended",
+            "release" => return self.release(keeper, event, now),
+            "settle" => return self.settle(keeper),
+            "stop_host" if self.phase == "stopping" => {
+                keeper.kill(self.handle);
+                self.phase = "done";
+            }
+            "finish" | "exit" => self.finish(keeper, event, now, op == "exit"),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn lane_busy(&self) -> bool {
+        self.active && self.started && !self.lost && self.phase != "done"
+    }
+
+    pub fn observe(&self, out: &mut Json, now: u64) {
+        out.set("aid", Json::string(&self.id));
+        out.set("started", Json::Flag(self.started));
+        out.set("lost", Json::Flag(self.lost));
+        out.set("stopped", Json::Flag(self.stopped));
+        out.set("stop_reason", Json::string(&self.stop_reason));
+        out.set("return_reason", Json::string(self.returning));
+        out.set("deadline_ms", Json::uint(self.deadline));
+        out.set("salvaging", Json::Flag(self.active && self.lost && self.turn != "ended" && now < self.salvage_until));
+        out.set("handle", Json::uint(self.handle));
+        out.set("phase", Json::string(self.phase));
+        out.set("turn", Json::string(self.turn));
+        if let Some(deadline) = self.wait {
+            out.set("interrupt_deadline_ms", Json::uint(deadline));
+        }
+    }
+}

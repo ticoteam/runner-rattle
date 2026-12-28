@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod delivery;
+mod json;
+mod lifecycle;
+
+use json::Json;
+use std::io::{self, BufRead, Write};
+
+fn lines(mut respond: impl FnMut(&Json) -> Json) {
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let value = match Json::parse(&line) {
+            Some(req) => respond(&req),
+            None => Json::op("invalid_json"),
+        };
+        println!("{}", value.stringify());
+        if io::stdout().flush().is_err() { break; }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()).unwrap_or("") {
+        "--lifecycle" => lines(lifecycle::request),
+        "--delivery" => delivery::command(args.into_iter().skip(1).collect()),
+        "--version" | "-V" => println!("tico-runner 0.5.4 (Rattle development)"),
+        _ => std::process::exit(2),
+    }
+}

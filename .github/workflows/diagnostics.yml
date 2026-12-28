@@ -1,0 +1,26 @@
+name: Dialect diagnostics (no proof)
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['src/**', 'tests/**', 'ci/**', 'supervisor.py', '.github/workflows/diagnostics.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            formal
+            runner-rs
+          persist-credentials: false
+      - name: Exercise common syntax and synthetic tests
+        run: bash ci/dialect.sh

@@ -1,0 +1,281 @@
+// The CLI exercises these checks against a caller-created temporary directory.
+// It never reads the runner configuration or talks to a provider.
+use super::{Json, Load, Outbox, Request, SECOND, pending};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::time::Duration;
+
+fn ack(seq: u64) -> Json {
+    let mut answer = Json::new();
+    answer.set("ack_seq", Json::uint(seq));
+    answer
+}
+
+fn timing() {
+    let mut load = Load::new();
+    assert_eq!(load.window(), 50_000);
+    load.turns = 10;
+    assert_eq!(load.window(), 500_000);
+    load.turns = 30;
+    assert_eq!(load.window(), SECOND);
+    load.turns = 1;
+    load.observe(400_000);
+    load.observe(0);
+    assert_eq!(load.latency_us, 300_000);
+    for _ in 0..20 {
+        load.observe(4_000);
+    }
+    assert_eq!(load.window(), 50_000);
+    let mut log = Outbox::fresh("slow");
+    assert!(!log.active(0));
+    assert!(log.append("status", &Json::new(), 0));
+    assert!(log.active(0));
+    log.next(0, &load, false).unwrap();
+    assert!(log.reply(500, &mut load, 200, &ack(1)));
+    assert!(log.active(SECOND + 499));
+    assert!(!log.active(SECOND + 500));
+    load.turns = 30;
+    assert!(log.append("delta", &Json::new(), 1_000));
+    log.next(1_000, &load, false).unwrap();
+    assert!(log.append("delta", &Json::new(), 2_000));
+    assert!(log.next(2_000, &load, true).is_none());
+    assert!(log.reply(301_000, &mut load, 200, &ack(2)));
+    assert_eq!(log.due(301_000, &load, false), Some(1_002_000));
+    assert!(log.append("tokens", &Json::new(), 302_000));
+    assert_eq!(log.due(302_000, &load, false), Some(1_002_000));
+    log.voice = true;
+    assert_eq!(log.due(302_000, &load, false), Some(302_000));
+    log.voice = false;
+    assert!(log.append("diagnostic", &Json::new(), 303_000));
+    let request = log.next(303_000, &load, false).unwrap();
+    assert_eq!(request.key.as_str(), "events:slow:3:5");
+    // The new control is ready as soon as the previous reply arrives.
+    assert!(log.append("tool", &Json::new(), 304_000));
+    assert!(log.reply(305_000, &mut load, 200, &ack(5)));
+    assert_eq!(log.persisted, 2);
+    assert_eq!(log.next(305_000, &load, false).unwrap().key.as_str(), "events:slow:6:6");
+    assert!(log.reply(306_000, &mut load, 200, &ack(6)));
+    assert!(log.idle());
+    assert!(log.append("delta", &Json::string(&"x".repeat(65534)), 306_001));
+    assert!(log.next(306_001, &load, false).is_some());
+    assert!(log.reply(306_002, &mut load, 200, &ack(7)));
+    for _ in 0..99 {
+        assert!(log.append("tokens", &Json::new(), 306_003));
+    }
+    assert!(log.next(306_003, &load, false).is_none());
+    assert!(log.append("tokens", &Json::new(), 306_004));
+    assert!(log.next(306_004, &load, false).is_some());
+    assert!(log.reply(306_005, &mut load, 200, &ack(107)));
+}
+
+// An idempotent synthetic hub. Repeated sequence numbers require identical data.
+fn accept(stored: &mut Vec<String>, request: &Request) -> bool {
+    let batch = Json::parse(&request.body).unwrap();
+    for row in batch.get("events").list() {
+        let n = row.get("seq").number() as usize;
+        if n == 0 || n > stored.len() + 1 {
+            return false;
+        }
+        let wire = row.stringify();
+        if n == stored.len() + 1 {
+            stored.push(wire);
+        } else if stored[n - 1] != wire {
+            return false;
+        }
+    }
+    true
+}
+
+fn outage(directory: &str) {
+    let mut load = Load::new();
+    let mut kept = Vec::new();
+    let mut log = Outbox::open(directory, "outage").unwrap();
+    assert!(Outbox::open(directory, "../bad").is_none());
+    assert!(pending(directory).is_empty());
+    assert!(log.append("status", &Json::new(), 0));
+    log.next(0, &load, false).unwrap();
+    assert!(!log.reply(3, &mut load, 503, &Json::Null));
+    let mut batch = Vec::new();
+    for i in 1..=150 {
+        batch.push(("delta".to_string(), Json::uint(i)));
+    }
+    assert!(log.append_batch(&batch, 4));
+    assert!(log.append("tool", &Json::new(), 5));
+    assert!(log.next(SECOND + 2, &load, true).is_none());
+    let first = log.next(SECOND + 3, &load, false).unwrap();
+    assert_eq!(first.key.as_str(), "events:outage:1:100");
+    assert!(accept(&mut kept, &first));
+    assert!(!log.reply(SECOND + 4, &mut load, 0, &Json::Null));
+    assert!(!log.shown);
+    assert!(log.next(SECOND * 2 + 3, &load, false).is_none());
+    drop(log);
+    let attempts = pending(directory);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].as_str(), "outage");
+    let mut restart = Outbox::open(directory, "outage").unwrap();
+    assert!(restart.recover(true));
+    assert!(!restart.append("tool", &Json::new(), 5));
+    let repeat = restart.next(0, &load, false).unwrap();
+    assert_eq!(repeat.key, first.key);
+    assert_eq!(repeat.body, first.body);
+    assert!(accept(&mut kept, &repeat));
+    assert!(restart.reply(1, &mut load, 200, &ack(100)));
+    let rest = restart.next(2, &load, false).unwrap();
+    assert_eq!(rest.key.as_str(), "events:outage:101:152");
+    assert!(accept(&mut kept, &rest));
+    assert_eq!(kept.len(), 152);
+    for i in 1..=150 {
+        let row = Json::parse(&kept[i]).unwrap();
+        assert_eq!(row.get("kind").text(), "delta");
+        assert_eq!(row.get("payload").number(), i as u64);
+    }
+    assert!(restart.reply(3, &mut load, 200, &ack(152)));
+    let completion = restart.next(4, &load, false).unwrap();
+    assert_eq!(completion.key.as_str(), "complete:outage");
+    let outcome = Json::parse(&completion.body).unwrap();
+    assert_eq!(outcome.get("last_seq").number(), 152);
+    assert_eq!(outcome.get("outcome").text(), "interrupted");
+    assert_eq!(outcome.get("burst_checkout").text(), "unpublished");
+    drop(restart);
+    let mut again = Outbox::open(directory, "outage").unwrap();
+    assert!(again.recover(false));
+    assert_eq!(again.next(1, &load, true).unwrap().body, completion.body);
+    assert!(again.reply(2, &mut load, 200, &Json::new()));
+    drop(again);
+    assert!(pending(directory).is_empty());
+}
+
+fn durability(directory: &str) {
+    let mut load = Load::new();
+    let mut log = Outbox::open(directory, "tail").unwrap();
+    assert!(log.append("message", &Json::string("before"), 0));
+    let mut invalid = Vec::new();
+    invalid.push(("tokens".to_string(), Json::new()));
+    invalid.push((String::new(), Json::new()));
+    assert!(!log.append_batch(&invalid, 0));
+    assert_eq!(log.last_seq(), 1);
+    let mut done = Json::new();
+    done.set("outcome", Json::string("completed"));
+    assert!(log.finish(&done));
+    drop(log);
+    let path = format!("{}/tail.outbox", directory);
+    let mut file = OpenOptions::new().append(true).open(path.as_str()).unwrap();
+    file.write_all(b"{\"op\":\"synced\",\"unfinished\":\"\xc3").unwrap();
+    drop(file);
+    let mut log = Outbox::open(directory, "tail").unwrap();
+    assert!(log.recover(false));
+    log.next(0, &load, true).unwrap();
+    assert!(!log.reply(1, &mut load, 200, &ack(2)));
+    assert_eq!(log.ack, 0);
+    log.next(SECOND + 1, &load, true).unwrap();
+    assert!(log.reply(SECOND + 2, &mut load, 200, &ack(1)));
+    let request = log.next(SECOND + 3, &load, true).unwrap();
+    assert_eq!(Json::parse(&request.body).unwrap().get("outcome").text(), "completed");
+    assert!(!log.reply(SECOND + 4, &mut load, 409, &Json::Null));
+    assert!(log.closed());
+    drop(log);
+    assert!(Outbox::open(directory, "tail").unwrap().historical);
+    let bad = format!("{}/bad.outbox", directory);
+    fs::write(bad.as_str(), "invalid\n").unwrap();
+    assert!(Outbox::open(directory, "bad").is_none());
+    assert_eq!(fs::read_to_string(bad.as_str()).unwrap().as_str(), "invalid\n");
+}
+
+fn sizing(bytes: usize, count: usize, limit: usize, refusal_expected: bool) {
+    let mut log = Outbox::fresh("large");
+    let mut load = Load::new();
+    let mut kept = Vec::new();
+    let mut refused = false;
+    let mut posts = 0;
+    for n in 0..count {
+        let payload = Json::string(&n.to_string().repeat(bytes));
+        assert!(log.append("delta", &payload, 0));
+    }
+    while !log.idle() {
+        let req = log.next(0, &load, true).unwrap();
+        if req.body.len() > limit {
+            refused = true;
+            assert!(log.reply(0, &mut load, 413, &Json::Null));
+        } else {
+            posts += 1;
+            assert!(req.body.len() <= super::BODY_LIMIT);
+            assert!(accept(&mut kept, &req));
+            assert!(log.reply(0, &mut load, 200, &ack(kept.len() as u64)));
+        }
+    }
+    assert!(posts > 1);
+    assert_eq!(kept.len(), count);
+    assert_eq!(refused, refusal_expected);
+}
+
+fn compatibility() {
+    let mut log = Outbox::fresh("older");
+    let mut load = Load::new();
+    let mut payload = Json::new();
+    payload.set("planned_drain", Json::Flag(true));
+    payload.set("text", Json::string("retained"));
+    assert!(log.append("status", &payload, 0));
+    let first = log.next(0, &load, false).unwrap();
+    let mut refusal = Json::new();
+    refusal.set("detail", Json::string("unexpected planned_drain"));
+    assert!(log.reply(5, &mut load, 422, &refusal));
+    let second = log.next(5, &load, false).unwrap();
+    assert_eq!(first.key, second.key);
+    assert!(first.body.contains("planned_drain"));
+    assert!(!second.body.contains("planned_drain"));
+    assert!(second.body.contains("retained"));
+    assert!(log.reply(6, &mut load, 200, &ack(1)));
+}
+
+fn retention(directory: &str) {
+    let history = format!("{}/history", directory);
+    let mut load = Load::new();
+    for i in 0..205 {
+        let mut log = Outbox::open(&history, &format!("r{:03}", i)).unwrap();
+        assert!(log.recover(false));
+        log.next(1, &load, true).unwrap();
+        if i == 0 {
+            assert!(!log.reply(2, &mut load, 409, &Json::Null));
+        } else {
+            assert!(log.reply(2, &mut load, 200, &Json::Null));
+        }
+    }
+    assert_eq!(fs::read_dir(history.as_str()).unwrap().count(), 201);
+    assert!(Outbox::open(&history, "r000").unwrap().historical);
+}
+
+pub fn run(directory: &str) {
+    timing();
+    outage(directory);
+    durability(directory);
+    sizing(500_000, 6, 2_000_000, false);
+    sizing(150_000, 8, 400_000, true);
+    compatibility();
+    retention(directory);
+    println!("delivery selftest passed");
+}
+
+// The external driver kills this process after reading the in-flight request.
+// Its replacement reopens the file before deciding which bytes to resend.
+pub fn crash(directory: &str, restart: bool) {
+    let mut log = Outbox::open(directory, "crash").unwrap();
+    let mut load = Load::new();
+    if restart {
+        assert!(log.recover(false));
+    } else {
+        assert!(log.append("delta", &Json::string("synthetic"), 0));
+    }
+    let request = log.next(0, &load, true).unwrap();
+    println!("{} {}", request.key, request.body);
+    if !restart {
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    assert!(log.reply(1, &mut load, 200, &ack(1)));
+    let complete = log.next(2, &load, true).unwrap();
+    assert_eq!(complete.key.as_str(), "complete:crash");
+    assert!(log.reply(3, &mut load, 200, &Json::Null));
+    drop(log);
+    assert!(pending(directory).is_empty());
+}

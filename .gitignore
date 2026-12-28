@@ -1,0 +1,7 @@
+/toolchain/
+/reference/
+/bazel-*
+/MODULE.bazel.lock
+__pycache__/
+*.pyc
+/results-private/

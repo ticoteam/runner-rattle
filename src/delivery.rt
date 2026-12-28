@@ -1,0 +1,369 @@
+// One owner per attempt. A transport can keep the request while its owner accepts
+// more rows. All deadlines are monotonic microseconds in the current process.
+mod bounds;
+mod checks;
+mod journal;
+mod workload;
+
+use crate::json::Json;
+use std::collections::VecDeque;
+use std::fs::File;
+pub use journal::pending;
+pub use workload::command;
+
+const SECOND: u64 = 1_000_000;
+const BODY_LIMIT: usize = 1_800_000;
+const MAX_ROWS: usize = 100;
+
+pub struct Load {
+    pub turns: u64,
+    latency_us: u64,
+}
+
+impl Load {
+    pub fn new() -> Load {
+        Load { turns: 0, latency_us: 0 }
+    }
+
+    fn observe(&mut self, micros: u64) {
+        // Split the sample before multiplication. Even a clock jump cannot wrap.
+        let old = self.latency_us;
+        self.latency_us = if old == 0 {
+            micros
+        } else {
+            3 * (old / 4) + micros / 4 + (3 * (old % 4) + micros % 4) / 4
+        };
+    }
+
+    pub fn window(&self) -> u64 {
+        let streams = self.turns.saturating_mul(50_000);
+        bounds::window(streams.max(self.latency_us.saturating_mul(4)))
+    }
+}
+
+pub struct Request {
+    pub path: String,
+    pub key: String,
+    pub body: String,
+}
+
+struct Row {
+    at: u64,
+    visible: bool,
+    urgent: bool,
+    bytes: usize,
+    wire: String,
+}
+
+impl Row {
+    fn new(event: &Json, at: u64) -> Row {
+        let kind = event.get("kind").text();
+        Row {
+            at,
+            visible: kind == "delta" || kind == "message",
+            urgent: kind != "delta" && kind != "tokens",
+            bytes: event.get("payload").stringify().len(),
+            wire: event.stringify(),
+        }
+    }
+
+    // A pre-drain server rejects the new optional field. Keep the original on
+    // disk and in the queue. Only the retried request uses this alternate wire.
+    fn compatible(&self) -> Option<String> {
+        let mut row = Json::parse(&self.wire)?;
+        let mut payload = Json::new();
+        let mut changed = false;
+        if let Json::Object(fields) = row.get("payload") {
+            for (name, value) in fields {
+                if name.as_str() == "planned_drain" {
+                    changed = true;
+                } else {
+                    payload.set(name, value.clone());
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        row.set("payload", payload);
+        Some(row.stringify())
+    }
+}
+
+// Zero count means a completion, never an empty events upload.
+struct Flight {
+    began: u64,
+    count: usize,
+}
+
+pub struct Outbox {
+    aid: String,
+    directory: String,
+    file: Option<File>,
+    broken: bool,
+    rows: VecDeque<Row>,
+    ack: u64,
+    persisted: u64,
+    completion: Option<String>,
+    synced: bool,
+    historical: bool,
+    flight: Option<Flight>,
+    through: u64,
+    cap: usize,
+    legacy: bool,
+    last_post: Option<u64>,
+    retry_at: u64,
+    shown: bool,
+    pub voice: bool,
+}
+
+impl Outbox {
+    fn fresh(aid: &str) -> Outbox {
+        Outbox {
+            aid: aid.to_string(),
+            directory: String::new(),
+            file: None,
+            broken: false,
+            rows: VecDeque::new(),
+            ack: 0,
+            persisted: 0,
+            completion: None,
+            synced: false,
+            historical: false,
+            flight: None,
+            through: 0,
+            cap: MAX_ROWS,
+            legacy: false,
+            last_post: None,
+            retry_at: 0,
+            shown: false,
+            voice: false,
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.ack + self.rows.len() as u64
+    }
+
+    pub fn closed(&self) -> bool {
+        self.synced || self.historical
+    }
+
+    pub fn idle(&self) -> bool {
+        self.closed() || (self.rows.is_empty() && self.completion.is_none())
+    }
+
+    pub fn active(&self, now: u64) -> bool {
+        if self.closed() {
+            return false;
+        }
+        if !self.rows.is_empty() {
+            return true;
+        }
+        match self.last_post {
+            Some(at) => now.saturating_sub(at) < SECOND,
+            None => false,
+        }
+    }
+
+    pub fn append(&mut self, kind: &str, payload: &Json, now: u64) -> bool {
+        self.append_batch(&[(kind.to_string(), payload.clone())], now)
+    }
+
+    // One terminated journal record commits a whole batch. Assigning a number
+    // before a write fails never consumes a sequence in the next session.
+    pub fn append_batch(&mut self, batch: &[(String, Json)], now: u64) -> bool {
+        if self.closed() || self.completion.is_some() || self.broken {
+            return false;
+        }
+        if batch.is_empty() {
+            return true;
+        }
+        let mut events = Vec::new();
+        let mut seq = self.last_seq();
+        for (kind, payload) in batch {
+            if kind.is_empty() || seq == u64::MAX {
+                return false;
+            }
+            seq += 1;
+            let mut row = Json::new();
+            row.set("seq", Json::uint(seq));
+            row.set("kind", Json::string(kind));
+            row.set("payload", payload.clone());
+            events.push(row);
+        }
+        let entries = Json::List(events);
+        if !self.save("events", entries.clone()) {
+            return false;
+        }
+        for row in entries.list() {
+            self.rows.push_back(Row::new(row, now));
+        }
+        true
+    }
+
+    pub fn finish(&mut self, completion: &Json) -> bool {
+        if self.closed() || self.completion.is_some() || !matches!(completion, Json::Object(_)) {
+            return false;
+        }
+        let mut saved = completion.clone();
+        saved.set("last_seq", Json::uint(self.last_seq()));
+        if !self.save("completion", saved.clone()) {
+            return false;
+        }
+        self.completion = Some(saved.stringify());
+        true
+    }
+
+    pub fn recover(&mut self, burst_unpublished: bool) -> bool {
+        if self.closed() || self.broken {
+            return false;
+        }
+        if self.completion.is_some() {
+            return true;
+        }
+        let mut result = Json::new();
+        result.set("outcome", Json::string("interrupted"));
+        result.set("text", Json::string("Runner restarted during execution"));
+        if burst_unpublished {
+            result.set("burst_checkout", Json::string("unpublished"));
+        }
+        self.finish(&result)
+    }
+
+    fn paced(&self, now: u64, load: &Load) -> u64 {
+        let Some(last) = self.last_post else { return now };
+        if self.rows.len() >= MAX_ROWS {
+            return now;
+        }
+        let mut bytes = 0;
+        for row in &self.rows {
+            bytes += row.bytes;
+            if row.urgent || (row.visible && (self.voice || !self.shown)) || bytes >= 65536 {
+                return now;
+            }
+        }
+        match self.rows.front() {
+            Some(first) => last.saturating_add(load.window()).min(first.at.saturating_add(SECOND)),
+            None => now,
+        }
+    }
+
+    pub fn due(&self, now: u64, load: &Load, force: bool) -> Option<u64> {
+        if self.idle() || self.broken || self.flight.is_some() {
+            return None;
+        }
+        let paced = if force || self.through > self.ack || self.completion.is_some() {
+            now
+        } else {
+            self.paced(now, load)
+        };
+        Some(bounds::retry_floor(now, self.retry_at, paced))
+    }
+
+    pub fn next(&mut self, now: u64, load: &Load, force: bool) -> Option<Request> {
+        if self.due(now, load, force)? > now {
+            return None;
+        }
+        if self.rows.is_empty() {
+            let body = self.completion.as_ref()?.clone();
+            self.flight = Some(Flight { began: now, count: 0 });
+            return Some(Request {
+                path: format!("attempts/{}/complete", self.aid),
+                key: format!("complete:{}", self.aid),
+                body,
+            });
+        }
+        if self.through <= self.ack {
+            self.through = self.last_seq();
+            self.cap = MAX_ROWS;
+        }
+        let mut count = 0usize;
+        let mut body = String::from("{\"events\":[");
+        for row in &self.rows {
+            if count >= self.cap || self.ack + count as u64 == self.through {
+                break;
+            }
+            let alt = if self.legacy { row.compatible() } else { None };
+            let wire = match &alt {
+                Some(value) => value.as_str(),
+                None => row.wire.as_str(),
+            };
+            // A single oversize row must still get a definitive hub answer.
+            if count > 0 {
+                if body.len() + 1 + wire.len() + 2 > BODY_LIMIT {
+                    break;
+                }
+                body.push(',');
+            }
+            body.push_str(wire);
+            count += 1;
+        }
+        body.push_str("]}");
+        self.flight = Some(Flight { began: now, count });
+        Some(Request {
+            path: format!("attempts/{}/events", self.aid),
+            key: format!("events:{}:{}:{}", self.aid, self.ack + 1, self.ack + count as u64),
+            body,
+        })
+    }
+
+    fn acknowledge(&mut self, upto: u64) {
+        while self.ack < upto {
+            let row = self.rows.pop_front().unwrap();
+            self.shown |= row.visible;
+            self.ack += 1;
+        }
+    }
+
+    // Report a disconnected transport as status zero. No failed attempt is
+    // allowed to consume any rows or move the visible-text flag.
+    pub fn reply(&mut self, now: u64, load: &mut Load, status: u64, answer: &Json) -> bool {
+        let Some(sent) = self.flight.take() else { return false };
+        if sent.count > 0 {
+            load.observe(now.saturating_sub(sent.began));
+        }
+        if status == 413 && sent.count > 1 {
+            self.cap = sent.count / 2;
+            return true;
+        }
+        if status == 422 && !self.legacy && (answer.get("detail").text().contains("planned_drain")
+            || answer.get("error").get("detail").stringify().contains("planned_drain")) {
+            for row in self.rows.iter().take(sent.count) {
+                if row.compatible().is_some() {
+                    self.legacy = true;
+                    self.cap = sent.count;
+                    return true;
+                }
+            }
+        }
+        self.legacy = false;
+        if status >= 200 && status < 300 {
+            if sent.count == 0 {
+                self.synced = self.save("synced", Json::Flag(true));
+                if self.synced && self.file.is_some() {
+                    journal::prune(&self.directory);
+                }
+                return self.synced;
+            }
+            let upto = answer.get("ack_seq").number();
+            if upto > self.ack && upto <= self.ack + sent.count as u64 {
+                self.acknowledge(upto);
+                self.retry_at = 0;
+                if self.ack == self.through {
+                    self.last_post = Some(now);
+                }
+                // If more work has arrived, let it leave immediately. The next
+                // journal write will checkpoint the highest accepted sequence.
+                return !self.rows.is_empty() || self.checkpoint();
+            }
+        } else if self.completion.is_some() && status >= 400 && status < 500
+            && status != 429 {
+            self.historical = self.save("historical", Json::Flag(true));
+            return false;
+        }
+        self.through = self.ack;
+        self.retry_at = now.saturating_add(SECOND);
+        false
+    }
+}

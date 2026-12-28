@@ -1,0 +1,31 @@
+// Keep these two decisions in plain Rattle. No clock or integer cast in the proofs.
+#![dialect(Rattle)]
+
+#[total]
+pub fn window(requested: u64) -> u64
+    ensures { 50000 ≤ result × result ≤ 1000000 }
+{
+    if requested < 50000 {
+        return 50000;
+    }
+    if requested > 1000000 {
+        return 1000000;
+    }
+    requested
+}
+
+#[total]
+pub fn retry_floor(now: u64, retry: u64, paced: u64) -> u64
+    ensures { now ≤ result × retry ≤ result × paced ≤ result }
+{
+    if now >= retry {
+        if now >= paced {
+            return now;
+        }
+        return paced;
+    }
+    if retry >= paced {
+        return retry;
+    }
+    paced
+}

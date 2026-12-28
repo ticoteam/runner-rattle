@@ -1,0 +1,42 @@
+# Synthetic lifecycle
+
+The runner accepts one JSON document per line with `--lifecycle`. Supply configuration in the root object and an `events` array. It returns `states` in event order. An empty `observe` event reads the initial state. Times are monotone integer milliseconds (`at_ms`) from an arbitrary origin. Omitting time leaves the clock in place. Every update endpoint and process handle here is simulated.
+
+The in-process API is `lifecycle::Lifecycle::new(&config)`, followed by `machine.apply(&event)`. Each event names its `op`. Attempt operations also take a string `aid`.
+
+| Operation | Fields and behavior |
+| --- | --- |
+| configuration | `capacity`, `release`, `desired`, `kind` (checkout by default, or docker), `pinned`, `runner_drain`, `planned_drain`, `drain_timeout_seconds`, `keep_limit` |
+| heartbeat | Optional `desired`, `restart`, `capacity`, `runner_drain`, `planned_drain`, `burst_lease` and `sent_ms`. Polls the simulated updater. Burst leases use `confirmed_at_ms`, `run_seconds` and `draining`. |
+| check | Check before claiming. Pass `pending_claim` and the count of external `processes`. An unresolved claim or worker delays launch. Read `blocked` and replay unanswered requests independently. |
+| claim | Register a granted lease. Optional `lease_seconds`, `thread` and synthetic launch fingerprint `inputs`. |
+| start | Test the start boundary. A draining computer returns waiting claims. |
+| renew | Answer one due renewal with `sent_ms`, HTTP `status`, `lease_seconds`, `stop`, `stop_reason`. A network failure uses status zero. |
+| tick | Advance the clock, observe due renewals and drain limits. |
+| finish, exit | A finished turn ends lease renewal. A process exit also retires the host. |
+| shutdown | Close claims, allow a five minute grace for running turns, release parked processes. |
+
+Every response gives `blocked`, `active`, `renew_due`, `draining`, `restart_ready`, `running` (updater), and `state`. With an attempt ID, inspect `started`, `lost`, `stopped`, `stop_reason` and `return_reason`.
+
+## Split operations for replay
+
+- `poll_begin` captures the updater reply and generation. `poll_end` applies it. A stale reply cannot undo a launch. A stale observation of an actual container change still holds claims.
+- `endpoint` replaces the in-memory sidecar response. It accepts `state`, `to`, `start_code`, `unreadable` and `unsaved`. Passing the returned `hold` as input to a fresh machine simulates a restart. `defer_begin` and `defer_end` split the timeout path across the status write.
+- `interrupt` marks a provider acknowledgment. `turn_end` marks completion. `release` waits on an interrupted turn for up to 15 seconds of simulated time, returns a running turn to the caller for `stop_host`, or parks an ended turn. `settle` rechecks ownership. The two-step handoff allows the next attempt to take and return the same process before that second check. `finish` combines completion, release and settlement, then retires the worker.
+- `acknowledged` preserves a start granted across a drain. `cannot_resume`, `burst`, `refused_burst_start`, `background` and `end_ran` change turn, burst and keeper eligibility. `recover` filters a supplied list of `attempts` to exclude live workers. The durable event and completion journal belongs to `delivery::Outbox`.
+
+## Evidence and limits
+
+The reference paths below are relative to the pinned Tico `runner-rs/src`. The centralized workflow invokes `tests/lifecycle/run.sh BINARY REFERENCE_ROOT` on a standard Ubuntu x64 GitHub runner. It runs the Python driver against the Rattle executable, writes only synthetic temporary JSONL and checks the upstream `formal/` files with EveryState 0.4.3. No reference runner code is loaded. A check has no recorded outcome until a workflow result exists.
+
+| Reference | Behavior and tests in tests/lifecycle | Evidence status |
+| --- | --- | --- |
+| hosts/codex/tests/fv_trace.rs, keeper.rs | `release_cases` drives handoff, lost-before-release, lost-after-park, lost-kept, turn-running, interrupt-ends and interrupt-timeout. Only interrupt-ends permits one hidden transition for the completion that arrives during the wait. | Pending CI |
+| follow/tests/fv_trace.rs | `drain_cases` drives normal, decide-race and drain. The protected model must accept all three. The broken model must reject decide-race with code 20 at line 6. | Pending CI |
+| Both upstream models and broken configs | `formal.py` checks both fixed configs and each broken invariant separately. Six promises must fail with code 12 and their own name. NeverParkWhileTurnStillRunning still holds on the old code. | Pending CI |
+| follow.rs | `updates` covers version ordering, legacy 20 minute claim window, deferred target replacement, Docker restart hold reload, absent updater, 409, failure backoff and target reset. | Pending CI |
+| drain.rs, lease.rs, drive.rs, runner.rs | `attempts` covers 10 second renewals, deadlines relative to send time, transient failures, permanent loss and salvage, quarantine, waiting/running/unresumable limits, burst cutoff and recovery ownership. | Pending CI |
+| keeper.rs | `sessions` covers background pin, stale owner, changed launch fingerprint, failed token clearing, lane exclusion, idle eviction and shutdown. | Pending CI |
+| lifecycle/guards.rt | Contracts for the generation equality test and monotonic burst cutoff. They do not establish end-to-end concurrency safety. | Pending proof check |
+
+The two TLA+ models have finite bounds. The observations cover the above schedules, with explicit interleavings at call boundaries. They do not prove real-time liveness, process-group cleanup, thread scheduling or behavior under an OS crash. Renewal scheduling here is driven by clock events. Worker starvation and a dedicated renewal transport require separate integration coverage. Keeper handles, launch fingerprints, background probes and token clearing are simulated. The Docker hold can be reloaded explicitly. Cross-process storage of update state, native launcher diagnostics, failed-checkout repair, service managers, and actual update installation are outside these tests. No installation or real update is attempted.

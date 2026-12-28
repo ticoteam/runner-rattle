@@ -1,0 +1,137 @@
+// Session handles identify synthetic processes. A generation identifies one
+// *parking* of that process. Reusing a process must never reuse its generation.
+use crate::json::Json;
+use super::guards;
+
+struct Session {
+    thread: String,
+    inputs: String,
+    owner: String,
+    handle: u64,
+    generation: u64,
+    used: u64,
+    busy: bool,
+    pinned: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Keeper {
+    limit: usize,
+    next_handle: u64,
+    generation: u64,
+    parked: Vec<Session>,
+    killed: Vec<u64>,
+}
+
+impl Keeper {
+    pub fn new(limit: u64) -> Self {
+        Self { limit: limit as usize, ..Self::default() }
+    }
+
+    fn find(&self, thread: &str) -> Option<usize> {
+        self.parked.iter().position(|s| s.thread == thread)
+    }
+
+    pub fn kill(&mut self, handle: u64) {
+        if handle != 0 && !self.killed.contains(&handle) {
+            self.killed.push(handle);
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        let entry = self.parked.remove(index);
+        self.kill(entry.handle);
+    }
+
+    pub fn prune(&mut self, now: u64, close: bool) {
+        let mut i = 0;
+        while i < self.parked.len() {
+            let s = &mut self.parked[i];
+            if !close && now.saturating_sub(s.used) < 120_000 {
+                i += 1;
+                continue;
+            }
+            if !close && s.busy {
+                let from = s.pinned.unwrap_or(now);
+                if now.saturating_sub(from) < 14_400_000 {
+                    s.pinned = Some(from);
+                    s.used = now;
+                    i += 1;
+                    continue;
+                }
+            }
+            self.remove(i);
+        }
+    }
+
+    pub fn acquire(&mut self, thread: &str, inputs: &str, lend: bool) -> u64 {
+        if let Some(i) = self.find(thread) {
+            let entry = self.parked.remove(i);
+            if lend && entry.inputs == inputs {
+                return entry.handle;
+            }
+            self.kill(entry.handle);
+        }
+        self.next_handle += 1;
+        self.next_handle
+    }
+
+    pub fn park(&mut self, aid: &str, thread: &str, inputs: &str, handle: u64, busy: bool, now: u64) -> u64 {
+        if let Some(i) = self.find(thread) {
+            self.remove(i);
+        }
+        self.generation += 1;
+        self.parked.push(Session {
+            thread: thread.to_string(), owner: aid.to_string(), inputs: inputs.to_string(),
+            generation: self.generation, used: now, busy, pinned: None, handle,
+        });
+        if self.parked.len() > self.limit {
+            let mut oldest = 0;
+            for i in 1..self.parked.len() {
+                if self.parked[i].used < self.parked[oldest].used {
+                    oldest = i;
+                }
+            }
+            self.remove(oldest);
+        }
+        self.generation
+    }
+
+    pub fn retract(&mut self, thread: &str, generation: u64) {
+        if let Some(i) = self.find(thread) {
+            if guards::current(generation, self.parked[i].generation) {
+                self.remove(i);
+            }
+        }
+    }
+
+    pub fn by_owner(&mut self, aid: &str, end: bool, busy: bool) {
+        if let Some(i) = self.parked.iter().position(|s| s.owner == aid) {
+            if end {
+                self.remove(i);
+            } else {
+                self.parked[i].busy = busy;
+            }
+        }
+    }
+
+    pub fn observe(&self, out: &mut Json) {
+        let mut parked = Vec::new();
+        let mut working = Vec::new();
+        for entry in &self.parked {
+            let mut row = Json::new();
+            row.set("owner", Json::string(&entry.owner));
+            row.set("thread", Json::string(&entry.thread));
+            row.set("handle", Json::uint(entry.handle));
+            row.set("generation", Json::uint(entry.generation));
+            parked.push(row);
+            if entry.busy {
+                working.push(entry.owner.clone());
+            }
+        }
+        working.sort();
+        out.set("parked", Json::List(parked));
+        out.set("working", Json::List(working.into_iter().map(Json::Text).collect()));
+        out.set("killed", Json::List(self.killed.iter().map(|n| Json::uint(*n)).collect()));
+    }
+}

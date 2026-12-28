@@ -1,0 +1,375 @@
+// Simulate /status and /update independently. A poll can remain in flight
+// across a launch, and the reply may describe the pre-launch endpoint.
+use crate::json::Json;
+use super::{guards, number_or, version};
+
+#[derive(Default)]
+struct Endpoint {
+    status: String,
+    to: String,
+    start_code: u64,
+    alive: bool,
+    launches: u64,
+    posted: u64,
+    unreadable: bool,
+    unsaved: bool,
+}
+
+impl Endpoint {
+    fn answer(&mut self, event: &Json) {
+        self.status = event.get("state").text().to_string();
+        self.to = event.get("to").text().to_string();
+        self.start_code = number_or(event, "start_code", 200);
+        self.alive = self.status == "restarting" || self.status == "pulling"
+            || self.status == "uncertain" || self.status == "updating";
+        self.unreadable = event.get("unreadable").flag();
+        self.unsaved = event.get("unsaved").flag();
+    }
+
+    fn launch(&mut self, to: &str, docker: bool) -> bool {
+        self.posted += 1;
+        if !(200..300).contains(&self.start_code) && !(docker && self.start_code == 409) {
+            return false;
+        }
+        if self.start_code != 409 {
+            self.launches += 1;
+        }
+        self.alive = true;
+        self.to = to.to_string();
+        self.status = if docker { "restarting" } else { "updating" }.to_string();
+        true
+    }
+}
+
+#[derive(Default)]
+struct Delay {
+    target: String,
+    until: u64,
+    count: u64,
+    repeats: u64,
+    since: u64,
+    cause: String,
+    blocked: bool,
+}
+
+impl Delay {
+    fn defer(&mut self, to: &str, now: u64, reason: &str) {
+        if self.target != to {
+            *self = Self::default();
+            self.target = to.to_string();
+        }
+        self.count = (self.count + 1).min(5);
+        if reason.is_empty() || self.repeats == 0 {
+            self.since = now;
+        }
+        self.repeats = if reason.is_empty() {
+            0
+        } else if self.cause != reason {
+            1
+        } else {
+            (self.repeats + 1).min(3)
+        };
+        self.cause = reason.to_string();
+        self.blocked = self.repeats == 3 ||
+            (self.repeats > 0 && now.saturating_sub(self.since) >= 7_200_000);
+        let delay = match self.count {
+            1 => 120_000,
+            2 => 300_000,
+            3 => 900_000,
+            4 => 1_800_000,
+            _ => 3_600_000,
+        };
+        self.until = now.saturating_add(delay);
+    }
+}
+
+struct Poll {
+    epoch: u64,
+    target: String,
+    decision: &'static str,
+}
+
+pub struct Follower {
+    release: String,
+    desired: String,
+    docker: bool,
+    pinned: bool,
+    unavailable: bool,
+    pub modern: bool,
+    pub planned: bool,
+    pub timeout: Option<u64>,
+    pub restart: Option<u64>,
+    endpoint: Endpoint,
+    hold: Option<String>,
+    saved: Option<String>,
+    retry: Delay,
+    epoch: u64,
+    pending: String,
+    since: u64,
+    state: &'static str,
+    deciding: Option<Poll>,
+    decisions: u64,
+    deferring: String,
+    claimed_during_update: bool,
+    main_busy: bool,
+}
+
+impl Follower {
+    pub fn new(config: &Json) -> Self {
+        let mut endpoint = Endpoint::default();
+        endpoint.answer(config.get("endpoint"));
+        let saved = match config.get("hold") {
+            Json::Text(value) => Some(value.clone()),
+            _ => None,
+        };
+        Self {
+            release: config.get("release").text().to_string(),
+            desired: config.get("desired").text().to_string(),
+            docker: config.get("kind").text() == "docker",
+            pinned: config.get("pinned").flag(),
+            unavailable: config.get("unavailable").flag(),
+            modern: config.get("runner_drain").flag(),
+            planned: config.get("planned_drain").flag(),
+            timeout: match config.get("drain_timeout_seconds") {
+                Json::Num(_) => Some(config.get("drain_timeout_seconds").number().saturating_mul(1000)),
+                _ => None,
+            },
+            restart: None, endpoint, hold: None, saved,
+            retry: Delay::default(), epoch: 0, pending: String::new(),
+            since: 0, state: "idle", deciding: None, decisions: 0,
+            deferring: String::new(), claimed_during_update: false, main_busy: false,
+        }
+    }
+
+    // Unsettled container changes survive outages and target changes. Only
+    // an answer for the held target can give claims back.
+    fn unsettled(&mut self) -> bool {
+        let api = &self.endpoint;
+        if api.status == "uncertain" || api.status == "restarting" {
+            self.hold = Some(api.to.clone());
+        }
+        if self.hold.is_some() && !api.unsaved {
+            self.saved = self.hold.clone();
+        }
+        let target = match self.hold.as_ref().or(self.saved.as_ref()) {
+            Some(held) => held,
+            None => return api.unreadable,
+        };
+        if target.is_empty() || target != &api.to || api.unreadable || api.unsaved {
+            return true;
+        }
+        if api.status == "failed" || api.status == "healthy" || api.status == "rolled_back" {
+            self.saved = None;
+            self.hold = None;
+            return false;
+        }
+        true
+    }
+
+    fn evaluate(&mut self, now: u64) -> &'static str {
+        if self.docker && self.unsettled() {
+            return "updating";
+        }
+        if !version::behind(&self.release, &self.desired) {
+            return "idle";
+        }
+        if self.pinned {
+            return "pinned";
+        }
+        if self.unavailable {
+            return "blocked";
+        }
+        let api = &self.endpoint;
+        if self.docker {
+            if api.status == "unreachable" {
+                return "failed";
+            }
+            if api.to.trim_start_matches('v') == self.desired.as_str() {
+                match api.status.as_str() {
+                    "pulling" | "restarting" => return "updating",
+                    "failed" | "healthy" => return "failed",
+                    "rolled_back" => return "rolled_back",
+                    _ => {}
+                }
+            }
+        } else {
+            if api.alive {
+                return "updating";
+            }
+            if self.retry.target == self.desired && now < self.retry.until {
+                return if self.retry.blocked { "blocked" } else { "deferred" };
+            }
+        }
+        "waiting"
+    }
+
+    fn begin(&mut self, now: u64) -> bool {
+        if self.deciding.is_some() {
+            return false;
+        }
+        let decision = self.evaluate(now);
+        self.deciding = Some(Poll { epoch: self.epoch, target: self.desired.clone(), decision });
+        self.decisions += 1;
+        true
+    }
+
+    fn commit(&mut self, now: u64) -> bool {
+        let poll = match self.deciding.take() {
+            Some(value) => value,
+            None => return false,
+        };
+        if !guards::current(poll.epoch, self.epoch) {
+            if poll.decision == "updating" {
+                self.state = "updating";
+            }
+            return true;
+        }
+        self.state = poll.decision;
+        if self.state == "waiting" {
+            if self.pending.is_empty() {
+                self.since = now;
+            }
+            self.pending = poll.target;
+        } else {
+            self.pending.clear();
+        }
+        true
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "updating"
+    }
+
+    pub fn draining(&self) -> bool {
+        !self.pending.is_empty() || self.running() || self.restart.is_some()
+    }
+
+    fn timeout_due(&self, now: u64) -> bool {
+        if self.planned || self.docker || self.pending.is_empty() || self.running() {
+            return false;
+        }
+        match self.timeout {
+            Some(t) => now.saturating_sub(self.since) >= if self.modern { t } else { t.max(1_800_000) },
+            None => false,
+        }
+    }
+
+    fn defer_begin(&mut self, now: u64) -> bool {
+        if !self.deferring.is_empty() || !self.timeout_due(now) {
+            return false;
+        }
+        self.deferring = self.pending.clone();
+        self.retry.defer(&self.pending, now, "");
+        true
+    }
+
+    fn defer_commit(&mut self) -> bool {
+        if self.deferring.is_empty() {
+            return false;
+        }
+        if !self.running() && self.deferring == self.pending {
+            self.pending.clear();
+            self.state = "deferred";
+            self.epoch += 1;
+        }
+        self.deferring.clear();
+        true
+    }
+
+    pub fn blocks(&self, now: u64) -> bool {
+        if self.running() || !self.deferring.is_empty() {
+            return true;
+        }
+        if let Some(start) = self.restart {
+            if self.modern || now.saturating_sub(start) >= 1_200_000 {
+                return true;
+            }
+        }
+        !self.pending.is_empty() && (self.modern || now.saturating_sub(self.since) >= 1_200_000)
+    }
+
+    pub fn check(&mut self, now: u64, active: bool) -> bool {
+        if self.running() || !self.deferring.is_empty() || (self.modern && self.restart.is_some()) {
+            return true;
+        }
+        if self.pending.is_empty() {
+            return self.blocks(now);
+        }
+        if active {
+            if self.defer_begin(now) {
+                self.defer_commit();
+            }
+            return self.blocks(now);
+        }
+        if self.main_busy {
+            return true;
+        }
+        self.epoch += 1;
+        self.state = "updating";
+        if !self.endpoint.launch(&self.pending, self.docker) {
+            if self.docker {
+                self.state = "failed";
+            } else {
+                self.retry.defer(&self.pending, now, "launcher");
+                self.state = if self.retry.blocked { "blocked" } else { "deferred" };
+            }
+        }
+        self.pending.clear();
+        self.epoch += 1;
+        self.draining()
+    }
+
+    pub fn record_claim(&mut self) {
+        self.claimed_during_update |= self.endpoint.alive;
+    }
+
+    pub fn event(&mut self, op: &str, event: &Json, now: u64) -> bool {
+        match op {
+            "endpoint" => self.endpoint.answer(event),
+            "poll_begin" => return self.begin(now),
+            "poll_end" => return self.commit(now),
+            "defer_begin" => return self.defer_begin(now),
+            "defer_end" => return self.defer_commit(),
+            "heartbeat" => {
+                if let Json::Text(s) = event.get("desired") {
+                    self.desired = s.clone();
+                }
+                if let Json::Flag(value) = event.get("runner_drain") {
+                    self.modern = *value;
+                }
+                if let Json::Flag(value) = event.get("planned_drain") {
+                    self.planned = *value;
+                }
+                if let Json::Flag(value) = event.get("restart") {
+                    if *value {
+                        self.restart = Some(self.restart.unwrap_or(now));
+                    } else {
+                        self.restart = None;
+                    }
+                }
+                self.main_busy = event.get("main_busy").flag();
+                return self.begin(now) && self.commit(now);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn observe(&self, out: &mut Json) {
+        out.set("state", Json::string(self.state));
+        out.set("running", Json::Flag(self.running()));
+        out.set("pending", Json::Flag(!self.pending.is_empty()));
+        out.set("target", Json::string(&self.pending));
+        out.set("decides", Json::uint(self.decisions));
+        out.set("dpc", Json::string(if self.deciding.is_some() { "awaiting" } else { "idle" }));
+        out.set("bpc", Json::string(if self.deferring.is_empty() { "idle" } else { "deferring" }));
+        out.set("launches", Json::uint(self.endpoint.launches));
+        out.set("posts", Json::uint(self.endpoint.posted));
+        out.set("updaterAlive", Json::Flag(self.endpoint.alive));
+        out.set("claimedWhileUpdating", Json::Flag(self.claimed_during_update));
+        out.set("retry_ms", Json::uint(self.retry.until));
+        if let Some(s) = &self.saved {
+            out.set("hold", Json::string(s));
+        }
+    }
+}

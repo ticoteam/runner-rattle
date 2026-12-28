@@ -1,0 +1,213 @@
+// Private per-attempt files. A newline commits one transaction, including its
+// cumulative ack. File locks exclude a second writer and the startup scanner.
+use super::{Json, Outbox, Row};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+const EXT: &str = ".outbox";
+
+fn valid_id(aid: &str) -> bool {
+    if aid.is_empty() || aid.len() > 220 || aid == "." || aid == ".." {
+        return false;
+    }
+    for ch in aid.bytes() {
+        if !ch.is_ascii_alphanumeric() && ch != b'-' && ch != b'_' && ch != b'.' {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn pending(directory: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(directory) else { return found };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(aid) = name.strip_suffix(EXT) else { continue };
+        if let Some(log) = Outbox::load(directory, aid, false) {
+            if !log.closed() {
+                found.push(aid.to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// Reclaim no more than three fully synced journals per completion. An active
+// owner, a rejected result or a corrupt file must never be selected.
+pub(super) fn prune(directory: &str) {
+    let Ok(entries) = fs::read_dir(directory) else { return };
+    let mut order = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        let Some(id) = name.strip_suffix(EXT) else { continue };
+        if !valid_id(id) {
+            continue;
+        }
+        let Ok(info) = entry.metadata() else { continue };
+        if !info.is_file() {
+            continue;
+        }
+        let stamp = match info.created() {
+            Ok(at) => at,
+            Err(_) => match info.modified() {
+                Ok(at) => at,
+                Err(_) => continue,
+            },
+        };
+        order.push((stamp, id.to_string()));
+    }
+    if order.len() <= 200 {
+        return;
+    }
+    order.sort();
+    let mut removed = 0;
+    for (_, id) in order.iter().take(order.len() - 200) {
+        if let Some(owner) = Outbox::load(directory, id, false) {
+            if owner.synced {
+                let path = format!("{}/{}{}", directory, id, EXT);
+                if fs::remove_file(path.as_str()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        if removed == 3 {
+            return;
+        }
+    }
+}
+
+impl Outbox {
+    pub fn open(directory: &str, aid: &str) -> Option<Outbox> {
+        if !valid_id(aid) || directory.is_empty() {
+            return None;
+        }
+        fs::create_dir_all(directory).ok()?;
+        Self::load(directory, aid, true)
+    }
+
+    fn load(directory: &str, aid: &str, create: bool) -> Option<Outbox> {
+        if !valid_id(aid) {
+            return None;
+        }
+        let path = format!("{}/{}{}", directory, aid, EXT);
+        // Linux O_NOFOLLOW guards the final component of a supplied test store.
+        let mut file = OpenOptions::new()
+            .read(true).append(true).create(create)
+            .mode(0o600).custom_flags(0x20000)
+            .open(path.as_str()).ok()?;
+        file.try_lock().ok()?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).ok()?;
+        // Only a torn tail can be discarded. Invalid committed records make
+        // this attempt unavailable and leave all of its bytes in place.
+        let mut end = data.len();
+        while end != 0 && data[end - 1] != b'\n' {
+            end -= 1;
+        }
+        let torn = end != data.len();
+        data.truncate(end);
+        let text = String::from_utf8(data).ok()?;
+        let mut log = Outbox::fresh(aid);
+        for line in text.lines() {
+            let record = Json::parse(line)?;
+            if !log.replay(&record) {
+                return None;
+            }
+        }
+        if torn {
+            file.set_len(end as u64).ok()?;
+            file.sync_all().ok()?;
+        }
+        if create && end == 0 {
+            // The existence of an empty file records a claimed attempt.
+            file.sync_all().ok()?;
+            File::open(directory).ok()?.sync_all().ok()?;
+        }
+        log.file = Some(file);
+        log.directory = directory.to_string();
+        Some(log)
+    }
+
+    fn replay(&mut self, record: &Json) -> bool {
+        let upto = record.get("ack").number();
+        if self.closed() || !matches!(record.get("ack"), Json::Num(_))
+            || upto < self.ack || upto > self.last_seq() {
+            return false;
+        }
+        self.acknowledge(upto);
+        self.persisted = upto;
+        let value = record.get("data");
+        match record.get("op").text() {
+            "events" => {
+                if self.completion.is_some() || value.list().is_empty() {
+                    return false;
+                }
+                for row in value.list() {
+                    if row.get("kind").text().is_empty() || self.last_seq() == u64::MAX
+                        || row.get("seq").number() != self.last_seq() + 1 {
+                        return false;
+                    }
+                    self.rows.push_back(Row::new(row, 0));
+                }
+            }
+            "checkpoint" => {}
+            "completion" => {
+                if self.completion.is_some() || !matches!(value.get("last_seq"), Json::Num(_))
+                    || value.get("last_seq").number() != self.last_seq() {
+                    return false;
+                }
+                self.completion = Some(value.stringify());
+            }
+            "synced" => {
+                if self.completion.is_none() || !self.rows.is_empty() || !value.flag() {
+                    return false;
+                }
+                self.synced = true;
+            }
+            "historical" => {
+                if self.completion.is_none() || !value.flag() {
+                    return false;
+                }
+                self.historical = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn save(&mut self, op: &str, data: Json) -> bool {
+        if self.broken {
+            return false;
+        }
+        let Some(file) = &mut self.file else {
+            // Only the in-memory simulator constructs a fileless owner.
+            self.persisted = self.ack;
+            return true;
+        };
+        let mut record = Json::new();
+        record.set("ack", Json::uint(self.ack));
+        record.set("op", Json::string(op));
+        record.set("data", data);
+        let mut line = record.stringify();
+        line.push('\n');
+        if file.write_all(line.as_bytes()).is_err() || file.sync_data().is_err() {
+            // A write failure might have left a prefix. Never concatenate
+            // another transaction onto it. Reopen and inspect the journal.
+            self.broken = true;
+            return false;
+        }
+        self.persisted = self.ack;
+        true
+    }
+
+    pub fn checkpoint(&mut self) -> bool {
+        !self.broken && (self.persisted == self.ack || self.save("checkpoint", Json::Null))
+    }
+}

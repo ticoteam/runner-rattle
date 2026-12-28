@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin=$(realpath "${1:?runner}")
+ref=$(realpath "${2:?reference}")
+test "$(git -C "$ref" rev-parse HEAD)" = c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+fail=0
+bash tests/delivery/test.sh "$bin" || fail=1
+bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
+exit "$fail"

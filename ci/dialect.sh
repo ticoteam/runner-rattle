@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Diagnostic only. Exercises the shared Rust syntax subset while AnTT bootstraps.
+# Always run the original .rt inputs separately in the checked workflow.
+set -euo pipefail
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for f in $(find src -name '*.rt' -type f); do
+    target="$out/${f%.rt}.rs"
+    mkdir -p "$(dirname "$target")"
+    sed -E '/^#!\[(dialect|targets)\(/d; /^#\[total\]/d; /^[[:space:]]+(requires|ensures) .*[{].*[}][[:space:]]*$/d' "$f" > "$target"
+done
+rustc --version
+flags=(--edition=2024 --remap-path-prefix="$out=diagnostic" -A dead_code)
+rustc "${flags[@]}" --test "$out/src/main.rs" -o "$out/unit"
+"$out/unit" --test-threads=1
+rustc "${flags[@]}" "$out/src/main.rs" -o "$out/runner"
+bash ci/test.sh "$out/runner" "$PWD/reference"

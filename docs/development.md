@@ -1,0 +1,15 @@
+# Development log
+
+All times UTC on 2026-12-28. The target is a full development runner. Results stay provisional until checked on the pinned Rattle compiler. Gaps stay open until a corresponding test passes.
+
+| UTC | Observation and decision | Evidence or remaining work |
+| --- | --- | --- |
+| 11:13:52 | Started the unbudgeted goal and usage clock. The lead owns integration, CLI, execution, hub and measurement. Three GPT-6.3 Astra High workers took protocol hosts, delivery, and lifecycle models. | Goal counter at 11:18:56 reported 306,623 tokens and 303 elapsed seconds. Its per-agent and cache breakdown and cost are unknown. This is a snapshot, not an additive sample. |
+| 11:14–11:17 | The first [capacity job](https://github.com/ticoteam/runner-rattle/actions/runs/52283050561) queued for 3m19s without a worker and was cancelled on a user policy change. Inspection and design continued throughout. | The [replacement](https://github.com/ticoteam/runner-rattle/actions/runs/52283690040) took 15 s on public ubuntu-24.04. It reported Linux x86-64, AVX2, four cores, 16,078,388 KiB RAM and 89G free. All new work uses standard hosted workers. |
+| 11:18:58 | Started [bootstrap](https://github.com/ticoteam/runner-rattle/actions/runs/52283973220) at 2a9ab58. No release binary was available. The [documented bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md) needs 32 GiB and four to six hours on 12 cores. | Split the upstream functions at compiler boundaries, use three parallel AnTT jobs, reserve swap on the ephemeral VM, and checkpoint reference evaluation before job expiry. Only the final stage compares both optimized trees. The compiler itself is outside the application proof. |
+| 11:20 | The shared JSON codec retains original number spellings and validates surrogate pairs. The provider agent identified that module lookup documents name.rt and name/mod.rs. All three workers now use name.rt. | The Rattle Rust dialect supplies checked indexing and overflow behavior. Plain Rattle modules state additional postconditions for timing and lifecycle decisions. No proof verdict yet. |
+| 11:21 | The library has TCP but cannot start a process. Keep the hub client, scheduling and host decisions in Rattle. Use a separate local process supervisor for synthetic children only. | Measure supervisor resources separately. A temporary Rust dialect diagnostic run can expose ordinary mistakes during compiler bootstrap. It provides no Rattle proof or performance result. |
+
+## Accounting
+
+Use the thread goal counter as an inclusive observation with unknown breakdown until independently reconciled. No raw sessions, accounts or usage logs belong here. First checked compile, first working turn, complete parity, final elapsed time, cumulative agent hours, wait totals, cold and warm samples, billed time, and change-study costs remain unmeasured. Track original Rust results separately through the comparison coordinator. The retry change stays deferred until the baseline is frozen.
