@@ -4,25 +4,28 @@ use super::Parked;
 
 #[derive(Default)]
 pub(super) struct Retiring {
-    children: Vec<(String, String)>,
+    children: Vec<(String, String, Option<crate::providers::Host>)>,
 }
 
 impl Retiring {
-    pub fn retire(&mut self, old: Parked) {
+    pub fn retire(&mut self, mut old: Parked) {
+        old.host.poll_gateway(None);
         old.stop();
-        self.track(old.thread, old.child);
+        // Hold the private home through the independent exit receipt.
+        self.children.push((old.thread, old.child, Some(old.host)));
     }
 
+    #[cfg(test)]
     fn track(&mut self, thread: String, child: String) {
-        self.children.push((thread, child));
+        self.children.push((thread, child, None));
     }
 
     pub fn exited(&mut self, child: &str) {
-        self.children.retain(|(_, id)| id != child);
+        self.children.retain(|(_, id, _)| id != child);
     }
 
     pub fn waiting(&self, thread: &str) -> bool {
-        !thread.is_empty() && self.children.iter().any(|(owner, _)| owner == thread)
+        !thread.is_empty() && self.children.iter().any(|(owner, _, _)| owner == thread)
     }
 }
 

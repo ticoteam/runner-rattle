@@ -325,3 +325,22 @@ loses the old lease after a later attempt has used the same process. Reuse
 requires confirmed cleanup following a kill. A closed stdout alone does not
 end a Codex turn. The pinned incomplete-cleanup report and six-second bound
 remain gaps when the exit receipt never arrives.
+
+### Process lifetime and probe follow-up
+
+[Pi lifetime](../tests/providers/pi_lifetime.py) checks the home on a
+refused spawn, across warm turns, after a crash with a detached child, and
+on shutdown. Retirement holds the host until an exit receipt. Cleanup is
+limited to the generated private directory whose inode and device still
+match. The test leaves a nested symlink and checks its target separately.
+A killed runner can still leave a home behind. A second scenario checks
+gateway label revocation before EOF and TERM on a refused steer.
+
+[Version probes](../tests/services/versions.py) pass multiline output to the
+real synthetic readiness and doctor paths. Single-line output keeps its
+previous spelling. Ambiguous multiline output yields no version, which
+differs from the reference first-line fallback. A Codex model frame can
+supply `models_cache` text and `spawned_ms`. In that case only a cache at
+least as recent as process startup can replace the first page set. The
+timestamp parser requires a zone and supports 1970 to 2099. No installed
+provider is queried.

@@ -806,6 +806,8 @@ class Processes:
         if op == "spawn":
             if key in self.live or req["provider"] not in PROVIDERS:
                 raise ValueError("invalid child")
+            if req["provider"] == "pi" and (self.root / "fake/pi.py").is_symlink():
+                return dict(error="Pi fixture refused before allocation")
             script = below(self.root, "fake/" + req["provider"] + ".py")
             # A missing fixture would otherwise start Python successfully
             # and look like a provider that exited after taking the prompt.

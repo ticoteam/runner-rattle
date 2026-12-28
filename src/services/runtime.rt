@@ -1,6 +1,8 @@
 //! Synthetic runtime probes use a fake tool with a fixture label. Only
 //! typed status fields and normalized model rows reach readiness.
 pub(super) mod models;
+pub(super) mod stamps;
+mod versions;
 use crate::json::Json;
 use super::{signal, spawn};
 
@@ -97,15 +99,12 @@ impl Probe {
             return;
         }
         self.installed = frame.get("installed").flag();
-        let version = frame.get("version").text().trim();
-        let valid = version.len() <= 100 && version.bytes().all(|b| b.is_ascii_alphanumeric() ||
-            b".-_+ ()".contains(&b));
-        let version = if valid { version } else { "" };
+        let version = versions::reported(&self.runtime, frame.get("version").text());
         if self.version != version {
             self.next_list = 0;
             self.listed.clear();
         }
-        self.version = version.to_string();
+        self.version = version;
         self.status = match frame.get("authenticated").text() {
             "ready" => "ready",
             "missing" => "missing",
@@ -507,6 +506,29 @@ fn codex_status_and_claude_listing() {
     frame.set("models_output", Json::string("Please sign in to view available models."));
     probe.answer(&frame, 0);
     assert_eq!(probe.status, "missing");
+}
+
+#[test]
+fn only_an_own_version_change_drops_listed_models() {
+    let mut probe = Probe { runtime: "claude".to_string(), ..Probe::default() };
+    let mut frame = Json::parse(r#"{"installed":true,"authenticated":"ready"}"#).unwrap();
+    for (now, output, version, kept) in [
+        (0, "op 2.30.0\n2.1.300 (Claude Code)", "2.1.300 (Claude Code)", false),
+        (1, "op 2.31.0\n2.1.300 (Claude Code)", "2.1.300 (Claude Code)", true),
+        (2, "2.1.300 (Claude Code)", "2.1.300 (Claude Code)", true),
+        (3, "op 2.31.0\n2.1.301 (Claude Code)", "2.1.301 (Claude Code)", false),
+        (4, "op 2.31.0\nnpx 10.9.2", "", false),
+    ] {
+        frame.set("version", Json::string(output));
+        probe.answer(&frame, now);
+        assert_eq!(probe.version, version);
+        assert_eq!(!probe.listed.is_empty(), kept);
+        assert_eq!(probe.need_list, !kept);
+        // Stand in for the listing that this answer asked for.
+        probe.need_list = false;
+        probe.next_list = CACHE;
+        probe.listed = vec![Json::Null];
+    }
 }
 
 #[test]

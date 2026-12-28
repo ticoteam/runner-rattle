@@ -18,6 +18,7 @@ mod ready;
 mod releases;
 pub(crate) use releases::blocked_release;
 mod runtime;
+pub(crate) use runtime::stamps::refreshed as codex_refreshed;
 mod side;
 mod watch;
 

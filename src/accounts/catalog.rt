@@ -42,8 +42,25 @@ fn pages(value: &Json, names: bool) -> Option<Vec<Json>> {
 
 fn codex(frame: &Json, names: bool) -> Option<Json> {
     let first = pages(frame.get("model_pages"), names)?;
+    if frame.has("models_cache") {
+        let started = frame.get("spawned_ms").number();
+        if started == 0 || !crate::services::codex_refreshed(frame.get("models_cache").text(), started) {
+            return Some(Json::List(first));
+        }
+    }
     if frame.has("refreshed_pages") { pages(frame.get("refreshed_pages"), names).map(Json::List) }
     else { Some(Json::List(first)) }
+}
+
+#[test]
+fn only_refresh_pages_written_since_spawn_replace_the_first_list() {
+    let mut frame = Json::parse(r#"{"model_pages":[{"data":[{"id":"first"}]}],
+        "refreshed_pages":[{"data":[{"id":"second"}]}]}"#).unwrap();
+    frame.set("models_cache", Json::string(r#"{"fetched_at":"2026-11-28T10:00:00.250Z"}"#));
+    for (ms, slug) in [(0, "first"), (1795860000250, "second"), (1795860000251, "first")] {
+        frame.set("spawned_ms", Json::uint(ms));
+        assert_eq!(codex(&frame, false).unwrap().list()[0].get("slug").text(), slug);
+    }
 }
 
 #[derive(Default)]

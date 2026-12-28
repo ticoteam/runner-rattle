@@ -28,6 +28,7 @@ phase storage config-retry python3 tests/delivery/config_retry.py "$bin" || fail
 phase core models bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
 phase core providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 phase core cli-contract python3 tests/providers/contract.py "$bin" || fail=1
+phase core pi-lifetime python3 tests/providers/pi_lifetime.py "$bin" || fail=1
 phase core retry python3 tests/providers/retry.py "$bin" || fail=1
 phase core objectives python3 tests/providers/objectives.py "$bin" || fail=1
 phase core claude-wait python3 tests/providers/claude_wait.py "$bin" || fail=1

@@ -31,6 +31,8 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     h.effort = level.to_string();
     if (!h.running && pi_agent::prepare(h).is_none()) ||
         h.pi_agent.as_mut().is_some_and(|agent| agent.grant().is_none()) {
+        // No child was allocated, so no exit event would release this home.
+        if !h.running { h.pi_agent = None; }
         finish(h, out, failure("Private Pi fixture settings unavailable"));
         return;
     }
@@ -107,6 +109,9 @@ pub fn withdraw_inputs(h: &mut Host, out: &mut Vec<Json>) {
 fn uncertain(h: &mut Host, out: &mut Vec<Json>, reason: &str) {
     if let Some(sent) = h.pi_input.take() { h.refused.push(sent.message); }
     finish(h, out, failure(reason));
+    // The caller performs EOF and TERM after this returns. A child handling
+    // either one must already have lost its gateway label.
+    h.poll_gateway(None);
     h.stop(out, true);
 }
 

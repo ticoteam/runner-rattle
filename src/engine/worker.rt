@@ -547,6 +547,11 @@ impl Worker {
                     let response = match process::exchange(&action) {
                         Ok(row) => row,
                         Err(reason) => {
+                            if spawn && action.get("provider").text() == "pi" && self.exited &&
+                                reason == "Pi fixture refused before allocation" {
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                            }
                             if spawn && action.get("provider").text() == "claude" && self.watch &&
                                 self.started && self.exited && reason == "fixture process record unavailable" {
                                 // Failed before the reaper could start. Nothing

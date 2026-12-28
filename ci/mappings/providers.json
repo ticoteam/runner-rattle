@@ -1,4 +1,6 @@
 {
+  "src/hosts/pi.rs:3740": ["tests/providers/pi_lifetime.py","managed refusal, warm home and reaping after exit and stop"],
+  "src/hosts/codex_models.rs:167": ["src/services/runtime/stamps.rt","unit only, timestamp and post-spawn page selection"],
   "src/browser/outline.rs:165": ["tests/integrations/page_files.py","byte bound and supplied document outline"],
   "src/browser/verbs.rs:1246": ["tests/integrations/page_files.py","newest file, unfinished wait and timeout"],
   "src/cli_contract.rs:331": ["tests/providers/contract.py","synthetic printed versions"],

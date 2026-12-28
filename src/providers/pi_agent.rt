@@ -146,10 +146,9 @@ impl Drop for Agent {
         let Ok(saved) = self.dir.metadata() else { return };
         let Ok(current) = fs::symlink_metadata(&target) else { return };
         if !current.is_dir() || current.dev() != saved.dev() || current.ino() != saved.ino() { return; }
-        for name in ["mcp.json", "settings.json", "models.json", "relay.json"] {
-            let _ = fs::remove_file(path(&self.dir, name));
-        }
-        let _ = fs::remove_dir(target);
+        // Only a freshly created private directory, still identified by
+        // both open descriptors. Nested symlinks are unlinked, never followed.
+        let _ = fs::remove_dir_all(target);
     }
 }
 

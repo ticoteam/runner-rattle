@@ -181,8 +181,14 @@ fn release(value: &str) -> Option<Vec<u64>> {
 }
 
 fn installed(value: &str) -> Vec<u64> {
+    let value = value.strip_prefix("codex-cli ").unwrap_or(value);
     let head = value.split(|c| c == '-' || c == '+').next().unwrap_or("");
     head.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse::<u64>().ok()).collect()
+}
+
+#[test]
+fn codex_command_prefix_does_not_hide_an_old_release() {
+    assert_eq!(installed("codex-cli 0.139.0-rc.1"), vec![0, 139, 0]);
 }
 
 fn excludes(rules: &Json, version: &[u64]) -> Option<bool> {
