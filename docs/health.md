@@ -13,3 +13,11 @@ Fresh Linux allocation waits at 85 percent memory until below 80, or at memory p
 The [pressure cases](../tests/pressure.py) change the synthetic readings on the elapsed clock. They observe actual POSTs and synthetic CLI launch times. A legacy job receives a stop on renewal. A pending place request crosses into high pressure, an allocated Codex thread finishes preparation under pressure and a fallback must wait for recovery without a second start. Each case runs in its own temporary root.
 
 The held-primary cases count actual synthetic child launches. The pinned Pi host's start method marks it up before a process exists. A held Claude login selects Pi, which allocates after start acknowledgement. A second case selects Codex and delays its thread response so an allocated process faces high memory before acknowledgement. Both must keep their place and finish without launching Claude.
+
+On a sample with platform `macos`, the optional `mac` object supplies
+`ps`, `vm_stat`, `memsize` and `swapusage` text. Process time is converted
+to milliseconds, RSS and memory to bytes. CPU counters lack a process start
+time, so a reused PID can be ambiguous. [The fixture](../tests/services/mac_metrics.py)
+covers counter decreases, page sizes, missing readings, swap units, and
+process grouping through the same controller. It runs on Linux and does
+not establish macOS host support.

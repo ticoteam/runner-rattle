@@ -225,3 +225,23 @@ suite exercises real delays and includes the hub, fake providers, adapters,
 Git, test harness and model checker. Its wall time cannot measure the
 runner's throughput or the effect of optimization. The tests and source at
 this revision predate D82 and later changes.
+
+### Optimized edit follow-up
+
+The original study changes only the checked debug target. The separate
+[optimized workflow](../.github/workflows/optimized-edit.yml) requires a
+successful cold seed from attempt 1 of run 52359842170. Once it exists, a
+trusted branch push recording that run number in `ci/optimized.seed` starts
+five Ubuntu x64 workers with fail-fast disabled. Each restores the same
+immutable cache, builds the original optimized target, repeats that build,
+changes only the release string, regenerates the fingerprint and rebuilds
+without a shared action cache. The no-op must retain the binary digest.
+Both the edited digest and source fingerprint must change. The program must
+report the exact computed fingerprint and expected release at every stage.
+Keep these measurements out of the original cohort totals.
+
+The ordinary checked workflow also takes a sample once per minute while
+running its Bazel unit command. The sample records host memory and swap,
+cumulative VM page counters, pressure and coarse activity of live descendants.
+CPU ticks for exited processes disappear from these snapshots. Use the final
+wait4 record for command totals. The samples do not run in the frozen study.

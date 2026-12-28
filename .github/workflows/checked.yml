@@ -132,8 +132,18 @@ jobs:
             measurements/phases.jsonl
           if-no-files-found: error
       - name: Run checked Rattle units
+        id: units
         if: ${{ !cancelled() && steps.proofs.outcome == 'success' }}
-        run: bash ci/checked.sh unit
+        run: python3 ci/watch_unit.py
+      - name: Publish unit activity before optimization
+        if: ${{ !cancelled() && steps.units.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unit-checkpoint-${{ github.run_attempt }}
+          path: |
+            measurements/unit-pressure.jsonl
+            measurements/phases.jsonl
+          if-no-files-found: error
       - name: Build the optimized application
         id: optimized_app
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

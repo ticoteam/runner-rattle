@@ -1,0 +1,125 @@
+//! macOS load readings from supplied fixture text only.
+//! A fixture supplies `mac.ps` (pid, ppid, rss, time, comm), `mac.vm_stat`,
+//! `mac.memsize` and `mac.swapusage` as the matching tools would print them.
+use crate::json::Json;
+
+const DAY: f64 = 86_400.0;
+const MIB: f64 = 1_048_576.0;
+
+/// RSS is in bytes and CPU time in milliseconds. The name is still a raw path.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Task {
+    pub(crate) pid: u64,
+    pub(crate) rss: u64,
+    pub(crate) cpu: u64,
+    pub(crate) name: String,
+}
+
+/// Bytes throughout. A zero total means that reading is unavailable.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Memory {
+    pub(crate) total: u64,
+    pub(crate) used: u64,
+    pub(crate) swap_total: u64,
+    pub(crate) swap_used: u64,
+}
+
+fn source(sample: &Json) -> Option<&Json> {
+    if sample.get("platform").text() == "macos" && sample.has("mac") {
+        Some(sample.get("mac"))
+    } else { None }
+}
+
+fn positive(raw: &str) -> Option<f64> {
+    raw.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// `[dd-][hh:]mm:ss[.cc]`
+fn millis(raw: &str) -> Option<u64> {
+    let (days, clock) = match raw.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, raw),
+    };
+    let mut seconds = 0.0;
+    for part in clock.split(':') { seconds = seconds * 60.0 + positive(part)?; }
+    Some(((days as f64 * DAY + seconds) * 1000.0) as u64)
+}
+
+fn task(line: &str) -> Option<Task> {
+    let mut words = line.split_whitespace();
+    let pid = words.next()?.parse::<u32>().ok()?;
+    words.next()?.parse::<u32>().ok()?;
+    let rss = words.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    let cpu = millis(words.next()?)?;
+    let name = words.collect::<Vec<&str>>().join(" ");
+    Some(Task { pid: pid as u64, rss, cpu, name })
+}
+
+/// App memory (anonymous less purgeable), wired memory and the compressor.
+/// File cache can be handed out, so it does not count. A missing count is zero.
+fn occupied(report: &str) -> u64 {
+    let page = report.lines().next()
+        .and_then(|line| line.split_once("page size of "))
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .unwrap_or(4096);
+    let pages = |name: &str| report.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| *key == name)
+        .and_then(|(_, count)| count.trim().trim_end_matches('.').parse::<u64>().ok())
+        .unwrap_or(0);
+    pages("Anonymous pages").saturating_sub(pages("Pages purgeable"))
+        .saturating_add(pages("Pages wired down"))
+        .saturating_add(pages("Pages occupied by compressor"))
+        .saturating_mul(page)
+}
+
+fn swap(report: &str, name: &str) -> u64 {
+    let words: Vec<&str> = report.split_whitespace().collect();
+    words.windows(3).find(|w| w[0] == name && w[1] == "=")
+        .and_then(|w| positive(w[2].strip_suffix('M')?))
+        .map(|size| (size * MIB) as u64)
+        .unwrap_or(0)
+}
+
+/// None when this is not a macOS fixture. Unreadable rows are skipped.
+pub(crate) fn tasks(sample: &Json) -> Option<Vec<Task>> {
+    Some(source(sample)?.get("ps").text().lines().filter_map(task).collect())
+}
+
+pub(crate) fn memory(sample: &Json) -> Option<Memory> {
+    let mac = source(sample)?;
+    let total = mac.get("memsize").text().trim().parse::<u64>().unwrap_or(0);
+    let usage = mac.get("swapusage").text();
+    Some(Memory {
+        total,
+        used: occupied(mac.get("vm_stat").text()).min(total),
+        swap_total: swap(usage, "total"),
+        swap_used: swap(usage, "used"),
+    })
+}
+
+#[test]
+fn process_units() {
+    let row = task("  70  1  2048  2:03.50 /opt/Demo.app/Demo Helper").unwrap();
+    assert_eq!(row, Task { pid: 70, rss: 2_097_152, cpu: 123_500, name: "/opt/Demo.app/Demo Helper".to_string() });
+    for (raw, expected) in [
+        ("0:00.25", Some(250)), ("03:00:02", Some(10_802_000)), ("2-00:00:03", Some(172_803_000)),
+        ("", None), ("1:", None), ("x-00:01", None), ("1:nan", None), ("1:-4", None),
+    ] { assert_eq!(millis(raw), expected, "{raw}"); }
+    for raw in ["", "70 1 5", "x 1 5 0:01 a", "70 ? 5 0:01 a", "70 1 -5 0:01 a",
+        "70 1 18446744073709551615 0:01 a"] { assert!(task(raw).is_none(), "{raw}"); }
+}
+
+#[test]
+fn memory_units() {
+    let report = "Statistics: (page size of 16384 bytes)\nPages active: 900.\nPages purgeable: 3.\n\
+        Pages wired down: 20.\nFile-backed pages: 800.\nAnonymous pages: 40.\nPages occupied by compressor: 5.\n";
+    assert_eq!(occupied(report), 62 * 16384);
+    assert_eq!(occupied("Statistics:\nPages wired down: 2.\nAnonymous pages: bad.\n"), 2 * 4096);
+    assert_eq!(occupied(""), 0);
+    let usage = "total = 512.00M  used = 1.50M  free = 510.50M  (encrypted)";
+    assert_eq!((swap(usage, "total"), swap(usage, "used")), (536_870_912, 1_572_864));
+    for raw in ["", "total = 2.00G", "total = nanM", "total = -1M", "total 4M"] {
+        assert_eq!(swap(raw, "total"), 0, "{raw}");
+    }
+}

@@ -1,5 +1,6 @@
 //! Linux USER_HZ=100 and 4096-byte pages for the x86-64 synthetic workload.
 use super::{Json, decimal, finite, label};
+mod mac;
 
 struct Process {
     pid: u64, born: u64, cpu: u64, rss: u64, name: String,
@@ -88,13 +89,19 @@ pub(super) fn pressure(value: &Json, io: bool) -> Option<f64> {
     finite(val).filter(|v| (0.0..=100.0).contains(v))
 }
 
-fn swap(row: &mut Json, values: &str, diagnostic: bool) {
-    let size = memory(values, "SwapTotal").unwrap_or(0);
+fn swap(row: &mut Json, input: &Json) {
+    let (size, used) = match mac::memory(input) {
+        Some(m) => (m.swap_total, m.swap_used),
+        None => {
+            let values = input.get("meminfo").text();
+            let size = memory(values, "SwapTotal").unwrap_or(0);
+            (size, size.saturating_sub(memory(values, "SwapFree").unwrap_or(size)))
+        }
+    };
     if size == 0 { return; }
-    let used = size.saturating_sub(memory(values, "SwapFree").unwrap_or(size));
     row.set("load_swap_total", Json::uint(size));
     row.set("load_swap_used", Json::uint(used));
-    if diagnostic {
+    if input.get("platform").text() != "macos" {
         row.set("swap_total", Json::uint(size));
         row.set("swap_used", Json::uint(used));
     }
@@ -109,6 +116,7 @@ pub struct Sampler {
 }
 
 pub(super) fn ram(input: &Json) -> (u64, u64, bool) {
+    if let Some(m) = mac::memory(input) { return (m.total, m.used, false); }
     let raw = input.get("meminfo").text();
     let total = memory(raw, "MemTotal").unwrap_or(0);
     let available = memory(raw, "MemAvailable").or_else(|| memory(raw, "MemFree")).unwrap_or(0);
@@ -141,7 +149,12 @@ impl Sampler {
         let group = input.get("cgroup");
         let ticks = if group.has("usage_usec") { Some(group.get("usage_usec").number()) } else { None };
         let system = aggregate(input.get("stat").text());
-        let tasks: Vec<Process> = input.get("processes").list().iter().filter_map(|v| parse_stat(v.text())).collect();
+        let tasks: Vec<Process> = match mac::tasks(input) {
+            Some(rows) => rows.into_iter().map(|t| Process {
+                pid: t.pid, born: 0, cpu: t.cpu, rss: t.rss, name: label(&t.name, true),
+            }).collect(),
+            None => input.get("processes").list().iter().filter_map(|v| parse_stat(v.text())).collect(),
+        };
         let before = std::mem::replace(&mut self.processes, tasks);
         let baseline = std::mem::replace(&mut self.aggregate, system);
         let used = std::mem::replace(&mut self.usage, ticks);
@@ -175,7 +188,7 @@ impl Sampler {
         for key in ["mem_psi", "io_psi"] {
             if let Some(value) = pressure(input.get(key), key == "io_psi") { row.set(key, decimal(value)); }
         }
-        swap(&mut row, input.get("meminfo").text(), input.get("platform").text() != "macos");
+        swap(&mut row, input);
         let mut disks: Vec<Json> = Vec::new();
         for item in input.get("disks").list() {
             let volume = item.get("volume").text();
