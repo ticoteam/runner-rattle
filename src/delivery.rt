@@ -16,15 +16,41 @@ pub use workload::command;
 const SECOND: u64 = 1_000_000;
 const BODY_LIMIT: usize = 1_800_000;
 const MAX_ROWS: usize = 100;
+// The shortest retry matches the shortest upload window.
+const RETRY_MIN_MS: u64 = 50;
+const RETRY_MAX_MS: u64 = 60_000;
+
+// Read the optional delay after a failed upload, in whole milliseconds. A
+// present but unusable value is an error, never a silent default.
+pub fn retry_ms(config: &Json) -> Result<Option<u64>, String> {
+    if !config.has("upload_retry_ms") { return Ok(None); }
+    let value = match config.get("upload_retry_ms") {
+        Json::Num(text) => text.parse::<u64>().ok(),
+        _ => None,
+    };
+    match value {
+        Some(ms) if ms >= RETRY_MIN_MS && ms <= RETRY_MAX_MS => Ok(Some(ms)),
+        _ => Err(format!("upload_retry_ms must be a whole number from {RETRY_MIN_MS} to {RETRY_MAX_MS}")),
+    }
+}
 
 pub struct Load {
     pub turns: u64,
     latency_us: u64,
+    retry_us: u64,
 }
 
 impl Load {
     pub fn new() -> Load {
-        Load { turns: 0, latency_us: 0 }
+        Load { turns: 0, latency_us: 0, retry_us: SECOND }
+    }
+
+    // Only the wait after a failed upload changes. The pacing window, age
+    // limit and idle interval keep their own constants.
+    pub fn configured(retry_ms: Option<u64>) -> Load {
+        let mut load = Load::new();
+        if let Some(ms) = retry_ms { load.retry_us = ms.saturating_mul(1000); }
+        load
     }
 
     fn observe(&mut self, micros: u64) {
@@ -480,7 +506,7 @@ impl Outbox {
             return false;
         }
         if self.completion.is_some() { self.deferred_delivery = true; }
-        self.retry_at = now.saturating_add(SECOND);
+        self.retry_at = now.saturating_add(load.retry_us);
         false
     }
 }

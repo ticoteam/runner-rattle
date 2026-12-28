@@ -554,8 +554,72 @@ fn retention(directory: &str) {
     assert!(Outbox::open(&history, "r000").unwrap().historical);
 }
 
+fn retry_config() {
+    let read = |raw: &str| super::retry_ms(&Json::parse(raw).unwrap());
+    assert_eq!(read("{}").unwrap(), None);
+    assert_eq!(Load::configured(None).retry_us, SECOND);
+    for (raw, ms) in [("50", 50), ("1000", 1000), ("60000", 60_000)] {
+        let value = read(&format!("{{\"upload_retry_ms\":{raw}}}")).unwrap();
+        assert_eq!(value, Some(ms));
+        assert_eq!(Load::configured(value).retry_us, ms * 1000);
+    }
+    for raw in ["0", "49", "60001", "-1", "-0", "1.5", "1000.0", "1e3", "18446744073709551616",
+                "null", "true", "\"1000\"", "\"\"", "[1000]", "{}"] {
+        assert!(read(&format!("{{\"upload_retry_ms\":{raw}}}")).is_err());
+    }
+}
+
+// The same failures under three settings. The deadline moves with the setting.
+// Request bytes, keys and ordinary pacing do not.
+fn retry_delay() {
+    for (setting, delay) in [(None, SECOND), (Some(50), 50_000), (Some(2_500), 2_500_000)] {
+        let mut load = Load::configured(setting);
+        load.turns = 30;
+        assert_eq!(load.window(), SECOND);
+        let mut log = Outbox::fresh("retry");
+        assert!(log.append("delta", &text("first"), 0));
+        let first = log.next(0, &load, false).unwrap();
+        assert!(log.append("delta", &text("second"), 0));
+        let mut now = 0;
+        for status in [503, 0, 429] {
+            assert!(!log.reply(now, &mut load, status, &Json::Null));
+            // Forced passes wait as well.
+            assert_eq!(log.due(now, &load, true), Some(now + delay));
+            assert!(log.next(now + delay - 1, &load, true).is_none());
+            now += delay;
+            let again = log.next(now, &load, false).unwrap();
+            assert_eq!(again.key, first.key);
+            assert_eq!(again.body, first.body);
+        }
+        assert!(log.reply(now, &mut load, 200, &ack(1)));
+        // Success clears the deadline and restores the ordinary window.
+        let late = log.next(now, &load, true).unwrap();
+        assert_eq!(late.key.as_str(), "events:retry:2:2");
+        assert!(log.reply(now, &mut load, 200, &ack(2)));
+        assert!(log.append("delta", &text("third"), now));
+        assert_eq!(log.due(now, &load, false), Some(now + SECOND));
+        assert!(log.active(now));
+        // The completion uses the same delay and also keeps its bytes.
+        let mut done = Json::new();
+        done.set("outcome", Json::string("completed"));
+        assert!(log.finish(&done));
+        log.next(now, &load, true).unwrap();
+        assert!(log.reply(now, &mut load, 200, &ack(3)));
+        let complete = log.next(now, &load, true).unwrap();
+        assert!(!log.reply(now, &mut load, 503, &Json::Null));
+        assert_eq!(log.due(now, &load, true), Some(now + delay));
+        let again = log.next(now + delay, &load, true).unwrap();
+        assert_eq!(again.key, complete.key);
+        assert_eq!(again.body, complete.body);
+        assert!(log.reply(now + delay, &mut load, 200, &Json::Null));
+        assert!(log.closed());
+    }
+}
+
 pub fn run(directory: &str) {
     timing();
+    retry_config();
+    retry_delay();
     outage(directory);
     durability(directory);
     sizing(500_000, 6, 2_000_000, false);

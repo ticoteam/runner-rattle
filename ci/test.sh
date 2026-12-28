@@ -24,6 +24,7 @@ test "$("$bin" --build-id)" = "$(python3 ci/stamp.py)"
 test "$("$bin" --release)" = dev
 test "$("$bin" --version)" = "tico-runner 0.5.4"
 phase core delivery bash tests/delivery/test.sh "$bin" || fail=1
+phase storage config-retry python3 tests/delivery/config_retry.py "$bin" || fail=1
 phase core models bash tests/lifecycle/run.sh "$bin" "$ref" || fail=1
 phase core providers python3 tests/providers/replay.py "$bin" "$ref/runner-rs/tests/fixtures" || fail=1
 phase core retry python3 tests/providers/retry.py "$bin" || fail=1

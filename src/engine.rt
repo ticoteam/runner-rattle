@@ -1366,6 +1366,8 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
     }
     let _registration = registration(&format!("{directory}/lock"))?;
     let mut config = crate::cli::locked(path, id)?;
+    // Refuse a bad setting before recovery touches any saved attempt.
+    let retry_ms = delivery::retry_ms(&config)?;
     faults::install(&directory);
     let recovery = crate::state::startup(&directory)?;
     crate::accounts::slot::sweep(&directory);
@@ -1417,7 +1419,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
         faults,
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         retiring: retiring::Retiring::default(),
-        load: delivery::Load::new(), claim: None, lanes_after: 0, legacy_once: false, places: false,
+        load: delivery::Load::configured(retry_ms), claim: None, lanes_after: 0, legacy_once: false, places: false,
         ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };
     let origin = Instant::now();
