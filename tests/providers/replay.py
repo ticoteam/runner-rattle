@@ -11,7 +11,9 @@ import select
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from uuid import uuid4
+from uuid import UUID, uuid4
+
+import replay_controls as controls
 
 
 class Mismatch(Exception):
@@ -24,16 +26,16 @@ def check(ok, where):
 
 
 def compare(actual, expected, label):
-    if actual == expected:
+    if controls.matches(expected, actual):
         return
     if isinstance(actual, list) and isinstance(expected, list):
         for i, (a, b) in enumerate(zip(actual, expected)):
-            if a != b:
+            if not controls.matches(b, a):
                 compare(a, b, f"{label}[{i}]")
         raise Mismatch(f"{label} count {len(actual)} expected {len(expected)}")
     if isinstance(actual, dict) and isinstance(expected, dict):
         for i, key in enumerate(expected):
-            if key not in actual or expected[key] != actual[key]:
+            if key not in actual or not controls.matches(expected[key], actual[key]):
                 # Never echo a dynamic tool or frame key into public logs.
                 compare(actual.get(key), expected[key], f"{label} field #{i + 1}")
                 raise Mismatch(f"{label} missing field #{i + 1}")
@@ -133,11 +135,24 @@ def wire(provider, frames):
     return normalized
 
 
-def replay(program, case):
+def recording(case):
     plan = json.loads((case / "input.json").read_text())
     expected = json.loads((case / "output.json").read_text())
-    transcript = (case / "transcript.ndjson").read_text()
-    rows = [json.loads(line) for line in transcript.splitlines()]
+    rows = [json.loads(line) for line in (case / "transcript.ndjson").read_text().splitlines()]
+    return plan, expected, rows
+
+
+def replay(program, case):
+    play(program, *recording(case), (case / "transcript.ndjson").read_text())
+
+
+def strict_replay(program, case):
+    play(program, *recording(case), (case / "transcript.ndjson").read_text(), strict=True)
+
+
+def play(program, plan, expected, rows, transcript, strict=False):
+    """Strict also holds each recorded write to its place and JSON types, and
+    returns the runner's own message ids to it, as the pinned fake CLI does."""
     provider = plan["harness"]
     writes = [row["frame"] for row in rows if row["dir"] == "out"]
     # Supply the recorded workspace as inert protocol data. Do not relax the
@@ -147,9 +162,27 @@ def replay(program, case):
     after = []
     events = after
     actions = deque()
+    written = 0
+    ids = {}
+    echoed = set()
     with fake(program, provider, cwd=cwd) as host:
         for row in rows:
             direction = row["dir"]
+            if strict and direction == "out":
+                where = f"outgoing[{written}]"
+                check(written < len(host.frames), where + " not sent")
+                sent = host.frames[written]
+                check(controls.matches(controls.masked(provider, row["frame"]), sent), where + " differs")
+                if "uuid" in row["frame"]:
+                    ids[row["frame"]["uuid"]] = sent["uuid"]
+                written += 1
+            elif direction == "in" and ids:
+                text = json.dumps(row)
+                for old, new in ids.items():
+                    text = text.replace(old, new)
+                row = json.loads(text)
+                if row.get("frame", {}).get("isReplay"):
+                    echoed.add(row["frame"]["uuid"])
             if direction == "spawn":
                 check(not actions, "unfired action")
                 turn = plan["turns"][len(turns)]
@@ -168,8 +201,9 @@ def replay(program, case):
             batch, host.events = host.events, []
             for e in batch:
                 # Same filtering as hosts/replay.rs, Pace::Replay.
+                # The pin does not expect a confirmation once a process ended.
                 if ("stderr_tail" in e or "failed_tool" in e or e.get("process_exit")
-                        or e.get("kind") == "thread_confirmed"):
+                        or e.get("kind") == "thread_confirmed" and not (strict and events is after)):
                     continue
                 for field in ("turn_id", "thread_id"):
                     if provider == "claude":
@@ -190,6 +224,88 @@ def replay(program, case):
         compare(host.signals, [r["signal"] for r in rows if r["dir"] == "signal"], "signals")
         compare(wire(provider, host.frames), wire(provider, writes), "outgoing")
         compare({"turns": turns, "after": after}, expected, "events")
+        check(set(ids.values()) <= echoed, "message echo")
+
+
+def replay_rules(_program, _case):
+    compare(controls.matcher_faults(), [], "matcher controls")
+    compare(controls.fixture_faults(), [], "fixture controls")
+    for changed in (True, 1.0):
+        try:
+            compare({"events": [{"count": changed}]}, {"events": [{"count": 1}]}, "events")
+        except Mismatch as error:
+            check(str(error).endswith(" value"), "number mismatch location")
+        else:
+            raise Mismatch("retyped event number accepted")
+
+
+def replay_fixture(_program, case):
+    # Read only. Recording needs a login and is never run here.
+    plan, expected, rows = recording(case)
+    compare(plan["harness"], case.parent.parent.name, "fixture harness")
+    check(plan["source"].get("real") is True, "fixture source")
+    problem = controls.defect(plan, expected, rows)
+    check(problem is None, f"fixture {problem}")
+
+
+def replay_altered(program, data):
+    case, kind, strict = data
+    plan, expected, rows = recording(case)
+    provider = plan["harness"]
+    if kind == "fresh":
+        controls.refresh(provider, rows)
+    else:
+        where = controls.alter(kind, provider, expected, rows)
+    transcript = "\n".join(json.dumps(row) for row in rows)
+    try:
+        play(program, plan, expected, rows, transcript, strict)
+    except Mismatch as error:
+        check(kind != "fresh", "fresh values refused")
+        check(str(error).startswith(where), "refused by another comparison")
+    else:
+        check(kind == "fresh", "altered recording accepted")
+
+
+def live_frames(program, provider, resume):
+    """One independent session, and the ids this harness gave the runner."""
+    ids = [str(uuid4()) for _ in range(3)]
+    setup = dict(cwd="/tmp/replay/work", session_id="saved" if resume else "") if provider == "codex" else {}
+    with fake(program, provider, **setup) as host:
+        host.send("turn", prompt='first "quoted"\nline \u2602', uuid=ids[0])
+        if provider == "codex":
+            host.ack("initialize")
+            host.ack("thread/resume" if resume else "thread/start", thread=dict(id="saved"))
+            host.ack("turn/start", turn=dict(id="active"))
+        else:
+            host.send("steer", prompt="follow", uuid=ids[1])
+        host.send("interrupt", uuid=ids[2])
+        return host.frames, ids
+
+
+def replay_frames(program, case):
+    provider, _, mode = case.partition("/")
+    recorded, first = live_frames(program, provider, mode == "resume")
+    frames, second = live_frames(program, provider, mode == "resume")
+    compare(len(frames), len(recorded), "independent frame count")
+    rules = [controls.masked(provider, frame) for frame in recorded]
+    variable = [(f.get("method", f.get("type")), controls.wildcards(rule)) for f, rule in zip(recorded, rules)
+                if controls.wildcards(rule)]
+    if provider == "claude":
+        compare(variable, [("user", ["uuid"]), ("user", ["uuid"]), ("control_request", ["request_id"])],
+                "variable fields")
+        for session, ids in ((recorded, first), (frames, second)):
+            compare([f.get("uuid", f.get("request_id")) for f in session], ids, "chosen ids")
+        check(not any(controls.matches(a, b) for a, b in zip(recorded, frames)), "ids match without a wildcard")
+    else:
+        compare(variable, [("thread/" + mode, ["params.config", "params.cwd"])], "variable fields")
+        compare([f["method"] for f in frames],
+                ["initialize", "initialized", "thread/" + mode, "turn/start", "turn/interrupt"], "live methods")
+    for n, (rule, frame) in enumerate(zip(rules, frames)):
+        check(controls.matches(rule, frame), f"independent frame {n}")
+        for k, edit in enumerate(controls.refused_edits(rule, frame)):
+            check(not controls.matches(rule, edit), f"frame {n} accepted edit {k}")
+        for k, edit in enumerate(controls.accepted_edits(rule, frame)):
+            check(controls.matches(rule, edit), f"frame {n} refused fresh value {k}")
 
 
 def legacy(program, path):
@@ -460,6 +576,12 @@ def native_goals(program, provider):
             compare([f["message"]["content"][0]["text"] for f in host.frames],
                     ["/goal ship", "project prompt"], "Claude task goal order")
             check(host.frames[0]["uuid"] != host.frames[1]["uuid"], "Claude duplicate input")
+            ids = {frame["uuid"] for frame in host.frames}
+            check(all(str(UUID(key)) == key and UUID(key).version == 4 for key in ids), "Claude UUID format")
+            with fake(program, provider) as other:
+                other.send("turn", prompt="project prompt", goal=row)
+                check(len(other.frames) == 2 and ids.isdisjoint(f["uuid"] for f in other.frames),
+                      "Claude id reused across processes")
             for status in (dict(met=False), dict(failed=True), dict(sentinel=True, met=True)):
                 host.incoming(dict(type="attachment", attachment=dict(type="goal_status", **status)))
             compare([e["status"] for e in host.events if e["kind"] == "goal"],
@@ -2591,14 +2713,28 @@ def main(program, fixtures=None):
               ("extension", "handled", "refused", "edge", "rate_limited", "cap_reached", "out_of_credit",
                "unknown_key", "revoked_key", "unknown_model", "no_route", "unsupported_field", "bad_request",
                "upstream_refused", "upstream_unavailable")]
+    cases += [("replay/rules", replay_rules, None)]
+    cases += [("replay/frames/" + k, replay_frames, k) for k in ("claude", "codex/start", "codex/resume")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))
         snapshots = sorted(base.glob("*/*.expected.json"))
         check(len(recorded) == 10 and len(snapshots) == 14, "incomplete reference corpus")
+        names = tuple(f"{p.parts[-4]}/{p.parts[-2]}" for p in recorded)
+        check(names == controls.RECORDED, "reference recordings")
         cases += [(name + "/recovery-shell-events", shell_events, (name, base / "recovery-shell-events.json"))
                   for name in ("codex", "claude")]
         cases += [(str(p.parent.relative_to(base)), replay, p.parent) for p in recorded]
+        cases += [("replay/fixture/" + n, replay_fixture, p.parent) for n, p in zip(names, recorded)]
+        cases += [("replay/strict/" + n, strict_replay, p.parent) for n, p in zip(names, recorded)]
+        for name in ("claude/steer-mid-turn", "codex/limit-notice"):
+            provider, scenario = name.split("/")
+            source = base / provider / "replay" / scenario
+            cases += [(f"replay/{'strict-' if strict else ''}altered/{provider}/{k}", replay_altered,
+                       (source, k, strict))
+                      for strict in (False, True) for k in ("fresh", *controls.ALTERED[provider])]
+        cases += [("replay/strict-altered/codex/number", replay_altered,
+                   (base / "codex/replay/limit-notice", "number", True))]
         cases += [(str(p.relative_to(base)), legacy, p.with_suffix("").with_suffix(".jsonl")) for p in snapshots]
     else:
         print("SKIP reference corpus (fixtures directory omitted)")

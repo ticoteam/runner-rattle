@@ -14,8 +14,11 @@ fn send_user(out: &mut Vec<Json>, uuid: &str, text: &str, steer: bool) {
 fn id(h: &mut Host, req: &Json) -> String {
     let uuid = req.get("uuid").text();
     if !uuid.is_empty() { return uuid.to_string(); }
+    // A resumed session can see prompts from an earlier host whose counter
+    // started at the same value. Prefer a fresh id across process restarts.
+    if let Ok(fresh) = crate::engine::id() { return fresh; }
     h.next_control += 1;
-    format!("00000000-0000-4000-8000-00000{}", h.next_control)
+    format!("00000000-0000-4000-8000-{:012x}", h.next_control & 0xffffffffffff)
 }
 
 fn args(h: &Host) -> Vec<Json> {

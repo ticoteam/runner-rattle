@@ -300,3 +300,19 @@ A command description in the fixture is data and never executed. The
 transfer keeps the group together. Selective preservation while sweeping
 unrelated descendants and automatic pid discovery remain open. A missing
 receipt leaves the turn waiting for natural settlement or cancellation.
+
+### Strict replay controls
+
+D98 adds an independent strict pass over the ten pinned recordings. The driver
+checks writes at their recorded position, substitutes actual Claude UUIDs in
+echoes and distinguishes booleans, integers and floats. It rejects individual
+changed, missing, extra or retyped fields in fresh host frames. Literal wildcard
+text stays literal and the Codex turn directory remains exact. The tests inspect
+fixture hygiene read-only. They cannot prove which internal fallback matched an
+echo or reproduce missing recordings. No live recording is attempted.
+
+Claude task goals require two input IDs. The counter started at one million,
+so the first suffix already had twelve digits. Restarting two hosts repeated
+the same sequence. Unspecified IDs now use the engine's UUID generator, retaining
+a fixed-width per-host counter if the OS random source is unavailable. That
+fallback alone cannot ensure uniqueness across restarts.

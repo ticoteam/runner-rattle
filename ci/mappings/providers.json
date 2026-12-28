@@ -1,4 +1,6 @@
 {
+  "src/hosts/replay.rs:570": ["tests/providers/replay.py","replay_rules, replay_frames and replay_altered check wildcard positions and refusal controls"],
+  "src/hosts/replay.rs:821": ["tests/providers/replay.py","replay_fixture reads existing recordings only, no live capture"],
   "src/hosts/claude.rs:6598": ["tests/afterwatch/run.py","Timed transfer with explicit child receipts and two successful reaps"],
   "src/hosts/claude.rs:6964": ["tests/providers/claude_wait.py","Late input refused in protocol and next turn permitted"],
   "src/hosts/claude.rs:6991": ["tests/providers/claude_wait.py","Active stream and subagent guards"],
