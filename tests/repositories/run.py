@@ -1,17 +1,21 @@
 """Only Git repositories created by this script under owned temporary roots."""
 import fcntl
 import hashlib
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 assert __debug__
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(ROOT / "tests"))
+from restart import Endpoint, PI
 
 
 def policy(**row):
@@ -231,9 +235,63 @@ def independent(root, work):
     assert bad["rows"][0]["state"] == "failed" and config.read_bytes() == b"[malformed"
 
 
+class RepositoryHub(Endpoint):
+    def do_GET(self):
+        if self.path.endswith("/runners/me/repositories"):
+            self.server.lists += 1
+            return self.answer(dict(repositories=[dict(full_name="Demo/Runner", source="wrong"),
+                                                  dict(full_name="Ignore/Missing", source="sample")]))
+        self.answer([])
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        hub = self.server
+        if self.path.endswith("/runners/heartbeat"):
+            if body.get("repositories"):
+                hub.report = body["repositories"]
+            return self.answer(dict(turns_at_once=1))
+        if self.path.endswith("/jobs/claim") and hub.report and not hub.claimed:
+            hub.claimed = True
+            return self.answer(dict(attempt=dict(id="managed", bot="pi", prompt="synthetic",
+                                                 config=dict(runtime="pi"), lease_seconds=90)))
+        if self.path.endswith("/managed/events"):
+            return self.answer(dict(ack_seq=body["events"][-1]["seq"]))
+        if self.path.endswith("/managed/complete"):
+            hub.outcome = body.get("outcome")
+            hub.done.set()
+        self.answer({})
+
+
+def managed_runner(root, work):
+    create(work / "sources/sample")
+    (root / "fake").mkdir()
+    (root / "append").touch()
+    program = PI.replace("with (home/'starts')", "(home/'observed').write_text(str(pathlib.Path.cwd().relative_to(home)))\nwith (home/'starts')")
+    (root / "fake/pi.py").write_text(program)
+    with ThreadingHTTPServer(("127.0.0.1", 0), RepositoryHub) as hub:
+        hub.report, hub.claimed, hub.done, hub.lists = [], False, threading.Event(), 0
+        cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="test", token="synthetic",
+                   projects_dir="projects", synthetic_repository_sources={"demo/runner": "sample"},
+                   synthetic_repository_bots={"pi": "demo/runner"})
+        (root / "runner.json").write_text(json.dumps(cfg))
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        proc = subprocess.Popen([sys.executable, ROOT / "supervisor.py", "--root", root,
+                                 "--binary", BINARY, "run"], stdout=subprocess.DEVNULL)
+        try:
+            assert hub.done.wait(15), (proc.poll(), hub.lists, hub.report)
+            assert hub.outcome == "completed"
+            assert len(hub.report) == 1 and hub.report[0]["state"] == "ready"
+            assert (root / "observed").read_text() == "repository-fixture/bases/demo__runner"
+            assert not (work / "bases/ignore__missing").exists()
+        finally:
+            proc.terminate()
+            assert proc.wait(timeout=10) == 0
+            hub.shutdown()
+
+
 names()
 groups()
-for test in (gates, synchronize, adopt, independent):
+for test in (gates, synchronize, adopt, independent, managed_runner):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

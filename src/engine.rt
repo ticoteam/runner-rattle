@@ -63,6 +63,7 @@ struct Engine {
     negotiation: negotiation::Negotiation,
     page: Json,
     services: services::Services,
+    repositories: crate::repositories::Manager,
     events: crate::events::Events,
     lifecycle: Lifecycle,
     workers: Vec<Worker>,
@@ -97,6 +98,7 @@ impl Engine {
         for name in ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions"] {
             if report.has(name) { body.set(name, report.get(name).clone()); }
         }
+        self.repositories.report(&mut body);
         if self.config.has("account_profiles") {
             body.set("profiles", self.config.get("account_profiles").clone());
         }
@@ -138,6 +140,7 @@ impl Engine {
     }
 
     fn claim(&mut self, now: u64, blocked: bool) -> Result<(), String> {
+        if self.repositories.loading() && self.claim.is_none() { return Ok(()); }
         if !self.ready || now < self.next_claim || self.has("claim", "") { return Ok(()); }
         if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
         if self.claim.is_none() {
@@ -328,6 +331,10 @@ impl Engine {
             }
             self.services.pushed(self.events.pushed());
             if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
+                self.repositories.tick(&mut self.config, &self.hub, now) {
+                self.beat = now;
+            }
+            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
                 self.services.refresh(&mut self.config, &self.assignments, now) {
                 self.beat = now;
             }
@@ -349,6 +356,7 @@ impl Engine {
         check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
         check.set("pending_claim", Json::Flag(self.claim.is_some()));
         let state = self.lifecycle.apply(&check);
+        self.services.account_keepers(state.get("parked"));
         self.parked.retain(|p| {
             let live = state.get("parked").list().iter().any(|s| s.get("handle").number() == p.handle);
             if !live { p.stop(); }
@@ -509,6 +517,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     }
     let mut runner = Engine {
         events: crate::events::Events::new(&config),
+        repositories: crate::repositories::Manager::new(),
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
         page: Json::new(), published: Json::new(),
         negotiation: negotiation::Negotiation::new(),

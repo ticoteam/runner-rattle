@@ -213,6 +213,11 @@ def updates():
 
 
 def attempts():
+    decimal = run([op("claim", "fraction", lease_seconds=45.125),
+                   op("renew", "fraction", sent_ms=750, at_ms=1_000, lease_seconds=60.5),
+                   op("renew", "fraction", status=409, retryable=True)])
+    assert decimal[0]["deadline_ms"] == 30_125 and decimal[1]["deadline_ms"] == 51_250
+    assert not decimal[2]["lost"]
     states = run([
         op("claim", "a"), op("start", "a"), op("tick", "a", at_ms=10_000),
         op("renew", "a", sent_ms=10_000, at_ms=12_000, lease_seconds=70),

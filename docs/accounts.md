@@ -12,14 +12,14 @@ This service runs only with `synthetic_accounts` enabled. The line driver accept
 
 ## Evidence and gaps
 
-Run `bash tests/accounts/run.sh BINARY` in the trusted hosted workflow. The reference files below are relative to the pinned runner source. Checked compilation, proof and checked execution remain pending.
+Run `bash tests/accounts/run.sh BINARY` in the trusted hosted workflow. The reference files below are relative to the pinned runner source. The [first account diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52292944085) passed the initial shared-syntax cases under rustc. The later supervised subscription handoff and rejection cases await verification. Checked compilation, proof and checked execution remain pending.
 
 | Reference | Synthetic case in tests/accounts/cases.py | Remaining boundary |
 | --- | --- | --- |
 | accounts.rs, profiles.rs | `identity` projects Claude and Codex metadata. `exercise` observes profile status in an actual loopback heartbeat. | No native account reader, installed CLI or OS-level profile isolation. |
 | login.rs, login_tests.rs | `session` covers switch confirmation, cancellation, refusal, report retry and exit without verification. `exercise` invokes the fake CLI and loopback relay. | No browser or device flow, interactive code handling, account import, home replacement, PTY or real logout. |
-| signin.rs | `plans` forgets a login before a pending reply returns. | Login rejection has a simulated clock. Real key files, headless login and operator key refresh are absent. |
-| model_subscriptions.rs | `plans` covers binding, two live holders, forwarded revisions, stale updates, release and idle expiration. | No credential delivery, cache rewrite, external fallback selection, OS home lifecycle or provider-side refresh. |
+| signin.rs | `plans` forgets a login before a pending reply returns. `refusals` checks profile and bot scope, grant revision, five minute expiry and source precedence using boolean availability flags. | Login rejection has a simulated clock. Real key files, headless login and operator key refresh are absent. |
+| model_subscriptions.rs | `plans` covers binding, two live holders, forwarded revisions, stale updates, release and idle expiration. `exercise` runs a fake Claude turn, observes a label under revision 3, advances it to revision 4 and checks removal after release. | No credential delivery, cache rewrite, external fallback selection, OS home lifecycle or provider-side refresh. |
 | claude_login.rs, subscription_refresh.rs | `identity` checks valid, ambiguous and invalid windows. `session` checks timeout. `exercise` checks usage and refresh uploads through a fake child and a loopback server. | Both fake providers emit the same usage fixture format. No account quota discovery, actual usage service, activation or renewal occurs. Pending reports are retained only in memory. |
 
 The account worker began around 12:08 UTC on 2026-12-28 after the service and event work. The same subagent handled both. Per-agent token and cost breakdowns are unavailable.

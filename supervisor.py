@@ -1,4 +1,4 @@
-"""Trusted development harness. Only process I/O and local Git live here."""
+"""Development process I/O, local Git, digest and fixed SQLite operations."""
 import argparse
 import hashlib
 import json
@@ -84,11 +84,53 @@ def stop(proc):
     proc.wait()
 
 
+class Pipes:
+    """Isolate a fixture that stops reading from every other process."""
+    def __init__(self, proc):
+        self.proc = proc
+        self.closed = threading.Event()
+        self.pending = queue.Queue(maxsize=64)
+        self.tail = bytearray()
+        self.stderr = threading.Thread(target=self.drain, daemon=True)
+        self.stderr.start()
+        threading.Thread(target=self.write, daemon=True).start()
+
+    def drain(self):
+        stream = self.proc.stderr.buffer
+        while chunk := stream.read1(16384):
+            self.tail.extend(chunk)
+            del self.tail[:-131072]
+
+    def write(self):
+        try:
+            with self.proc.stdin as stream:
+                while not self.closed.is_set():
+                    frame = self.pending.get()
+                    if frame is None:
+                        break
+                    send(stream, frame)
+        except BrokenPipeError:
+            pass
+        finally:
+            self.closed.set()
+
+    def offer(self, frame):
+        if self.closed.is_set():
+            if frame is None:
+                return
+            raise BrokenPipeError()
+        try:
+            self.pending.put_nowait(frame)
+        except queue.Full:
+            raise BlockingIOError("fixture stopped reading")
+
+
 class Processes:
     def __init__(self, root):
         self.root = root
         self.writer = sqlite_bridge.Writer()
         self.live = {}
+        self.pipes = {}
         self.events = queue.Queue(maxsize=512)
         self.stopping = False
         self.env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8",
@@ -96,10 +138,17 @@ class Processes:
                         GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
                         TICO_SYNTHETIC="1")
 
-    def monitor(self, key, proc):
+    def monitor(self, key, proc, pipes):
         for raw in proc.stdout:
             self.events.put(dict(op="in", id=key, line=raw.rstrip("\r\n")))
-        self.events.put(dict(op="exit", id=key, code=proc.wait()))
+        code = proc.wait()
+        pipes.closed.set()
+        try:
+            pipes.pending.put_nowait(None)
+        except queue.Full:
+            pass
+        pipes.stderr.join()
+        self.events.put(dict(op="exit", id=key, code=code, stderr=pipes.tail.decode("utf8", "replace")))
 
     def action(self, req):
         op, key = req["op"], req.get("id", "")
@@ -116,6 +165,7 @@ class Processes:
                     break
                 if item["op"] == "exit":
                     self.live.pop(item["id"], None)
+                    self.pipes.pop(item["id"], None)
                 batch.append(item)
             return dict(events=batch, stopping=self.stopping, live=len(self.live))
         if op == "git":
@@ -206,17 +256,18 @@ class Processes:
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(script), *req["args"]], cwd=cwd,
                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, start_new_session=True,
+                stderr=subprocess.PIPE, start_new_session=True,
                 text=True, encoding="utf8", errors="replace")
             self.live[key] = proc
-            threading.Thread(target=self.monitor, args=(key, proc), daemon=True).start()
+            self.pipes[key] = Pipes(proc)
+            threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
             if req["provider"] == "job":
                 return dict(pid=proc.pid)
         elif op == "out":
-            send(self.live[key].stdin, req["frame"])
+            self.pipes[key].offer(req["frame"])
         elif op == "close":
             if key in self.live:
-                self.live[key].stdin.close()
+                self.pipes[key].offer(None)
         elif op == "signal":
             if key in self.live and self.live[key].poll() is None:
                 os.killpg(self.live[key].pid, signal.SIGKILL if req["signal"] == "KILL" else signal.SIGTERM)

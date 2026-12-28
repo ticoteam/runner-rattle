@@ -98,7 +98,24 @@ def plans():
     assert not states[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
 
 
+def refusals():
+    common = dict(op="check", runtime="pi", bot="first", grant_revision=1,
+                  available=dict(computer=True, terminal=True, shared=True))
+    cases = run(common, dict(common, op="reject"), common, dict(common, bot="second"),
+                dict(common, grant_revision=2), dict(common, op="reject", bot=""),
+                dict(common, bot="second"), dict(common, at_ms=300000),
+                dict(common, signed_out=True), dict(common, available=dict(terminal=True, shared=True)),
+                dict(common, available=dict(shared=True)))
+    results = [row["actions"][0] for row in cases]
+    assert results[0]["source"] == "computer"
+    assert results[2]["rejected"] and not results[3]["rejected"] and not results[4]["rejected"]
+    assert results[6]["rejected"] and not results[7]["rejected"] and "source" not in results[8]
+    assert results[9]["source"] == "terminal" and results[10]["source"] == "shared"
+
+
 done = threading.Event()
+completed = threading.Event()
+released = threading.Event()
 frames = []
 
 
@@ -124,10 +141,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         frames.append((self.path, data))
-        if self.path.endswith("/runner-logins/fixture/report"):
+        if self.path.endswith("/jobs/claim"):
+            if self.server.claimed:
+                self.reply({})
+            else:
+                self.server.claimed = True
+                spec = dict(synthetic=True, id="owned", revision=3, kind="claude_login", runtime="claude")
+                self.reply(dict(attempt=dict(id="holder", bot="fixture", config=dict(runtime="claude"),
+                                             lease_seconds=60, prompt="demo", synthetic_subscription=spec)))
+        elif self.path.endswith("/attempts/holder/events"):
+            self.reply(dict(ack_seq=data["events"][-1]["seq"]))
+        elif self.path.endswith("/attempts/holder/complete"):
+            self.reply({})
+            completed.set()
+        elif self.path.endswith("/runner-logins/fixture/report"):
             self.reply({"state": data["state"]})
         elif self.path.endswith("/runner-claude-logins"):
-            self.reply({"usage": [dict(id="usage", subscription="plan", provider="codex", synthetic=True)]})
+            shown = data.get("live", [])
+            self.server.observed.append(shown)
+            if shown == [dict(subscription="owned", revision=4)]:
+                self.server.release.touch()
+            if not shown and self.server.release.exists():
+                released.set()
+            self.reply(dict(usage=[dict(id="usage", subscription="plan", provider="codex", synthetic=True)],
+                            revisions=[dict(subscription="owned", revision=4, synthetic=True)]))
         else:
             self.reply({})
         if self.path.endswith("/runners/heartbeat"):
@@ -143,7 +180,21 @@ def exercise(root):
         "import sys, json\n"
         "assert len(sys.argv) == 4 and sys.argv[2] == 'codex'\n"
         f"print(json.dumps({usage!r} if sys.argv[1] in ('usage', 'refresh') else {account!r}))\n")
+    (root / "fake" / "claude.py").write_text("""
+import json, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    end = time.monotonic() + 10
+    while not Path(__file__).with_name('release').exists():
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    print(json.dumps(dict(type='result', result='finished', is_error=False)), flush=True)
+    break
+""")
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
+        hub.claimed = False
+        hub.release = root / "fake" / "release"
+        hub.observed = []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         settings = dict(config, runner_id="sim", projects_dir="bots", url=f"http://127.0.0.1:{hub.server_port}",
@@ -156,6 +207,8 @@ def exercise(root):
         runner = subprocess.Popen([*cmd, "run"], stdout=subprocess.DEVNULL)
         try:
             assert done.wait(10)
+            assert completed.wait(12) and released.wait(5)
+            assert [row[0]["revision"] for row in hub.observed if row] == [3, 4]
             end = time.monotonic() + 5
             while time.monotonic() < end:
                 reports = [data for path, data in frames if path.endswith("/report") or path.endswith("/usage")]
@@ -177,6 +230,7 @@ def exercise(root):
 identity()
 session()
 plans()
+refusals()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-accounts-", dir="/tmp") as tmp:
     exercise(Path(tmp))
 print("Account labels, weekly windows, switch confirmation, cancellation, CLI and loopback reports passed")

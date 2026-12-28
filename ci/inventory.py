@@ -46,6 +46,9 @@ AREAS = {
     "storage": ("src/state.rt", "tests/state/run.py"),
     "bench": ("src/delivery/workload.rt", "tests/delivery/run.sh"),
     "worktrees": ("src/worktrees.rt", "tests/worktrees/run.py"),
+    "repositories": ("src/repositories/sync.rt", "tests/repositories/run.py"),
+    "checkout_groups": ("src/repositories/groups.rt", "tests/repositories/run.py"),
+    "repo_safety": ("src/repositories/safety.rt", "tests/repositories/run.py"),
     "rooms": ("src/worktrees/rooms.rt", "tests/worktrees/run.py"),
     "providers": ("src/providers.rt", "tests/providers/replay.py"),
     "models": ("src/lifecycle.rt", "tests/lifecycle/run.sh"),
@@ -64,6 +67,9 @@ AREAS = {
 }
 NAMES = {
     "worktrees": "worktrees gitcred gittests",
+    "repositories": "repositories",
+    "checkout_groups": "checkout_groups",
+    "repo_safety": "repo_safety gitlocks",
     "providers": "hosts agy_usage codex_plans model_exit",
     "models": "fv_trace",
     "lifecycle": "drain follow lease keeper",
@@ -96,6 +102,14 @@ STATE_CASES = {
     "imported": {785, 829, 861, 1062},
     "active": {942, 980},
     "storage_guards": {1034},
+}
+REVIEWED = {
+    "src/disk_clean.rs": DISK_CASES,
+    "src/state.rs": STATE_CASES,
+    "src/repositories.rs": {"names": {4015}, "independent": {3282, 3321, 3926}},
+    "src/repo_safety.rs": {"gates": {268, 453, 648}},
+    "src/gitlocks.rs": {"gates": {298, 344, 417, 545}},
+    "src/checkout_groups.rs": {"groups": {787, 805, 833, 841, 869, 943, 971, 1015, 1039, 1054}},
 }
 
 
@@ -190,8 +204,8 @@ for path in paths:
         ignored_here = bool(re.search(r"#\s*\[\s*ignore\b", attributes + (preceding[0] if preceding else "")))
         ignored += int(ignored_here)
         row.update(name=name, ignored=ignored_here, asynchronous=bool(re.search(r"\basync\b", attributes)))
-        if path in ("src/disk_clean.rs", "src/state.rs"):
-            cases = DISK_CASES if path == "src/disk_clean.rs" else STATE_CASES
+        if path in REVIEWED:
+            cases = REVIEWED[path]
             fixture = next((fn for fn, lines in cases.items() if row["line"] in lines), None)
             row["related_scenario"] = fixture
             row["status"] = "partial-fixture" if fixture else "individual-gap"

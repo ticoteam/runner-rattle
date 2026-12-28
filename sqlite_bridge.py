@@ -25,6 +25,20 @@ TABLES = {
     "close_transcript_pending": "resource_type TEXT NOT NULL,external_id TEXT NOT NULL,created TEXT NOT NULL,last_checked TEXT NOT NULL,PRIMARY KEY(resource_type,external_id)",
 }
 SQL = {
+    "stderr-store": ("INSERT INTO attempt_stderr(attempt_id,tail) VALUES(?,?) "
+                     "ON CONFLICT(attempt_id) DO UPDATE SET revision=revision+1,tail=excluded.tail,"
+                     "updated=CURRENT_TIMESTAMP WHERE attempt_stderr.tail!=excluded.tail"),
+    "stderr-pending": "SELECT attempt_id,tail,revision FROM attempt_stderr WHERE revision>uploaded ORDER BY updated,attempt_id LIMIT 100",
+    "stderr-sent": "UPDATE attempt_stderr SET uploaded=max(uploaded,?) WHERE attempt_id=?",
+    "stderr-prune": "DELETE FROM attempt_stderr WHERE updated<datetime('now','-7 days')",
+    "failed-store": ("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES(?,?,?) "
+                     "ON CONFLICT(attempt_id,item_id) DO UPDATE SET uploaded=0,detail=excluded.detail,"
+                     "updated=CURRENT_TIMESTAMP"),
+    "failed-pending": "SELECT attempt_id,item_id,detail FROM attempt_failed_tools WHERE uploaded=0 ORDER BY attempt_id,rowid LIMIT 200",
+    "failed-sent": "UPDATE attempt_failed_tools SET uploaded=1 WHERE attempt_id=? AND item_id=? AND detail=?",
+    "failed-limit": ("DELETE FROM attempt_failed_tools WHERE attempt_id=? AND rowid NOT IN "
+                     "(SELECT rowid FROM attempt_failed_tools WHERE attempt_id=? ORDER BY rowid DESC LIMIT ?)"),
+    "failed-prune": "DELETE FROM attempt_failed_tools WHERE updated<datetime('now','-7 days')",
     "insert": "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?,?,?)",
     "open": "SELECT id,phase,completion,ack FROM attempts WHERE phase NOT IN ('synced','historical') ORDER BY rowid",
     "attempt": "SELECT phase,payload FROM attempts WHERE id=?",

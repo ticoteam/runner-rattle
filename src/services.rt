@@ -86,8 +86,9 @@ impl Services {
     pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
     pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
     pub fn account_end(&mut self, aid: &str, park: bool, now: u64) {
-        self.accounts.plans.release(aid, park, now);
+        self.accounts.end(aid, park, now);
     }
+    pub fn account_keepers(&mut self, parked: &Json) { self.accounts.keepers(parked); }
     pub fn hint(&mut self) { self.side.hinted = true; }
     pub fn pushed(&mut self, bots: Vec<String>) { self.fetches.pushed(bots); }
     pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
@@ -138,6 +139,7 @@ impl Services {
         let mut actions = Vec::new();
         self.jobs.tick(config, self.now, &mut actions);
         self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
+        if config.get("synthetic_inbox").flag() && self.accounts.shared_due(self.now) { self.inbox.hint(); }
         self.inbox.tick(config, self.now, self.jobs.closing, &self.accounts.plans.report(), &mut actions);
         self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
         self.side.tick(config, self.now, &mut actions);

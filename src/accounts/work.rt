@@ -155,7 +155,9 @@ impl Accounts {
             } else {
                 for item in body.get("revisions").list() {
                     if item.get("synthetic").flag() {
-                        self.plans.rotate(item.get("subscription").text(), item.get("revision").number());
+                        if self.plans.rotate(item.get("subscription").text(), item.get("revision").number()) {
+                            self.due[2] = 0;
+                        }
                     }
                 }
                 for item in body.get("usage").list().iter().take(8) { self.offer(item, "usage"); }

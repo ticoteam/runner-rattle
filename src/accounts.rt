@@ -112,6 +112,7 @@ pub struct Accounts {
     due: [u64; 3],
     pending: [bool; 3],
     pub plans: plans::Plans,
+    rejected: Vec<(String, u64, u64)>,
 }
 
 impl Accounts {
@@ -145,8 +146,61 @@ impl Accounts {
     }
 
     pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+    pub fn shared_due(&mut self, now: u64) -> bool {
+        if !self.enabled || self.due[2] > now { return false; }
+        self.due[2] = now.saturating_add(60_000);
+        true
+    }
+    fn refusal(&mut self, event: &Json) -> Json {
+        let kind = event.get("runtime").text();
+        let profile = event.get("profile").text();
+        let bot = event.get("bot").text();
+        if !runtime(kind) || (!profile.is_empty() && !label(profile)) || !self.enabled { return Json::Null; }
+        let i = self.ensure(kind, profile);
+        let row = &mut self.rows[i];
+        let op = event.get("op").text();
+        let mut response = Json::new();
+        let scoped = kind == "pi" && profile.is_empty() && label(bot);
+        if scoped {
+            let grants = event.get("grant_revision").number();
+            self.rejected.retain(|(name, rev, until)| self.now < *until &&
+                (name != bot || (grants == *rev && op == "check")));
+            if op == "reject" {
+                self.rejected.push((bot.to_string(), grants, self.now.saturating_add(300_000)));
+            }
+        } else if op != "check" {
+            row.generation += 1;
+            row.rejected_until = if op == "reject" { self.now.saturating_add(300_000) } else { 0 };
+            if kind == "pi" && profile.is_empty() && op != "reject" { self.rejected.clear(); }
+            if op == "forget" {
+                row.account = Json::Null;
+                row.usage = Json::Null;
+                row.signed = false;
+            }
+        }
+        let rejected = self.now < row.rejected_until || (scoped && self.rejected.iter().any(|(name, _, _)| name == bot));
+        response.set("rejected", Json::Flag(rejected));
+        if !rejected && !event.get("signed_out").flag() && !event.get("key_off").flag() {
+            for key in ["computer", "terminal", "shared"] {
+                if event.get("available").get(key).flag() {
+                    response.set("source", Json::string(key));
+                    break;
+                }
+            }
+        }
+        response
+    }
     pub fn start(&mut self, attempt: &Json) {
-        if self.enabled { self.plans.acquire(attempt); }
+        if self.enabled && self.plans.acquire(attempt) { self.due[2] = 0; }
+    }
+    pub fn end(&mut self, aid: &str, park: bool, now: u64) {
+        if !self.enabled { return; }
+        let before = self.plans.report().stringify();
+        self.plans.release(aid, park, now);
+        if self.plans.report().stringify() != before { self.due[2] = 0; }
+    }
+    pub fn keepers(&mut self, parked: &Json) {
+        if self.enabled && self.plans.trim_parked(parked) { self.due[2] = 0; }
     }
     pub fn hint(&mut self, key: &str) {
         match key {
@@ -221,17 +275,7 @@ pub fn request(input: &Json) -> Json {
             }
             "end" => accounts.plans.release(event.get("id").text(), event.get("park").flag(), now),
             "rotate" => actions.push(Json::Flag(accounts.plans.rotate(event.get("id").text(), event.get("revision").number()))),
-            "reject" | "forget" | "replace" if accounts.enabled && runtime(event.get("runtime").text()) => {
-                let index = accounts.ensure(event.get("runtime").text(), event.get("profile").text());
-                let entry = &mut accounts.rows[index];
-                entry.generation += 1;
-                entry.rejected_until = if event.get("op").text() == "reject" { now.saturating_add(300_000) } else { 0 };
-                if event.get("op").text() == "forget" {
-                    entry.account = Json::Null;
-                    entry.usage = Json::Null;
-                    entry.signed = false;
-                }
-            }
+            "reject" | "forget" | "replace" | "check" => actions.push(accounts.refusal(event)),
             _ => accounts.event(event, now),
         }
         accounts.project(&mut config, now);

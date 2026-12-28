@@ -1,0 +1,89 @@
+use super::{Json, names, safety, sync};
+use crate::hub::{Call, Hub};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// Remote reports supply names only. The local test config explicitly maps
+// names to source fixture leaves and optionally selects a base for a bot.
+pub struct Manager {
+    call: Option<Call>,
+    next: u64,
+    rows: Json,
+    bound: Json,
+}
+
+impl Manager {
+    pub fn new() -> Manager {
+        Manager { call: None, next: 0, rows: Json::Null, bound: Json::new() }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.call.is_some() && matches!(self.rows, Json::Null)
+    }
+
+    pub fn report(&self, body: &mut Json) {
+        if matches!(self.rows, Json::List(_)) { body.set("repositories", self.rows.clone()); }
+    }
+
+    fn bind(&mut self, config: &mut Json, targets: &[Json]) {
+        let mut repos = config.get("repos").clone();
+        if !matches!(repos, Json::Object(_)) { repos = Json::new(); }
+        for (bot, old) in self.bound.fields() {
+            if repos.get(bot).text() == old.text() { repos.remove(bot); }
+        }
+        self.bound = Json::new();
+        for (bot, name) in config.get("synthetic_repository_bots").fields() {
+            if repos.has(bot) || !names::component(bot) { continue; }
+            let key = name.text().to_ascii_lowercase();
+            if !targets.iter().any(|s| s.get("full_name").text().eq_ignore_ascii_case(&key)) {
+                continue;
+            }
+            if self.rows.list().iter().any(|r| r.get("full_name").text().eq_ignore_ascii_case(&key)
+                && r.get("state").text() == "ready") {
+                let path = Json::Text(format!("repository-fixture/bases/{}", key.replace('/', "__")));
+                repos.set(bot, path.clone());
+                self.bound.set(bot, path);
+            }
+        }
+        config.set("repos", repos);
+    }
+
+    pub fn tick(&mut self, config: &mut Json, hub: &Hub, now: u64) -> bool {
+        let sources = config.get("synthetic_repository_sources");
+        if sources.fields().is_empty() || now < self.next { return false; }
+        if self.call.is_none() {
+            self.call = Some(hub.send("runners/me/repositories", "", ""));
+        }
+        let Some(call) = &mut self.call else { return false };
+        let Some(reply) = call.poll() else { return false };
+        self.call = None;
+        self.next = now.saturating_add(10_000);
+        let listed = reply.body.get("repositories");
+        if !reply.ok() || !matches!(listed, Json::List(_)) {
+            // Losing the assignment snapshot must never cause retirement.
+            let changed = !matches!(self.rows, Json::Null);
+            self.rows = Json::Null;
+            return changed;
+        }
+        let mut targets = Vec::new();
+        for row in listed.list() {
+            let full = row.get("full_name").text();
+            if !names::valid(full) { return false; }
+            let source = sources.get(&full.to_ascii_lowercase()).text();
+            if !names::component(source) { continue; }
+            let mut spec = Json::new();
+            spec.set("full_name", Json::string(full));
+            spec.set("source", Json::string(source));
+            targets.push(spec);
+        }
+        let Ok(true) = safety::exists("repository-fixture") else { return false };
+        let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
+        let mut input = Json::op("sync");
+        input.set("now", Json::uint(time.as_secs()));
+        input.set("repositories", Json::List(targets));
+        let Ok(report) = sync::run(&input) else { return false };
+        let changed = report.get("rows").stringify() != self.rows.stringify();
+        self.rows = report.get("rows").clone();
+        self.bind(config, input.get("repositories").list());
+        changed
+    }
+}

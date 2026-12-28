@@ -30,6 +30,13 @@ pub struct Plans {
 }
 
 impl Plans {
+    pub fn trim_parked(&mut self, parked: &Json) -> bool {
+        let before = self.rows.len();
+        self.rows.retain(|r| r.expiry.is_none() ||
+            parked.list().iter().any(|p| p.get("owner").text() == r.aid));
+        before != self.rows.len()
+    }
+
     pub fn acquire(&mut self, attempt: &Json) -> bool {
         let spec = attempt.get("synthetic_subscription");
         let aid = attempt.get("id").text();

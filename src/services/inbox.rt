@@ -93,6 +93,7 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn busy(&self) -> bool { !self.stage.is_empty() }
+    pub fn hint(&mut self) { self.next_poll = 0; }
 
     fn discard(&mut self) {
         if !self.directory.is_empty() && files::safe(&self.directory, false) {

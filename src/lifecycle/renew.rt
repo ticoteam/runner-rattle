@@ -36,8 +36,8 @@ fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Ren
     loop {
         let delay = if rows.iter().any(|r| r.call.is_some()) { 2 } else { 25 };
         match commands.recv_timeout(Duration::from_millis(delay)) {
-            Ok(Command::Add(row)) => { rows.push(row); continue; }
-            Ok(Command::Drop(id)) => { rows.retain(|r| r.serial != id); continue; }
+            Ok(Command::Add(row)) => rows.push(row),
+            Ok(Command::Drop(id)) => rows.retain(|r| r.serial != id),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -54,11 +54,16 @@ fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Ren
             let mut event = Json::op("renew");
             event.set("aid", Json::string(&row.aid));
             event.set("sent_ms", Json::uint(row.sent));
-            event.set("status", Json::uint(if reply.retry() { 0 } else { reply.status }));
+            let malformed = reply.ok() && (!matches!(reply.body, Json::Object(_)) ||
+                !matches!(reply.body.get("lease_seconds"), Json::Num(_) | Json::Null) ||
+                !matches!(reply.body.get("stop"), Json::Flag(_) | Json::Null) ||
+                !matches!(reply.body.get("stop_reason"), Json::Text(_) | Json::Null));
+            let status = if reply.retry() { 0 } else if malformed { 422 } else { reply.status };
+            event.set("status", Json::uint(status));
             for key in ["lease_seconds", "stop", "stop_reason"] {
                 if reply.body.has(key) { event.set(key, reply.body.get(key).clone()); }
             }
-            row.due = if reply.ok() || reply.retry() { elapsed.saturating_add(interval) } else { u64::MAX };
+            row.due = if (reply.ok() && !malformed) || reply.retry() { elapsed.saturating_add(interval) } else { u64::MAX };
             if replies.send(Renewal { serial: row.serial, event }).is_err() { return; }
         }
     }

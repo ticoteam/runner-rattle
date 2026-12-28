@@ -4,6 +4,8 @@ mod names;
 mod groups;
 mod safety;
 mod sync;
+mod manager;
+pub use manager::Manager;
 use crate::json::Json;
 use crate::process;
 use std::fs;
