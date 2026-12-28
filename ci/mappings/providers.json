@@ -1,4 +1,12 @@
 {
+  "src/browser/outline.rs:165": ["tests/integrations/page_files.py","byte bound and supplied document outline"],
+  "src/browser/verbs.rs:1246": ["tests/integrations/page_files.py","newest file, unfinished wait and timeout"],
+  "src/cli_contract.rs:331": ["tests/providers/contract.py","synthetic printed versions"],
+  "src/cli_contract.rs:377": ["tests/providers/contract.py","strict Claude turn arguments"],
+  "src/cli_contract.rs:451": ["tests/providers/contract.py","Codex handshake and argv"],
+  "src/cli_contract.rs:493": ["tests/providers/contract.py","typed probe reports only"],
+  "src/cli_contract.rs:863": ["tests/providers/contract.py","signed-out fake Claude failures"],
+  "src/cli_contract.rs:1003": ["tests/providers/contract.py","signed-out fake Codex failures"],
   "src/agy_usage.rs:311": ["tests/accounts/after_usage.py","per-plan unit boundary and duplicate suppression"],
   "src/agy_usage.rs:320": ["tests/accounts/after_usage.py","private copy of label and revision only"],
   "src/agy_usage.rs:367": ["tests/accounts/after_usage.py","timeout with detached child then reuse"],

@@ -318,7 +318,7 @@ fn publish(out: &mut Vec<Json>, thread: &str, turn: &str, mut event: Json) {
     emit(out, event);
 }
 
-fn login_refusal(lower: &str) -> bool {
+pub(super) fn login_refusal(lower: &str) -> bool {
     ["authentication_error", "not logged in", "please run /login", "incorrect api key",
      "invalid authentication credentials", "invalid api key", "api key is invalid", "api key is revoked",
      "api key is expired", "missing bearer or basic authentication", "log out and sign in again",
@@ -353,6 +353,9 @@ fn error(err: &Json, retry: bool) -> Json {
     let kind = kind.to_lowercase();
     let lower = text.to_lowercase();
     let changed = lower.contains("since logged out or signed in to another account");
+    // Only the original provider wording can establish this refusal. A
+    // locally appended annotation on an ambiguous 401 is not evidence.
+    let named = !retry && !changed && login_refusal(&lower) && !limit(&text);
     let routing = "workspace routing discovery unauthorized (401)";
     let code = match kind.as_str() {
         "usagelimitexceeded" | "ratelimitexceeded" => 429,
@@ -378,6 +381,9 @@ fn error(err: &Json, retry: bool) -> Json {
     let mut event = failure(&text);
     if quota || kind.contains("overloaded") || code == 503 { event.set("limit", Json::Flag(true)); }
     if retry { event.set("kind", s("error")); return event; }
+    if named && !quota && code != 429 && code != 503 && !kind.contains("overloaded") {
+        event.set("auth_rejected", Json::Flag(true));
+    }
     if code == 429 {
         event.set("limit", Json::Flag(true));
         event.set("code", s("api_error_429"));

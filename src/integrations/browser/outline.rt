@@ -1,0 +1,148 @@
+//! A supplied page outline as text, one line per item. A fixture page may carry
+//! an `outline` object with `items` in reading order and a `cut` mark, in the
+//! shape a page script would report. Nothing here reads a document.
+use super::{Json, text};
+
+/// The most bytes one read answers.
+const LIMIT: usize = 30_000;
+const MORE: &str = "… (the page goes on: scroll, or read again after acting)";
+const EMPTY: &str = "(the page shows nothing yet)";
+
+fn whole(value: &Json) -> Option<u64> {
+    match value { Json::Num(n) => n.parse::<u64>().ok(), _ => None }
+}
+
+// Words as written, and any other value in its JSON spelling.
+fn words(value: &Json) -> String {
+    match value {
+        Json::Text(s) => s.clone(),
+        Json::Null => String::new(),
+        other => other.stringify(),
+    }
+}
+
+fn quoted(value: &str) -> String { format!("{:?}", value) }
+
+/// The number in an element's reference, or None for any other item.
+pub(super) fn reference(item: &Json) -> Option<u64> {
+    if text(item, "k") != "e" { return None; }
+    whole(item.get("r")).filter(|n| *n > 0)
+}
+
+fn element(item: &Json) -> Option<String> {
+    let mut out = format!("[e{}] {}", reference(item)?, words(item.get("role")));
+    let name = words(item.get("name"));
+    if !name.is_empty() { out.push_str(&format!(" {}", quoted(&name))); }
+    let target = words(item.get("to"));
+    if !target.is_empty() { out.push_str(&format!(" -> {target}")); }
+    let states: Vec<String> = item.get("st").list().iter().map(words)
+        .filter(|state| !state.is_empty()).collect();
+    if !states.is_empty() { out.push_str(&format!(" ({})", states.join(", "))); }
+    let hint = words(item.get("ph"));
+    if !hint.is_empty() { out.push_str(&format!(" placeholder {}", quoted(&hint))); }
+    // An empty value is still a value. Only a missing one is left out.
+    if !matches!(item.get("v"), Json::Null) {
+        out.push_str(&format!(" = {}", quoted(&words(item.get("v")))));
+    }
+    let options: Vec<String> = item.get("opts").list().iter().map(|o| quoted(&words(o))).collect();
+    if !options.is_empty() {
+        out.push_str(&format!(" options: {}", options.join(", ")));
+        let more = item.get("more").number();
+        if more > 0 { out.push_str(&format!(" (+{more} more)")); }
+    }
+    Some(out)
+}
+
+fn line(item: &Json) -> Option<String> {
+    match text(item, "k") {
+        "t" => Some(words(item.get("s"))).filter(|s| !s.is_empty()),
+        "h" => {
+            let level = whole(item.get("l")).unwrap_or(2).clamp(1, 6) as usize;
+            Some(format!("{} {}", "#".repeat(level), words(item.get("s"))))
+        }
+        "f" => Some(format!("[frame] {}", words(item.get("host")))),
+        "e" => element(item),
+        _ => None,
+    }
+}
+
+/// `<title> — <url>` and then the page, cut between lines to fit the limit.
+pub(super) fn render(title: &str, url: &str, outline: &Json) -> String {
+    let title = title.trim();
+    let mut out = format!("{} — {url}", if title.is_empty() { "(no title)" } else { title });
+    let items = outline.get("items").list();
+    if items.is_empty() {
+        out.push('\n');
+        out.push_str(EMPTY);
+    }
+    let room = LIMIT - MORE.len() - 1;
+    let mut cut = outline.get("cut").flag();
+    if out.len() > room {
+        let mut end = room;
+        while !out.is_char_boundary(end) { end -= 1; }
+        out.truncate(end);
+        cut = true;
+    }
+    // The words of the previous line. For plain text, also where it starts.
+    let mut previous = String::new();
+    let mut label: Option<usize> = None;
+    for item in items {
+        let Some(row) = line(item) else { continue };
+        let plain = text(item, "k") == "t";
+        let name = words(item.get("name"));
+        // A label beside its field repeats the field's name. Keep the field.
+        if plain && row == previous { continue; }
+        if !plain && !name.is_empty() && name == previous {
+            if let Some(at) = label.take() { out.truncate(at); }
+        }
+        if out.len() + 1 + row.len() > room {
+            cut = true;
+            break;
+        }
+        label = if plain { Some(out.len()) } else { None };
+        out.push('\n');
+        out.push_str(&row);
+        previous = if plain { row } else { name };
+    }
+    if cut {
+        out.push('\n');
+        out.push_str(MORE);
+    }
+    out
+}
+
+#[cfg(test)]
+fn page(items: &str, cut: bool) -> String {
+    let outline = Json::parse(&format!(r#"{{"items":[{items}],"cut":{cut}}}"#)).unwrap();
+    render(" Demo ", "http://127.0.0.1:8181/", &outline)
+}
+
+#[test]
+fn a_long_page_ends_between_lines_with_a_note() {
+    let rows: Vec<String> = (0..3000).map(|i| format!(r#"{{"k":"t","s":"entry {i} é of the ledger"}}"#)).collect();
+    let shown = page(&rows.join(","), false);
+    assert!(shown.len() <= LIMIT && shown.len() > LIMIT - 200);
+    assert!(shown.starts_with("Demo — http://127.0.0.1:8181/\nentry 0 é of the ledger\n"));
+    let body = shown.strip_suffix(MORE).unwrap();
+    assert!(body.ends_with(" é of the ledger\n"));
+}
+
+#[test]
+fn a_short_page_has_a_note_only_when_its_script_stopped_early() {
+    let row = r#"{"k":"t","s":"x"}"#;
+    assert_eq!(page(row, false), "Demo — http://127.0.0.1:8181/\nx");
+    assert_eq!(page(row, true), format!("Demo — http://127.0.0.1:8181/\nx\n{MORE}"));
+    assert_eq!(page("", false), format!("Demo — http://127.0.0.1:8181/\n{EMPTY}"));
+    let bare = render(" ", "http://127.0.0.1:8181/", &Json::Null);
+    assert_eq!(bare, format!("(no title) — http://127.0.0.1:8181/\n{EMPTY}"));
+}
+
+#[test]
+fn a_label_next_to_its_field_is_said_once() {
+    let field = r#"{"k":"e","r":1,"role":"textbox","name":"City"}"#;
+    let label = r#"{"k":"t","s":"City"}"#;
+    let expected = "Demo — http://127.0.0.1:8181/\n[e1] textbox \"City\"";
+    for items in [format!("{label},{field}"), format!("{field},{label}")] {
+        assert_eq!(page(&items, false), expected);
+    }
+}

@@ -1,11 +1,17 @@
 //! An in-memory synthetic page model. No browser processes, live pages,
-//! clipboard, filesystem transfers or login values are used. With launch
-//! settings, opening a profile also prepares its generated fixture folder.
+//! clipboard or login values are used. With launch settings, opening a profile
+//! also prepares its generated fixture folder, the only place downloads go.
 //! With a `cdp` script, commands reach the model as numbered messages.
 use super::*;
 mod cdp;
+mod download;
 mod launch;
+mod outline;
 use launch::Launch;
+use std::time::{Duration, Instant};
+
+/// How long a download command waits for a file that is still being written.
+const DOWNLOAD_WAIT: u64 = 20_000;
 
 struct Page {
     profile: String,
@@ -13,6 +19,10 @@ struct Page {
     stack: Vec<usize>,
     used: u64,
     read: bool,
+    /// Whether this session has a downloads folder of its own.
+    files: bool,
+    /// The download command that is waiting, and since when.
+    waiting: Option<(String, u64)>,
 }
 
 fn visit(page: &mut Page, index: usize) {
@@ -31,7 +41,51 @@ fn element<'a>(page: &Page, row: &'a Json, args: &Json) -> Option<&'a Json> {
     let name = text(args, "ref").trim();
     let digits = name.strip_prefix('e').or_else(|| name.strip_prefix('E')).unwrap_or(name);
     let index = digits.parse::<usize>().ok()?.checked_sub(1)?;
+    if row.has("outline") {
+        let number = index as u64 + 1;
+        return row.get("outline").get("items").list().iter()
+            .find(|item| outline::reference(item) == Some(number));
+    }
     row.get("elements").list().get(index)
+}
+
+// Every element a read can number, with its number.
+fn numbered(row: &Json) -> Vec<(u64, &Json)> {
+    if row.has("outline") {
+        return row.get("outline").get("items").list().iter()
+            .filter_map(|item| outline::reference(item).map(|n| (n, item))).collect();
+    }
+    row.get("elements").list().iter().enumerate().map(|(i, e)| (i as u64 + 1, e)).collect()
+}
+
+/// One look at the downloads folder. While a file is still being written the
+/// reply is `browser_timeout` with `pending` set, and the caller may apply the
+/// same command again. This never sleeps, so a scheduler can call it.
+fn finished_download(page: &mut Page, id: &str, now: u64, wait: u64) -> Json {
+    if !page.files { return error("external_helper_unavailable"); }
+    let (newest, busy) = match download::newest(&page.profile) {
+        Ok(found) => found,
+        Err(code) => return error(&code),
+    };
+    let unfinished = || download::refusal("browser_timeout", "The download has not finished yet: ask again.");
+    if busy {
+        let since = match &page.waiting {
+            Some((owner, at)) if owner.as_str() == id => *at,
+            _ => now,
+        };
+        if now.saturating_sub(since) < wait {
+            page.waiting = Some((id.to_string(), since));
+            let mut reply = unfinished();
+            reply.set("pending", Json::Flag(true));
+            return reply;
+        }
+    }
+    page.waiting = None;
+    match newest {
+        Some(found) => download::report(&page.profile, &found),
+        None if busy => unfinished(),
+        None => download::refusal("no_download", "Nothing has downloaded in this session."),
+    }
 }
 
 fn interaction(page: &mut Page, pages: &[Json], verb: &str, args: &Json) -> Json {
@@ -40,17 +94,22 @@ fn interaction(page: &mut Page, pages: &[Json], verb: &str, args: &Json) -> Json
         "read" => {
             page.read = true;
             let mut elements = Vec::new();
-            for (i, e) in current.get("elements").list().iter().enumerate() {
+            for (number, e) in numbered(current) {
                 let role = match text(e, "role") {
                     "button" | "link" | "textbox" | "heading" | "checkbox" | "file" => text(e, "role"),
                     _ => "other",
                 };
                 let mut item = Json::new();
-                item.set("ref", s(&format!("e{}", i + 1)));
+                item.set("ref", s(&format!("e{number}")));
                 item.set("role", s(role));
                 elements.push(item);
             }
-            return status(true, "elements", Json::List(elements));
+            let mut reply = status(true, "elements", Json::List(elements));
+            if current.has("outline") {
+                let shown = outline::render(text(current, "title"), text(current, "url"), current.get("outline"));
+                reply.set("text", Json::Text(shown));
+            }
+            return reply;
         }
         "back" => {
             let Some(previous) = page.stack.pop() else { return error("no_history") };
@@ -64,8 +123,12 @@ fn interaction(page: &mut Page, pages: &[Json], verb: &str, args: &Json) -> Json
             if verb == "upload" && (role != "file" || !valid_id(text(args, "name"))) {
                 return error("invalid_upload");
             }
-            if verb == "click" && role == "link" {
-                let Some(index) = page_index(pages, text(target, "href")) else { return error("site_refused") };
+            if verb == "click" && target.has("download") {
+                if !page.files { return error("external_helper_unavailable"); }
+                if let Err(code) = download::begin(&page.profile, target.get("download")) { return error(&code); }
+            } else if verb == "click" && role == "link" {
+                let href = if current.has("outline") { "to" } else { "href" };
+                let Some(index) = page_index(pages, text(target, href)) else { return error("site_refused") };
                 visit(page, index);
             }
         }
@@ -77,13 +140,13 @@ fn interaction(page: &mut Page, pages: &[Json], verb: &str, args: &Json) -> Json
             }
         }
         "copy" | "fill" => return error("credentials_disabled"),
-        "screenshot" | "download" | "input_click" | "input_type" => return error("external_helper_unavailable"),
+        "screenshot" | "input_click" | "input_type" => return error("external_helper_unavailable"),
         _ => return error("invalid_verb"),
     }
     status(true, "page", Json::uint(page.index as u64))
 }
 
-fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Launch>, now: u64) -> Json {
+fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Launch>, now: u64, wait: u64) -> Json {
     let profile = text(cmd, "profile");
     let verb = text(cmd, "verb");
     let args = cmd.get("args");
@@ -106,7 +169,8 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Lau
             return status(true, "page", Json::uint(open[i].index as u64));
         }
         // A failed preparation must not cost another profile its page.
-        let prepared = match launch.map(|settings| settings.prepare(profile)) {
+        let prepared = match launch.map(|settings| settings.prepare(profile)
+            .and_then(|row| download::reset(profile).map(|_| row))) {
             Some(Err(code)) => return error(&code),
             Some(Ok(row)) => Some(row),
             None => None,
@@ -116,13 +180,17 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Lau
             for i in 1..open.len() { if open[i].used < open[oldest].used { oldest = i; } }
             open.remove(oldest);
         }
-        open.push(Page { profile: profile.to_string(), index, stack: Vec::new(), used: now, read: false });
+        open.push(Page {
+            profile: profile.to_string(), index, stack: Vec::new(), used: now, read: false,
+            files: prepared.is_some(), waiting: None,
+        });
         let mut reply = status(true, "page", Json::uint(index as u64));
         if let Some(row) = prepared { reply.set("launch", row); }
         return reply;
     }
     let Some(i) = existing else { return error("session_lost") };
     open[i].used = now;
+    if verb == "download" { return finished_download(&mut open[i], text(cmd, "id"), now, wait); }
     interaction(&mut open[i], pages, verb, args)
 }
 
@@ -130,6 +198,8 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Lau
 pub(crate) struct Browser {
     open: Vec<Page>,
     launch: Option<Launch>,
+    /// A shorter download wait for tests.
+    wait: Option<u64>,
 }
 
 impl Browser {
@@ -154,7 +224,8 @@ impl Browser {
         let id = text(cmd, "id");
         if id.is_empty() || id.len() > 200 { return error("invalid_id"); }
         self.count(now);
-        perform(cmd, pages, &mut self.open, self.launch.as_ref(), now)
+        let wait = self.wait.unwrap_or(DOWNLOAD_WAIT);
+        perform(cmd, pages, &mut self.open, self.launch.as_ref(), now, wait)
     }
 }
 
@@ -162,12 +233,22 @@ pub fn run(req: &Json) -> Json {
     let pages = req.get("pages").list();
     let mut browser = Browser::default();
     if !browser.configure(req.get("launch")) { return error("invalid_launch"); }
+    if req.has("download_wait_ms") {
+        browser.wait = Some(req.get("download_wait_ms").number().min(DOWNLOAD_WAIT));
+    }
     if !matches!(req.get("cdp"), Json::Null) { return cdp::run(browser, req); }
     let mut replies = Vec::new();
     let mut now = 0;
     for cmd in req.get("commands").list() {
         now = now.max(cmd.get("at_ms").number());
-        let reply = browser.apply(cmd, pages, now);
+        let mut reply = browser.apply(cmd, pages, now);
+        // This path runs one command at a time, so it can wait in place.
+        let (asked, started) = (now, Instant::now());
+        while reply.get("pending").flag() {
+            std::thread::sleep(Duration::from_millis(100));
+            now = asked.saturating_add(started.elapsed().as_millis() as u64);
+            reply = browser.apply(cmd, pages, now);
+        }
         replies.push(reply);
     }
     let mut answer = status(true, "results", Json::List(replies));

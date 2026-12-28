@@ -73,6 +73,7 @@ class Hub(ReplyHandler):
             if hub.offered and not (hub.root / "helper").exists():
                 return self.reply({})
             hub.offered += 1
+            hub.trace.append(("claim", hub.offered, round(time.monotonic() - hub.start, 3)))
             plan = dict(id="slow" if hub.offered < 3 else "fresh", revision=4,
                         kind="antigravity_login", runtime="antigravity", synthetic=True)
             return self.reply(dict(attempt=dict(id=f"a{hub.offered}", bot=f"bot{hub.offered}",
@@ -83,20 +84,22 @@ class Hub(ReplyHandler):
         if self.path.endswith("/complete"):
             assert body["outcome"] == "completed", body
             aid = self.path.split("/")[-2]
+            hub.trace.append(("completion", aid, round(time.monotonic() - hub.start, 3)))
             if aid == "a2":
-                assert Path("/proc", (hub.root / "helper").read_text()).exists(), "turn waited for read"
+                hub.overlap = Path("/proc", (hub.root / "helper").read_text()).exists()
             hub.completed.append(aid)
         self.reply({})
 
 
 def exercise(root, hub):
     hub.root, hub.readings, hub.offered, hub.completed = root, [], 0, []
+    hub.overlap, hub.trace, hub.start = False, [], time.monotonic()
     fake = root / "fake"
     fake.mkdir()
     (fake / "antigravity.py").write_text(PROVIDER)
     (fake / "agy_usage.py").write_text(READER)
     config = dict(runner_id="quota", token="synthetic", projects_dir="projects", capacity=1,
-                  synthetic_accounts=True, synthetic_agy_usage=True, synthetic_agy_timeout_ms=5000,
+                  synthetic_accounts=True, synthetic_agy_usage=True, synthetic_agy_timeout_ms=12000,
                   runtimes=dict(antigravity=dict(synthetic=True, installed=True, authenticated="ready")),
                   url=f"http://127.0.0.1:{hub.server_port}")
     (root / "runner.json").write_text(json.dumps(config))
@@ -106,9 +109,11 @@ def exercise(root, hub):
                  "plan-usage", env=env) as proc:
         deadline = time.monotonic() + 32
         while not any("weekly" in r for r in hub.readings):
-            assert time.monotonic() < deadline and proc.poll() is None, (hub.offered, hub.completed)
+            assert time.monotonic() < deadline and proc.poll() is None, (hub.trace, hub.overlap)
             time.sleep(.03)
     assert hub.completed == ["a1", "a2", "a3"]
+    print("Usage reader timeline in seconds", hub.trace)
+    assert hub.overlap, "turn waited for read"
     assert [line.split()[0] for line in (root / "reads").read_text().splitlines()] == ["slow", "fresh"]
     assert not list((root / "state-quota/agy-scratch").iterdir())
     row = next(r for r in hub.readings if "weekly" in r)

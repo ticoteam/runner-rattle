@@ -273,7 +273,8 @@ pub(super) fn claude(h: &super::Host, event: &mut Json) {
                 event.set("resets_at", reset);
             }
         }
-    } else if text.to_lowercase().contains("authenticat") || text.contains("OAuth") {
+    } else if text.to_lowercase().contains("authenticat") || text.contains("OAuth") ||
+        super::codex::login_refusal(&text.to_ascii_lowercase()) {
         event.set("class", s("permission_error"));
         event.set("code", s("authentication_failed"));
         event.set("auth_rejected", Json::Flag(true));

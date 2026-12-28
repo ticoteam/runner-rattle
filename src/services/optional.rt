@@ -256,7 +256,8 @@ impl Optional {
             // is settled. A retry must never stall another profile's work.
             for entry in std::mem::take(&mut self.commands) {
                 let profile = entry.row.get("profile").text();
-                if self.reports.iter().any(|r| r.profile == profile) {
+                if self.reports.iter().any(|r| r.profile == profile) ||
+                    self.commands.iter().any(|c| c.row.get("profile").text() == profile) {
                     self.commands.push(entry);
                     continue;
                 }
@@ -274,9 +275,17 @@ impl Optional {
                     body.set("text", Json::string("Invalid synthetic browser configuration"));
                 } else {
                     let reply = self.browser.apply(&entry.row, pages, now);
+                    if reply.get("pending").flag() {
+                        self.commands.push(entry);
+                        continue;
+                    }
                     body.set("ok", reply.get("ok").clone());
                     if !reply.get("ok").flag() {
                         body.set("error", reply.get("code").clone());
+                    }
+                    if reply.has("text") {
+                        body.set("text", reply.get("text").clone());
+                    } else if !reply.get("ok").flag() {
                         body.set("text", Json::string("Synthetic browser command unavailable"));
                     } else if reply.has("elements") {
                         body.set("text", Json::Text(reply.get("elements").stringify()));

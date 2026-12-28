@@ -44,3 +44,15 @@ reads while waiting. Test cases cover message boundaries at 3 MiB, lookup by
 ID, unexpected replies and events, failed sends, timeouts and reader shutdown.
 The page model executes fixture methods. There is no external browser,
 DevTools attach, detach, OS pipe or background reader in this path.
+
+### Synthetic outlines and downloads
+
+The [page-file cases](../tests/integrations/page_files.py) use supplied
+outlines, numbered references and a 30,000-byte text bound. Optional launch
+settings enable downloads from generated elements in the disposable profile.
+Reopening moves old files aside. Only a finished, readable local file up to
+50 MB can be reported. The scheduled command keeps its place for up to
+20 seconds while a partial file exists and leaves other profiles runnable.
+On timeout an older completed file may be used. The in-memory CDP fixture
+answers pending immediately. No browser, DOM traversal, network download or
+upload of file bytes to the hub is involved.
