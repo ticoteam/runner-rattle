@@ -46,6 +46,47 @@ pub fn retain_lease(active: bool, uploading: bool) -> bool
     uploading
 }
 
+// Replay of an unanswered request is handled before this admission
+// decision. Draining may require resolving a claim that the hub took.
+#[total]
+pub fn new_claim(blocked: bool, stopping: bool, maintaining: bool) -> bool
+    ensures room { result ≡ true → blocked ≡ false }
+    ensures operating { result ≡ true → stopping ≡ false }
+    ensures available { result ≡ true → maintaining ≡ false }
+    ensures ready { blocked ≡ false → stopping ≡ false → maintaining ≡ false → result ≡ true }
+{
+    if blocked { return false; }
+    if stopping { return false; }
+    !maintaining
+}
+
+#[total]
+pub fn renewal_due(registered: bool, lost: bool, now: u64, next: u64) -> bool
+    ensures owns { result ≡ true → registered ≡ true }
+    ensures live { result ≡ true → lost ≡ false }
+    ensures reached { result ≡ true → next ≤ now }
+    ensures necessary { registered ≡ true → lost ≡ false → next ≤ now → result ≡ true }
+{
+    if lost { return false; }
+    if !registered { return false; }
+    now >= next
+}
+
+// The ordinary polling state is the preceding delay, in milliseconds.
+#[total]
+pub fn claim_wait(previous: u64, got_work: bool) -> u64
+    ensures busy { got_work ≡ true → result ≡ 250 }
+    ensures first { got_work ≡ false → previous ≤ 250 → result ≡ 500 }
+    ensures second { got_work ≡ false → 250 < previous → previous ≤ 500 → result ≡ 1000 }
+    ensures quiet { got_work ≡ false → 500 < previous → result ≡ 2000 }
+    ensures bounded { result ≤ 2000 }
+{
+    if got_work { return 250; }
+    if previous <= 250 { return 500; }
+    if previous <= 500 { return 1000; }
+    2000
+}
+
 #[total]
 pub fn expired_before_start(now: u64, deadline: u64, started: bool, resolving: bool) -> bool
     ensures expired { result ≡ true → deadline ≤ now }

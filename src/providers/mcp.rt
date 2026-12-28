@@ -4,15 +4,15 @@ use super::*;
 
 pub fn settings(h: &Host) -> Json {
     let mut result = Json::new();
-    let claude = h.provider == "claude";
+    let stream = matches!(h.provider.as_str(), "claude" | "antigravity");
     for server in h.config.get("mcp_servers").list() {
         let name = server.get("name").text();
         let url = server.get("url").text();
         let transport = server.get("transport").text();
         if name.is_empty() || name == "tico" || !crate::integrations::local_url(url) ||
-            !(transport == "http" || (claude && transport == "sse")) { continue; }
+            !(transport == "http" || (stream && transport == "sse")) { continue; }
         let mut row = tag("url", url);
-        if claude { row.set("type", s(transport)); }
+        if stream { row.set("type", s(transport)); }
         if h.provider == "pi" { row.set("exposure", s("deferred")); }
         let var = server.get("env").text();
         let mut headers = Json::new();
@@ -35,4 +35,20 @@ pub fn settings(h: &Host) -> Json {
         result.set(name, row);
     }
     result
+}
+
+pub fn acp(h: &Host) -> Json {
+    let supported = h.acp_init.get("agentCapabilities").get("mcpCapabilities");
+    let mut rows = Vec::new();
+    for (name, entry) in settings(h).fields() {
+        let transport = entry.get("type").text();
+        if !supported.get(transport).flag() { continue; }
+        let mut headers = Vec::new();
+        for (key, value) in entry.get("headers").fields() {
+            headers.push(obj(vec![("name", s(key)), ("value", value.clone())]));
+        }
+        rows.push(obj(vec![("type", s(transport)), ("name", s(name)), ("url", entry.get("url").clone()),
+            ("headers", Json::List(headers))]));
+    }
+    Json::List(rows)
 }

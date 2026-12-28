@@ -182,6 +182,7 @@
   "src/perbot.rs:121": ["tests/services/cases.py","declarations"],
   "src/perbot.rs:152": ["tests/services/cases.py","declarations"],
   "src/perbot.rs:181": ["tests/services/cases.py","declarations"],
+  "src/profiles.rs:1010": ["tests/accounts/unlist.py","exercise unlists confirmed profile and bot bindings, protects the default and leaves folders intact"],
   "src/profiles.rs:1050": ["tests/accounts/cases.py","selections"],
   "src/placement.rs:192": ["tests/services/placement.py","returning managed clone refresh and divergence warning"],
   "src/relays.rs:368": ["src/services/releases.rt","assignment_refresh_without_poll_recomputation"],

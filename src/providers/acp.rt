@@ -29,8 +29,10 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
 }
 
 fn connect(h: &mut Host, out: &mut Vec<Json>) {
-    let mut params = obj(vec![("cwd", s(h.config.get("cwd").text())), ("mcpServers", Json::List(Vec::new()))]);
-    if !h.config.get("skills_dir").text().is_empty() {
+    let mut params = obj(vec![("cwd", s(h.config.get("cwd").text())), ("mcpServers", mcp::acp(h))]);
+    let caps = h.acp_init.get("agentCapabilities");
+    if !h.config.get("skills_dir").text().is_empty() &&
+        matches!(caps.get("sessionCapabilities").get("additionalDirectories"), Json::Object(_)) {
         params.set("additionalDirectories", Json::List(vec![h.config.get("skills_dir").clone()]));
     }
     if h.session.is_empty() {
@@ -38,7 +40,6 @@ fn connect(h: &mut Host, out: &mut Vec<Json>) {
         return;
     }
     params.set("sessionId", s(&h.session));
-    let caps = h.acp_init.get("agentCapabilities");
     if matches!(caps.get("sessionCapabilities").get("resume"), Json::Object(_)) {
         h.call(out, "session/resume", params);
     } else if caps.get("loadSession").flag() {
@@ -185,12 +186,13 @@ fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
         }
     }
     if !choices.is_empty() { asked.push_str(&format!(" (choices: {})", choices)); }
+    let safe = scrub(h, &asked, 500);
     let mut text = String::new();
     // A tool clears the answer buffer, while earlier text remains visible
     // in the stream. Both this question and the next answer start paragraphs.
     if h.acp_history.boundary || !h.answer.is_empty() || !h.questions.is_empty() { text.push_str("\n\n"); }
     text.push_str("Antigravity asked a question during the run that no one could answer, so it was cancelled: ");
-    text.push_str(&asked);
+    text.push_str(safe.trim_end().trim_end_matches('.'));
     text.push_str(". Ask it on the task to get an answer.");
     delta(out, "text", &text);
     if !h.questions.is_empty() { h.questions.push_str("\n\n"); }
@@ -306,18 +308,25 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     }
 }
 
+fn count(value: &Json) -> u64 {
+    let total = match value {
+        Json::Num(raw) => raw.parse::<u64>().unwrap_or_else(|_| raw.parse::<f64>().unwrap_or(0.0) as u64),
+        Json::Flag(true) => 1,
+        Json::Text(raw) => raw.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    };
+    if total > 1000000000000000 { 0 } else { total }
+}
+
 fn spent(h: &Host, out: &mut Vec<Json>) {
     let u = &h.acp_usage;
     let cached = usage::count(u, &["cachedReadTokens"]);
-    let written = usage::count(u, &["cachedWriteTokens"]);
-    let input = usage::count(u, &["inputTokens"]) + cached + written;
+    let input = usage::count(u, &["inputTokens"]) + cached;
     let output = usage::count(u, &["outputTokens"]);
     if input + output > 0 {
         let mut counts = usage::tokens(input, output, input + output);
         counts.set("cached", n(cached));
-        let mut detail = usage::increment(input, cached, output);
-        if written > 0 { detail.set("cache_write", n(written)); }
-        counts.set("usage", detail);
+        counts.set("usage", usage::increment(input, cached, output));
         emit(out, counts);
     }
 }
@@ -417,6 +426,68 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
     h.stop(out, true);
 }
 
+fn scrub(h: &Host, text: &str, limit: usize) -> String {
+    let masks: Vec<String> = h.config.get("redact_values").list().iter().map(|v| v.text().to_string()).collect();
+    crate::flight::diagnostics::clean(text, &masks).chars().take(limit).collect()
+}
+
+fn transport(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let identity = ["oauth", "googleapis", "accounts.google", "token refresh", "token exchange"];
+    let errors = ["no such host", "dns", "connection refused", "connection reset", "dial tcp",
+        "timeout", "timed out", "temporary failure", "network is unreachable", "service unavailable",
+        "bad gateway", "status 502", "status 503", "status 504", "500 internal server error"];
+    identity.iter().any(|marker| lower.contains(*marker)) &&
+        errors.iter().any(|marker| lower.contains(*marker))
+}
+
+// Provider error data may explain an innocuous-looking RPC message.
+// Inspect it only for classification. It never becomes event text.
+fn refused(h: &mut Host, out: &mut Vec<Json>, error: &Json) {
+    let message = error.get("message").text();
+    let code = match error.get("code") { Json::Num(value) => value.as_str(), _ => "" };
+    let data = error.get("data");
+    let raw = match data {
+        Json::Text(value) => format!("{} {}", message, value),
+        _ => format!("{} {}", message, data.stringify()),
+    };
+    if transport(&raw) {
+        let mut event = failure("Antigravity could not reach Google (network error)");
+        event.set("class", s("transport_error"));
+        event.set("retryable", Json::Flag(true));
+        finish(h, out, event);
+        h.stop(out, true);
+        return;
+    }
+    if code == "-32000" || (code == "-32603" && message.starts_with("No browser is available here")) {
+        let mut event = failure("Antigravity requires authentication");
+        event.set("class", s("permission_error"));
+        event.set("code", s("authentication_failed"));
+        event.set("retryable", Json::Flag(false));
+        event.set("auth_rejected", Json::Flag(true));
+        finish(h, out, event);
+        h.stop(out, true);
+        return;
+    }
+    if !null(data) && (raw.contains("QUOTA_EXHAUSTED") || raw.contains("RESOURCE_EXHAUSTED") || limit(&raw)) {
+        h.acp_history.notice = raw;
+        failed(h, out, "Quota exhausted");
+        return;
+    }
+    if !null(data) && raw.contains("UNAUTHENTICATED") {
+        failed(h, out, "Antigravity HTTP 401. Authentication required");
+        return;
+    }
+    if h.resume_rpc() && crate::turn::continuity::refusal(message) == "not_found" && !limit(message) &&
+        !message.contains("401") && !message.contains("UNAUTHENTICATED") && replace_missing(h, out) { return; }
+    if broken_transcript(message) && h.waiting == "session/prompt" {
+        failed(h, out, message);
+        return;
+    }
+    let public = scrub(h, message.trim(), 1000);
+    failed(h, out, if public.is_empty() { "Antigravity rejected a request" } else { &public });
+}
+
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
     if null(f) && !line.is_empty() && h.error.len() < 4096 {
         if !h.error.is_empty() { h.error.push('\n'); }
@@ -433,15 +504,15 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         h.acp_wait.retain(|held| *held != id);
         if id == h.rpc { h.acp_answer = f.clone(); }
         let counts = f.get("result").get("usage");
-        for key in ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"] {
-            let amount = usage::count(counts, &[key]);
+        for key in ["inputTokens", "outputTokens", "cachedReadTokens"] {
+            let amount = count(counts.get(key));
             if amount > 0 { h.acp_usage.set(key, n(h.acp_usage.get(key).number().saturating_add(amount))); }
         }
         if !h.acp_wait.is_empty() { return; }
         let last = h.acp_answer.clone();
         if !null(last.get("error")) {
             spent(h, out);
-            failed(h, out, last.get("error").get("message").text());
+            refused(h, out, last.get("error"));
             return;
         }
         settle(h, out, last.get("result"));
@@ -449,12 +520,9 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
     }
     if id != h.rpc { return; }
     if !null(f.get("error")) {
-        let reason = f.get("error").get("message").text();
-        if matches!(h.waiting.as_str(), "session/resume" | "session/load") &&
-            crate::turn::continuity::refusal(reason) == "not_found" && !limit(reason) &&
-            !reason.contains("401") && !reason.contains("UNAUTHENTICATED") &&
-            replace_missing(h, out) { return; }
-        failed(h, out, reason);
+        if h.waiting == "authenticate" && !h.config.get("synthetic_acp_plan").flag() {
+            connect(h, out);
+        } else { refused(h, out, f.get("error")); }
         return;
     }
     let result = f.get("result");

@@ -4,7 +4,7 @@
 
 ## Reviewable obligations
 
-The crate root uses Rattle's Rust dialect. Six plain Rattle modules define seventeen total functions. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
+The crate root uses Rattle's Rust dialect. Six plain Rattle modules define twenty total functions. Each has a named proof attempt in [Lib.antt](../proofs/Lib.antt) against the complete record of needs generated for that function. The pin's [derivation documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/proving/derivation/README.md#answers) describes how the tactic resolves those records. The core automation remains available for other generated goals. The named proofs use the crate name `runner` in both variants. The pinned [Bazel rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/proofs.bzl#L66) takes the prefix before a dot. Hence the optimized binary target is `runner.optimized`, with `optimized` as a build alias.
 
 | Source and operation | Claim to check for all inputs | Independent exercise |
 | --- | --- | --- |
@@ -12,6 +12,9 @@ The crate root uses Rattle's Rust dialect. Six plain Rattle modules define seven
 | Delivery retry floor | Return the latest of now, retry deadline and pacing deadline. | All 729 triples drawn from nine representative values. |
 | Delivery acknowledgement | Accept exactly the strictly advancing acknowledgements within the sent prefix. | Same triples, delayed ACK and crash-replay tests. The upper bound is a defensive restriction relative to the pinned reader. |
 | [Lifecycle](../src/lifecycle/guards.rt) generation and lease extension | Accept only equal generations and never shorten a confirmed run window. | Stale updater, keeper and burst cases. |
+| New claim | Creating a new claim requires room, no shutdown and no ongoing maintenance. Resolving a previously sent claim uses its existing key outside this guard. | All eight flag combinations plus the managed lost-response tests. |
+| Renewal due | A registered, non-lost lease is due exactly when its renewal deadline has arrived. | Compose with retention over 200 combinations including pending results, equality and maximum time. |
+| Idle claim wait | Work resets the ordinary polling delay to 250 ms. Idleness steps to 500, 1,000 and at most 2,000 ms. Event-driven backstop timing is separate. | Five idle transitions, reset and a maximum u64 sentinel. |
 | Lease retention | An active attempt or a pending completion retains its registration. Only a finished attempt with no completion pending can retire. | All four cases, blocked completion, default interval and a [negative control](lifecycle.md). |
 | Pre-start expiration | Fail on or after the safety deadline only when the attempt has neither started nor sent an unresolved start. | 100 flag and clock combinations, a zero-margin claim and disconnect during drain. |
 | Lifecycle control | Allow control exactly when none of lost lease, stop, closing or draining is set. | All 16 combinations. |

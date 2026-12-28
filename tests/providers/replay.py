@@ -672,7 +672,7 @@ def skill_root(program, provider):
             host.incoming(dict(id=req["id"], error=dict(message="unsupported")))
             compare(host.frames[-1]["method"], "thread/start", "unsupported extra roots")
         elif provider == "antigravity":
-            host.ack("initialize")
+            host.ack("initialize", agentCapabilities=dict(sessionCapabilities=dict(additionalDirectories={})))
             host.ack("authenticate")
             compare(host.frames[-1]["params"]["additionalDirectories"], [stage], "ACP skills")
         else:
@@ -1326,6 +1326,104 @@ def preparation(program, case):
                     [offered], "provider confirmed thread")
 
 
+def acp_capabilities(program, case):
+    stage = "state-test/skill-sessions/fixture"
+    url = "http://127.0.0.1:8800/mcp"
+    servers = [dict(name="docs", transport="http", url=url), dict(name="feed", transport="sse", url=url),
+               dict(name="tico", transport="http", url=url),
+               dict(name="remote", transport="http", url="https://fixture.invalid/mcp")]
+    with fake(program, "antigravity", skills_dir=stage, mcp_servers=servers, session_id="saved") as host:
+        host.send("turn", prompt="work")
+        enabled = {case: True} if case != "none" else {}
+        caps = dict(resume={})
+        if case == "sse":
+            caps["additionalDirectories"] = {}
+        host.ack("initialize", agentCapabilities=dict(sessionCapabilities=caps, mcpCapabilities=enabled))
+        host.ack("authenticate")
+        request = host.frames[-1]
+        compare(request["method"], "session/resume", "resume")
+        params = request["params"]
+        expected = [] if not enabled else [dict(type=case, name="feed" if case == "sse" else "docs",
+                                              url=url, headers=[])]
+        compare(params["mcpServers"], expected, "advertised transports")
+        compare(params.get("additionalDirectories"), [stage] if case == "sse" else None, "advertised folders")
+
+
+def acp_setup(program, case):
+    marker = "fixture-withheld-only"
+    plan = case in ("plan", "network", "refresh")
+    with fake(program, "antigravity", synthetic_acp_plan=plan, redact_values=[marker], now=1798761600) as host:
+        host.send("turn", prompt="work")
+        host.ack("initialize", agentInfo=dict(version="1.5.0"))
+        auth = host.frames[-1]
+        compare(auth["method"], "authenticate", "authenticate")
+        absent = dict(code=-32000, message="Authentication required")
+        error = dict(code=-32603, message="Internal error", data=dict(marker=marker))
+        if case == "network":
+            error = dict(absent, data=dict(detail="oauth lookup failed, no such host", marker=marker))
+        if case == "refresh":
+            error = dict(absent, message="token refresh failed, connection refused")
+        if case == "plan":
+            error = absent
+        if plan:
+            host.incoming(dict(id=auth["id"], error=error))
+        else:
+            host.incoming(dict(id=auth["id"], error=absent))
+            request = host.frames[-1]
+            compare(request["method"], "session/new", "ask local session")
+            if case in ("question", "counts", "local"):
+                host.ack("session/new", sessionId="demo")
+                first = host.frames[-1]
+                compare(first["method"], "session/prompt", "local session accepted")
+                if case == "question":
+                    title = "ab " * 164 + marker + " again" * 25
+                    host.incoming(dict(method="session/request_permission", id=71, params=dict(
+                        sessionId="demo", toolCall=dict(toolCallId="interaction_1", title=title))))
+                    compare(host.frames[-1]["result"]["outcome"]["outcome"], "cancelled", "cancelled question")
+                if case == "counts":
+                    host.send("steer", prompt="next")
+                    host.incoming(dict(id=first["id"], result=dict(usage=dict(inputTokens=" 12 ",
+                                      outputTokens=True, cachedReadTokens="-3"))))
+                    host.ack("session/prompt", stopReason="end_turn",
+                             usage=dict(inputTokens="5", outputTokens=2.0, cachedReadTokens=True, cachedWriteTokens=11))
+                    tokens, = [e for e in host.events if e["kind"] == "tokens"]
+                    compare((tokens["input"], tokens["output"], tokens["cached"]), (18, 3, 1), "mixed counters")
+                else:
+                    host.incoming(dict(id=first["id"], result=dict(stopReason="end_turn")))
+                if case == "question":
+                    lines = [e["text"] for e in host.events if e["kind"] in ("delta", "message")]
+                    compare(len(lines), 2, "stream and answer")
+                    for line in lines:
+                        check("fixture-" not in line and "••••" in line and "ab " * 164 in line and
+                              len(line) < 700, "redact before clipping")
+                check(any(e["kind"] == "turn_completed" for e in host.events), "local success")
+                return
+            if case == "browser":
+                error["message"] = "No browser is available here"
+            if case == "quota":
+                error["data"].update(reason="QUOTA_EXHAUSTED", quotaResetDelay="1m0s")
+            if case == "unauthenticated":
+                error["data"].update(status="UNAUTHENTICATED")
+            if case == "transport":
+                error["message"] = "MCP server failed, connection refused"
+            host.incoming(dict(id=request["id"], error=error))
+        check(not any(f.get("method") == "session/prompt" for f in host.frames), "prompt after refusal")
+        check(marker not in json.dumps(host.events), "private data escaped")
+        failed, = [e for e in host.events if e["kind"] == "turn_failed"]
+        compare(failed["limit"], case == "quota", "quota only")
+        if case == "quota":
+            compare(failed["resets_at"], "2027-01-01T00:01:00+00:00", "embedded reset")
+        elif case in ("network", "refresh"):
+            compare(failed.get("class"), "transport_error", "network")
+            check(not failed.get("auth_rejected"), "login untouched")
+        elif case == "transport":
+            check("MCP server failed" in failed["error"] and not failed.get("auth_rejected"), "MCP refusal")
+        else:
+            compare(failed.get("class"), "permission_error", "sign in")
+            if case in ("plan", "browser"):
+                check(failed.get("auth_rejected") and not failed["retryable"], "sign-in hold")
+
+
 def acp_events(program, case):
     now = 1800000000
     with fake(program, "antigravity", now=now) as host:
@@ -1561,6 +1659,10 @@ def main(program, fixtures=None):
     cases += [(k + "/permissions", permissions, k) for k in ("codex", "antigravity")]
     cases += [("acp/config/" + k, acp_config, k) for k in
               ("load", "resume", "unsupported", "wrong", "missing", "refused", "bare")]
+    cases += [("acp/setup/" + k, acp_setup, k) for k in
+              ("plan", "browser", "network", "refresh", "transport", "local", "quota", "unauthenticated",
+               "counts", "question")]
+    cases += [("acp/capabilities/" + k, acp_capabilities, k) for k in ("none", "http", "sse")]
     cases += [("acp/timeout/" + k, acp_timeout, k) for k in
               ("initialize", "strict", "move", "nohistory", "denied", "silence", "tool")]
     cases += [("acp/events/" + k, acp_events, k) for k in

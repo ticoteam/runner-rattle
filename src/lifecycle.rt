@@ -4,7 +4,21 @@ mod attempt;
 mod drain;
 mod follow;
 mod guards;
-pub use guards::{can_control, expired_before_start};
+pub use guards::{can_control, expired_before_start, new_claim, claim_wait};
+
+#[test]
+fn claim_backoff_and_admission() {
+    let mut delay = 250;
+    for expected in [500, 1000, 2000, 2000, 2000] {
+        delay = claim_wait(delay, false);
+        assert_eq!(delay, expected);
+    }
+    assert_eq!(claim_wait(delay, true), 250);
+    assert_eq!(claim_wait(u64::MAX, false), 2000);
+    for flags in 0..8 {
+        assert_eq!(new_claim(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0), flags == 0);
+    }
+}
 
 #[test]
 fn lease_lifetime_and_expiration() {
@@ -15,6 +29,10 @@ fn lease_lifetime_and_expiration() {
                 for now in [0, 1, 44_999, 45_000, u64::MAX] {
                     assert_eq!(expired_before_start(now, deadline, active, pending),
                         !active && !pending && now >= deadline);
+                    for lost in [false, true] {
+                        assert_eq!(guards::renewal_due(guards::retain_lease(active, pending), lost, now, deadline),
+                            (active || pending) && !lost && now >= deadline);
+                    }
                 }
             }
         }

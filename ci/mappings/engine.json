@@ -9,6 +9,7 @@
   "src/runner.rs:2529": ["tests/negotiation.py", "mixed checks start_places rejection, retry on the legacy protocol then a lane-aware claim without the flag"],
   "src/runner.rs:2563": ["src/cli/sizing.rt", "owner limit, absent or null limit and machine capacity. Mixed loopback checks the fresh capacity offer"],
   "src/runner.rs:2605": ["tests/integration.py", "same key and body after lost claim response, subsequent concurrent turns"],
+  "src/runner.rs:2688": ["src/lifecycle.rt", "claim_backoff_and_admission checks the five idle polls and reset upon receiving work"],
   "src/lanes.rs:490": ["tests/capabilities.py", "compare both name sequences and the conditional suffix to the pinned constants, counting burst separately"],
   "src/lanes.rs:512": ["tests/capabilities.py", "managed loopback current and floor schemas, indexed and list-only. Only supported development offers enter the negotiation"],
   "src/lanes.rs:559": ["src/engine/negotiation.rt", "expires_without_losing_other_fields distinguishes nested names and checks ten-minute hold expiry"],

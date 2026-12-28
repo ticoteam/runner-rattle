@@ -18,6 +18,7 @@ pub struct Work {
     verified: bool,
     committed: bool,
     confirmed: bool,
+    removal: Option<super::removal::Removal>,
     unavailable: bool,
     progress: super::progress::Progress,
     received: u64,
@@ -237,7 +238,7 @@ impl Accounts {
             owner, generation,
             stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
             until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
-            verified: false, committed: false, confirmed: false, unavailable,
+            verified: false, committed: false, confirmed: false, unavailable, removal: None,
             progress: super::progress::Progress::default(),
             received: self.now,
             models: row.get("models").flag(), names: row.get("display_names").flag(),
@@ -401,6 +402,10 @@ impl Accounts {
                 if let Some(action) = job.progress.report(&job.id, &job.request, now) { actions.push(action); }
             }
             if job.progress.pending { continue; }
+            if job.stage == "confirm" && job.kind == "remove" && job.removal.is_none() {
+                job.removal = super::removal::prepare(config, &job.profile);
+                if job.removal.is_none() { job.stage = "report"; }
+            }
             if job.stage == "confirm" {
                 if now >= job.until { job.stage = "done"; continue; }
                 actions.push(job.message(true));
@@ -426,16 +431,20 @@ impl Accounts {
                         // profile, just as a sibling known to be signed in does.
                         let keep = self.rows.iter().any(|entry| entry.profile == job.profile &&
                             !entry.removed && entry.runtime != job.runtime && !entry.signed_out);
-                        for entry in &mut self.rows {
-                            if entry.profile != job.profile || (keep && entry.runtime != job.runtime) { continue; }
-                            entry.generation += 1;
-                            entry.signed = false;
-                            entry.signed_out = true;
-                            entry.removed = !keep;
-                            entry.account = Json::Null;
-                            entry.usage = Json::Null;
+                        job.verified = job.removal.take()
+                            .and_then(|r| r.apply(&job.profile, &job.runtime, keep)).is_some();
+                        if job.verified {
+                            for entry in &mut self.rows {
+                                if entry.profile != job.profile || (keep && entry.runtime != job.runtime) { continue; }
+                                entry.generation += 1;
+                                entry.signed = false;
+                                entry.signed_out = true;
+                                entry.removed = !keep;
+                                entry.account = Json::Null;
+                                entry.usage = Json::Null;
+                            }
+                            self.changed = true;
                         }
-                        self.changed = true;
                     } else if job.login() && job.profile.is_empty() && job.kind != "sign_out" &&
                         !self.marks.set(&job.runtime, false) {
                         job.verified = false;

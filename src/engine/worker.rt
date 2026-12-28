@@ -217,6 +217,9 @@ impl Worker {
         open.set("keep", Json::Flag(self.keep));
         open.set("compact_first", Json::Flag(self.compact_first()));
         open.set("provider", Json::string(provider));
+        if provider == "antigravity" && !turn::sessions::binding(&self.attempt).is_empty() {
+            open.set("synthetic_acp_plan", Json::Flag(true));
+        }
         open.set("session_id", Json::string(&session));
         open.set("require_existing", Json::Flag(!self.attempt.get("continue_thread").text().is_empty()));
         let supplied = self.attempt.get("thread_id").text();

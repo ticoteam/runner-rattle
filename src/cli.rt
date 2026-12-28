@@ -285,7 +285,7 @@ fn adopt(hub: &Hub, config: &Json, args: &[String]) -> ResultDoc {
     Ok(Json::Text(rows.join("")))
 }
 
-pub fn command(raw: Vec<String>) -> ResultDoc {
+fn arguments(raw: Vec<String>) -> Result<(String, Vec<String>), String> {
     let mut args = Vec::new();
     for token in raw {
         if token.starts_with("--") {
@@ -303,6 +303,24 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
         args.remove(i);
         path = args.remove(i);
     }
+    Ok((path, args))
+}
+
+fn workspace() -> bool {
+    let Ok(root) = std::env::current_dir() else { return false };
+    std::env::var("TICO_SYNTHETIC").unwrap_or_default() == "1" &&
+        root.to_string_lossy().starts_with("/tmp/runner-rattle-")
+}
+
+// A replay input cannot choose a writable registration. Use the same
+// command and file checks as the locked runner, including --config=.
+pub(crate) fn running_path() -> Option<String> {
+    let (path, args) = arguments(std::env::args().skip(1).collect()).ok()?;
+    if args.len() == 1 && args[0] == "run" && workspace() { Some(path) } else { None }
+}
+
+pub fn command(raw: Vec<String>) -> ResultDoc {
+    let (path, args) = arguments(raw)?;
     let cmd = arg(&args, 0);
     if cmd == "help" || args.iter().any(|a| a == "--help" || a == "-h") {
         let next = if cmd == "help" { arg(&args, 1) } else { cmd };
@@ -310,9 +328,7 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
         return Ok(Json::Text(format!("Usage: tico-runner [--config CONFIG] {}\n", syntax(next))));
     }
     if !accepts(&args) || args.iter().any(|s| s == "--config") { return Err(usage(cmd)); }
-    let root = std::env::current_dir().map_err(|_| "test root unavailable".to_string())?;
-    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
-        !root.to_string_lossy().starts_with("/tmp/runner-rattle-") {
+    if !workspace() {
         return Err("run via supervisor.py in a disposable synthetic workspace".to_string());
     }
     if cmd == "flight" && !flag(&args, "--dir").is_empty() {

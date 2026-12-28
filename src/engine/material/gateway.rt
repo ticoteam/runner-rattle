@@ -48,16 +48,26 @@ impl Worker {
         let runtime = a.get("config").get("runtime").text();
         let announce = fallback && gate.announced != runtime &&
             matches!(runtime, "pi" | "codex" | "claude" | "antigravity");
-        if !held && !enabled && !announce { return Ok(()); }
+        let elapsed = now.saturating_sub(self.claimed);
+        if !held && !enabled && !announce && !a.get("config").has("max_run_minutes") &&
+            elapsed < DAY { return Ok(()); }
         let mut batch = Vec::new();
         let (requested, minutes) = window(a.get("config").get("max_run_minutes"));
+        // The ordinary run budget also applies without a relay. Gateway
+        // credential age only clamps turns which actually use the gateway.
+        if !enabled && elapsed >= requested {
+            let why = format!("Timeout: max_run_minutes ({minutes} minutes)");
+            if !self.outbox.append_batch(&[notice("end_reason", &why)], now.saturating_mul(1000)) {
+                return Err("cannot record turn timeout".to_string());
+            }
+            return Err(why);
+        }
         let clamped = enabled && requested > DAY;
         if clamped && !gate.warned {
             batch.push(notice("text", "Tico Gateway limits this attempt to just under 24 hours from when it received its key, including any fallback."));
             gate.warned = true;
         }
         let age = a.get("synthetic_gateway_age_ms").number();
-        let elapsed = now.saturating_sub(self.claimed);
         let mut error = "";
         if enabled && expired(age, elapsed, 0, requested) {
             error = EXPIRED;
@@ -131,6 +141,10 @@ impl Worker {
 
 #[test]
 fn rotation_grace_and_requested_run_limit_are_independent() {
+    assert_eq!(window(&Json::Null).0, DAY);
+    assert_eq!(window(&Json::string("unavailable")).0, DAY);
+    assert_eq!(window(&Json::uint(0)).0, 0);
+    assert_eq!(window(&Json::string("2880")).0, 2 * DAY);
     assert!(!expired(0, 86309999, 0, DAY));
     assert!(expired(0, 86309999, 1, DAY));
     assert!(expired(86310000, 0, 0, DAY));

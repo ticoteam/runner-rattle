@@ -117,8 +117,10 @@ impl Inputs {
 }
 
 impl Worker {
-    pub fn control(&mut self, body: &Json) {
-        if self.sealed || self.interrupted { return; }
+    // Buffering never steers. advance_inputs applies the current lease and
+    // stop state once the whole response is available.
+    pub fn buffer_inputs(&mut self, body: &Json) {
+        if self.sealed { return; }
         for msg in body.get("messages").list() {
             let mid = msg.get("id").text();
             if !safe(mid) || self.inputs.messages.has(mid) { continue; }

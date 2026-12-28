@@ -179,11 +179,11 @@ impl Engine {
     }
 
     fn claim(&mut self, now: u64, blocked: bool) -> Result<(), String> {
-        if (self.repositories.loading() || self.worktree_maintenance.loading()) && self.claim.is_none() { return Ok(()); }
         if !self.ready || now < self.next_claim || self.has("claim", "") { return Ok(()); }
         if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
         if self.claim.is_none() {
-            if blocked || self.stopping { return Ok(()); }
+            let maintaining = self.repositories.loading() || self.worktree_maintenance.loading();
+            if !crate::lifecycle::new_claim(blocked, self.stopping, maintaining) { return Ok(()); }
             let lanes = now >= self.lanes_after && !self.legacy_once;
             self.claim = Some(Claim { key: id()?, body: self.claim_body(lanes), since: now, lanes });
             self.legacy_once = false;
@@ -431,11 +431,11 @@ impl Engine {
                     self.lifecycle.apply(&burst);
                     if matches!(body.get("attempt"), Json::Object(_)) {
                         self.admit(body.get("attempt").clone(), now, replay, r.sent)?;
-                        self.wait = 250;
+                        self.wait = crate::lifecycle::claim_wait(self.wait, true);
                         self.next_claim = now;
                     } else {
                         self.empty_claim = true;
-                        self.wait = (self.wait * 2).min(2000);
+                        self.wait = crate::lifecycle::claim_wait(self.wait, false);
                         self.next_claim = now.saturating_add(self.events.empty_claim(now, self.wait));
                     }
                 }
@@ -469,16 +469,18 @@ impl Engine {
                             return Ok(());
                         }
                         let current = self.lifecycle.apply(&event("observe", aid, now));
-                        if crate::lifecycle::can_control(current.get("lost").flag(), current.get("stopped").flag(),
+                        if reply.ok() && r.purpose == "inputs" {
+                            // The hub already handed these over. Even if a stop
+                            // won the race, carry their ids to the result.
+                            w.buffer_inputs(body);
+                        } else if crate::lifecycle::can_control(current.get("lost").flag(), current.get("stopped").flag(),
                             self.stopping, current.get("draining").flag()) && !w.interrupted {
                             if !reply.ok() {
                                 if !reply.retry() && !w.completion.has("outcome") {
                                     w.fail(if r.purpose == "inputs" { "turn inputs unavailable" }
                                         else { "goal revision unavailable" });
                                 }
-                            } else if r.purpose == "inputs" {
-                                w.control(body);
-                            } else if w.same_goal(body, now) && !w.completion.has("outcome") && w.host.supports_steer() {
+                            } else if !w.completion.has("outcome") && w.same_goal(body, now) && w.host.supports_steer() {
                                 let call = self.hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
                                 schedule(&mut self.requests, "inputs", aid, call, now);
                                 return Ok(());
@@ -693,9 +695,19 @@ impl Engine {
                 }
                 if s.get("stopped").flag() || !s.get("return_reason").text().is_empty() ||
                     ((self.stopping || state.get("draining").flag()) && !w.started && !starting) {
-                    w.interrupt(now);
+                    if !w.completion.has("outcome") {
+                        let why = s.get("stop_reason").text();
+                        if w.started && !w.interrupted && !s.get("lost").flag() && !why.is_empty() {
+                            let mut note = Json::new();
+                            note.set("end_reason", Json::string(why));
+                            if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot record stop reason".to_string());
+                            }
+                        }
+                        w.interrupt(now);
+                    }
                 }
-                if w.interrupted && now >= w.stopping { w.fail("interrupted"); }
+                if w.interrupted && now >= w.stopping && !w.completion.has("outcome") { w.fail("interrupted"); }
                 if (w.started || w.host.prestart()) && !w.completion.has("outcome") {
                     if let Err(reason) = w.tick(now) { w.fail(&reason); }
                 }
@@ -722,8 +734,9 @@ impl Engine {
                     w.reads.notice |= wake;
                     w.poll_goal(now, &self.hub, permitted && !w.interrupted);
                 }
-                let ending_read = w.reads.pending && permitted && !w.interrupted &&
-                    (w.fallback.is_some() || w.completion.has("outcome"));
+                let ending_read = w.reads.pending && (w.fallback.is_some() || w.completion.has("outcome")) &&
+                    ((permitted && !w.interrupted) ||
+                     self.requests.iter().any(|r| r.purpose == "inputs" && r.aid == w.aid));
                 let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted);
                 let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
                 if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
@@ -743,7 +756,8 @@ impl Engine {
                     }
                     crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
                         permitted && !w.interrupted, &mut w.completion);
-                    let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
+                    let park = w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
+                        !s.get("stopped").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
                     self.services.usage(&mut w.windows, now);

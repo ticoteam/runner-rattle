@@ -71,8 +71,7 @@ impl Store {
 
     pub fn open(&mut self, config: &Json, rows: &mut [Row], now: u64) {
         let id = config.get("runner_id").text();
-        if std::env::args().nth(1).as_deref() != Some("run") || !crate::engine::safe(id) ||
-            std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" { return; }
+        if !crate::engine::safe(id) || crate::cli::running_path().is_none() { return; }
         self.base = if config.has("fixture_epoch_s") {
             config.get("fixture_epoch_s").number().saturating_mul(1000)
         } else {

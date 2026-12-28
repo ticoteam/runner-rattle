@@ -27,6 +27,15 @@ lifecycle-guards-can_control = grind_qf
 pub lifecycle-guards-retain_lease {𝓁} : needs.lifecycle-guards-retain_lease-needs {𝓁}
 lifecycle-guards-retain_lease = grind_qf
 
+pub lifecycle-guards-new_claim {𝓁} : needs.lifecycle-guards-new_claim-needs {𝓁}
+lifecycle-guards-new_claim = grind_qf
+
+pub lifecycle-guards-renewal_due {𝓁} : needs.lifecycle-guards-renewal_due-needs {𝓁}
+lifecycle-guards-renewal_due = grind_qf
+
+pub lifecycle-guards-claim_wait {𝓁} : needs.lifecycle-guards-claim_wait-needs {𝓁}
+lifecycle-guards-claim_wait = grind_qf
+
 pub lifecycle-guards-expired_before_start {𝓁} : needs.lifecycle-guards-expired_before_start-needs {𝓁}
 lifecycle-guards-expired_before_start = grind_qf
 

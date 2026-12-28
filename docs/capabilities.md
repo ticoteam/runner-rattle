@@ -44,7 +44,7 @@ A path below identifies a test or implementation to inspect. Managed means a sup
 | 17 browser_exit_v1 | Off | Synthetic page commands do not implement an exit. |
 | 18 threads_v1 | Default | Managed provider continuity in providers/threads.py and state/run.py. |
 | 19 harness_allocation_v1 | Default | Managed started body differs for prepared and unallocated processes in wire.py. |
-| 20 make_page | Off | Turn-context and thread isolation only. Disposable page execution incomplete. |
+| 20 make_page | Default from D28 | [Managed D27](https://github.com/ticoteam/runner-rattle/actions/runs/52317437072/job/161803243264) checked two independent sessions, origin marker, isolated workspace variables, private checkout preservation and discarded reports after success and failure. Explicit publication by an external CLI remains untested. |
 | 21 fork_session_v1 | Default | Managed fork claim in providers/threads.py. |
 | 22 fresh_session_v1 | Default | Managed fresh claim and session restoration in providers/threads.py. |
 | 23 plan_switch_resume_v1 | Off | Cross-plan managed continuation remains open. |

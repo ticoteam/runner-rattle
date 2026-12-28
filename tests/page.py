@@ -50,6 +50,8 @@ class Hub(Endpoint):
             h.uploads.append(self.path)
             return self.answer({})
         body = json.loads(raw)
+        if self.path.endswith("/heartbeat"):
+            h.offers.append("make_page" in body["capabilities"])
         if self.path.endswith("/jobs/claim") and h.queue and len(h.done) + len(h.queue) == 2:
             aid = h.queue.pop(0)
             return self.answer(dict(attempt=dict(
@@ -79,7 +81,7 @@ def check(root, h):
                synthetic_files=True, projects_dir="projects", repos=dict(assistant="projects/main"))
     (root / "runner.json").write_text(json.dumps(cfg))
     h.queue, h.done, h.finished = ["good", "failed"], {}, Event()
-    h.starts, h.uploads = [], []
+    h.starts, h.uploads, h.offers = [], [], []
     Thread(target=h.serve_forever, daemon=True).start()
     cmd = [sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
            "--root", root, "--binary", Path(sys.argv[1]).resolve(), "run"]
@@ -87,6 +89,7 @@ def check(root, h):
     try:
         assert h.finished.wait(15), (proc.poll(), h.starts, h.done)
         assert h.done == {"good": "completed", "failed": "failed"}, h.done
+        assert h.offers and all(h.offers)
         rooms, sessions = zip(*(json.loads((root / f"page-{aid}").read_text()) for aid in ("good", "failed")))
         assert len(set(rooms)) == len(set(sessions)) == 2 and list(sessions) == h.starts
         assert "shared" not in sessions and not h.uploads

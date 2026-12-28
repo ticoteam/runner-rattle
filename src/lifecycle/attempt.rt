@@ -48,7 +48,7 @@ impl Attempt {
     }
 
     pub fn due(&self, now: u64) -> bool {
-        self.registered() && !self.lost && now >= self.next_renew
+        super::guards::renewal_due(self.registered(), self.lost, now, self.next_renew)
     }
 
     pub fn registered(&self) -> bool {

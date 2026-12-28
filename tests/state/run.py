@@ -18,6 +18,7 @@ from restart import PI, Endpoint, crash
 import artifacts
 import drive
 import steps
+import stops
 
 assert __debug__
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
@@ -796,6 +797,8 @@ artifacts.exercise(BINARY)
 drive.exercise(BINARY, wire_checks)
 for mode in ("live", "goal", "inputs"):
     steps.exercise(BINARY, mode)
+for mode in ("late", "queue", "loss", "prior", "zero", "timeout"):
+    stops.exercise(BINARY, mode)
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 
