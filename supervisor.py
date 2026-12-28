@@ -801,6 +801,10 @@ class Processes:
                             or repo != below(self.root, cwd / args[5])):
                         raise ValueError("invalid synthetic fetch")
                     args[5] = str(repo)
+                elif advance:
+                    # A local ignore rule must never let the managed fast-forward
+                    # overwrite a draft. Leave any existing stash untouched.
+                    args = [*args[:-1], "--no-overwrite-ignore", "--no-autostash", args[-1]]
             elif args[:2] == ["worktree", "move"] or (args and args[0] == "hash-object"):
                 if not (disk_blobs(self.root, cwd, args) or
                         registered_task(self.root, cwd, args, req.get("worktree_marker"))):

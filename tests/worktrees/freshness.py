@@ -371,6 +371,57 @@ def busy(binary):
     print("busy checkout left unfetched and refreshed once free passed")
 
 
+def dirty(binary):
+    leaf, source = "bot-demo", "source"
+    draft = b"unrelated edit\r\nno final newline"
+    for case in ("unrelated", "overlap", "staged", "ignored", "hidden", "default"):
+        with Fixture(binary, "dirty-" + case, ["demo"], "pi", repos=dict(demo="projects/bot-demo"),
+                     bot_sources=dict(demo="projects/source"), synthetic_dirty_fetch=case != "default") as f:
+            f.seed(source)
+            head = f.commit(source, "notes.md")
+            git(f.root, source, "clone", "-q", "--no-local", "--", ".", "../" + leaf)
+            git(f.root, leaf, "remote", "remove", "origin")
+            tree = f.root / "projects" / leaf
+            admin = tree / ".git"
+            mark = admin / "rattle-managed"
+            mark.write_text(f"projects/{source}\n{head}\n")
+            (tree / "notes.md").write_bytes(draft)
+            if case == "staged":
+                git(f.root, leaf, "add", "--", "notes.md")
+                (tree / "notes.md").write_bytes(b"second version\n")
+            elif case == "ignored":
+                (admin / "info").mkdir(exist_ok=True)
+                (admin / "info/exclude").write_text("late.md\n")
+                (tree / "late.md").write_bytes(b"ignored notes\n")
+            elif case == "hidden":
+                git(f.root, leaf, "update-index", "--assume-unchanged", "notes.md")
+
+            def state():
+                paths = ("notes.md", "late.md")
+                files = {p: (tree / p).read_bytes() for p in paths if (tree / p).exists()}
+                return (git(f.root, leaf, "status", "--porcelain", "--ignored", "--", *paths),
+                        git(f.root, leaf, "ls-files", "-s", "--", *paths), files, mark.read_bytes())
+
+            before = state()
+            f.start()
+            wait(lambda: f.hub.bots)
+            if case == "overlap":
+                (f.root / "projects/source/notes.md").write_text("incoming\n")
+                git(f.root, source, "commit", "-qam", "overlap")
+            late = f.commit(source, "late.md")
+            f.notify("pushed", "demo")
+            if case == "unrelated":
+                wait(lambda: mark.read_text().endswith(late + "\n"), lambda: f.hub.bots[-1])
+                assert f.revision(leaf) == late
+                assert state()[0] == before[0] and state()[2] == {"notes.md": draft, "late.md": b"late.md\n"}
+                assert git(f.root, leaf, "diff", "--cached", "--name-only").strip() == ""
+            else:
+                wait(lambda: f.says("demo", "warnings", "could not fast-forward"), lambda: f.hub.bots[-1])
+                assert f.revision(leaf) == head and state() == before, case
+            assert git(f.root, leaf, "symbolic-ref", "--short", "HEAD").strip() == "main"
+        print("idle fast-forward with local changes:", case)
+
+
 def slow(binary):
     waiting, failed = "being downloaded to this computer", "Could not fetch a complete local bot checkout"
     with Fixture(binary, "slow", ["slow", "lost"], "pi", synthetic_background_fetch=True,
@@ -413,6 +464,7 @@ def slow(binary):
 def exercise(binary):
     published(binary)
     busy(binary)
+    dirty(binary)
     slow(binary)
 
 

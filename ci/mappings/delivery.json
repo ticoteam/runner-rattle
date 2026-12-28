@@ -1,4 +1,7 @@
 {
+  "src/gittests.rs:1681": ["tests/worktrees/freshness.py","partial, opted-in idle fast-forward preserves unrelated unstaged text, no divergent merge"],
+  "src/gittests.rs:1732": ["tests/worktrees/freshness.py","ignored local file now tracked upstream blocks movement"],
+  "src/gittests.rs:1771": ["tests/worktrees/freshness.py","partial, unrelated staged change kept without publishing path names"],
   "src/gittests.rs:5853": ["tests/worktrees/refused_history.py","partial, fixture pushes to local peer, runner keeps original and restores separate WIP"],
   "src/gittests.rs:5968": ["tests/worktrees/refused_history.py","partial, local WIP conflict preserves all drafts"],
   "src/gittests.rs:5984": ["tests/worktrees/refused_history.py","closed local task refuses ignored files with clean control"],

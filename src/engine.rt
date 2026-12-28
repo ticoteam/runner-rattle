@@ -775,7 +775,7 @@ impl Engine {
                 self.beat = now;
             }
             if matches!(self.assignments, Json::List(_)) &&
-                self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
+                self.workers.is_empty() && self.parked.is_empty() && !self.retiring.pending() && self.claim.is_none() &&
                 self.services.refresh(&mut self.config, &self.assignments, now) {
                 self.beat = now;
             }
