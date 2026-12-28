@@ -11,6 +11,7 @@ import time
 assert __debug__
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
+from fixture_calls import record as record_call
 from restart import PI, Endpoint, crash
 import claude_stop
 
@@ -179,4 +180,4 @@ for case in ("normal", "timed", "limit", "legacy", "restored", "late", "crash"):
         with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
             exercise(Path(directory), server, case)
 
-sys.exit(claude_stop.main(BINARY))
+sys.exit(record_call(claude_stop.main, BINARY))

@@ -11,6 +11,7 @@ import time
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
+from fixture_calls import record as record_call
 from restart import Endpoint
 from sweep import sweep_decisions, sweep_groups
 
@@ -186,7 +187,7 @@ def engine_idle():
 
 for check in (sandbox, identity, leases, adoption, filesystem, engine_idle, sweep_decisions, sweep_groups):
     if check in (sweep_decisions, sweep_groups):
-        check(request)
+        record_call(check, request)
     else:
         check()
     print("synthetic isolation policy passed", check.__name__, flush=True)

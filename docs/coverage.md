@@ -154,3 +154,23 @@ passed all six phases with source ID `b2106b7bf08ad60f`. In each mode
 model suites and their controls reproduced the earlier outcomes. This
 is a single development result. The [managed Pi data](performance.md)
 and the paired build study still use 28ceb1f.
+
+## Imported fixture evidence after the freeze
+
+The [0da703c source inventory](https://github.com/ticoteam/runner-rattle/actions/runs/52410547714)
+counts 1,436 partial links, 116 individual gaps, six unmapped cases and
+three fresh-install exclusions. It extracted all 1,561 test attributes.
+These numbers include the proposed merge cases and describe source links
+only. They do not change the 28ceb1f comparison.
+
+The [call recorder](../tests/fixture_calls.py) adds 29 expected direct calls
+per mode in 18 imported modules to `measurements/fixture-calls.jsonl`.
+These cover the repository, state, isolation and afterwatch drivers.
+A completed suite must include each expected call once. The evidence reader
+requires all three step modes, all nine stop modes and both sweep checks
+before it can mark the corresponding module as passed. A nonzero aggregated
+afterwatch result counts as a failure even if it returned normally.
+A missing call cannot inherit its parent process's success. Parent resource
+measurements already include these calls. Their elapsed times must never
+be added to the measured totals. Nested call evidence only establishes
+execution of a mapped fixture, with no per-assertion equivalence claim.

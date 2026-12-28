@@ -14,6 +14,7 @@ import time
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS))
+from fixture_calls import record as record_call
 from restart import PI, Endpoint, crash
 import artifacts
 import drive
@@ -923,12 +924,12 @@ def exercise(root, hub, case):
 
 
 sqlite_release()
-artifacts.exercise(BINARY)
-drive.exercise(BINARY, wire_checks)
+record_call(artifacts.exercise, BINARY)
+record_call(drive.exercise, BINARY, wire_checks)
 for mode in ("live", "goal", "inputs"):
-    steps.exercise(BINARY, mode)
+    record_call(steps.exercise, BINARY, mode, variant=mode)
 for mode in ("late", "queue", "loss", "prior", "zero", "timeout", "busy", "goals", "drain"):
-    stops.exercise(BINARY, mode)
+    record_call(stops.exercise, BINARY, mode, variant=mode)
 with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
     storage_guards(Path(temporary))
 

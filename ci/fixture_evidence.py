@@ -38,6 +38,40 @@ if nested.exists():
         observed[mode, case].append(["worktrees/" + row["method"], 0 if row["passed"] else 1])
 
 
+# A partial run can establish failure, but a successful prefix alone cannot
+# establish success. Keep individual call records separate from command costs.
+expected_calls = {
+    "tests/afterwatch/claude_stop.py": {"main"},
+    "tests/isolation/sweep.py": {"sweep_decisions", "sweep_groups"},
+    "tests/state/artifacts.py": {"exercise"},
+    "tests/state/drive.py": {"exercise"},
+    "tests/state/steps.py": {"exercise/" + key for key in ("live", "goal", "inputs")},
+    "tests/state/stops.py": {"exercise/" + key for key in (
+        "late", "queue", "loss", "prior", "zero", "timeout", "busy", "goals", "drain")},
+}
+for name in ("mirrors", "configuration", "partial", "gitrun", "assignment", "edits",
+             "files", "burst", "backlog", "instructions", "healing", "formats"):
+    expected_calls[f"tests/repositories/{name}.py"] = {"exercise"}
+
+calls = defaultdict(dict)
+direct = root / "fixture-calls.jsonl"
+if direct.exists():
+    for line in direct.read_text().splitlines():
+        row = json.loads(line)
+        assert row["run"] == run and row["revision"] == sha and type(row["passed"]) is bool
+        mode, case, method = row["flavor"], row["fixture"], row["method"]
+        if mode not in ("checked", "optimized"):
+            continue
+        assert case in expected_calls and Path(case).is_file()
+        assert method in expected_calls[case] and method not in calls[mode, case], (mode, case, method)
+        calls[mode, case][method] = 0 if row["passed"] else 1
+
+for (mode, case), methods in calls.items():
+    if set(methods) == expected_calls[case] or any(methods.values()):
+        group = Path(case).parent.name
+        observed[mode, case].extend([group + "/" + name, code] for name, code in sorted(methods.items()))
+
+
 def observation(mode, case):
     if case["checked_result"] == "skipped":
         return {"status": "omitted"}
@@ -73,8 +107,11 @@ print(json.dumps(summary, sort_keys=True))
 for mode in modes:
     if builds.get(mode + "/suite") == 0:
         assert observed[mode, "tests/providers/replay.py"] and observed[mode, "tests/lifecycle/formal.py"]
+        for case, required in expected_calls.items():
+            actual = calls[mode, case]
+            assert set(actual) == required and not any(actual.values()), (mode, case, actual)
         for name in ("maintenance", "refused_history", "initialization", "personal", "capacity",
-                     "call_memory", "push_credits", "moved"):
+                     "call_memory", "push_credits", "moved", "merge_retained"):
             assert observed[mode, "tests/worktrees/" + name + ".py"], name
         assert {entry[0] for entry in observed[mode, "tests/worktrees/chat.py"]} == {
             "worktrees/exercise", "worktrees/refresh"}

@@ -15,6 +15,7 @@ assert __debug__
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
+from fixture_calls import record as record_call
 from restart import Endpoint, PI
 import burst
 import backlog
@@ -31,35 +32,35 @@ import healing
 
 
 def managed_assignments(root, work):
-    assignment.exercise(root, work, create, git, BINARY)
+    record_call(assignment.exercise, root, work, create, git, BINARY)
 
 
 def local_changes(root, work):
-    edits.exercise(root, work, create, commit, git, fixture, BINARY)
+    record_call(edits.exercise, root, work, create, commit, git, fixture, BINARY)
 
 
 def boundaries(root, work):
-    files.exercise(root, work, BINARY)
+    record_call(files.exercise, root, work, BINARY)
 
 
 def placement(root, work):
-    burst.exercise(root, work, BINARY, git)
+    record_call(burst.exercise, root, work, BINARY, git)
 
 
 def catch_up(root, work):
-    backlog.exercise(root, work, BINARY, git)
+    record_call(backlog.exercise, root, work, BINARY, git)
 
 
 def instruction_links(root, work):
-    instructions.exercise(root, work, create, git, fixture)
+    record_call(instructions.exercise, root, work, create, git, fixture)
 
 
 def instruction_recovery(root, work):
-    healing.exercise(root, work, create, git, fixture)
+    record_call(healing.exercise, root, work, create, git, fixture)
 
 
 def format_guard(root, work):
-    formats.exercise(root, work, create, git, fixture)
+    record_call(formats.exercise, root, work, create, git, fixture)
 
 
 def policy(**row):
@@ -460,14 +461,17 @@ def managed_runner(root, work):
 
 names()
 groups()
-mirrors.exercise(BINARY, create, git, fixture)
-configuration.exercise(BINARY, create, git, fixture)
-partial.exercise(BINARY, create, git, fixture)
+record_call(mirrors.exercise, BINARY, create, git, fixture)
+record_call(configuration.exercise, BINARY, create, git, fixture)
+record_call(partial.exercise, BINARY, create, git, fixture)
 for test in (gates, synchronize, adopt, independent, managed_runner, managed_assignments, local_changes, gitrun.exercise, identities,
              boundaries, placement, catch_up, instruction_links, instruction_recovery, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"
         work.mkdir()
-        test(root, work)
+        if test is gitrun.exercise:
+            record_call(test, root, work)
+        else:
+            test(root, work)
         print("local repository fixture passed", test.__name__, flush=True)
