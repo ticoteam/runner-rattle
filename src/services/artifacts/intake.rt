@@ -1,0 +1,30 @@
+//! Durable scan requests. The reader thread handles bounded filesystem
+//! work. All supervisor I/O and publication state remain on the main loop.
+use super::*;
+
+const LIMIT: u64 = 8_388_608;
+
+fn requests(directory: &str) -> Option<Vec<Json>> {
+    if !files::safe(directory, false) { return None; }
+    let path = format!("{directory}/artifact-intake.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.len() < LIMIT => {}
+        _ => return None,
+    }
+    let Json::List(entries) = Json::parse(&fs::read_to_string(path).ok()?)? else { return None };
+    for entry in &entries {
+        let root = entry.get("root").text();
+        if !safe(entry.get("id").text()) || !safe(entry.get("bot").text()) ||
+            !files::relative(root) || root.split('/').all(|p| p == ".") { return None; }
+    }
+    Some(entries)
+}
+
+pub fn pending(directory: &str, root: &str) -> bool {
+    let Some(entries) = requests(directory) else { return true };
+    entries.iter().any(|row| {
+        let saved = row.get("root").text();
+        contains(root, saved) || contains(saved, root)
+    })
+}

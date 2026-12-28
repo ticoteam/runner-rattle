@@ -106,4 +106,7 @@ At 11:33 the aggregate goal counter showed 836,752 tokens and 1,172 elapsed seco
 
 | D9 13:23–13:24 | [b44480a](https://github.com/ticoteam/runner-rattle/actions/runs/52304142131) | Compilation failed. The Git gate now releases its lock explicitly on drop. The artifact scanner still stored a plain File. Export the ownership guard and retain it for the scan. No behavior result from this revision. |
 
+| D8 13:24 | [Core job](https://github.com/ticoteam/runner-rattle/actions/runs/52303532959/job/161756067307) | Passed 37 units, all six reaper and six background scenarios, detached compute worker isolation, writer stall, restart and other synthetic checks. Retain the smaller helper. |
+| D9 13:24–13:25 | [3bb2ce8](https://github.com/ticoteam/runner-rattle/actions/runs/52304300571) | Both compiles failed with E0583. During concurrent work, staging the gate field also picked up a new intake module declaration before its reader. Include the pending scan reader and guard, then integrate the remaining SQLite writer and asynchronous scan separately. The accounting control also failed because the compile stopped before suite phases were recorded. |
+
 All D cohorts use supplemental syntax diagnostics. Checked baseline, fresh-agent retry edit and subsequent iteration cohorts remain distinct and pending.

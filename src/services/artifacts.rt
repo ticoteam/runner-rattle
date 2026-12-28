@@ -29,6 +29,7 @@ pub fn pending_under(config: &Json, root: &str) -> bool {
     if let Err(error) = fs::symlink_metadata(format!("state-{id}")) {
         return error.kind() != std::io::ErrorKind::NotFound;
     }
+    if intake::pending(&format!("state-{id}"), root) { return true; }
     let mut outbox = Outbox::default();
     if !outbox.load(config) { return true; }
     outbox.records.iter().any(|row| {
