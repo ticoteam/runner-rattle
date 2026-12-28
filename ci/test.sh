@@ -83,6 +83,7 @@ phase services flight python3 tests/flight/check.py "$bin" || fail=1
 phase services diagnostics python3 tests/flight/diagnostics.py "$bin" || fail=1
 phase services capture python3 tests/flight/stream.py "$bin" || fail=1
 phase services integrations python3 tests/integrations/check.py "$bin" || fail=1
+phase services launch python3 tests/integrations/launch.py "$bin" || fail=1
 phase admission scenarios python3 tests/scenarios.py "$bin" || fail=1
 phase storage restart python3 tests/restart.py "$bin" || fail=1
 phase storage outage python3 tests/outage.py "$bin" || fail=1

@@ -24,3 +24,14 @@ At 11:42 UTC I added an explicit `fixture_handoff` path gated on `TICO_SYNTHETIC
 [Diagnostic run 52288957561](https://github.com/ticoteam/runner-rattle/actions/runs/52288957561) passed the loopback relay handoff and revocation checks.
 
 The single-user cloud fixture uses a generated cloud-fixture/cloud-machine.json and a synthetic expected user and UID. A matching regular file and parent must have that owner and deny group and other writes. The fixture limits the marker to 4 KiB, rejects hard links and checks the file each time. The reference caches a system marker. Tests exercise the screen default, explicit override and a local gateway preparation decision. The decision does not change OS identity, process privileges or relay authorization.
+
+### Generated browser profiles
+
+Opening a synthetic browser accepts a launch description, supplied as
+`synthetic_integrations.browser_launch` in the managed fixture. Linux
+profiles get owner-only XDG folders. The fixture writes clean-exit markers
+without resetting startup choices. The CLI also projects display, headless,
+pipe and loopback proxy arguments and parses generated version text.
+Profiles and paths remain local to a generated test directory. No browser
+starts or connects. Automation suppression, disabling the sandbox, desktop
+profile discovery and orphan recovery are outside this fixture.

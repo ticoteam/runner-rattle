@@ -1,0 +1,240 @@
+//! Launch settings for a synthetic browser profile. This module computes an
+//! argument list and environment and tidies generated Preferences files under
+//! fixture-browsers. It never starts a program, looks for an installed browser
+//! or reads the runner's own display, and it has no way to disable the sandbox.
+use super::{Json, local_url, s, text};
+use crate::bot_files::regular;
+use std::fs::{self, File, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+
+const ROOT: &str = "fixture-browsers";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Platform { Linux, Mac }
+
+pub(super) struct Launch {
+    platform: Platform,
+    display: Option<String>,
+    version: Option<String>,
+    proxy: Option<String>,
+}
+
+// The first word of `--version` output that starts with a digit.
+fn printed_version(output: &str) -> Option<String> {
+    output.split_whitespace()
+        .find(|word| word.bytes().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(|word| word.to_string())
+}
+
+fn plist_version(plist: &str) -> Option<String> {
+    let (_, rest) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
+    let (_, value) = rest.split_once("<string>")?;
+    let (version, _) = value.split_once("</string>")?;
+    let version = version.trim();
+    if version.is_empty() { None } else { Some(version.to_string()) }
+}
+
+// Headless mode otherwise announces itself in the user agent. Only the major
+// version appears, as in a windowed browser.
+fn user_agent(version: &str) -> Option<String> {
+    let major = version.split('.').next()?;
+    if !(1..=4).contains(&major.len()) || !major.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    Some(format!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+        Chrome/{major}.0.0.0 Safari/537.36"))
+}
+
+// A display label such as :101. No socket or lock is checked.
+fn display_label(label: &str) -> bool {
+    label.strip_prefix(':').is_some_and(|n|
+        (1..=5).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+impl Launch {
+    pub fn parse(row: &Json) -> Option<Launch> {
+        let (platform, version) = match text(row, "platform") {
+            "linux" => (Platform::Linux, printed_version(text(row, "version_output"))),
+            "macos" => (Platform::Mac, plist_version(text(row, "plist"))),
+            _ => return None,
+        };
+        let optional = |key: &str| {
+            let value = text(row, key);
+            if value.is_empty() { None } else { Some(value.to_string()) }
+        };
+        let display = optional("display");
+        if display.as_deref().is_some_and(|label| !display_label(label)) { return None; }
+        Some(Launch { platform, display, version, proxy: optional("proxy") })
+    }
+
+    fn args(&self, profile: &str) -> Vec<String> {
+        let mut args = vec![format!("--user-data-dir={profile}")];
+        for flag in [
+            // Control stays on an inherited pipe and never opens a port.
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-search-engine-choice-screen",
+            "--window-size=1440,900",
+            // Covered windows keep painting and running their timers.
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+        ] { args.push(flag.to_string()); }
+        if self.platform == Platform::Linux {
+            if self.display.is_none() {
+                args.push("--headless=new".to_string());
+                if let Some(agent) = self.version.as_deref().and_then(user_agent) {
+                    args.push(format!("--user-agent={agent}"));
+                }
+            }
+            args.push("--password-store=basic".to_string());
+            args.push("--disable-dev-shm-usage".to_string());
+        }
+        // The reference accepts any address without spaces. Fixtures may only
+        // name a loopback one; anything else is left out in the same way.
+        if let Some(proxy) = self.proxy.as_deref().filter(|url| local_url(url)) {
+            args.push(format!("--proxy-server={proxy}"));
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+        }
+        args
+    }
+
+    // Crash records and caches go beside the profile, not in a home that bot
+    // commands can also change.
+    fn folders(&self, profile: &str) -> Vec<(&'static str, String)> {
+        if self.platform != Platform::Linux { return Vec::new(); }
+        let base = profile.rsplit_once('/').map(|(parent, _)| parent).unwrap_or(".");
+        vec![("XDG_CONFIG_HOME", format!("{base}/xdg/config")),
+             ("XDG_CACHE_HOME", format!("{base}/xdg/cache"))]
+    }
+
+    /// Prepare a profile whose name the caller has already validated.
+    pub fn prepare(&self, name: &str) -> Result<Json, String> {
+        if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+            return Err("launch_unavailable".to_string());
+        }
+        let profile = format!("{ROOT}/{name}/profile");
+        let mut env = Json::new();
+        if self.platform == Platform::Linux {
+            if let Some(label) = self.display.as_deref() { env.set("DISPLAY", s(label)); }
+        }
+        for (key, folder) in self.folders(&profile) {
+            private(&folder)?;
+            env.set(key, Json::Text(folder));
+        }
+        let preferences = tidy(&profile)?;
+        let mut row = Json::new();
+        row.set("args", Json::List(self.args(&profile).into_iter().map(Json::Text).collect()));
+        row.set("env", env);
+        row.set("preferences", s(preferences));
+        row.set("version", self.version.clone().map(Json::Text).unwrap_or(Json::Null));
+        Ok(row)
+    }
+}
+
+// Make each folder owner-only. A link anywhere on the path is refused.
+fn private(path: &str) -> Result<(), String> {
+    let failed = || "profile_unavailable".to_string();
+    let mut folder = String::new();
+    for part in path.split('/') {
+        if !folder.is_empty() { folder.push('/'); }
+        folder.push_str(part);
+        match fs::symlink_metadata(&folder) {
+            Ok(info) if info.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&folder).map_err(|_| failed())?;
+            }
+            _ => return Err(failed()),
+        }
+        File::open(&folder).and_then(|dir| dir.set_permissions(Permissions::from_mode(0o700)))
+            .map_err(|_| failed())?;
+    }
+    Ok(())
+}
+
+// Only the two clean-exit markers change. The startup choice, its checksum and
+// all other settings belong to the browser. None means nothing to write.
+fn cleaned(data: &str) -> Option<String> {
+    let mut prefs = Json::parse(data)?;
+    let mut profile = prefs.get("profile").clone();
+    let kind = profile.has("exit_type") && text(&profile, "exit_type") != "Normal";
+    let exit = matches!(profile.get("exited_cleanly"), Json::Flag(false));
+    if !kind && !exit { return None; }
+    if kind { profile.set("exit_type", s("Normal")); }
+    if exit { profile.set("exited_cleanly", Json::Flag(true)); }
+    prefs.set("profile", profile);
+    Some(prefs.stringify())
+}
+
+fn tidy(profile: &str) -> Result<&'static str, String> {
+    let failed = |_: String| "preferences_unavailable".to_string();
+    let folder = format!("{profile}/Default");
+    private(&folder)?;
+    let path = format!("{folder}/Preferences");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut marks = Json::new();
+            marks.set("exit_type", s("Normal"));
+            marks.set("exited_cleanly", Json::Flag(true));
+            let mut prefs = Json::new();
+            prefs.set("profile", marks);
+            regular::write(&path, prefs.stringify().as_bytes(), regular::CONTENT, true).map_err(failed)?;
+            Ok("created")
+        }
+        Err(_) => Err("preferences_unavailable".to_string()),
+        Ok(info) if !info.is_file() => Ok("unchanged"),
+        Ok(_) => {
+            let data = regular::text(&path, regular::CONTENT).map_err(failed)?;
+            let Some(fixed) = cleaned(&data) else { return Ok("unchanged") };
+            regular::write(&path, fixed.as_bytes(), regular::CONTENT, false).map_err(failed)?;
+            Ok("repaired")
+        }
+    }
+}
+
+#[cfg(test)]
+fn sample(data: &str) -> Launch { Launch::parse(&Json::parse(data).unwrap()).unwrap() }
+
+#[test]
+fn linux_folders_sit_beside_the_profile() {
+    let profile = "/state/browsers/c1/profile";
+    assert_eq!(sample(r#"{"platform":"linux"}"#).folders(profile), vec![
+        ("XDG_CONFIG_HOME", "/state/browsers/c1/xdg/config".to_string()),
+        ("XDG_CACHE_HOME", "/state/browsers/c1/xdg/cache".to_string()),
+    ]);
+    assert!(sample(r#"{"platform":"macos"}"#).folders(profile).is_empty());
+}
+
+#[test]
+fn headless_needs_linux_without_a_display() {
+    let has = |args: &[String], prefix: &str| args.iter().any(|arg| arg.starts_with(prefix));
+    let bare = sample(r#"{"platform":"linux","version_output":"Chromium 156.0.8078.79 built"}"#).args("p");
+    assert!(has(&bare, "--headless=new"));
+    assert!(bare.iter().any(|arg| arg == "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"));
+    let unknown = sample(r#"{"platform":"linux","version_output":"unknown"}"#).args("p");
+    assert!(has(&unknown, "--headless=new") && !has(&unknown, "--user-agent"));
+    for data in [r#"{"platform":"linux","display":":101","version_output":"Chromium 156.0.1"}"#,
+                 r#"{"platform":"macos"}"#] {
+        let args = sample(data).args("p");
+        assert!(!has(&args, "--headless") && !has(&args, "--user-agent"));
+    }
+}
+
+#[test]
+fn preferences_keep_the_startup_choice() {
+    let crashed = r#"{"profile":{"exit_type":"Crashed","exited_cleanly":false,"name":"x"},"session":{"restore_on_startup":5}}"#;
+    let expected = r#"{"profile":{"exit_type":"Normal","exited_cleanly":true,"name":"x"},"session":{"restore_on_startup":5}}"#;
+    assert_eq!(cleaned(crashed).as_deref(), Some(expected));
+    assert!(cleaned(expected).is_none());
+    for data in [r#"{"session":{}}"#, r#"{"profile":[]}"#, "[]", "not json"] {
+        assert!(cleaned(data).is_none());
+    }
+}
+
+#[test]
+fn version_comes_from_the_property_list() {
+    let plist = "<dict>\n<key>CFBundleName</key>\n<string>Demo</string>\n<key>CFBundleShortVersionString</key>\n<string> 142.0.7444.60 </string>\n</dict>";
+    assert_eq!(plist_version(plist).as_deref(), Some("142.0.7444.60"));
+    for data in ["<dict></dict>", "<key>CFBundleShortVersionString</key><string> </string>"] {
+        assert!(plist_version(data).is_none());
+    }
+}

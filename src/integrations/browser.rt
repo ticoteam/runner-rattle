@@ -1,6 +1,9 @@
 //! An in-memory synthetic page model. No browser processes, live pages,
-//! clipboard, filesystem transfers or login values are used.
+//! clipboard, filesystem transfers or login values are used. With launch
+//! settings, opening a profile also prepares its generated fixture folder.
 use super::*;
+mod launch;
+use launch::Launch;
 
 struct Page {
     profile: String,
@@ -78,7 +81,7 @@ fn interaction(page: &mut Page, pages: &[Json], verb: &str, args: &Json) -> Json
     status(true, "page", Json::uint(page.index as u64))
 }
 
-fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, now: u64) -> Json {
+fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, launch: Option<&Launch>, now: u64) -> Json {
     let profile = text(cmd, "profile");
     let verb = text(cmd, "verb");
     let args = cmd.get("args");
@@ -100,13 +103,21 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, now: u64) -> Json {
             if !args.get("keep").flag() { visit(&mut open[i], index); }
             return status(true, "page", Json::uint(open[i].index as u64));
         }
+        // A failed preparation must not cost another profile its page.
+        let prepared = match launch.map(|settings| settings.prepare(profile)) {
+            Some(Err(code)) => return error(&code),
+            Some(Ok(row)) => Some(row),
+            None => None,
+        };
         if open.len() >= 8 {
             let mut oldest = 0;
             for i in 1..open.len() { if open[i].used < open[oldest].used { oldest = i; } }
             open.remove(oldest);
         }
         open.push(Page { profile: profile.to_string(), index, stack: Vec::new(), used: now, read: false });
-        return status(true, "page", Json::uint(index as u64));
+        let mut reply = status(true, "page", Json::uint(index as u64));
+        if let Some(row) = prepared { reply.set("launch", row); }
+        return reply;
     }
     let Some(i) = existing else { return error("session_lost") };
     open[i].used = now;
@@ -116,9 +127,22 @@ fn perform(cmd: &Json, pages: &[Json], open: &mut Vec<Page>, now: u64) -> Json {
 #[derive(Default)]
 pub(crate) struct Browser {
     open: Vec<Page>,
+    launch: Option<Launch>,
 }
 
 impl Browser {
+    /// Use these launch settings for profiles opened from now on. Null turns
+    /// preparation off. Invalid settings leave the previous ones in place.
+    pub fn configure(&mut self, settings: &Json) -> bool {
+        if matches!(settings, Json::Null) {
+            self.launch = None;
+            return true;
+        }
+        let Some(launch) = Launch::parse(settings) else { return false };
+        self.launch = Some(launch);
+        true
+    }
+
     pub fn count(&mut self, now: u64) -> u64 {
         self.open.retain(|p| now.saturating_sub(p.used) < 900000);
         self.open.len() as u64
@@ -128,13 +152,14 @@ impl Browser {
         let id = text(cmd, "id");
         if id.is_empty() || id.len() > 200 { return error("invalid_id"); }
         self.count(now);
-        perform(cmd, pages, &mut self.open, now)
+        perform(cmd, pages, &mut self.open, self.launch.as_ref(), now)
     }
 }
 
 pub fn run(req: &Json) -> Json {
     let pages = req.get("pages").list();
     let mut browser = Browser::default();
+    if !browser.configure(req.get("launch")) { return error("invalid_launch"); }
     let mut replies = Vec::new();
     let mut now = 0;
     for cmd in req.get("commands").list() {

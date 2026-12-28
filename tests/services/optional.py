@@ -227,7 +227,8 @@ for line in sys.stdin:
     server.read_started, server.crossed = threading.Event(), threading.Event()
     server.reports, server.reads, server.beats = {}, 0, []
     settings = dict(config, synthetic_browser=True, url=f"http://127.0.0.1:{server.server_port}")
-    settings["synthetic_integrations"] = dict(config["synthetic_integrations"], mcp_probes=dict(board="sample"))
+    settings["synthetic_integrations"] = dict(config["synthetic_integrations"], mcp_probes=dict(board="sample"),
+                                              browser_launch=dict(platform="linux"))
     (root / "runner.json").write_text(json.dumps(settings))
     child = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                              stdout=subprocess.DEVNULL)
@@ -249,6 +250,9 @@ for line in sys.stdin:
         assert "screen_v1" not in server.beats[0]["capabilities"]
         assert "must-be-omitted" not in json.dumps(reports)
         assert reports["first"] == [("browser-report-first", dict(ok=True, signed_in=None))]
+        prefs = root / "fixture-browsers/test/profile/Default/Preferences"
+        assert json.loads(prefs.read_text())["profile"] == dict(exit_type="Normal", exited_cleanly=True)
+        assert (root / "fixture-browsers/test/xdg/cache").is_dir()
         assert reports["bad"][0][1]["error"] == "credentials_disabled"
         assert reports["late"][0][1]["error"] == "browser_timeout"
         assert reports["cross"][0][1]["error"] == "session_lost"

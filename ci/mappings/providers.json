@@ -1,4 +1,8 @@
 {
+  "src/browser/launch.rs:644": ["tests/integrations/launch.py","Generated XDG folders"],
+  "src/browser/launch.rs:656": ["tests/integrations/launch.py","Pipe and headless argument projection only"],
+  "src/browser/launch.rs:735": ["tests/integrations/launch.py","Generated Preferences clean-exit repair"],
+  "src/browser/launch.rs:778": ["tests/integrations/launch.py","Version reading from synthetic plist text"],
   "src/hosts/claude.rs:9200": ["tests/lifecycle/replaced.py","Effort replacement with lifetime flock and exit barrier"],
   "src/hosts/claude.rs:9286": ["tests/lifecycle/replaced.py","Result races interrupt after stop reaches child"],
   "src/hosts/claude.rs:9402": ["tests/lifecycle/replaced.py","Same commit and path with new checkout inode"],
