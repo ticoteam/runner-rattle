@@ -378,7 +378,7 @@ impl Outbox {
                 return self.synced;
             }
             let upto = answer.get("ack_seq").number();
-            if upto > self.ack && upto <= self.ack + sent.count as u64 {
+            if bounds::accepts(self.ack, self.reserved_end, upto) {
                 self.acknowledge(upto);
                 self.retry_at = 0;
                 if self.ack == self.through {

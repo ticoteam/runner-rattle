@@ -22,7 +22,7 @@ The source scan masks comments, character literals and strings. It records sourc
 
 **Candidate-only** means an area of this implementation and a possible test entry point exist. It does not mean this particular feature exists, runs, or passes. A candidate test may exercise only an adjacent function. **Unmapped** identifies a remaining gap. Both carry an unknown checked result. Keep diagnostic runs of the shared syntax subset separate from checked Rattle results. The generated inventory does not automatically promote any row based on a suite exit status.
 
-For disk cleanup, the line-indexed review identifies the related scenario within tests/disk/run.py when a fixture covers part of the source test. These rows are marked **partial-fixture**. The remaining disk tests are **individual-gap**, with no test candidate assigned. Classifying a pressure threshold or guard in a fixture cannot establish full parity for a test involving real Git history, process handles or mounts.
+For disk cleanup and SQLite, the line-indexed review identifies related scenarios in tests/disk/run.py and tests/state/run.py when a fixture covers part of a source test. These rows are marked **partial-fixture**. Others remain **individual-gap**, with no test candidate assigned. Classifying a pressure threshold or guard in a fixture cannot establish full parity for a test involving real Git history, process handles or mounts. SQLite evidence includes preserving an existing saved result but lacks the concurrent listing race from the reference.
 
 ## Feature map
 
@@ -34,6 +34,7 @@ For disk cleanup, the line-indexed review identifies the related scenario within
 | Claims, lease handling, hub requests, child control and concurrency | [Engine](../src/engine.rt), [hub](../src/hub.rt), [supervisor](../supervisor.py), [integration checks](../tests/integration.py) | Python process control is outside Rattle proofs. Include its cost for end-to-end measurements. |
 | Flight diagnostics and redaction | [Flight](../src/flight.rt), [diagnostic checks](../tests/flight/check.py) | Use only synthetic grant labels and strings. Production telemetry is excluded. |
 | Upload pressure, streamed delivery, restart and retained history | [Delivery notes](delivery.md), [checks](../tests/delivery/test.sh), [workload](../tests/delivery/run.sh) | File format, scheduling and synthetic hub differences are documented separately. |
+| Active SQLite state and updater visibility | [State notes](state.md), [reader and restart tests](../tests/state/run.py) | Python SQLite bridge outside Rattle proof coverage. The host SQLite version can differ from the reference bundled version. |
 | Worktrees, cleanup, rooms, task assignment and Git fixture | [Worktree notes](worktrees.md), [local Git test](../tests/worktrees/run.py) | Only synthetic local repositories. No remote publication, token exchange or operator secrets. |
 | Disk pressure, aging and cache removal | [Disk notes](disk.md), [fixture checks](../tests/disk/run.py) | Disposable filesystem fixtures and supplied machine readings only. |
 | Browser, screen, search, relay and MCP | [Integration notes](integrations.md), [fixture checks](../tests/integrations/check.py) | Real desktops, account access, live traffic and operator configuration are excluded. |

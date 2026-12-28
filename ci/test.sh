@@ -13,6 +13,9 @@ python3 ci/resources.py providers python3 tests/providers/replay.py "$bin" "$ref
 python3 ci/resources.py children python3 tests/providers/children.py "$bin" || fail=1
 python3 ci/resources.py turn python3 tests/turn/check.py "$bin" "$ref/runner-rs/src/testdata" || fail=1
 python3 ci/resources.py worktrees python3 tests/worktrees/run.py "$bin" || fail=1
+python3 ci/resources.py repositories python3 tests/repositories/run.py "$bin" || fail=1
+python3 ci/resources.py accounts bash tests/accounts/run.sh "$bin" || fail=1
+python3 ci/resources.py material python3 tests/material/check.py "$bin" || fail=1
 python3 ci/resources.py integration python3 tests/integration.py "$bin" || fail=1
 python3 ci/resources.py negotiation python3 tests/negotiation.py "$bin" || fail=1
 python3 ci/resources.py services bash tests/services/run.sh "$bin" || fail=1

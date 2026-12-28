@@ -87,7 +87,7 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     }
     if frame.get("id").number() != h.rpc || !h.active || h.waiting.is_empty() { return; }
     let result = frame.get("result");
-    if !null(frame.get("error")) {
+    if !null(frame.get("error")) && h.waiting != "skills/extraRoots/set" {
         if h.waiting == "thread/goal/set" && h.goal.get("action").text() == "pause" {
             let params = tag("threadId", &h.thread);
             h.call(out, "thread/goal/clear", params);
@@ -99,8 +99,16 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         return;
     }
     match h.waiting.as_str() {
-        "initialize" => {
-            send(out, rpc("initialized", Json::new(), 0));
+        "initialize" | "skills/extraRoots/set" => {
+            if h.waiting == "initialize" {
+                send(out, rpc("initialized", Json::new(), 0));
+                let dir = h.config.get("skills_dir").text();
+                if !dir.is_empty() {
+                    let roots = Json::List(vec![s(&format!("{dir}/.claude/skills"))]);
+                    h.call(out, "skills/extraRoots/set", obj(vec![("extraRoots", roots)]));
+                    return;
+                }
+            }
             let mut args = policy(h);
             args.set("sandbox", s("danger-full-access"));
             let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);

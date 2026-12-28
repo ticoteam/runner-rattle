@@ -5,6 +5,7 @@
 #[total]
 pub fn current(recorded: u64, live: u64) -> bool
     ensures { result ≡ true → recorded ≡ live }
+    ensures matching { recorded ≡ live → result ≡ true }
 {
     recorded == live
 }
@@ -12,8 +13,23 @@ pub fn current(recorded: u64, live: u64) -> bool
 // A burst lease never shortens an already confirmed run window.
 #[total]
 pub fn extend(old: u64, offered: u64) -> u64
+    ensures exact { result ≡ specs.later old offered }
     ensures retained { old ≤ result }
     ensures accepted { offered ≤ result }
 {
     if old < offered { offered } else { old }
+}
+
+#[total]
+pub fn can_control(lost: bool, stopped: bool, closing: bool, draining: bool) -> bool
+    ensures owns { result ≡ true → lost ≡ false }
+    ensures active { result ≡ true → stopped ≡ false }
+    ensures open { result ≡ true → closing ≡ false }
+    ensures available { result ≡ true → draining ≡ false }
+    ensures live { lost ≡ false → stopped ≡ false → closing ≡ false → draining ≡ false → result ≡ true }
+{
+    if lost { return false; }
+    if stopped { return false; }
+    if closing { return false; }
+    !draining
 }

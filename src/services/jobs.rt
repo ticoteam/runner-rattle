@@ -1,6 +1,22 @@
 use crate::json::Json;
 use super::{archive, files, http, probes, signal, spawn};
 
+pub fn request_key(action: &Json) -> Option<String> {
+    let tag = action.get("tag").text();
+    let assigned = action.get("body").get("assigned_at").text();
+    if !matches!(tag, "start" | "end") || assigned.is_empty() {
+        return Some(action.get("key").text().to_string());
+    }
+    let id = action.get("path").text().rsplit('/').next()?;
+    if !uuid(id) { return None; }
+    let mut digest = Json::op("sha256");
+    digest.set("text", Json::Text(format!("{} {} {}", tag, id, assigned)));
+    let reply = crate::process::exchange(&digest).ok()?;
+    let hex = reply.get("hex").text();
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    Some(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]))
+}
+
 fn uuid(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
         if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }

@@ -12,6 +12,16 @@ fn ack(seq: u64) -> Json {
 }
 
 fn timing() {
+    let cases = [0u64, 1, 49_999, 50_000, 50_001, 999_999, SECOND, SECOND + 1, u64::MAX];
+    for a in cases {
+        assert_eq!(super::bounds::window(a), a.clamp(50_000, SECOND));
+        for b in cases {
+            for c in cases {
+                assert_eq!(super::bounds::retry_floor(a, b, c), a.max(b).max(c));
+                assert_eq!(super::bounds::accepts(a, b, c), a < c && c <= b);
+            }
+        }
+    }
     let mut load = Load::new();
     assert_eq!(load.window(), 50_000);
     load.turns = 10;

@@ -15,7 +15,7 @@ Supply `names`, `after`, `resumed` and optional `seen_notes` on the synthetic cl
 
 Static prompt paragraphs and example inputs are adapted from [the pinned public prompt contract](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src) under Apache-2.0. The source comments identify the changes. The snapshots stay in the separate checkout. Separating immutable wire strings from the renderer made it possible to test byte-for-byte output without translating the reference implementation.
 
-Remaining gaps include full prefix digest comparison and recovery after compaction, a durable history cursor, live profile and subscription readiness, reply link scrubbing, interrupted-session repair and automatic retry, checkout-specific and cloud-machine instructions, old persistence formats, and all cross-process races beyond the store's file lock. The public runner never contacts a real provider.
+Remaining gaps include full prefix digest comparison and recovery after compaction, cursor recovery after unconfirmed turns, live profile and subscription readiness, reply link scrubbing, automatic repair and retry of interrupted sessions, checkout-specific and cloud-machine instructions, old persistence formats and cross-process races beyond the store's file lock. The public runner never contacts a real provider.
 
 ## Input delivery
 
@@ -32,3 +32,15 @@ From 11:53 through 11:57 UTC I traced the pinned `execute.rs`, `drive.rs`, `goal
 The worker rechecks a goal control's revision using the loopback hub before starting a child. A superseded control completes locally. Codex can set, pause, clear and continue a goal across native turns. Claude receives its task prompt directly behind its goal command. The worker attaches the goal ID and revision to lifecycle rows. It handles selected blocked, stopped and waiting statuses. The claim tests use `--turn` operations `goal`, `session_status` and `session_finish`. Supervised and protocol tests are in [providers.md](providers.md).
 
 Limitations include cross-attempt continuation counts, transcript polling for missed Claude records, waiting markers embedded in quoted prose, inline retry of a failed resume, native goal replacement during fallback, delayed clearing after a pause, goal retries after lease loss and recovery of an interrupted turn with no terminal event. The local retry counts have per-attempt caps. Native and replayed provider results alone cannot prove behavior on a live deployment.
+
+[Diagnostic run 52290006207](https://github.com/ticoteam/runner-rattle/actions/runs/52290006207) passed the first goal controls, supervised goal continuation and revision gate, turn checks and provider replay on the shared Rust syntax subset.
+
+## SQLite session and input mirror
+
+At 12:00 UTC the provider worker added `src/state/continuity.rt` with the delivery worker's bound statement names. The supervisor exposes statements on the synthetic registration database only. Input phases are appended and synced to a per-attempt journal before mirroring them to `inputs`. A journal entry takes precedence over the SQLite copy. A database-only entry with uncertain delivery is treated as dispatching and blocks new delivery.
+
+For a reusable thread, the worker restores a SQLite session only if no matching local row exists and both the conversation's clear epoch and the computer fence match. A malformed local ledger prevents import. Sensitive profile, personal and model-specific scopes have a separate composite conversation key. The saved thread, interruption or refusal marker, goal revision and cursor import in one local append. The SQLite mirror updates `sessions`, `session_epochs`, `session_repo_rules` and `session_cursors` together. A mirror write failure stops the operation. Runtime decisions remain in Rattle. The bridge executes parameterized statements.
+
+The supervised child tests seed an isolated legacy-shaped row and a moved session, exercise a resumed turn after interruption, repeat a goal revision and write a cursor. They inspect the resulting phase, fence, revision, thread and cursor records. No installed database or production service is queried. Pending work includes compaction and pruning of these local journals, complete handling of renamed legacy scopes, atomicity across both stores, migration of side sessions and recovery of in-flight controls after a crash.
+
+[Diagnostic run 52290924795](https://github.com/ticoteam/runner-rattle/actions/runs/52290924795) passed the SQLite session and input checks. [Run 52291543735](https://github.com/ticoteam/runner-rattle/actions/runs/52291543735) repeated them alongside the voice scenarios. The expanded supervised script exercises 22 jobs. Additional readiness and company skill checks are described in [material.md](material.md).

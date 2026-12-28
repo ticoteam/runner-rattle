@@ -125,6 +125,11 @@ pub fn readiness(config: &Json, assignments: &Json) -> Json {
         for key in ["version", "detail", "models", "commands", "goals", "data_problem"] {
             if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
         }
+        if config.get("synthetic_accounts").flag() {
+            for key in ["account", "weekly", "five_hour"] {
+                if probe.has(key) { runtime.set(key, probe.get(key).clone()); }
+            }
+        }
         runtime_rows.set(name, runtime);
     }
     let mut bots = Json::new();

@@ -1,0 +1,12 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use cond
+
+abbrev pub later : ℕ → ℕ → ℕ
+later a b = cond (ltb a b) b a
+
+abbrev pub earlier : ℕ → ℕ → ℕ
+earlier a b = cond (ltb a b) a b
+
+abbrev pub upload_window : ℕ → ℕ
+upload_window delay = earlier (later delay 50000) 1000000

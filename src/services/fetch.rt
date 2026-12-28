@@ -45,6 +45,8 @@ fn fast_forward(source: &str, folder: &str) -> Option<String> {
     if !path_ok(folder) || !path_ok(source) || !files::file(&marker) ||
         !files::safe(&format!("{}/.git", source), false) ||
         fs::symlink_metadata(marker.as_str()).ok()?.len() > 1200 { return None; }
+    let _base_gate = crate::repositories::guard(folder).ok()?;
+    let _source_gate = crate::repositories::guard(source).ok()?;
     let old = git(folder, &["rev-parse", "--verify", "HEAD"])?;
     let base = old.trim();
     if fs::read_to_string(marker.as_str()).ok()? != format!("{}\n{}\n", source, base) ||

@@ -1,0 +1,242 @@
+"""Only Git repositories created by this script under owned temporary roots."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+assert __debug__
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = Path(sys.argv[1]).resolve()
+
+
+def policy(**row):
+    line = subprocess.check_output([BINARY, "--repositories"], input=json.dumps(row)+"\n",
+                                   text=True, timeout=15)
+    return json.loads(line)
+
+
+def names():
+    case = policy(op="name", value="Demo/Runner", origin="git@github.com:demo/runner.git")
+    assert case == dict(folder="Demo__Runner", base="demo__runner",
+                        address="https://github.com/Demo/Runner.git", github_origin=True, matches=False)
+    for value in ("", ".", "../x", "x/..", "/bad", "https://user@example.invalid/x",
+                  "ssh://user:password@example.invalid/a", "file://elsewhere/repo",
+                  "https://example.invalid/team/repo?x", "too long"):
+        assert "error" in policy(op="name", value=value)
+    for value in ("https://example.invalid/team/repo.git", "ssh://git@example.invalid/team/repo",
+                  "file:///local/team/repo", "example.invalid:team/repo.git",
+                  "https://example.invalid/"+"a"*80+"/team/repo.git"):
+        row = policy(op="name", value=value, origin=value+"/")
+        short = hashlib.sha256(value.encode()).hexdigest()[:12]
+        assert row["matches"] and row["folder"] == f"team__repo-{short}"
+    assert not policy(op="name", value="Demo/Runner",
+                      origin="https://badgithub.com/demo/runner")["github_origin"]
+
+
+def groups():
+    def checkout(path, acl="absent", **changes):
+        return dict(dict(path=path, owner="bot", mode=0o2770, gid=301,
+                         checkout=True, acl=acl), **changes)
+
+    roots = [checkout("a"), checkout("b", "group-denied"), checkout("c", fresh=True),
+             checkout("d", fail="acl"), checkout("e", fail="mode"),
+             checkout("f", "unknown", owner="runner"), checkout("g", owner="runner")]
+    row = policy(op="groups", roots=roots, map="malformed", complete=True, system=[20000],
+                 actions=[dict(uid=11, op="grant", paths=["a", "a", "d"]),
+                          dict(uid=11, op="grant", paths=["b"]), dict(uid=12, op="grant", paths=["c"]),
+                          dict(uid=12, op="revoke")])
+    a, b, c, d, e, f, g = row["roots"]
+    assert row["lost"] and f["unresolved"] and g["owner"] == "bot"
+    assert a["gid"] == 20001 and a["borrow_gid"] == 301 and a["mode"] == 0o2770
+    assert b["gid"] == b["borrow_gid"] != 301 and c["borrow_gid"] != 301
+    assert row["grants"] == {"11": [20001, 20002]} and d["gid"] == 301 and e["gid"] != 301
+    again = policy(op="groups", roots=[checkout("b"), checkout("a"), checkout("other", gid=a["gid"])],
+                   map=row["map"], lost=True, complete=True)
+    assert not again["lost"] and again["map"]["a"] == 20001 and again["map"]["b"] == 20002
+    assert again["map"]["other"] != 20001
+    assert "error" in policy(op="groups", roots=[checkout("link", symlink=True)])
+
+
+def git(cwd, *args):
+    return subprocess.check_output(["/usr/bin/git", *args], cwd=cwd, text=True, timeout=15,
+        env=dict(HOME=str(cwd), PATH="/usr/bin:/bin", LANG="C.UTF-8",
+                 GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
+                 GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                 GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="author@example.invalid",
+                 GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")).strip()
+
+
+def commit(path, value):
+    (path / "data.txt").write_text(value)
+    git(path, "add", "--", "data.txt")
+    git(path, "commit", "-qm", "synthetic")
+    return git(path, "rev-parse", "HEAD")
+
+
+def create(path):
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    commit(path, "first")
+
+
+def fixture(root, **request):
+    (root / "repository-fixture.json").write_text(json.dumps(request))
+    reply = subprocess.check_output([sys.executable, ROOT / "supervisor.py",
+        "--binary", BINARY, "--root", root, "--repositories-git"], text=True, timeout=45)
+    return json.loads(reply)
+
+
+def gates(root, work):
+    def probe(candidate):
+        return fixture(root, op="probe", candidate=candidate)
+
+    protected = work / "protected"
+    create(protected)
+    other = work / "other"
+    create(other)
+    assert probe("other") == dict(safe=True)
+    assert "error" in probe("protected") and "error" in probe("../x")
+    (work / "alias").symlink_to(protected)
+    assert "error" in probe("alias")
+    git(protected, "worktree", "add", "-q", "--detach", str(work/"linked"))
+    assert "error" in probe("linked")
+    git(other, "worktree", "add", "-q", "--detach", str(work/"own-link"))
+    assert probe("own-link") == dict(safe=True)
+    admin = other / ".git"
+    gate = admin / "tico-lock-recovery"
+    with gate.open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "busy" in probe("other")["error"] and "busy" in probe("own-link")["error"]
+    assert probe("other")["safe"]
+    for name in ("config.lock", "index.lock", "refs/heads/main.lock", "worktrees/own-link/index.lock"):
+        path = admin / name
+        path.write_text("held")
+        assert "lock" in probe("other")["error"]
+        then = time.time() - 2040
+        os.utime(path, (then, then))
+        assert "minutes old" in probe("other")["error"] and path.read_text() == "held"
+        path.unlink()
+    hook = admin / "hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    assert "hook" in probe("other")["error"]
+    hook.unlink()
+    gate.unlink()
+    os.mkfifo(gate)
+    assert "error" in probe("other")
+    gate.unlink()
+    os.link(admin/"HEAD", gate)
+    assert "error" in probe("other")
+    gate.unlink()
+    config = protected / ".git/config"
+    saved = config.read_bytes()
+    config.write_bytes(b"[bad")
+    assert "error" in probe("other")
+    config.write_bytes(saved)
+    assert probe("other")["safe"]
+
+
+def synchronize(root, work):
+    source = work / "sources/sample"
+    create(source)
+    repo = dict(full_name="Demo/Runner", source="sample")
+    check = lambda now, **kw: fixture(root, op="sync", now=now, repositories=[repo], **kw)
+    before = fixture(root, op="inspect", repositories=[repo])
+    assert before["rows"][0]["state"] == "cloning" and not (work/"bases").exists()
+    synced = check(100)
+    assert synced["selected"] == "demo/runner" and synced["rows"][0]["state"] == "ready", synced
+    assert set(synced["rows"][0]) == {"state", "full_name", "size_mb", "last_fetch"}
+    base, mirror = work/"bases/demo__runner", work/"mirrors/demo__runner"
+    assert git(mirror, "rev-parse", "--is-bare-repository") == "true"
+    assert (base/"data.txt").read_text() == "first"
+    after = commit(source, "second")
+    assert "selected" not in check(999)
+    updated = check(1000)
+    assert updated["rows"][0]["state"] == "ready", updated
+    assert git(base, "rev-parse", "HEAD") == git(mirror, "rev-parse", "HEAD") == after
+    commit(source, "third")
+    edited = base/"data.txt"
+    edited.write_text("fixture edit")
+    failure = check(1900)
+    assert failure["rows"][0]["state"] == "failed" and edited.read_text() == "fixture edit"
+    assert "selected" not in check(2199)
+    assert check(2200)["rows"][0]["state"] == "failed"
+    assert "selected" not in check(2799)
+    edited.write_text("second")
+    assert check(2800)["rows"][0]["state"] == "ready"
+    assert edited.read_text() == "third"
+    lock = mirror/"refs/heads/main.lock"
+    lock.parent.mkdir(exist_ok=True, parents=True)
+    lock.write_text("busy")
+    assert "lock" in check(3700)["rows"][0]["error"] and lock.read_text() == "busy"
+    lock.unlink()
+    assert check(3701, force=True)["rows"][0]["state"] == "ready"
+    assert not fixture(root, op="sync", now=8000)["rows"]
+    remove = lambda now: fixture(root, op="sync", now=now, repositories=[])["rows"][0]
+    assert remove(9000)["state"] == "ready"
+    day = 86400
+    assert remove(9000+30*day-1)["state"] == "ready"
+    git(base, "branch", "private-fixture")
+    assert "references" in remove(9000+30*day)["error"] and base.is_dir()
+    git(base, "branch", "-d", "private-fixture")
+    assert remove(9001+30*day)["state"] == "removed" and mirror.is_dir()
+    assert not base.exists() and (work/"retained/demo__runner/data.txt").read_text() == "third"
+
+
+def adopt(root, work):
+    source = work / "sources/sample"
+    create(source)
+    base = work / "bases/team__demo"
+    base.parent.mkdir()
+    git(work, "clone", "-q", "--no-local", "--", str(source), str(base))
+    repo = dict(full_name="team/demo", source="sample")
+    first = fixture(root, op="sync", now=1, repositories=[repo])
+    assert "unmanaged" in first["rows"][0]["error"]
+    repo["adopt"] = True
+    ready = fixture(root, op="sync", now=2, repositories=[repo], force=True)
+    assert ready["rows"][0]["state"] == "ready", ready
+    marker = base / ".git/tico-managed"
+    assert json.loads(marker.read_text())["adopted"]
+    fixture(root, op="sync", now=3, repositories=[])
+    fixture(root, op="sync", now=3+30*86400, repositories=[])
+    assert not marker.exists() and (base / "data.txt").read_text() == "first"
+
+
+def independent(root, work):
+    source = work / "sources/second"
+    create(source)
+    repos = [dict(full_name="team/first", source="missing"), dict(full_name="team/second", source="second")]
+    with (work / "team__first.sync").open("w") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = fixture(root, op="sync", now=0, repositories=repos)
+        assert result["selected"] == "team/second" and result["rows"][1]["state"] == "ready", result
+    for i in range(9):
+        fixture(root, op="sync", now=i+1, repositories=[repos[0]], force=True)
+        index = json.loads((work / "index.json").read_text())
+        assert index["team/first"]["retry_delay"] == min(300 * 2**i, 21600)
+    base = work / "bases/team__second"
+    marker = base / ".git/tico-managed"
+    marker.unlink()
+    os.mkfifo(marker)
+    bad = fixture(root, op="sync", now=30, repositories=[repos[1]], force=True)
+    assert bad["rows"][0]["state"] == "failed" and marker.is_fifo()
+    config = work / "mirrors/team__second/config"
+    config.write_bytes(b"[malformed")
+    bad = fixture(root, op="sync", now=31, repositories=[repos[1]], force=True)
+    assert bad["rows"][0]["state"] == "failed" and config.read_bytes() == b"[malformed"
+
+
+names()
+groups()
+for test in (gates, synchronize, adopt, independent):
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
+        root = Path(temporary)
+        work = root / "repository-fixture"
+        work.mkdir()
+        test(root, work)
+        print("local repository fixture passed", test.__name__, flush=True)

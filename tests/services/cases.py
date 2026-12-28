@@ -1,5 +1,6 @@
 """Synthetic service scheduling and a supervised loopback exercise."""
 import base64
+import hashlib
 import io
 import json
 import tarfile
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -378,6 +380,7 @@ def loopback(root, repo):
     rewritten = threading.Event()
     claims = []
     heartbeats = []
+    keys = []
     frames = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -420,6 +423,8 @@ def loopback(root, repo):
                 watched.set()
             elif self.path.endswith("/compute/" + jid):
                 frames.append(data)
+                if data.get("starting") or data.get("state") == "done":
+                    keys.append(self.headers.get("Idempotency-Key"))
                 self.reply(value={"stop": False})
                 if data.get("state") == "done":
                     finished.set()
@@ -488,6 +493,9 @@ print('job-log')
             assert any(f.get("log") == "job-log" and f.get("state") == "done" for f in frames)
             assert any(f.get("output") == "watch-log" for f in frames)
             receipt = next(f for f in frames if f.get("state") == "done")
+            expected = hashlib.sha256(f"start {jid} {stamp}".encode()).hexdigest()[:32]
+            assert keys[0] == str(uuid.UUID(expected))
+            assert keys[1] != keys[0] and str(uuid.UUID(keys[1])) == keys[1]
             output = io.BytesIO(base64.b64decode(receipt["output_base64"], validate=True))
             with tarfile.open(fileobj=output, mode="r:gz") as result:
                 assert result.extractfile("result.txt").read() == b"archive output"

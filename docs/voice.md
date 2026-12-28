@@ -9,3 +9,5 @@ The controller tags spoken text deltas and final messages with the question ID. 
 Run `python3 tests/voice/check.py BINARY` in the trusted diagnostic workflow. Seven cases cover Codex questions, Claude restart, question cancellation, closing before process startup, failed restart, lease loss and stop. The disposable hub only accepts local traffic. It checks the ordered question IDs, timing shape, final answers, suppression of warmup and private reasoning, and lease boundaries. No real call service or account is involved.
 
 Remaining gaps include restoring a Codex call after a runner crash, exact context readings for all Claude cache layouts, full per-request accounting, call-specific billing policy, concurrent call routing and reconnect races when a provider becomes unresponsive. Scheduled tests use a clock watchdog only for blocked processes. No latency target is implied.
+
+[Diagnostic run 52291543735](https://github.com/ticoteam/runner-rattle/actions/runs/52291543735) passed all seven voice cases on the shared syntax subset. This result does not establish a checked Rattle build.

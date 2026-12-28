@@ -22,6 +22,10 @@ fn args(h: &Host) -> Vec<Json> {
         s("--setting-sources"), s("project,local"), s("--strict-mcp-config"),
         s("--permission-mode"), s("bypassPermissions"), s("--disallowedTools"), s("AskUserQuestion")];
     let servers = mcp::settings(h);
+    if !h.config.get("skills_dir").text().is_empty() {
+        args.push(s("--add-dir"));
+        args.push(h.config.get("skills_dir").clone());
+    }
     if !servers.fields().is_empty() {
         args.push(s("--mcp-config"));
         args.push(s(&obj(vec![("mcpServers", servers)]).stringify()));

@@ -171,13 +171,13 @@ impl Inbox {
         }
     }
 
-    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
+    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, live: &Json, actions: &mut Vec<Json>) {
         if !config.get("synthetic_inbox").flag() { return; }
         if !closed && !self.polling && now >= self.next_poll {
             self.polling = true;
             self.next_poll = now.saturating_add(60_000);
             let mut query = Json::new();
-            query.set("live", Json::List(Vec::new()));
+            query.set("live", live.clone());
             actions.push(http(WORKER, "inbox-poll", "runner-claude-logins", "", query));
         }
         if self.stage == "next" && (self.count >= 24 || closed || now.saturating_sub(self.started) >= 80_000) {

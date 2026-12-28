@@ -1,8 +1,9 @@
-// Keep these two decisions in plain Rattle. No clock or integer cast in the proofs.
+// Plain Rattle. No clock reads or integer casts in these decisions.
 #![dialect(Rattle)]
 
 #[total]
 pub fn window(requested: u64) -> u64
+    ensures exact { result ≡ specs.upload_window requested }
     ensures { 50000 ≤ result × result ≤ 1000000 }
 {
     if requested < 50000 {
@@ -16,6 +17,7 @@ pub fn window(requested: u64) -> u64
 
 #[total]
 pub fn retry_floor(now: u64, retry: u64, paced: u64) -> u64
+    ensures earliest { result ≡ specs.later (specs.later now retry) paced }
     ensures { now ≤ result × retry ≤ result × paced ≤ result }
 {
     if now >= retry {
@@ -28,4 +30,16 @@ pub fn retry_floor(now: u64, retry: u64, paced: u64) -> u64
         return retry;
     }
     paced
+}
+
+// last is the persisted upper end of this exact in-flight request. Later
+// appends can never make a larger acknowledgement admissible.
+#[total]
+pub fn accepts(previous: u64, last: u64, answer: u64) -> bool
+    ensures progress { result ≡ true → previous < answer }
+    ensures bounded { result ≡ true → answer ≤ last }
+    ensures complete { previous < answer → answer ≤ last → result ≡ true }
+{
+    if answer <= previous { return false; }
+    answer <= last
 }

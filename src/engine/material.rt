@@ -1,0 +1,122 @@
+//! Loopback skill preparation and a synthetic per-process lease.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::{environment, skills};
+
+pub struct Material {
+    done: bool,
+    deadline: u64,
+    pending: Option<Call>,
+    listed: bool,
+    receipt: bool,
+    wanted: Vec<Json>,
+    index: usize,
+    bundles: Vec<skills::Bundle>,
+    path: String,
+    lease: environment::Lease,
+}
+
+impl Material {
+    pub fn new(a: &Json) -> Material {
+        Material {
+            done: !a.get("company_skills").flag(), deadline: 0, pending: None,
+            listed: false, receipt: false, wanted: Vec::new(), index: 0,
+            bundles: Vec::new(), path: String::new(), lease: environment::Lease::new(),
+        }
+    }
+
+    pub fn ready(&self) -> bool { self.done }
+
+    fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
+        if self.done { return; }
+        if self.deadline == 0 { self.deadline = now.saturating_add(30000); }
+        if now >= self.deadline {
+            self.done = true;
+            self.pending = None;
+            self.path.clear();
+            return;
+        }
+        if let Some(call) = &mut self.pending {
+            let Some(reply) = call.poll() else { return };
+            self.pending = None;
+            if self.receipt { self.done = true; return; }
+            if !self.listed {
+                if !reply.ok() { self.done = true; return; }
+                self.wanted = skills::listing(&reply.body);
+                self.listed = true;
+            } else {
+                if reply.ok() {
+                    let spec = self.wanted[self.index].clone();
+                    let sha = spec.get("sha256").text();
+                    let files = reply.body.get("files").clone();
+                    if let Some(body) = skills::verified(&files, sha) {
+                        skills::cache(dir, sha, &body);
+                        self.bundles.push(skills::Bundle { spec, files });
+                    }
+                }
+                self.index += 1;
+            }
+        }
+        if !self.listed {
+            self.pending = Some(hub.send(&format!("attempts/{aid}/skills"), "", ""));
+            return;
+        }
+        while self.index < self.wanted.len() {
+            let spec = self.wanted[self.index].clone();
+            let sha = spec.get("sha256").text();
+            if let Some(files) = skills::cached(dir, sha) {
+                self.bundles.push(skills::Bundle { spec, files });
+                self.index += 1;
+            } else {
+                self.pending = Some(hub.send(&format!("skills/bundles/{sha}"), "", ""));
+                return;
+            }
+        }
+        let Some(path) = skills::stage(dir, bot, &self.bundles) else { self.done = true; return };
+        self.path = path;
+        let mut receipt = Json::new();
+        receipt.set("staged", Json::List(self.bundles.iter().map(|b| b.spec.clone()).collect()));
+        self.bundles.clear();
+        let wire = receipt.stringify();
+        let Some(hash) = skills::digest(&wire) else { self.done = true; return };
+        let key = format!("skills-receipt:{aid}:{}", &hash[..16]);
+        self.pending = Some(hub.send(&format!("attempts/{aid}/skills/receipt"), &key, &wire));
+        self.receipt = true;
+    }
+}
+
+impl Worker {
+    pub fn poll_material(&mut self, hub: &Hub, now: u64) {
+        self.material.advance(hub, now, &self.directory, &self.bot, &self.aid);
+    }
+
+    pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
+        let mut env = environment::projected(&self.attempt);
+        open.remove("skills_dir");
+        if !self.material.path.is_empty() {
+            let dir = Json::string(&self.material.path);
+            open.set("skills_dir", dir.clone());
+            env.set("TICO_SKILLS_DIR", dir);
+        }
+        if self.attempt.get("synthetic_lease").flag() {
+            let path = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            env.set("TICO_LEASE_FILE", Json::Text(path));
+        }
+        open.set("fixture_env", env);
+        Ok(())
+    }
+
+    pub fn renew_material(&mut self) -> Result<(), String> {
+        if self.attempt.get("synthetic_lease").flag() {
+            self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+        }
+        Ok(())
+    }
+
+    pub fn revoke_material(&mut self) -> Result<(), String> {
+        if let Err(err) = self.material.lease.revoke() {
+            if !self.exited { self.kill(); }
+            return Err(err);
+        }
+        Ok(())
+    }
+}

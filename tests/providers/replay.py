@@ -441,6 +441,28 @@ def native_goals(program, provider):
         compare(host.events[-1]["kind"], "turn_completed", "clear fallback")
 
 
+def skill_root(program, provider):
+    stage = "state-test/skill-sessions/bot-sample"
+    with fake(program, provider, skills_dir=stage) as host:
+        host.send("turn", prompt="work")
+        if provider == "codex":
+            host.ack("initialize")
+            req = host.frames[-1]
+            compare(req["method"], "skills/extraRoots/set", "Codex extra root")
+            compare(req["params"], dict(extraRoots=[stage + "/.claude/skills"]), "Codex skills")
+            host.incoming(dict(id=req["id"], error=dict(message="unsupported")))
+            compare(host.frames[-1]["method"], "thread/start", "unsupported extra roots")
+        elif provider == "antigravity":
+            host.ack("initialize")
+            host.ack("authenticate")
+            compare(host.frames[-1]["params"]["additionalDirectories"], [stage], "ACP skills")
+        else:
+            args = host.args[0]
+            key = "--skill" if provider == "pi" else "--add-dir"
+            path = stage + "/.claude/skills" if provider == "pi" else stage
+            compare(args[args.index(key) + 1], path, "skill path")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
@@ -448,6 +470,7 @@ def main(program, fixtures=None):
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
     cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
+    cases += [(p + "/skills", skill_root, p) for p in ("claude", "codex", "pi", "antigravity")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

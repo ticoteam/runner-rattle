@@ -55,6 +55,7 @@ struct Pending {
 }
 
 pub struct Services {
+    accounts: crate::accounts::Accounts,
     now: u64,
     jobs: jobs::Jobs,
     fetches: fetch::Fetches,
@@ -67,6 +68,7 @@ pub struct Services {
 impl Services {
     pub fn new() -> Self {
         Self {
+            accounts: crate::accounts::Accounts::default(),
             now: 0, jobs: jobs::Jobs::default(), watchers: watch::Watchers::default(),
             inbox: inbox::Inbox::default(), fetches: fetch::Fetches::default(),
             side: side::Side::new(), pending: Vec::new(),
@@ -80,6 +82,12 @@ impl Services {
     }
 
     pub fn running(&self) -> Json { self.jobs.running() }
+    pub fn account_changed(&mut self) -> bool { self.accounts.changed() }
+    pub fn account_hint(&mut self, key: &str) { self.accounts.hint(key); }
+    pub fn account_start(&mut self, attempt: &Json) { self.accounts.start(attempt); }
+    pub fn account_end(&mut self, aid: &str, park: bool, now: u64) {
+        self.accounts.plans.release(aid, park, now);
+    }
     pub fn hint(&mut self) { self.side.hinted = true; }
     pub fn pushed(&mut self, bots: Vec<String>) { self.fetches.pushed(bots); }
     pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
@@ -91,6 +99,7 @@ impl Services {
         self.side.pushed = active;
     }
     pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        self.accounts.project(config, now);
         if !self.jobs.closing { self.fetches.prepare(config, assignments, now); }
         if config.has("job_probe") {
             let report = self.jobs.compute(config);
@@ -98,7 +107,9 @@ impl Services {
         }
     }
     pub fn resident(&self) -> u64 { self.side.resident() }
-    pub fn busy(&self) -> bool { self.jobs.busy() || self.watchers.busy() || self.inbox.busy() }
+    pub fn busy(&self) -> bool {
+        self.jobs.busy() || self.watchers.busy() || self.inbox.busy() || self.accounts.busy()
+    }
 
     pub fn holds_restart(&self) -> bool { self.jobs.holds() }
 
@@ -109,7 +120,10 @@ impl Services {
 
     pub fn event(&mut self, e: &Json) {
         let id = e.get("id").text();
-        if id.starts_with("svc-inbox") {
+        if id.starts_with("svc-auth-") {
+            self.accounts.event(e, self.now);
+        } else if id.starts_with("svc-inbox") {
+            self.accounts.event(e, self.now);
             self.inbox.event(e, self.now);
         } else if id.starts_with("svc-watch-") {
             self.watchers.event(e);
@@ -123,7 +137,8 @@ impl Services {
     fn plan(&mut self, config: &Json, assignments: &Json) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.tick(config, self.now, &mut actions);
-        self.inbox.tick(config, self.now, self.jobs.closing, &mut actions);
+        self.accounts.tick(config, self.now, self.jobs.closing, &mut actions);
+        self.inbox.tick(config, self.now, self.jobs.closing, &self.accounts.plans.report(), &mut actions);
         self.watchers.tick(config, assignments, self.now, self.jobs.closing, &mut actions);
         self.side.tick(config, self.now, &mut actions);
         actions
@@ -150,10 +165,18 @@ impl Services {
                     Json::Null => String::new(),
                     other => other.stringify(),
                 };
-                let call = hub.send(action.get("path").text(), action.get("key").text(), &body);
                 let mut event = Json::op("answer");
                 event.set("id", action.get("id").clone());
                 event.set("tag", action.get("tag").clone());
+                let key = if action.get("id").text().starts_with("svc-job-") {
+                    let Some(stable) = jobs::request_key(&action) else {
+                        event.set("status", Json::uint(0));
+                        self.event(&event);
+                        continue;
+                    };
+                    stable
+                } else { action.get("key").text().to_string() };
+                let call = hub.send(action.get("path").text(), &key, &body);
                 self.pending.push(Pending { call, event });
             } else {
                 match process::exchange(&action) {
@@ -175,6 +198,7 @@ impl Services {
     fn stop(&mut self) -> Vec<Json> {
         let mut actions = Vec::new();
         self.jobs.shutdown(&mut actions);
+        self.accounts.shutdown(&mut actions);
         self.inbox.shutdown(&mut actions);
         self.watchers.shutdown(&mut actions);
         self.side.shutdown(&mut actions);

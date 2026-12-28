@@ -1,0 +1,54 @@
+//! Process-local quota holds, shared by attempts running on one scheduler.
+use super::*;
+use std::cell::RefCell;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Hold {
+    runtime: String,
+    profile: String,
+    until: u64,
+}
+
+std::thread_local! {
+    static HOLDS: RefCell<Vec<Hold>> = RefCell::new(Vec::new());
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn apply(holds: &mut Vec<Hold>, runtime: &str, profile: &str, op: &str, at: u64, reset: u64) -> bool {
+    // Pi uses per-bot synthetic key availability and never shares a login.
+    if !matches!(runtime, "codex" | "claude" | "antigravity") { return false; }
+    holds.retain(|row| row.until > at && (op == "query" || row.runtime != runtime || row.profile != profile));
+    if op == "limit" {
+        let until = if reset > 0 { reset } else { at.saturating_add(1800) };
+        holds.push(Hold { runtime: runtime.to_string(), profile: profile.to_string(), until });
+    }
+    holds.iter().any(|row| row.runtime == runtime && row.profile == profile && row.until > at)
+}
+
+fn profile<'a>(a: &'a Json, runtime: &str) -> &'a str {
+    if contains(a.get("isolated_logins"), runtime) { text(a, "profile") } else { "" }
+}
+
+pub fn settle(a: &Json, op: &str, reset: u64) {
+    let runtime = text(a.get("config"), "runtime");
+    HOLDS.with(|all| { apply(&mut all.borrow_mut(), runtime, profile(a, runtime), op, now(), reset); });
+}
+
+pub fn held(a: &Json, runtime: &str) -> bool {
+    HOLDS.with(|all| apply(&mut all.borrow_mut(), runtime, profile(a, runtime), "query", now(), 0))
+}
+
+pub fn trace(actions: &Json) -> Json {
+    let mut holds = Vec::new();
+    let mut flags = Vec::new();
+    for action in actions.list() {
+        let runtime = text(action, "runtime");
+        let flag = apply(&mut holds, runtime, profile(action, runtime), text(action, "op"),
+            action.get("at").number(), action.get("reset").number());
+        flags.push(Json::Flag(flag));
+    }
+    Json::List(flags)
+}

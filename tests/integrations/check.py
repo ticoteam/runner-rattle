@@ -1,4 +1,4 @@
-"""Synthetic integration checks. All addresses are inert input strings."""
+"""Synthetic integration checks. Network traffic is limited to the loopback fixture."""
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path

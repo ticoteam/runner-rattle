@@ -93,6 +93,9 @@ impl Worker {
     }
 
     pub fn finish_session(&mut self) -> Result<(), String> {
+        if self.completion.get("outcome").text() == "completed" {
+            crate::turn::quota::settle(&self.attempt, "success", 0);
+        }
         let stamp = if matches!(self.attempt.get("config").get("runtime").text(),
             "codex" | "" | "claude" | "claude-code") {
             self.goal.row.get("stamp").clone()

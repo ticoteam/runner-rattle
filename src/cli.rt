@@ -91,6 +91,9 @@ fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
         "list" => out.set("profiles", entries),
         "login" if name == config.get("default_profile").text() && entries.has(name) => {
             let runtime = arg(args, 3);
+            if config.get("synthetic_accounts").flag() {
+                return crate::accounts::cli(config, runtime, name, "login");
+            }
             if entries.get(name).get("share_operator").flag() ||
                 !matches!(runtime, "codex" | "claude" | "antigravity" | "pi") {
                 return Err("unsupported synthetic login".to_string());

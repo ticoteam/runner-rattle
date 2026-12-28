@@ -1,0 +1,134 @@
+// These projections accept synthetic fixture labels only. Never store the
+// incoming document, CLI diagnostics, or fields outside this allowlist.
+use crate::json::Json;
+
+pub fn label(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 80 &&
+        text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn runtime(name: &str) -> bool {
+    matches!(name, "codex" | "claude" | "antigravity" | "pi")
+}
+
+fn ordinary(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxa-", "xoxb-",
+        "xoxp-", "bearer ", "eyj"].iter().any(|s| lower.contains(*s)) { return false; }
+    let mut consecutive = 0;
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/' | b'=') {
+            consecutive += 1;
+            if consecutive >= 32 { return false; }
+        } else { consecutive = 0; }
+    }
+    true
+}
+
+fn example_address(text: &str) -> bool {
+    let Some((name, domain)) = text.split_once('@') else { return false };
+    !name.is_empty() && name.len() <= 64 && text.len() <= 254 && ordinary(text)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+'-".contains(&b))
+        && (domain.ends_with(".test") || domain.ends_with(".invalid"))
+        && domain.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+pub fn account(runtime: &str, fixture: &Json) -> Json {
+    if !fixture.get("synthetic").flag() { return Json::Null; }
+    let mut out = Json::new();
+    let (source, field) = match runtime {
+        "claude" if fixture.get("loggedIn").flag() => {
+            let method: String = fixture.get("authMethod").text().to_ascii_lowercase().chars()
+                .filter(|c| c.is_ascii_alphanumeric()).collect();
+            if method.contains("apikey") { out.set("kind", Json::string("api_key")); }
+            let org = fixture.get("orgName").text().trim();
+            if !org.is_empty() && org.chars().count() <= 100 && !org.chars().any(char::is_control) && ordinary(org) {
+                out.set("org", Json::string(org));
+            }
+            (fixture, "subscriptionType")
+        }
+        "codex" => {
+            let source = fixture.get("account");
+            match source.get("type").text() {
+                "chatgpt" => out.set("kind", Json::string("subscription")),
+                "apiKey" => { out.set("kind", Json::string("api_key")); return out; }
+                _ => return Json::Null,
+            }
+            (source, "planType")
+        }
+        _ => return Json::Null,
+    };
+    let email = source.get("email").text().trim();
+    if example_address(email) { out.set("email", Json::string(email)); }
+    let plan = source.get(field).text().trim();
+    if !plan.is_empty() && plan.len() <= 40 && plan.as_bytes()[0].is_ascii_alphanumeric()
+        && plan.bytes().all(|c| c.is_ascii_alphanumeric() || b" _.+-".contains(&c)) && ordinary(plan) {
+        out.set("plan", Json::string(plan));
+    }
+    if out.fields().is_empty() { Json::Null } else { out }
+}
+
+fn stamp(seconds: u64) -> Option<String> {
+    if seconds >= 4_102_444_800 { return None; }
+    let mut days = seconds / 86400;
+    let mut year = 1970;
+    loop {
+        let length = if year % 4 == 0 { 366 } else { 365 };
+        if days < length { break; }
+        days -= length;
+        year += 1;
+    }
+    let feb = if year % 4 == 0 { 29 } else { 28 };
+    let mut month = 1;
+    for n in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if days < n { break; }
+        days -= n;
+        month += 1;
+    }
+    Some(format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00", year, month, days + 1,
+        seconds / 3600 % 24, seconds / 60 % 60, seconds % 60))
+}
+
+fn usage(window: &Json, now: u64) -> Option<Json> {
+    let Json::Num(value) = window.get("usedPercent") else { return None };
+    let percent = value.parse::<f64>().ok()?;
+    if !(percent >= 0.0 && percent <= 100.0) { return None; }
+    let reset = window.get("resetsAt").number();
+    if reset <= now || reset - now > 691_200 { return None; }
+    let mut out = Json::new();
+    out.set("used_percent", window.get("usedPercent").clone());
+    out.set("resets_at", Json::Text(stamp(reset)?));
+    out.set("reported_at", Json::Text(stamp(now)?));
+    out.set("status", if percent == 100.0 { Json::string("rejected") } else { Json::Null });
+    Some(out)
+}
+
+pub fn windows(reply: &Json, now: u64) -> Json {
+    let mut result = Json::new();
+    result.set("state", Json::string("unavailable"));
+    if !reply.get("synthetic").flag() { return result; }
+    let bucket = if reply.has("rateLimitsByLimitId") {
+        reply.get("rateLimitsByLimitId").get("codex")
+    } else { reply.get("rateLimits") };
+    if bucket.has("limitId") && !matches!(bucket.get("limitId"), Json::Null)
+        && bucket.get("limitId").text() != "codex" { return result; }
+    let mut seven = None;
+    let mut five = None;
+    for label in ["primary", "secondary"] {
+        let window = bucket.get(label);
+        match window.get("windowDurationMins").number() {
+            10_080 if seven.is_some() => return result,
+            10_080 => seven = Some(window),
+            300 => five = usage(window, now),
+            _ => {}
+        }
+    }
+    if let Some(window) = seven {
+        if let Some(week) = usage(window, now) {
+            result.set("state", Json::string("succeeded"));
+            result.set("weekly", week);
+            if let Some(short) = five { result.set("five_hour", short); }
+        } else { result.set("state", Json::string("failed")); }
+    }
+    result
+}

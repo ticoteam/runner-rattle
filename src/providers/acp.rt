@@ -19,6 +19,9 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
 
 fn connect(h: &mut Host, out: &mut Vec<Json>) {
     let mut params = obj(vec![("cwd", s(h.config.get("cwd").text())), ("mcpServers", Json::List(Vec::new()))]);
+    if !h.config.get("skills_dir").text().is_empty() {
+        params.set("additionalDirectories", Json::List(vec![h.config.get("skills_dir").clone()]));
+    }
     if h.session.is_empty() {
         h.call(out, "session/new", params);
         return;

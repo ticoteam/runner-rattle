@@ -34,19 +34,26 @@ pub fn key(a: &Json) -> String {
 }
 
 pub fn reusable(a: &Json) -> bool {
+    if personal(a) && owner(a).is_empty() { return false; }
     !relationship(a) && !page(a) && !yes(a.get("fresh_session")) &&
         !yes(a.get("fork_thread")) && !yes(a.get("fallback_side")) &&
         !(yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty())
 }
 
+fn personal(a: &Json) -> bool {
+    a.get("personal").flag() || text(a.get("conversation"), "scope") == "personal"
+}
+
+fn owner(a: &Json) -> &str {
+    let room = a.get("conversation");
+    present(text(room, "owner_actor"), present(text(a, "principal"), text(room, "id")))
+}
+
 // Length-independent tuple encoding prevents a colon in an id from
 // overlapping the following key. No claim string ever enters the filename.
 pub fn scope(a: &Json, logical: &str) -> String {
-    let c = a.get("conversation");
     let cfg = a.get("config");
-    let room = if text(c, "scope") == "personal" {
-        present(text(c, "owner_actor"), present(text(a, "principal"), text(c, "id")))
-    } else { "" };
+    let room = if personal(a) { owner(a) } else { "" };
     let side = if logical.starts_with("task:") && yes(cfg.get("task_model_fallback")) {
         text(cfg, "model")
     } else { "" };

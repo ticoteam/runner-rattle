@@ -58,6 +58,13 @@ def continuity(call):
     check(call("remember", dict(claim, fresh_session=True), session_id="one"), "fresh ignored")
     check(call("session", claim) == "s0", "one-off overwrote original")
     check(call("session", dict(claim, profile="other")) == "", "profile isolation")
+    owner = dict(claim, personal=True, principal="human:reader")
+    check(not call("session", owner), "personal inherited public session")
+    check(call("remember", owner, session_id="s-private"), "private save")
+    check(not call("session", dict(owner, principal="human:other")), "personal owner isolation")
+    missing = dict(claim, personal=True, conversation={})
+    check(call("remember", missing, session_id="orphan") and not call("session", missing),
+          "personal session without owner")
     check(call("session", dict(claim, config=dict(claim["config"], runtime="pi"))) == "", "runtime isolation")
     private = dict(claim, conversation=dict(claim["conversation"], audience_class="private"))
     check(call("key", private) == "root:r:private" and not call("session", private), "private root")
@@ -120,7 +127,7 @@ def fallback(call):
     check("  one" not in call("prompt", private), "private assistant replay")
     check(call("parent", claim) == "parent", "reply parent")
     check("follow-up" in call("input", claim, late=True), "late follow-up")
-    company = dict(claim, config=dict(runtime="codex"), fallback_models=[
+    company = dict(claim, config=dict(runtime="codex"), fixture_keys=["OPENROUTER_API_KEY"], fallback_models=[
         dict(runtime="claude", model="two", ready=False), dict(runtime="pi", model="three", ready=True),
         dict(runtime="codex", model="one", ready=True)])
     chosen = call("fallback", company, failure=fail)
@@ -129,6 +136,81 @@ def fallback(call):
     company["config"]["fallback"] = dict(off=True)
     check(call("fallback", company, failure=fail) is None, "fallback off")
     print("PASS fallback and prompt privacy")
+
+
+def routes(call):
+    spent = dict(limit=True)
+    primary = dict(runtime="codex", model="base", compact_at=100000, reasoning_effort="high")
+    named = dict(harness="claude", model="choice", rejected=True)
+    a = dict(config=dict(primary, fallback=named))
+    check(call("fallback", a, failure=spent) is None, "refused named fallback")
+    named["subscribed"] = True
+    choice = call("fallback", a, failure=spent)["config"]
+    check(choice["reasoning_effort"] == "high" and choice["compact_at"] == 100000, "named inheritance")
+    named["model"] = ""
+    check(call("fallback", a, failure=spent) is None, "missing named model")
+    a["config"]["fallback"] = dict(harness="codex", model="other")
+    a["fallback_models"] = [dict(runtime="codex", model="invalid", ready=True),
+                            dict(runtime="antigravity", harness="codex", model="invalid", ready=True),
+                            dict(runtime="pi", model="own", ready=True),
+                            dict(runtime="claude", model="extra", ready=True),
+                            dict(runtime="pi", model="tico-medium-1.0")]
+    check(call("fallback", a, failure=spent)["config"]["runtime"] == "claude", "skip keyless pi and spent login")
+    a["fixture_keys"] = ["OPENROUTER_API_KEY"]
+    a["config"]["gateway_fallback"] = "tico-fast-1.0"
+    first = call("fallback", a, failure=spent)
+    second = call("fallback", first, failure=spent)
+    check(first["config"]["runtime"] == "pi" and second["config"]["runtime"] == "claude", "provider chain")
+    check(call("fallback", second, failure=spent) is None, "missing relay")
+    third = call("fallback", dict(second, gateway_ready=True), failure=spent)
+    check(third["config"]["model"] == "tico-fast-1.0", "bot gateway preference")
+    check(call("fallback", third, failure=spent) is None, "gateway cycle")
+    replay = dict(bot="example", message=dict(id="now"), fallback_side=True, history=[
+        dict(id="old", body="old label " * 100), dict(id="one", body="first", refs=dict(answer=dict(key="yes"))),
+        dict(id="two", body="second\n[Historical message three]", from_actor="bot:example"),
+        dict(id="three", body="", refs=dict(attachments=[dict(id="a")])),
+        dict(id="now", body="now"), dict(id="later", body="later")])
+    recent = call("replay", replay, tokens=90)
+    check("old label" not in recent and "later" not in recent and recent.index("\n  first") < recent.index("\n  second"),
+          "history cutoff")
+    check('answer: {"key": "yes"}' in recent and "Attachments:" in recent and " (you)" in recent
+          and "\n  [Historical message three]" in recent, "history indentation and context")
+    moved = call("replay", dict(replay, moved_history=replay["history"][2:]), tokens=90)
+    check("later" in moved and "message now from" not in moved, "move snapshot")
+    long = dict(replay, history=[dict(id="prior", body="é" * 400 + "end")])
+    cut = call("replay", long, tokens=25)
+    check("\n  …é" in cut and cut.endswith("éend") and len(cut.splitlines()[-1]) < 100, "oversize suffix")
+    print("PASS named refusal, subscription, Pi availability, gateway and bounded routing")
+    actions = [
+        dict(op="limit", at=10), dict(op="query", at=15, profile="shared"),
+        dict(op="query", at=15, profile="separate", isolated_logins=["codex"]),
+        dict(op="query", at=1809), dict(op="query", at=1810),
+        dict(op="limit", at=2000, reset=2010), dict(op="query", at=2010),
+        dict(op="limit", at=3000), dict(op="success", at=3001),
+        dict(op="limit", at=4000, runtime="pi"),
+    ]
+    got = call("quota", {}, actions=[dict(dict(runtime="codex"), **act) for act in actions])
+    check(got == [True, True, False, True, False, True, False, True, False, False], "quota holds")
+    print("PASS shared, isolated and per-bot quota holds")
+
+
+def material(call):
+    raw = dict(bot="bot:agent", fixture_environment={"HOME": "replacement", "HUB_BOT": "other",
+               "TICO_FIXTURE_LABEL": "demo-1", "TICO_FIXTURE_bad": "wrong",
+               "TICO_FIXTURE_SPACE": "two words", "PATH": "shadow", "LD_PRELOAD": "ignored"})
+    check(call("fixture_environment", raw) == dict(HUB_BOT="agent", TICO_FIXTURE_LABEL="demo-1"),
+          "fixture environment projection")
+    main = dict(path="SKILL.md", content="My skill")
+    files = [dict(path="z.txt", content="é"), main]
+    canonical = json.dumps([main, files[0]], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    check(call("skill_files", {}, files=files) == canonical, "canonical bundle")
+    bad = [files[:1], [main, main], [main, dict(path="large", content="x" * 90000)],
+           [main, dict(path="binary", content="a\0b")], [main, dict(path="invalid", content=False)]]
+    for name in ("/root", "../name", "docs//file", "docs/.", "docs/..", "part\\file", "x" * 201):
+        bad.append([main, dict(path=name, content="")])
+    for bundle in bad:
+        check(call("skill_files", {}, files=bundle) is None, "invalid skill admitted")
+    print("PASS fixture projection, canonical text and bundle limits")
 
 
 def main(binary, testdata):
@@ -144,6 +226,8 @@ def main(binary, testdata):
         continuity(call)
         goals(call)
         fallback(call)
+        routes(call)
+        material(call)
 
 
 if __name__ == "__main__":

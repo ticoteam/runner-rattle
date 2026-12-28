@@ -1,0 +1,182 @@
+"""No account, provider, login home or model subscription outside the fixture."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+assert __debug__
+binary = Path(sys.argv[1]).resolve()
+supervisor = Path(__file__).resolve().parents[2] / "supervisor.py"
+epoch = 1_704_067_200
+account = dict(verified=True, synthetic=True, account=dict(
+    type="chatgpt", email="fixture@example.test", planType="Test Pro", ignored="omit-this"))
+week = dict(windowDurationMins=10080, usedPercent=90.5, resetsAt=epoch + 86400)
+usage = dict(verified=True, synthetic=True, rateLimits=dict(
+    primary=week, secondary=dict(week, windowDurationMins=300, usedPercent=100)))
+config = dict(synthetic_accounts=True, fixture_epoch_s=epoch,
+              runtimes=dict(codex=dict(installed=True, profiles=dict(demo=dict(authenticated="missing")))))
+login = dict(synthetic=True, runtime="codex", profile="demo", id="fixture", kind="switch")
+tick = {"op": "tick"}
+
+
+def run(*events):
+    text = json.dumps(dict(config=config, events=events)) + "\n"
+    proc = subprocess.run([binary, "--accounts"], input=text, text=True, capture_output=True,
+                          timeout=12, check=True)
+    assert "omit-this" not in proc.stdout
+    return json.loads(proc.stdout)["states"]
+
+
+def answer(tag, data, status=200, child="svc-auth-poll"):
+    return dict(op="answer", id=child, tag=tag, body=data, status=status)
+
+
+def identity():
+    rows = run(dict(account, op="account", runtime="codex"),
+               dict(op="account", runtime="claude", synthetic=True, loggedIn=True,
+                    authMethod="api-key", email="fixture@example.invalid", subscriptionType="Team",
+                    orgName="x" * 48),
+               dict(op="account", runtime="claude", synthetic=True, loggedIn=False),
+               dict(usage, op="weekly"),
+               dict(usage, op="weekly", rateLimits=dict(primary=week, secondary=week)),
+               dict(usage, op="weekly", rateLimits=dict(primary=dict(week, usedPercent=101))))
+    account_row, other, absent, limits, ambiguous, failed = (row["actions"][0] for row in rows)
+    assert account_row == dict(kind="subscription", email="fixture@example.test", plan="Test Pro")
+    assert other == dict(kind="api_key", email="fixture@example.invalid", plan="Team")
+    assert absent is None
+    assert limits["weekly"]["resets_at"] == "2024-01-02T00:00:00+00:00"
+    assert limits["five_hour"]["status"] == "rejected"
+    assert ambiguous["state"] == "unavailable" and failed["state"] == "failed"
+
+
+def session():
+    child = "svc-auth-1"
+    opening = [tick, answer("logins", dict(logins=[login])), tick]
+    finish = [dict(op="in", id=child, line=json.dumps(account)), dict(op="exit", id=child, code=0), tick]
+    ready = [*opening, *finish]
+    rows = run(*ready, answer("result", dict(state="finishing"), child=child), tick,
+               answer("result", {}, 503, child), dict(tick, at_ms=1999), dict(tick, at_ms=2000))
+    assert rows[2]["actions"][0]["args"] == ["switch", "codex", "demo"]
+    assert rows[5]["actions"][0]["body"]["state"] == "finishing"
+    assert not rows[5]["profiles"][0]["runtimes"]["codex"]["signed_in"]
+    assert rows[7]["profiles"][0]["runtimes"]["codex"]["signed_in"]
+    assert rows[7]["actions"][0]["body"]["state"] == "done"
+    assert not rows[9]["actions"] and rows[10]["actions"][-1] == rows[7]["actions"][0]
+    denied = run(*ready, answer("result", dict(state="cancelled"), child=child), tick)
+    assert not denied[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
+    cancel = run(*opening, answer("logins", dict(logins=[])), tick)
+    assert cancel[-1]["actions"][0]["signal"] == "KILL"
+    failure = run(*opening, dict(op="exit", id=child, code=0), tick)
+    assert failure[-1]["actions"][0]["body"]["state"] == "failed"
+    limited = run(tick, answer("refresh", dict(refreshes=[login])), tick, dict(tick, at_ms=15_000))
+    assert any(a.get("signal") == "KILL" for a in limited[-1]["actions"])
+
+
+def plans():
+    spec = dict(synthetic=True, runtime="codex", kind="codex_login", id="fixture", revision=4)
+    first = dict(op="start", id="a", synthetic_subscription=spec)
+    second = dict(first, id="b")
+    states = run(first, second, dict(op="rotate", id="fixture", revision=5),
+                 dict(op="rotate", id="fixture", revision=3), dict(first, id="stale"),
+                 dict(op="end", id="a"), dict(op="end", id="b", park=True),
+                 dict(tick, at_ms=119999), dict(tick, at_ms=120000),
+                 dict(first, synthetic_subscription=dict(spec, runtime="claude", kind="claude_token")))
+    assert states[0]["actions"][0]["binding"] == ":subscription:fixture"
+    assert len(states[1]["live"]) == 1 and states[2]["actions"] == [True]
+    assert states[3]["actions"] == [False] and not states[4]["actions"][0]["ok"]
+    assert states[7]["live"] == [dict(subscription="fixture", revision=5)]
+    assert not states[8]["live"] and states[9]["actions"][0]["binding"] == ":subscriptions"
+    child = "svc-auth-1"
+    states = run(tick, answer("logins", dict(logins=[dict(login, kind="sign_in")])), tick,
+                 dict(op="forget", profile="demo", runtime="codex"),
+                 dict(op="in", id=child, line=json.dumps(account)), dict(op="exit", id=child, code=0), tick)
+    assert states[-1]["actions"][0]["body"]["state"] == "failed"
+    assert not states[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
+
+
+done = threading.Event()
+frames = []
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data):
+        payload = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        if self.path.endswith("/runner-logins"):
+            self.reply({"logins": [login]})
+        elif self.path.endswith("/runner-subscription-refreshes"):
+            self.reply({"refreshes": [dict(login, id="read", profile="other")]})
+        else:
+            self.reply([])
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        frames.append((self.path, data))
+        if self.path.endswith("/runner-logins/fixture/report"):
+            self.reply({"state": data["state"]})
+        elif self.path.endswith("/runner-claude-logins"):
+            self.reply({"usage": [dict(id="usage", subscription="plan", provider="codex", synthetic=True)]})
+        else:
+            self.reply({})
+        if self.path.endswith("/runners/heartbeat"):
+            if any(row["name"] == "demo" and row["runtimes"]["codex"]["signed_in"]
+                   for row in data.get("profiles", [])):
+                done.set()
+
+
+def exercise(root):
+    (root / "fake").mkdir()
+    (root / "profiles" / "demo").mkdir(parents=True)
+    (root / "fake" / "login.py").write_text(
+        "import sys, json\n"
+        "assert len(sys.argv) == 4 and sys.argv[2] == 'codex'\n"
+        f"print(json.dumps({usage!r} if sys.argv[1] in ('usage', 'refresh') else {account!r}))\n")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
+        thread = threading.Thread(target=hub.serve_forever, daemon=True)
+        thread.start()
+        settings = dict(config, runner_id="sim", projects_dir="bots", url=f"http://127.0.0.1:{hub.server_port}",
+                        profiles=dict(demo=dict(dir="profiles/demo")), default_profile="demo")
+        (root / "runner.json").write_text(json.dumps(settings))
+        cmd = [sys.executable, supervisor, "--root", root, "--binary", binary]
+        output = subprocess.run([*cmd, "profile", "login", "demo", "codex"], text=True,
+                                capture_output=True, timeout=12, check=True)
+        assert json.loads(output.stdout)["signed_in"] and "omit-this" not in output.stdout
+        runner = subprocess.Popen([*cmd, "run"], stdout=subprocess.DEVNULL)
+        try:
+            assert done.wait(10)
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                reports = [data for path, data in frames if path.endswith("/report") or path.endswith("/usage")]
+                if len(reports) >= 4:
+                    break
+                time.sleep(0.05)
+            assert [r["state"] for r in reports if "lines" in r] == ["finishing", "done"]
+            assert any(r.get("weekly", {}).get("used_percent") == 90.5 for r in reports)
+            assert any(r.get("seven_day", {}).get("used_percent") == 90.5 for r in reports)
+            assert "omit-this" not in json.dumps(frames)
+        finally:
+            runner.terminate()
+            runner.wait(timeout=10)
+            hub.shutdown()
+            thread.join(timeout=5)
+        assert runner.returncode == 0
+
+
+identity()
+session()
+plans()
+with tempfile.TemporaryDirectory(prefix="runner-rattle-accounts-", dir="/tmp") as tmp:
+    exercise(Path(tmp))
+print("Account labels, weekly windows, switch confirmation, cancellation, CLI and loopback reports passed")

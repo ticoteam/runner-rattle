@@ -1,0 +1,248 @@
+// Synthetic account relay. Only a fixture can opt into the service, and a
+// successful child exit still requires an explicit verified status frame.
+mod report;
+mod plans;
+mod work;
+pub use plans::binding;
+use crate::{json::Json, process};
+use report::{label, runtime};
+use work::Work;
+
+fn object(value: &Json) -> Json {
+    if matches!(value, Json::Object(_)) { value.clone() } else { Json::new() }
+}
+
+fn http(id: &str, tag: &str, path: &str, body: Json) -> Json {
+    let mut action = Json::op("http");
+    action.set("id", Json::string(id));
+    action.set("tag", Json::string(tag));
+    action.set("path", Json::string(path));
+    action.set("body", body);
+    action
+}
+
+fn child(id: &str, op: &str, kind: &str, name: &str) -> Json {
+    let mut action = Json::op("spawn");
+    action.set("id", Json::string(id));
+    action.set("provider", Json::string("login"));
+    action.set("cwd", Json::string("."));
+    action.set("args", Json::List(vec![Json::string(op), Json::string(kind), Json::string(name)]));
+    action
+}
+
+fn kill(id: &str) -> Json {
+    let mut action = Json::op("signal");
+    action.set("id", Json::string(id));
+    action.set("signal", Json::string("KILL"));
+    action
+}
+
+pub fn cli(config: &mut Json, kind: &str, name: &str, op: &str) -> Result<Json, String> {
+    if !config.get("synthetic_accounts").flag() || !runtime(kind) || !label(name) ||
+        !config.get("profiles").has(name) || config.get("profiles").get(name).get("share_operator").flag()
+        || !matches!(op, "login" | "sign_out") {
+        return Err("unsupported account fixture".to_string());
+    }
+    let mut start = child("login", op, kind, name);
+    start.set("cwd", config.get("profiles").get(name).get("dir").clone());
+    process::exchange(&start)?;
+    let mut verified = false;
+    let mut account = Json::Null;
+    for _ in 0..100 {
+        let batch = process::poll(100)?;
+        for item in batch.get("events").list() {
+            if item.get("id").text() != "login" { continue; }
+            if item.get("op").text() == "in" {
+                let answer = Json::parse(item.get("line").text()).unwrap_or(Json::Null);
+                verified = answer.get("synthetic").flag() && answer.get("verified").flag();
+                account = report::account(kind, &answer);
+            } else if item.get("op").text() == "exit" {
+                if item.get("code").stringify() != "0" || !verified {
+                    return Err("account fixture did not verify".to_string());
+                }
+                let mut out = Json::new();
+                out.set("runtime", Json::string(kind));
+                out.set("profile", Json::string(name));
+                out.set("signed_in", Json::Flag(op == "login"));
+                if op == "login" && !matches!(account, Json::Null) { out.set("account", account); }
+                return Ok(out);
+            }
+        }
+    }
+    let _ = process::exchange(&kill("login"));
+    Err("account fixture timeout".to_string())
+}
+
+struct Entry {
+    profile: String,
+    runtime: String,
+    generation: u64,
+    signed: bool,
+    account: Json,
+    usage: Json,
+    rejected_until: u64,
+}
+
+impl Entry {
+    fn project(&self, now: u64) -> Json {
+        let mut status = Json::new();
+        let signed = self.signed && now >= self.rejected_until;
+        status.set("signed_in", Json::Flag(signed));
+        let state = if now < self.rejected_until { "rejected" } else if self.signed { "ready" } else { "missing" };
+        status.set("authenticated", Json::string(state));
+        if signed {
+            if !matches!(self.account, Json::Null) { status.set("account", self.account.clone()); }
+            for field in ["weekly", "five_hour"] {
+                if self.usage.has(field) { status.set(field, self.usage.get(field).clone()); }
+            }
+        }
+        status
+    }
+}
+
+#[derive(Default)]
+pub struct Accounts {
+    enabled: bool,
+    now: u64,
+    epoch: u64,
+    changed: bool,
+    rows: Vec<Entry>,
+    serial: u64,
+    jobs: Vec<Work>,
+    due: [u64; 3],
+    pending: [bool; 3],
+    pub plans: plans::Plans,
+}
+
+impl Accounts {
+    fn ensure(&mut self, kind: &str, name: &str) -> usize {
+        if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
+        self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0,
+            signed: false, account: Json::Null, usage: Json::Null, rejected_until: 0 });
+        self.rows.len() - 1
+    }
+
+    pub fn initialize(&mut self, config: &Json) {
+        if self.enabled || !config.get("synthetic_accounts").flag() { return; }
+        self.enabled = true;
+        self.epoch = config.get("fixture_epoch_s").number();
+        for (kind, probe) in config.get("runtimes").fields() {
+            if !runtime(kind) { continue; }
+            self.observe(kind, "", probe);
+            for (name, fixture) in probe.get("profiles").fields() {
+                if label(name) { self.observe(kind, name, fixture); }
+            }
+        }
+    }
+
+    fn observe(&mut self, kind: &str, name: &str, fixture: &Json) {
+        let i = self.ensure(kind, name);
+        let row = &mut self.rows[i];
+        row.signed = fixture.get("authenticated").text() == "ready" || fixture.get("verified").flag();
+        row.account = report::account(kind, fixture);
+        row.usage = report::windows(fixture, self.epoch.saturating_add(self.now / 1000));
+        self.changed = true;
+    }
+
+    pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+    pub fn start(&mut self, attempt: &Json) {
+        if self.enabled { self.plans.acquire(attempt); }
+    }
+    pub fn hint(&mut self, key: &str) {
+        match key {
+            "logins" => self.due[0] = 0,
+            "refresh" => self.due[1] = 0,
+            "claude_logins" => self.due[2] = 0,
+            "keys" => self.changed |= self.enabled,
+            _ => {}
+        }
+    }
+
+    pub fn project(&mut self, config: &mut Json, now: u64) {
+        self.initialize(config);
+        if !self.enabled { return; }
+        let mut runtimes = object(config.get("runtimes"));
+        let mut profiles = Json::new();
+        for row in &self.rows {
+            let mut global = object(runtimes.get(&row.runtime));
+            let mut values = row.project(now);
+            if row.profile.is_empty() {
+                for field in ["account", "weekly", "five_hour", "authenticated"] { global.remove(field); }
+                for (key, value) in values.fields() { global.set(key, value.clone()); }
+            } else {
+                let mut group = object(global.get("profiles"));
+                group.set(&row.profile, values.clone());
+                global.set("profiles", group);
+                let mut view = object(profiles.get(&row.profile));
+                values.remove("authenticated");
+                view.set(&row.runtime, values);
+                profiles.set(&row.profile, view);
+            }
+            runtimes.set(&row.runtime, global);
+        }
+        let mut result = Vec::new();
+        for (name, view) in profiles.fields() {
+            let mut row = Json::new();
+            row.set("name", Json::string(name));
+            row.set("runtimes", view.clone());
+            result.push(row);
+        }
+        config.set("runtimes", runtimes);
+        config.set("account_profiles", Json::List(result));
+    }
+
+    pub fn busy(&self) -> bool { self.jobs.iter().any(|w| !w.finished()) }
+    pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        for row in &self.jobs { if row.live() { actions.push(kill(&row.id)); } }
+    }
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut config = input.get("config").clone();
+    let mut accounts = Accounts::default();
+    accounts.initialize(&config);
+    let mut states = Vec::new();
+    for event in input.get("events").list() {
+        let mut actions = Vec::new();
+        let now = accounts.now.max(event.get("at_ms").number());
+        accounts.now = now;
+        accounts.plans.sweep(now);
+        match event.get("op").text() {
+            "tick" => accounts.tick(&config, now, false, &mut actions),
+            "hint" => accounts.hint(event.get("channel").text()),
+            "shutdown" => accounts.shutdown(&mut actions),
+            "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
+            "account" => actions.push(report::account(event.get("runtime").text(), event)),
+            "start" if accounts.enabled => {
+                let mut result = Json::new();
+                result.set("ok", Json::Flag(accounts.plans.acquire(event)));
+                result.set("binding", Json::Text(binding(event)));
+                actions.push(result);
+            }
+            "end" => accounts.plans.release(event.get("id").text(), event.get("park").flag(), now),
+            "rotate" => actions.push(Json::Flag(accounts.plans.rotate(event.get("id").text(), event.get("revision").number()))),
+            "reject" | "forget" | "replace" if accounts.enabled && runtime(event.get("runtime").text()) => {
+                let index = accounts.ensure(event.get("runtime").text(), event.get("profile").text());
+                let entry = &mut accounts.rows[index];
+                entry.generation += 1;
+                entry.rejected_until = if event.get("op").text() == "reject" { now.saturating_add(300_000) } else { 0 };
+                if event.get("op").text() == "forget" {
+                    entry.account = Json::Null;
+                    entry.usage = Json::Null;
+                    entry.signed = false;
+                }
+            }
+            _ => accounts.event(event, now),
+        }
+        accounts.project(&mut config, now);
+        let mut row = Json::new();
+        row.set("profiles", config.get("account_profiles").clone());
+        row.set("actions", Json::List(actions));
+        row.set("live", accounts.plans.report());
+        row.set("busy", Json::Flag(accounts.busy()));
+        states.push(row);
+    }
+    let mut result = Json::new();
+    result.set("states", Json::List(states));
+    result
+}

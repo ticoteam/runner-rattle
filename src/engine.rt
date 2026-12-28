@@ -4,6 +4,7 @@ mod worker;
 mod inputs;
 mod goals;
 mod voice;
+mod material;
 mod negotiation;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
@@ -96,6 +97,9 @@ impl Engine {
         for name in ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions"] {
             if report.has(name) { body.set(name, report.get(name).clone()); }
         }
+        if self.config.has("account_profiles") {
+            body.set("profiles", self.config.get("account_profiles").clone());
+        }
         body.set("readiness", services::readiness(&self.config, &self.assignments));
         body.set("compute_running", self.services.running());
         self.lifecycle.update_fields(&mut body);
@@ -176,6 +180,7 @@ impl Engine {
         }
         let thread = attempt.get("thread_id").text();
         let keep = self.config.get("keep_warm").flag() && !thread.is_empty()
+            && !attempt.get("company_skills").flag()
             && crate::events::voice_call(&attempt).is_empty()
             && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
             && !attempt.get("lane").text().starts_with("entity:")
@@ -183,6 +188,10 @@ impl Engine {
             && !attempt.get("config").get("stateless").flag();
         if keep { reg.set("thread", Json::string(thread)); }
         let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
+            attempt.get("fixture_environment").clone(),
+            attempt.get("synthetic_lease").clone(),
+            Json::Text(crate::accounts::binding(&attempt)),
+            attempt.get("synthetic_subscription").get("revision").clone(),
             attempt.get("config").clone(), Json::Text(crate::turn::key(&attempt)),
             attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
             attempt.get("bot_session_epoch").clone(),
@@ -190,6 +199,7 @@ impl Engine {
         reg.set("inputs", Json::Text(identity.stringify()));
         if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("lease refused".to_string()); }
         let mut w = Worker::new(attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        self.services.account_start(&w.attempt);
         w.keep = keep;
         w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
         w.claimed = now;
@@ -312,6 +322,10 @@ impl Engine {
         if !self.stopping {
             self.lifecycle.poll_update(&self.hub, now);
             self.events.poll(now);
+            if self.services.account_changed() { self.beat = now; }
+            for key in ["logins", "refresh", "claude_logins", "keys"] {
+                if self.events.take(key) { self.services.account_hint(key); }
+            }
             self.services.pushed(self.events.pushed());
             if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
                 self.services.refresh(&mut self.config, &self.assignments, now) {
@@ -364,8 +378,11 @@ impl Engine {
                 if w.started && !w.completion.has("outcome") {
                     w.tick(now)?;
                 }
-                let permitted = !s.get("lost").flag() && !s.get("stopped").flag() &&
-                    !self.stopping && !state.get("draining").flag();
+                let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
+                    self.stopping, state.get("draining").flag());
+                if !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
+                    w.poll_material(&self.hub, now);
+                }
                 let call_id = crate::events::voice_call(&w.attempt);
                 let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);
                 let interval = self.events.interval(&w.aid, call_id);
@@ -383,6 +400,7 @@ impl Engine {
                     let park = w.keep && !w.voice.enabled() && !w.exited && !s.get("lost").flag() && !self.stopping &&
                         !state.get("draining").flag() && w.completion.get("outcome").text() == "completed";
                     let finished = w.finish(now, park)?;
+                    self.services.account_end(&w.aid, park, now);
                     self.lifecycle.apply(&finished);
                     if park {
                         self.parked.push(Parked {
@@ -449,7 +467,7 @@ impl Engine {
 }
 
 fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64) {
-    if !w.goal.ready() { return; }
+    if !w.goal.ready() || !w.material.ready() { return; }
     let aid = w.aid.as_str();
     if !w.started && now >= w.next_start &&
         !queue.iter().any(|r| r.aid == aid && matches!(r.purpose, "place" | "started")) {

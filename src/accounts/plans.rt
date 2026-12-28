@@ -1,0 +1,89 @@
+// A plan is an opaque test label and a monotonically increasing revision.
+// No credential fields, environment mutations or real homes are involved.
+use super::{Json, label};
+
+fn valid(spec: &Json) -> bool {
+    spec.get("synthetic").flag() && !spec.has("value") && label(spec.get("id").text()) &&
+        matches!((spec.get("runtime").text(), spec.get("kind").text()),
+            ("codex", "codex_login" | "codex_key") | ("claude", "claude_token" | "claude_login" | "claude_key") |
+            ("antigravity", "antigravity_login"))
+}
+
+pub fn binding(attempt: &Json) -> String {
+    let spec = attempt.get("synthetic_subscription");
+    if !valid(spec) { return String::new(); }
+    if spec.get("runtime").text() == "codex" { format!(":subscription:{}", spec.get("id").text()) }
+    else { ":subscriptions".to_string() }
+}
+
+struct Holder {
+    aid: String,
+    id: String,
+    kind: String,
+    revision: u64,
+    expiry: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Plans {
+    rows: Vec<Holder>,
+}
+
+impl Plans {
+    pub fn acquire(&mut self, attempt: &Json) -> bool {
+        let spec = attempt.get("synthetic_subscription");
+        let aid = attempt.get("id").text();
+        let id = spec.get("id").text();
+        let kind = spec.get("kind").text();
+        if !label(aid) || !valid(spec) || self.rows.iter().any(|r| r.id == id && r.kind != kind) {
+            return false;
+        }
+        let revision = spec.get("revision").number();
+        if self.rows.iter().any(|r| r.id == id && r.revision > revision) { return false; }
+        self.rows.retain(|r| r.aid != aid);
+        self.rotate(id, revision);
+        self.rows.push(Holder { aid: aid.to_string(), id: id.to_string(), kind: kind.to_string(), revision, expiry: None });
+        true
+    }
+
+    pub fn rotate(&mut self, id: &str, revision: u64) -> bool {
+        let mut moved = false;
+        for row in &mut self.rows {
+            if row.id == id && revision > row.revision {
+                row.revision = revision;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    pub fn release(&mut self, aid: &str, park: bool, now: u64) {
+        if park {
+            if let Some(held) = self.rows.iter_mut().find(|r| r.aid == aid) {
+                if matches!(held.kind.as_str(), "codex_login" | "claude_login" | "antigravity_login") {
+                    held.expiry = Some(now.saturating_add(120_000));
+                    return;
+                }
+            }
+        }
+        self.rows.retain(|r| r.aid != aid);
+    }
+
+    pub fn sweep(&mut self, now: u64) {
+        self.rows.retain(|r| !r.expiry.is_some_and(|at| now >= at));
+    }
+
+    pub fn report(&self) -> Json {
+        let mut result = Vec::new();
+        let mut seen = Vec::new();
+        for row in &self.rows {
+            if seen.contains(&row.id) || !matches!(row.kind.as_str(), "codex_login" | "claude_login") { continue; }
+            seen.push(row.id.clone());
+            let mut item = Json::new();
+            item.set("subscription", Json::string(&row.id));
+            item.set("revision", Json::uint(row.revision));
+            result.push(item);
+        }
+        Json::List(result)
+    }
+}

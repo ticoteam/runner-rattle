@@ -1,0 +1,68 @@
+// Local repository fixtures. A repository address is display data only.
+// The only Git inputs for mutation are owned relative fixture paths.
+mod names;
+mod groups;
+mod safety;
+mod sync;
+use crate::json::Json;
+use crate::process;
+use std::fs;
+pub use safety::guard;
+
+type R<T> = Result<T, String>;
+
+fn git(root: &str, args: &[&str]) -> R<String> {
+    process::git(root, args.iter().map(|s| s.to_string()).collect())
+}
+
+fn result(value: R<Json>) -> Json {
+    match value {
+        Ok(row) => row,
+        Err(error) => {
+            let mut row = Json::new();
+            row.set("error", Json::Text(error));
+            row
+        }
+    }
+}
+
+pub fn request(req: &Json) -> Json {
+    result(match req.get("op").text() {
+        "name" => names::describe(req),
+        "groups" => groups::scan(req),
+        _ => Err("unknown repository policy".to_string()),
+    })
+}
+
+pub fn fixture() -> Json {
+    result(run_fixture())
+}
+
+fn run_fixture() -> R<Json> {
+    let root = fs::canonicalize(".").map_err(|_| "missing test root".to_string())?;
+    if root.parent() != Some(std::path::Path::new("/tmp"))
+        || !root.file_name().and_then(|name| name.to_str()).unwrap_or("").starts_with("runner-rattle-") {
+        return Err("expected disposable runner root".to_string());
+    }
+    let text = safety::read("repository-fixture.json")?;
+    let input = Json::parse(&text).ok_or("invalid repository fixture".to_string())?;
+    if !safety::exists("repository-fixture")? {
+        return Err("missing repository fixture".to_string());
+    }
+    match input.get("op").text() {
+        "sync" | "inspect" => sync::run(&input),
+        "probe" => {
+            let relative = input.get("candidate").text();
+            if !relative.split('/').all(names::component) {
+                return Err("invalid candidate path".to_string());
+            }
+            let root = format!("repository-fixture/{relative}");
+            safety::outside(&root, "repository-fixture/protected")?;
+            let _held = guard(&root)?;
+            let mut row = Json::new();
+            row.set("safe", Json::Flag(true));
+            Ok(row)
+        }
+        _ => Err("unknown local repository operation".to_string()),
+    }
+}

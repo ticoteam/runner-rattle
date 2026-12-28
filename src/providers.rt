@@ -143,6 +143,9 @@ impl Host {
         self.closing = false;
         self.rpc = 0;
         let mut action = obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]);
+        if !self.config.get("fixture_env").fields().is_empty() {
+            action.set("env", self.config.get("fixture_env").clone());
+        }
         if self.provider == "pi" {
             let settings = mcp::settings(self);
             if !settings.fields().is_empty() { action.set("mcp", obj(vec![("mcpServers", settings)])); }

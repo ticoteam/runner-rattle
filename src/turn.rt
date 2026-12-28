@@ -4,6 +4,9 @@ use crate::json::Json;
 mod context;
 pub mod continuity;
 pub mod goals;
+pub mod skills;
+pub mod quota;
+pub mod environment;
 pub mod voice;
 mod labels;
 pub mod sessions;
@@ -44,7 +47,7 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     let runtime = present(text(row, "runtime"), text(row, "harness")).trim();
     let mut model = text(row, "model").trim();
     if !matches!(runtime, "pi" | "codex" | "claude" | "antigravity") ||
-        model.is_empty() || present(text(row, "harness"), runtime) != runtime { return None; }
+        model.is_empty() || present(text(row, "harness"), runtime).trim() != runtime { return None; }
     if row.get("rejected").flag() && !row.get("subscribed").flag() { return None; }
     let primary = slot(text(c, "runtime"), text(c, "model"));
     let place = slot(runtime, model);
@@ -55,7 +58,11 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
             if !a.get("gateway_ready").flag() { return None; }
             let pick = text(c, "gateway_fallback");
             if pick.starts_with("tico-") { model = pick; }
-        } else if !(row.get("ready").flag() || contains(a.get("ready_runtimes"), runtime)) { return None; }
+        } else {
+            if runtime == text(c, "runtime") || quota::held(a, runtime) { return None; }
+            if !(row.get("ready").flag() || contains(a.get("ready_runtimes"), runtime)) { return None; }
+            if runtime == "pi" && !contains(a.get("fixture_keys"), "OPENROUTER_API_KEY") { return None; }
+        }
     }
     let mut next = a.clone();
     let mut config = c.clone();
@@ -65,6 +72,7 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
     let effort = present(text(row, "reasoning_effort"), text(row, "effort"));
     if named && !effort.is_empty() { config.set("reasoning_effort", Json::string(effort)); }
     if named && yes(row.get("compact_at")) { config.set("compact_at", row.get("compact_at").clone()); }
+    if !named { config.remove("fallback"); }
     let mut tried = a.get("fallback_tried").list().to_vec();
     tried.push(Json::string(&primary));
     next.set("fallback_tried", Json::List(tried));
@@ -80,13 +88,18 @@ fn choose(a: &Json, row: &Json, named: bool) -> Option<Json> {
 }
 
 pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
+    let limited = failure.get("limit").flag() || failure.get("limited").flag() ||
+        text(failure, "class") == "usage_limit";
+    if limited && !failure.get("capacity").flag() {
+        quota::settle(attempt, "limit", failure.get("reset_epoch").number());
+    }
     // Never repeat a turn whose tools may already have changed something.
     if yes(failure.get("tools_ran")) || yes(failure.get("uncertain_start")) ||
         yes(attempt.get("paid_by")) || yes(attempt.get("voice_reply")) ||
         yes(attempt.get("continuing")) || yes(attempt.get("native_control")) ||
-        yes(attempt.get("message").get("refs").get("command")) { return None; }
-    let limited = failure.get("limit").flag() || failure.get("limited").flag() ||
-        text(failure, "class") == "usage_limit";
+        yes(attempt.get("message").get("refs").get("command")) ||
+        yes(attempt.get("message").get("refs").get("goal_action")) ||
+        text(attempt.get("chat_goal"), "status") == "active" { return None; }
     let rejected = failure.get("auth_rejected").flag() || text(failure, "code") == "api_error_401";
     if (!limited && !rejected) || attempt.get("fallback_named").flag() { return None; }
     let c = attempt.get("config");
@@ -139,6 +152,13 @@ pub fn request(req: &Json) -> Json {
         "session_status" => continuity::report(a, dir, &session(a, dir)),
         "session_finish" => Json::Flag(continuity::finish(a, dir, req.get("completion"), req.get("revision"))),
         "goal" => goals::request(a, req.get("revision")),
+        "replay" => Json::Text(context::replay(a, req.get("tokens").number() as usize)),
+        "fixture_environment" => environment::projected(a),
+        "quota" => quota::trace(req.get("actions")),
+        "skill_files" => match skills::canonical(req.get("files")) {
+            Some(body) => Json::Text(body),
+            None => Json::Null,
+        },
         "prompt" => Json::string(&prompt(a)),
         "fallback" => fallback(a, req.get("failure")).unwrap_or(Json::Null),
         "input" => Json::string(&input(a.get("message"), req.get("late").flag())),

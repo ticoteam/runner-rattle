@@ -23,9 +23,14 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
     if !h.running {
         let name = model(h.config.get("model").text());
         let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
-        let args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),
+        let mut args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),
             s("--thinking"), s(level), s("--tools"), s("read,bash,edit,write,grep,find,ls,tool_search"),
             s("--session-id"), s(&h.thread), s("--session-dir"), s(h.config.get("home").text()), s("--approve")];
+        let skills = h.config.get("skills_dir").text();
+        if !skills.is_empty() {
+            args.push(s("--skill"));
+            args.push(s(&format!("{skills}/.claude/skills")));
+        }
         h.start(out, args);
     } else if changed {
         send(out, obj(vec![("type", s("set_thinking_level")), ("level", s(level))]));

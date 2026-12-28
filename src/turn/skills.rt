@@ -1,0 +1,161 @@
+//! Validate synthetic skill bundles as UTF-8 data only. Nothing is run.
+use super::*;
+use crate::process::exchange;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+pub fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 80 && name.as_bytes()[0].is_ascii_alphanumeric() &&
+        name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn sha_ok(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn digest(body: &str) -> Option<String> {
+    let mut req = Json::op("sha256");
+    req.set("text", Json::string(body));
+    let reply = exchange(&req).ok()?;
+    let sha = text(&reply, "hex");
+    if sha_ok(sha) { Some(sha.to_string()) } else { None }
+}
+
+pub fn listing(result: &Json) -> Vec<Json> {
+    let mut seen = Vec::new();
+    let mut rows = Vec::new();
+    for item in result.get("skills").list() {
+        let name = text(item, "name");
+        let sha = text(item, "sha256");
+        if name_ok(name) && sha_ok(sha) && !seen.contains(&name) {
+            seen.push(name);
+            let mut spec = Json::new();
+            spec.set("name", Json::string(name));
+            spec.set("sha256", Json::string(sha));
+            rows.push(spec);
+            if rows.len() == 100 { break; }
+        }
+    }
+    rows
+}
+
+pub fn canonical(files: &Json) -> Option<String> {
+    if files.list().len() > 100 { return None; }
+    let mut rows = Vec::new();
+    let mut count = 0;
+    let mut main = false;
+    for file in files.list() {
+        let path = text(file, "path");
+        let Json::Text(body) = file.get("content") else { return None };
+        if path.chars().count() > 200 || path.contains('\\') || path.contains('\0') ||
+            path.split('/').any(|part| matches!(part, "" | "." | "..")) || body.contains('\0') { return None; }
+        count += body.chars().count();
+        if count > 90000 { return None; }
+        main |= path == "SKILL.md";
+        let mut item = Json::new();
+        item.set("content", Json::string(body));
+        item.set("path", Json::string(path));
+        rows.push(item);
+    }
+    if !main { return None; }
+    rows.sort_by(|a, b| text(a, "path").cmp(text(b, "path")));
+    for pair in rows.windows(2) {
+        if text(&pair[0], "path") == text(&pair[1], "path") { return None; }
+    }
+    Some(Json::List(rows).stringify())
+}
+
+pub fn verified(files: &Json, sha: &str) -> Option<String> {
+    let body = canonical(files)?;
+    if digest(&body)?.as_str() == sha { Some(body) } else { None }
+}
+
+pub fn folder(path: &str) -> bool {
+    if fs::create_dir(path).is_ok() { return true; }
+    match fs::symlink_metadata(path) { Ok(meta) => meta.is_dir(), Err(_) => false }
+}
+
+fn read(path: &str) -> Option<String> {
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || info.len() > 800000 { return None; }
+    let mut file = OpenOptions::new().read(true).custom_flags(0x20000).open(path).ok()?;
+    let mut body = String::new();
+    file.read_to_string(&mut body).ok()?;
+    Some(body)
+}
+
+fn create(path: &str, content: &str) -> Option<()> {
+    let mut file = OpenOptions::new().write(true).mode(0o600).create_new(true).open(path).ok()?;
+    file.write_all(content.as_bytes()).ok()?;
+    file.sync_all().ok()
+}
+
+pub fn cached(dir: &str, sha: &str) -> Option<Json> {
+    let cache = format!("{dir}/skill-bundles");
+    if !sha_ok(sha) || !folder(&cache) { return None; }
+    let body = read(&format!("{cache}/{sha}.json"))?;
+    let files = Json::parse(&body)?;
+    verified(&files, sha)?;
+    Some(files)
+}
+
+pub fn cache(dir: &str, sha: &str, body: &str) {
+    let cache = format!("{dir}/skill-bundles");
+    if !sha_ok(sha) || !folder(&cache) { return; }
+    let _ = create(&format!("{cache}/{sha}.json"), body);
+}
+
+pub struct Bundle {
+    pub spec: Json,
+    pub files: Json,
+}
+
+pub fn stage(dir: &str, bot: &str, bundles: &[Bundle]) -> Option<String> {
+    if bundles.is_empty() || !crate::engine::safe(bot) || bot.starts_with('.') { return None; }
+    let mut keys = Vec::new();
+    for bundle in bundles {
+        keys.push(format!("{}:{}", text(&bundle.spec, "name"), text(&bundle.spec, "sha256")));
+    }
+    keys.sort();
+    let hash = digest(&keys.join("\n"))?;
+    let root = format!("{dir}/skill-sessions");
+    let staged = format!("{root}/{bot}-{}", &hash[..16]);
+    let claude = format!("{staged}/.claude");
+    let agents = format!("{staged}/.agents");
+    let base = format!("{claude}/skills");
+    if !folder(&root) || !folder(&staged) || !folder(&claude) || !folder(&agents) || !folder(&base) { return None; }
+    let mut plan = vec![(format!("{agents}/skills.json"), "{\"entries\": [{\"path\": \".claude/skills\"}]}".to_string())];
+    for bundle in bundles {
+        let skill = format!("{base}/{}", text(&bundle.spec, "name"));
+        if !folder(&skill) { return None; }
+        for file in bundle.files.list() {
+            let mut parent = skill.clone();
+            let mut path = text(file, "path").split('/').peekable();
+            while let Some(part) = path.next() {
+                parent.push('/');
+                parent.push_str(part);
+                if path.peek().is_some() && !folder(&parent) { return None; }
+            }
+            plan.push((parent, text(file, "content").to_string()));
+        }
+    }
+    for (path, body) in &plan {
+        if read(path).as_deref() != Some(body.as_str()) { create(path, body)?; }
+    }
+    // A changed tree cannot be exposed alongside approved files.
+    let mut pending = vec![staged.clone()];
+    let mut found = 0;
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path.as_str()).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.path().to_str()?.to_string();
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() && plan.iter().any(|(p, _)| p.starts_with(&format!("{name}/"))) {
+                pending.push(name);
+            } else if kind.is_file() && plan.iter().any(|(p, _)| p == &name) { found += 1; }
+            else { return None; }
+        }
+    }
+    if found == plan.len() { Some(staged) } else { None }
+}

@@ -26,6 +26,46 @@ def below(root, name):
     return path
 
 
+def fixture_git(root, cwd, args):
+    """Allow only the source -> bare mirror -> base links in this fixture."""
+    if not args:
+        return False
+    parts = cwd.relative_to(root).parts
+    if len(parts) != 3 or parts[0] != "repository-fixture":
+        return False
+    _, role, name = parts
+    if role not in ("sources", "mirrors", "bases") or not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
+        return False
+    if args == ["remote", "get-url", "origin"]:
+        return role in ("mirrors", "bases")
+    if args == ["for-each-ref", "--format=%(refname)"]:
+        return role == "bases"
+    if args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]:
+        return role == "bases"
+    if args[:-1] == ["clone", "-q", "--mirror", "--no-local", "--", "."] and role == "sources":
+        target, pos = "mirrors", -1
+    elif args[:-1] == ["clone", "-q", "--no-local", "--", "."] and role == "mirrors":
+        target, pos = "bases", -1
+    elif len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]:
+        if role == "mirrors" and args[-1] == "refs/heads/main:refs/heads/main":
+            target, pos = "sources", 5
+        elif role == "bases" and args[-1] == "refs/heads/main:refs/rattle/fetched":
+            target, pos = "mirrors", 5
+        else:
+            return False
+    else:
+        return False
+    key = args[pos].split("/")[-1]
+    if key in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9._-]+", key):
+        raise ValueError("invalid fixture key")
+    expected = root / "repository-fixture" / target / key
+    if (args[pos] != f"../../{target}/{key}" or below(root, cwd / args[pos]) != expected
+            or (target != "sources" and role != "sources" and key != name)):
+        raise ValueError("unexpected local repository link")
+    args[pos] = str(expected)
+    return True
+
+
 def send(stream, value):
     stream.write(json.dumps(value, separators=(",", ":")) + "\n")
     stream.flush()
@@ -84,7 +124,9 @@ class Processes:
             job = re.fullmatch("jobs/[0-9a-fA-F-]{36}/new", cwd.relative_to(self.root).as_posix())
             sync = len(args) == 7 and args[:5] == ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]
             advance = args == ["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"]
-            if sync or advance:
+            if fixture_git(self.root, cwd, args):
+                pass
+            elif sync or advance:
                 marker = cwd / ".git" / "rattle-managed"
                 if (not cwd.name.startswith("bot-") or marker.is_symlink() or
                         below(self.root, marker) != marker or not marker.is_file() or marker.stat().st_size > 1200):
@@ -132,6 +174,19 @@ class Processes:
             script = below(self.root, "fake/" + req["provider"] + ".py")
             cwd = below(self.root, req.get("cwd") or ".")
             env = self.env.copy()
+            if req["provider"] in ("pi", "codex", "claude", "antigravity"):
+                for name, value in req.get("env", {}).items():
+                    if name in ("TICO_LEASE_FILE", "TICO_SKILLS_DIR"):
+                        if not re.fullmatch(r"state-[a-zA-Z0-9._-]+/[a-zA-Z0-9_./-]+", value):
+                            raise ValueError("expected synthetic provider files")
+                        path = below(self.root, value)
+                        if self.root / value != path or ".." in Path(value).parts:
+                            raise ValueError("invalid synthetic provider path")
+                        env[name] = str(path)
+                    elif name == "HUB_BOT" or re.fullmatch(r"TICO_FIXTURE_[A-Z0-9_]+", name):
+                        if not isinstance(value, str) or len(value) > 4096 or "\0" in value:
+                            raise ValueError("invalid fixture environment")
+                        env[name] = value
             if req["provider"] == "rewrite":
                 if not re.fullmatch(r"\.rattle-rewrites/temp-[0-9]+/work", cwd.relative_to(self.root).as_posix()):
                     raise ValueError("invalid inbox rewrite directory")

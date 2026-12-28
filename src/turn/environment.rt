@@ -1,0 +1,75 @@
+//! Synthetic environment projection. Never inspect the operator's environment
+//! or accept credentials, executable settings or provider endpoints.
+use super::*;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+fn label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn projected(a: &Json) -> Json {
+    let mut env = Json::new();
+    for (name, value) in a.get("fixture_environment").fields() {
+        let Some(suffix) = name.strip_prefix("TICO_FIXTURE_") else { continue };
+        if !suffix.is_empty() && suffix.len() <= 40 && label(value.text()) &&
+            suffix.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+            env.set(name, value.clone());
+        }
+    }
+    let bot = text(a, "bot").trim_start_matches("bot:");
+    if label(bot) { env.set("HUB_BOT", Json::string(bot)); }
+    env
+}
+
+fn replace(folder: &str, body: &str) -> std::io::Result<()> {
+    let tmp = format!("{folder}/lease-pending");
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp.as_str())?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(tmp.as_str(), format!("{folder}/lease-token"))?;
+    Ok(())
+}
+
+pub struct Lease {
+    folder: String,
+}
+
+impl Lease {
+    pub fn new() -> Lease { Lease { folder: String::new() } }
+
+    pub fn lend(&mut self, dir: &str, child: &str, aid: &str) -> Result<String, String> {
+        let root = format!("{dir}/warm");
+        let folder = format!("{root}/{child}");
+        if !crate::engine::safe(child) || !crate::engine::safe(aid) ||
+            !skills::folder(&root) || !skills::folder(&folder) {
+            return Err("Invalid warm fixture directory".to_string());
+        }
+        self.folder = folder;
+        replace(&self.folder, &format!("fixture-{aid}")).map_err(|_| "Cannot lend warm fixture".to_string())?;
+        Ok(format!("{}/lease-token", self.folder))
+    }
+
+    pub fn revoke(&mut self) -> Result<(), String> {
+        if self.folder.is_empty() { return Ok(()); }
+        let root = self.folder.rsplit_once('/').map(|(base, _)| base).unwrap_or("");
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) ||
+            !fs::symlink_metadata(self.folder.as_str()).is_ok_and(|m| m.is_dir()) {
+            return Err("Cannot confirm warm fixture ownership".to_string());
+        }
+        let result = replace(&self.folder, "");
+        if result.is_err() {
+            let _ = fs::remove_file(format!("{}/lease-token", self.folder));
+            return Err("Cannot revoke warm fixture".to_string());
+        }
+        self.folder.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.revoke();
+    }
+}

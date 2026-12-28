@@ -4,6 +4,14 @@ mod attempt;
 mod drain;
 mod follow;
 mod guards;
+pub use guards::can_control;
+
+#[test]
+fn control_truth_table() {
+    for mask in 0..16 {
+        assert_eq!(can_control(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+    }
+}
 mod keeper;
 mod renew;
 mod version;

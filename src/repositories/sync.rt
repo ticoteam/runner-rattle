@@ -1,0 +1,282 @@
+use super::{Json, R, names, safety, git, fs};
+
+const ROOT: &str = "repository-fixture";
+const INDEX: &str = "repository-fixture/index.json";
+const PROTECTED: &str = "repository-fixture/protected";
+const KEEP: u64 = 30 * 86400;
+
+fn folder(key: &str) -> String { key.replace('/', "__") }
+
+fn size_mb(base: &str) -> R<Json> {
+    let mut paths = vec![std::path::PathBuf::from(base)];
+    let mut total = 0u64;
+    while let Some(path) = paths.pop() {
+        let entries = fs::read_dir(path).map_err(|_| "cannot measure checkout".to_string())?;
+        for item in entries {
+            let file = item.map_err(|_| "cannot measure checkout".to_string())?.path();
+            let info = file.symlink_metadata().map_err(|_| "cannot measure checkout".to_string())?;
+            if info.is_dir() { paths.push(file); }
+            else if info.is_file() { total = total.saturating_add(info.len()); }
+        }
+    }
+    let tenth = total.saturating_mul(10).saturating_add(524288) / 1048576;
+    Ok(Json::Num(format!("{}.{}", tenth / 10, tenth % 10)))
+}
+
+fn head(path: &str) -> R<String> {
+    let value = git(path, &["rev-parse", "--verify", "HEAD"])?;
+    let id = value.trim();
+    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("cannot identify revision".to_string());
+    }
+    Ok(id.to_string())
+}
+
+fn origin(path: &str, expected: &str) -> R<()> {
+    let url = git(path, &["remote", "get-url", "origin"])?;
+    let local = fs::canonicalize(expected).map_err(|_| "unknown local origin".to_string())?;
+    // Never probe a path learned from the remote configuration.
+    if std::path::Path::new(url.trim()) != local { return Err("unexpected local origin".to_string()); }
+    Ok(())
+}
+
+fn clean(base: &str) -> R<()> {
+    if git(base, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
+        return Err("checkout is off main".to_string());
+    }
+    if !git(base, &["status", "--porcelain=v1", "--untracked-files=all", "--ignored"])?.is_empty() {
+        return Err("checkout has local changes".to_string());
+    }
+    Ok(())
+}
+
+fn marker(base: &str, key: &str) -> R<Json> {
+    let path = format!("{base}/.git/tico-managed");
+    let row = Json::parse(&safety::read(&path)?).ok_or("invalid management marker".to_string())?;
+    if row.get("name").text() != key || row.get("revision").text() != head(base)? {
+        return Err("checkout identity or revision changed".to_string());
+    }
+    Ok(row)
+}
+
+fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
+    let name = spec.get("source").text();
+    if !names::component(name) { return Err("missing local source".to_string()); }
+    let leaf = folder(key);
+    let source = format!("{ROOT}/sources/{name}");
+    let mirror = format!("{ROOT}/mirrors/{leaf}");
+    let base = format!("{ROOT}/bases/{leaf}");
+    safety::outside(&source, PROTECTED)?;
+    let _source = safety::guard(&source)?;
+    let expected = head(&source)?;
+    if git(&source, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
+        return Err("fixture source must be on main".to_string());
+    }
+    let new = !safety::exists(&mirror)?;
+    if new {
+        git(&source, &["clone", "-q", "--mirror", "--no-local", "--", ".",
+            &format!("../../mirrors/{leaf}")])?;
+    }
+    let _mirror = safety::guard(&mirror)?;
+    if git(&mirror, &["rev-parse", "--is-bare-repository"])?.trim() != "true" {
+        return Err("expected bare mirror".to_string());
+    }
+    origin(&mirror, &source)?;
+    if !new {
+        git(&mirror, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
+            &format!("../../sources/{name}"), "refs/heads/main:refs/heads/main"])?;
+    }
+    if head(&mirror)? != expected { return Err("mirror revision mismatch".to_string()); }
+    let fresh = !safety::exists(&base)?;
+    if fresh {
+        git(&mirror, &["clone", "-q", "--no-local", "--", ".", &format!("../../bases/{leaf}")])?;
+    }
+    safety::outside(&base, PROTECTED)?;
+    let path = format!("{base}/.git/tico-managed");
+    if !fresh && !spec.get("adopt").flag() && !safety::exists(&path)? {
+        return Err("unmanaged checkout retained".to_string());
+    }
+    let _base = safety::guard(&base)?;
+    clean(&base)?;
+    let adopted = if fresh {
+        false
+    } else if safety::exists(&path)? {
+        marker(&base, key)?.get("adopted").flag()
+    } else if spec.get("adopt").flag() && !row.get("managed").flag() {
+        true
+    } else {
+        return Err("unmanaged checkout retained".to_string());
+    };
+    origin(&base, if adopted { &source } else { &mirror })?;
+    let old = head(&base)?;
+    if old != expected {
+        git(&base, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
+            &format!("../../mirrors/{leaf}"), "refs/heads/main:refs/rattle/fetched"])?;
+        clean(&base)?;
+        if old != head(&base)? || git(&base, &["rev-parse", "--verify", "refs/rattle/fetched"])?.trim() != expected {
+            return Err("revision changed during refresh".to_string());
+        }
+        git(&base, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
+    }
+    if head(&base)? != expected { return Err("local commits retained".to_string()); }
+    let mut mark = Json::new();
+    mark.set("name", Json::string(key));
+    mark.set("revision", Json::Text(expected));
+    mark.set("adopted", Json::Flag(adopted));
+    safety::write(&path, &mark.stringify())?;
+    row.set("size_mb", size_mb(&base)?);
+    row.set("adopted", Json::Flag(adopted));
+    row.set("managed", Json::Flag(true));
+    Ok(())
+}
+
+fn retire(key: &str, row: &Json) -> R<()> {
+    let leaf = folder(key);
+    let base = format!("{ROOT}/bases/{leaf}");
+    if !row.get("managed").flag() || !safety::exists(&base)? { return Ok(()); }
+    safety::outside(&base, PROTECTED)?;
+    let _held = safety::guard(&base)?;
+    let mark = marker(&base, key)?;
+    if mark.get("adopted").flag() != row.get("adopted").flag() {
+        return Err("mismatched adoption marker".to_string());
+    }
+    if row.get("adopted").flag() {
+        fs::remove_file(format!("{base}/.git/tico-managed")).map_err(|_| "cannot release marker".to_string())?;
+        return Ok(());
+    }
+    clean(&base)?;
+    let mirror = format!("{ROOT}/mirrors/{leaf}");
+    if !safety::exists(&mirror)? { return Err("missing mirror".to_string()); }
+    origin(&base, &mirror)?;
+    if git(&base, &["worktree", "list", "--porcelain"])?.lines().filter(|line| line.starts_with("worktree ")).count() != 1 {
+        return Err("linked worktrees retained".to_string());
+    }
+    for name in git(&base, &["for-each-ref", "--format=%(refname)"])?.lines() {
+        if !matches!(name, "refs/heads/main" | "refs/rattle/fetched" |
+            "refs/remotes/origin/main" | "refs/remotes/origin/HEAD") {
+            return Err("additional references retained".to_string());
+        }
+    }
+    let kept = format!("{ROOT}/retained/{leaf}");
+    if safety::exists(&kept)? { return Err("retention path busy".to_string()); }
+    fs::rename(&base, &kept).map_err(|_| "cannot retain base".to_string())
+}
+
+fn public(row: &Json) -> Json {
+    let mut out = Json::new();
+    for key in ["full_name", "state", "last_fetch", "size_mb", "error"] {
+        if row.has(key) { out.set(key, row.get(key).clone()); }
+    }
+    out
+}
+
+fn initial(full: &str) -> Json {
+    let mut row = Json::new();
+    row.set("full_name", Json::string(full));
+    row.set("state", Json::string("cloning"));
+    row.set("last_fetch", Json::Null);
+    row.set("size_mb", Json::uint(0));
+    row
+}
+
+fn saved() -> R<Json> {
+    let index = if safety::exists(INDEX)? {
+        Json::parse(&safety::read(INDEX)?).ok_or("cannot read repository state".to_string())?
+    } else { Json::new() };
+    if !matches!(index, Json::Object(_)) { return Err("invalid repository state".to_string()); }
+    Ok(index)
+}
+
+pub(super) fn run(input: &Json) -> R<Json> {
+    let inspect = input.get("op").text() == "inspect";
+    let mut index = saved()?;
+    let now = input.get("now").number();
+    let mut out = Json::new();
+    let mut wanted = Json::new();
+    let mut visible = Vec::new();
+    if !matches!(input.get("repositories"), Json::List(_)) {
+        out.set("rows", Json::List(visible));
+        return Ok(out);
+    }
+    for spec in input.get("repositories").list() {
+        let name = spec.get("full_name").text();
+        if !names::valid(name) || !names::component(&folder(name)) { continue; }
+        let key = name.to_ascii_lowercase();
+        if wanted.has(&key) { continue; }
+        wanted.set(&key, spec.clone());
+        if !index.has(&key) { index.set(&key, initial(name)); }
+        if inspect { visible.push(public(index.get(&key))); }
+    }
+    if !inspect {
+        let shared = safety::lock("repository-fixture/sync.guard")?;
+        for part in ["mirrors", "bases", "retained"] {
+            let path = format!("{ROOT}/{part}");
+            if !safety::exists(&path)? {
+                fs::create_dir(&path).map_err(|_| "cannot prepare local fixture".to_string())?;
+            }
+        }
+        drop(shared);
+        let mut selected = false;
+        for (key, previous) in index.fields() {
+            if !names::valid(key) || !names::component(&folder(key)) { return Err("invalid saved name".to_string()); }
+            // No git process runs under the shared index lock. A busy checkout
+            // cannot prevent selection of an unrelated repository in the list.
+            let Ok(_lease) = safety::lock(&format!("{ROOT}/{}.sync", folder(key))) else {
+                visible.push(public(previous));
+                continue;
+            };
+            let latest = saved()?;
+            let mut row = if latest.has(key) { latest.get(key).clone() } else { previous.clone() };
+            if !wanted.has(key) {
+                if !row.has("left_at") { row.set("left_at", Json::uint(now)); }
+                if now.saturating_sub(row.get("left_at").number()) >= KEEP && row.get("state").text() != "removed" {
+                    match retire(key, &row) {
+                        Ok(()) => {
+                            row.set("state", Json::string("removed"));
+                            row.set("size_mb", Json::uint(0));
+                            row.remove("error");
+                            row.remove("managed");
+                        }
+                        Err(message) => row.set("error", Json::Text(message)),
+                    }
+                }
+            } else {
+                row.remove("left_at");
+                let due = match row.get("state").text() {
+                    "ready" => now.saturating_sub(row.get("last_fetch").number()) >= 900,
+                    "failed" => now.saturating_sub(row.get("attempted_at").number()) >= row.get("retry_delay").number(),
+                    _ => true,
+                };
+                if !selected && (due || input.get("force").flag()) {
+                    selected = true;
+                    out.set("selected", Json::string(key));
+                    match update(wanted.get(key), key, &mut row) {
+                        Ok(()) => {
+                            row.set("state", Json::string("ready"));
+                            row.set("last_fetch", Json::uint(now));
+                            for field in ["failures", "attempted_at", "retry_delay", "error"] { row.remove(field); }
+                        }
+                        Err(error) => {
+                            let failures = row.get("failures").number().saturating_add(1);
+                            let seconds = (300u64 << (failures - 1).min(10)).min(21600);
+                            row.set("state", Json::string("failed"));
+                            row.set("error", Json::Text(error));
+                            row.set("failures", Json::uint(failures));
+                            row.set("attempted_at", Json::uint(now));
+                            row.set("retry_delay", Json::uint(seconds));
+                        }
+                    }
+                }
+            }
+            visible.push(public(&row));
+            if !latest.has(key) || latest.get(key).stringify() != row.stringify() {
+                let _save = safety::lock("repository-fixture/sync.guard")?;
+                let mut current = saved()?;
+                current.set(key, row);
+                safety::write(INDEX, &current.stringify())?;
+            }
+        }
+    }
+    out.set("rows", Json::List(visible));
+    Ok(out)
+}

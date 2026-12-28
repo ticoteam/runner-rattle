@@ -1,0 +1,168 @@
+use super::{R, fs, git};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write, ErrorKind};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const INSPECT: &str = "cannot verify repository metadata";
+const GATE: &str = "repository gate busy or unavailable";
+const NOFOLLOW_NONBLOCK: i32 = 0x20800;
+
+fn inaccessible(_: std::io::Error) -> String { INSPECT.to_string() }
+
+pub(super) fn exists(relative: &str) -> R<bool> {
+    let mut part = PathBuf::new();
+    for name in relative.split('/') {
+        if name.is_empty() || name == "." || name == ".." { return Err(INSPECT.to_string()); }
+        part.push(name);
+        match fs::symlink_metadata(&part) {
+            Ok(info) if info.is_symlink() => return Err("symlink in repository path".to_string()),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(inaccessible(err)),
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn read(name: &str) -> R<String> {
+    if !exists(name)? { return Err(INSPECT.to_string()); }
+    let before = fs::symlink_metadata(name).map_err(inaccessible)?;
+    if !before.is_file() || before.nlink() != 1 { return Err(INSPECT.to_string()); }
+    let mut file = OpenOptions::new().read(true).custom_flags(NOFOLLOW_NONBLOCK)
+        .open(name).map_err(inaccessible)?;
+    let info = file.metadata().map_err(inaccessible)?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 262144
+        || before.dev() != info.dev() || before.ino() != info.ino() { return Err(INSPECT.to_string()); }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).map_err(inaccessible)?;
+    Ok(contents)
+}
+
+pub(super) fn write(name: &str, text: &str) -> R<()> {
+    if exists(name)? { read(name)?; }
+    let tmp = format!("{name}.tmp");
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(NOFOLLOW_NONBLOCK).open(tmp.as_str()).map_err(inaccessible)?;
+    file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(inaccessible)?;
+    fs::rename(tmp, name).map_err(inaccessible)?;
+    let parent = Path::new(name).parent().ok_or(INSPECT.to_string())?;
+    File::open(parent).and_then(|f| f.sync_all()).map_err(inaccessible)
+}
+
+pub(super) fn lock(name: &str) -> R<File> {
+    if exists(name)? {
+        let info = fs::symlink_metadata(name).map_err(inaccessible)?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > 65536 { return Err(GATE.to_string()); }
+    }
+    let file = OpenOptions::new().write(true).create(true).mode(0o600)
+        .custom_flags(NOFOLLOW_NONBLOCK).open(name).map_err(|_| GATE.to_string())?;
+    let info = file.metadata().map_err(inaccessible)?;
+    if !info.is_file() || info.nlink() != 1 { return Err(GATE.to_string()); }
+    file.try_lock().map_err(|_| GATE.to_string())?;
+    Ok(file)
+}
+
+fn confine(path: &Path) -> R<String> {
+    let cwd = fs::canonicalize(".").map_err(inaccessible)?;
+    let rel = path.strip_prefix(&cwd).map_err(|_| INSPECT.to_string())?;
+    let text = rel.to_str().ok_or(INSPECT.to_string())?;
+    if !exists(text)? { return Err(INSPECT.to_string()); }
+    Ok(text.to_string())
+}
+
+fn metadata(root: &str) -> R<String> {
+    if !exists(root)? { return Err(INSPECT.to_string()); }
+    let dot = format!("{root}/.git");
+    if !exists(&dot)? {
+        if exists(&format!("{root}/HEAD"))? && exists(&format!("{root}/objects"))? {
+            return Ok(root.to_string());
+        }
+        return Err(INSPECT.to_string());
+    }
+    if fs::metadata(&dot).map_err(inaccessible)?.is_dir() {
+        if exists(&format!("{dot}/commondir"))? { return Err(INSPECT.to_string()); }
+        return Ok(dot);
+    }
+    let content = read(&dot)?;
+    let path = content.trim().strip_prefix("gitdir: ").ok_or(INSPECT.to_string())?;
+    let admin = confine(Path::new(path))?;
+    let back = read(&format!("{admin}/gitdir"))?;
+    if confine(Path::new(back.trim()))? != dot || read(&format!("{admin}/commondir"))?.trim() != "../.." {
+        return Err(INSPECT.to_string());
+    }
+    let (worktrees, _) = admin.rsplit_once('/').ok_or(INSPECT.to_string())?;
+    let common = worktrees.strip_suffix("/worktrees").ok_or(INSPECT.to_string())?;
+    if !common.ends_with("/.git") { return Err(INSPECT.to_string()); }
+    Ok(common.to_string())
+}
+
+fn inspect(common: &str) -> R<()> {
+    let config = read(&format!("{common}/config"))?;
+    for line in config.lines() {
+        let item = line.trim().to_ascii_lowercase();
+        if item.starts_with("[include") || item.starts_with("hookspath") ||
+            item.starts_with("fsmonitor") || item.starts_with("worktree =") ||
+            item.starts_with("worktree=") || item.starts_with("[filter ") {
+            return Err("custom Git execution or worktree configuration".to_string());
+        }
+    }
+    let mut pending = vec![PathBuf::from(common)];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path).map_err(inaccessible)? {
+            let path = entry.map_err(inaccessible)?.path();
+            let info = path.symlink_metadata().map_err(inaccessible)?;
+            if info.is_dir() { pending.push(path); continue; }
+            if !info.is_file() { return Err(INSPECT.to_string()); }
+            let leaf = path.file_name().and_then(|n| n.to_str()).ok_or(INSPECT.to_string())?;
+            if leaf.ends_with(".lock") {
+                let age = info.modified().ok().and_then(|at| at.elapsed().ok())
+                    .map(|span| span.as_secs() / 60).unwrap_or(0);
+                return Err(if age >= 30 { format!("Git lock is {age} minutes old") }
+                           else { "Git lock present".to_string() });
+            }
+            if path.parent().is_some_and(|dir| dir.ends_with("hooks"))
+                && !leaf.ends_with(".sample") && info.mode() & 0o111 != 0 {
+                return Err("active Git hook".to_string());
+            }
+            if path.ends_with("objects/info/alternates") || leaf == "config.worktree" {
+                return Err("unsafe shared metadata".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+// The file is retained across runs. A stale Git lock is never removed.
+pub fn guard(root: &str) -> R<File> {
+    let common = metadata(root)?;
+    let held = lock(&format!("{common}/tico-lock-recovery"))?;
+    inspect(&common)?;
+    Ok(held)
+}
+
+fn identity(repo: &str) -> R<String> {
+    let common = metadata(repo)?;
+    inspect(&common)?;
+    let reply = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])?;
+    let mut lines = reply.lines();
+    if confine(Path::new(lines.next().unwrap_or("")))? != common ||
+        confine(Path::new(lines.next().unwrap_or("")))? != repo || lines.next().is_some() {
+        return Err(INSPECT.to_string());
+    }
+    Ok(common)
+}
+
+pub(super) fn outside(candidate: &str, protected: &str) -> R<()> {
+    let one = Path::new(candidate);
+    let other = Path::new(protected);
+    if one.starts_with(other) || other.starts_with(one) { return Err("protected repository".to_string()); }
+    let candidate_id = identity(candidate)?;
+    if exists(protected)? {
+        let protected_id = identity(protected)?;
+        if candidate_id == protected_id || one.starts_with(&protected_id) || other.starts_with(&candidate_id) {
+            return Err("shared repository identity".to_string());
+        }
+    }
+    Ok(())
+}

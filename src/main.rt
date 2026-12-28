@@ -17,6 +17,8 @@ mod flight;
 mod integrations;
 mod disk;
 mod state;
+mod repositories;
+pub mod accounts;
 pub mod events;
 
 use json::Json;
@@ -39,6 +41,9 @@ fn main() {
     match args.first().map(|s| s.as_str()).unwrap_or("") {
         "--lifecycle" => lines(lifecycle::request),
         "--services" => lines(services::request),
+        "--accounts" => lines(accounts::request),
+        "--repositories" => lines(repositories::request),
+        "--repositories-git" => println!("{}", repositories::fixture().stringify()),
         "--turn" => lines(turn::request),
         "--flight" => lines(flight::request),
         "--disk" => lines(disk::request),
