@@ -58,3 +58,9 @@ links, retained work or an unreadable subdirectory keep the candidate intact.
 Package metadata is synthetic, not an authenticated software inventory.
 Real installations containing executable links and unlisted generated files
 can be skipped. No public test touches an installed package tree.
+
+### Generated scratch clones
+
+[Scratch cleanup](../tests/disk/scratch.py) requires supervised Git, the scratch_clones opt-in on both surveys and the disposable-scratch-clone-v1 marker in the generated entry. The fixture checks low-space and daily ages, owner and link restrictions, publication to an independent local origin, lock files and checkout registrations. Only recognized source names are eligible for the exception to sensitive-name retention. Unpublished and dirty clones stay even where the reference removes them.
+
+A missing worktree can still have a staged change. D121 compares its full v2 SHA-1 index with the complete local commit tree, including filenames and modes. Unknown formats, absent indexes and live registrations block removal. Tests include a deletion, a mode-only edit and a returning worktree. There is still a race between the final checks and removal. Reflog-only history and borrowers of this object store are outside the checks. Restrict the feature to self-contained disposable fixtures.

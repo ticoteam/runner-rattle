@@ -1,4 +1,7 @@
 {
+  "src/disk_clean.rs:4019": ["tests/disk/scratch.py","removals at daily and low marks"],
+  "src/disk_clean.rs:4058": ["tests/disk/scratch.py","removals and names, tracked synthetic source only"],
+  "src/disk_clean.rs:4336": ["tests/disk/scratch.py","registrations and activity, stale index and returning checkout"],
   "src/gittests.rs:4708": ["tests/worktrees/copy_overlap.py","eligible removal during update in local fixtures"],
   "src/gittests.rs:4757": ["tests/worktrees/copy_retry.py","intermediate report with one copy in local fixtures"],
   "src/gittests.rs:4821": ["tests/worktrees/copy_overlap.py","healthy copy beside one stall in local fixtures"],

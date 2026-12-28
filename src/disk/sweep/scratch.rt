@@ -1,0 +1,312 @@
+//! Old scratch clones below the fixture's tmp folder. An entry takes part only
+//! when the request opts in and the entry carries its own generated marker.
+//! Git must show that a clone holds nothing its local origin lacks before a
+//! source file named for a token or credential is accepted. A registration of
+//! a linked worktree is accepted only once that worktree is gone and its index
+//! and commit hold nothing else.
+use super::{Json, ROOT, Scope, full, git, loose, reserved};
+use crate::{bot_files::regular, process, worktrees};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+
+const MARKER: &str = ".synthetic-scratch";
+const SEAL: &str = "disposable-scratch-clone-v1";
+
+// The runner manages temporary entries with these names itself.
+fn runner_owned(leaf: &str) -> bool {
+    ["tico-agy-", "tico-claude-models-", "tico-claude-reap-", "tico-config-read-",
+        "tico-credentials-", "tico-empty-hooks-", "tico-make-page-", "tico-merge-attributes-",
+        "tico-personal-", "tico-plan-models-", "tico-plan-usage-", "tico-screen-", "tico-trust-",
+        "tico-turn-chrome-", "tico-turn-screen-", "tico-git-trust-", "tico-sudoers."]
+        .iter().any(|prefix| leaf.starts_with(*prefix))
+}
+
+pub(super) fn selected(scope: &Scope, snapshot: &Json, path: &str) -> bool {
+    if !scope.git_enabled || !snapshot.get("scratch_clones").flag() { return false; }
+    let Some(leaf) = path.strip_prefix("tmp/") else { return false };
+    if leaf.contains('/') || leaf.starts_with('.') || runner_owned(leaf) { return false; }
+    let marker = format!("{path}/{MARKER}");
+    if !scope.regular(&marker) { return false; }
+    let Ok(text) = regular::text(&full(&marker), regular::SMALL) else { return false };
+    text.as_str() == SEAL
+}
+
+fn ends(name: &str, extensions: &[&str]) -> bool {
+    extensions.iter().any(|extension| name.ends_with(*extension))
+}
+
+// Explain a sensitive name inside a clone already cleared by Git. The result
+// says whether everything below it needs the same explanation. Keys, sign-in
+// files and data stay unexplained, even when Git tracks them.
+pub(super) fn source(scope: &Scope, repos: &[String], path: &str, inherited: bool) -> Option<bool> {
+    let whole = full(path);
+    if !repos.iter().any(|repo| whole.starts_with(format!("{repo}/").as_str())) { return None; }
+    let (_, leaf) = path.rsplit_once('/')?;
+    let name = leaf.to_lowercase();
+    let info = scope.safe(path)?;
+    if info.is_dir() {
+        if name.as_str() == "credentials" { return Some(true); }
+        return if reserved(leaf) { None } else { Some(inherited) };
+    }
+    if !info.is_file() || info.nlink() != 1 { return None; }
+    let credential = name.starts_with("credentials");
+    if reserved(leaf) && !credential { return None; }
+    if inherited || credential {
+        return if ends(&name, &[".py", ".pyc", ".ts", ".rs", ".md", ".py.json"]) { Some(true) } else { None };
+    }
+    if loose(leaf) && ends(&name, &[".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx",
+        ".js.map", ".py", ".pyi", ".pyc", ".rs", ".md", ".css"]) { return Some(false); }
+    None
+}
+
+// A commit, checkout, fetch or new worktree counts as recent use. The index
+// is left out because a status check can refresh it.
+pub(super) fn touched(repo: &str) -> u64 {
+    let mut newest = 0;
+    for name in ["HEAD", "logs/HEAD", "FETCH_HEAD", "packed-refs", "worktrees"] {
+        if let Ok(info) = fs::symlink_metadata(format!("{repo}/.git/{name}")) {
+            newest = newest.max(info.mtime().max(0) as u64);
+        }
+    }
+    newest
+}
+
+fn has_registry(repo: &str) -> Result<bool, &'static str> {
+    let admin = fs::symlink_metadata(format!("{repo}/.git")).map_err(|_| "git_unreadable")?;
+    if !admin.is_dir() { return Err("linked_worktree"); }
+    match fs::symlink_metadata(format!("{repo}/.git/worktrees")) {
+        Ok(info) if info.is_dir() => Ok(true),
+        Ok(_) => Err("linked_worktree"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("git_unreadable"),
+    }
+}
+
+pub(super) fn clear(scope: &Scope, repo: &str) -> Result<(), &'static str> {
+    if has_registry(repo)? { registered(scope, repo) } else { git::clear(repo, "") }
+}
+
+// The last look before removal. A worktree can return after both surveys.
+pub(super) fn settled(scope: &Scope, repo: &str) -> Result<(), &'static str> {
+    if has_registry(repo)? { registered(scope, repo) } else { git::settled(repo) }
+}
+
+fn ask(repo: &str, arguments: &[&str]) -> Result<String, &'static str> {
+    let args = arguments.iter().map(|argument| (*argument).to_string()).collect();
+    process::git(repo, args).map_err(|_| "git_unreadable")
+}
+
+// git::clear refuses every registration, so a clone with stale ones needs the
+// same checks here, plus the state each missing worktree left in the clone.
+fn registered(scope: &Scope, repo: &str) -> Result<(), &'static str> {
+    let ids = registrations(scope, repo)?;
+    metadata(scope, repo)?;
+    let top = ask(repo, &["rev-parse", "--show-toplevel"])?;
+    let here = fs::canonicalize(repo).map_err(|_| "git_unreadable")?;
+    if here.to_str() != Some(top.trim()) { return Err("git_unreadable"); }
+    for record in ask(repo, &["ls-files", "-v", "-z"])?.split('\0') {
+        if !record.is_empty() && !record.starts_with("H ") { return Err("unsaved_work"); }
+    }
+    if !ask(repo, &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
+        return Err("unsaved_work");
+    }
+    for name in ask(repo, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.split('\0') {
+        if !name.is_empty() && !worktrees::rebuildable(name) { return Err("ignored_files"); }
+    }
+    if !ask(repo, &["for-each-ref", "refs/stash"])?.is_empty() { return Err("stash"); }
+    let mut heads = Vec::new();
+    for id in &ids {
+        let answer = ask(repo, &["rev-parse", "--verify", &format!("worktrees/{id}/HEAD^{{commit}}")])?;
+        let commit = answer.trim().to_string();
+        staged(repo, id, &commit)?;
+        heads.push(commit);
+    }
+    let origin = origin(repo)?;
+    let mut args = vec!["rev-list", "--count", "--all", "HEAD"];
+    for head in &heads { args.push(head.as_str()); }
+    args.push("--not");
+    args.push(origin.as_str());
+    if ask(repo, &args)?.trim() != "0" { return Err("unpushed"); }
+    Ok(())
+}
+
+fn origin(repo: &str) -> Result<String, &'static str> {
+    let folder = full("origins");
+    let info = fs::symlink_metadata(&folder).map_err(|_| "unpushed")?;
+    if !info.is_dir() { return Err("unpushed"); }
+    let base = fs::canonicalize(&folder).map_err(|_| "unpushed")?;
+    let prefix = format!("{}/", base.to_str().ok_or("unpushed")?);
+    let address = ask(repo, &["remote", "get-url", "origin"])?;
+    let name = address.trim().strip_prefix(prefix.as_str()).ok_or("unpushed")?;
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return Err("unpushed");
+    }
+    let source = format!("{folder}/{name}");
+    let answer = ask(&source, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = answer.trim();
+    git::check_base(&source, commit)?;
+    Ok(commit.to_string())
+}
+
+// The same refusals as git::check_metadata, with one registry allowed.
+fn metadata(scope: &Scope, repo: &str) -> Result<(), &'static str> {
+    let root = format!("{repo}/.git");
+    let registry = format!("{root}/worktrees");
+    let mut pending = vec![root.clone()];
+    let mut count = 0;
+    while let Some(folder) = pending.pop() {
+        let registration = folder.rsplit_once('/').is_some_and(|(parent, _)| parent == registry);
+        for item in fs::read_dir(&folder).map_err(|_| "git_unreadable")? {
+            count += 1;
+            if count > 100_000 { return Err("too_many_entries"); }
+            let file = item.map_err(|_| "git_unreadable")?.file_name();
+            let name = file.to_str().ok_or("git_unreadable")?;
+            if name.ends_with(".lock") || matches!(name, "MERGE_HEAD" | "REVERT_HEAD" | "CHERRY_PICK_HEAD"
+                | "rebase-merge" | "rebase-apply" | "sequencer" | "BISECT_START" | "shallow") {
+                return Err("locked");
+            }
+            if name == "alternates" || (name == "commondir" && !registration) ||
+                (name == "worktrees" && folder != root) { return Err("linked_worktree"); }
+            let path = format!("{folder}/{name}");
+            let info = fs::symlink_metadata(&path).map_err(|_| "git_unreadable")?;
+            if info.uid() != scope.owner || info.dev() != scope.device { return Err("foreign_owner"); }
+            if info.is_dir() {
+                pending.push(path);
+            } else if !info.is_file() || info.nlink() != 1 {
+                return Err("live_file");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn registrations(scope: &Scope, repo: &str) -> Result<Vec<String>, &'static str> {
+    let registry = format!("{repo}/.git/worktrees");
+    let mut ids = Vec::new();
+    for item in fs::read_dir(&registry).map_err(|_| "git_unreadable")? {
+        if ids.len() >= 32 { return Err("too_many_entries"); }
+        let file = item.map_err(|_| "git_unreadable")?.file_name();
+        let id = file.to_str().ok_or("linked_worktree")?;
+        if id.starts_with('.') || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')) ||
+            !departed(scope, &format!("{registry}/{id}")).unwrap_or(false) {
+            return Err("linked_worktree");
+        }
+        ids.push(id.to_string());
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+// Whether the registered worktree is certainly gone. Unknown files include
+// Git's own lock for a worktree on storage that is not attached.
+fn departed(scope: &Scope, folder: &str) -> Option<bool> {
+    if !fs::symlink_metadata(folder).ok()?.is_dir() { return None; }
+    for item in fs::read_dir(folder).ok()? {
+        let file = item.ok()?.file_name();
+        let name = file.to_str()?;
+        let path = format!("{folder}/{name}");
+        let info = fs::symlink_metadata(&path).ok()?;
+        let known = match name {
+            "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "COMMIT_EDITMSG" | "commondir" | "gitdir" | "index" => info.is_file(),
+            "logs" => info.is_dir(),
+            "refs" => info.is_dir() && fs::read_dir(&path).ok()?.next().is_none(),
+            _ => false,
+        };
+        if !known { return None; }
+    }
+    if regular::text(&format!("{folder}/commondir"), regular::SMALL).ok()?.trim() != "../.." { return None; }
+    let pointer = regular::text(&format!("{folder}/gitdir"), regular::SMALL).ok()?;
+    let parts = destination(folder, pointer.trim())?;
+    let mut path = ROOT.to_string();
+    for part in &parts {
+        path.push('/');
+        path.push_str(part);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(true),
+            // Beyond a link or another volume the location is unknown.
+            Ok(info) if info.is_dir() && info.uid() == scope.owner && info.dev() == scope.device => {}
+            _ => return None,
+        }
+    }
+    // A folder that lost only its .git file can still hold someone's files.
+    Some(false)
+}
+
+// The worktree folder a gitdir file names, relative to the fixture. Nothing
+// outside the fixture is looked at. Such a registration keeps its clone.
+fn destination(folder: &str, pointer: &str) -> Option<Vec<String>> {
+    let target = if pointer.starts_with('/') {
+        let base = fs::canonicalize(ROOT).ok()?;
+        pointer.strip_prefix(format!("{}/", base.to_str()?).as_str())?.to_string()
+    } else if pointer.is_empty() {
+        return None;
+    } else {
+        format!("{}/{}", folder.strip_prefix(format!("{ROOT}/").as_str())?, pointer)
+    };
+    let mut parts = Vec::new();
+    for part in target.split('/') {
+        if part == ".." {
+            parts.pop()?;
+        } else if !part.is_empty() && part != "." {
+            parts.push(part.to_string());
+        }
+    }
+    if parts.pop()?.as_str() != ".git" || parts.is_empty() { return None; }
+    Some(parts)
+}
+
+// Staged content survives in the clone after its worktree is deleted. Every
+// index entry must match the commit that worktree had checked out.
+fn staged(repo: &str, id: &str, commit: &str) -> Result<(), &'static str> {
+    let path = format!("{repo}/.git/worktrees/{id}/index");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err("git_unreadable"),
+        Err(_) => return Err("git_unreadable"),
+        Ok(_) => {}
+    }
+    let data = regular::read(&path, regular::CONTENT).map_err(|_| "git_unreadable")?;
+    let entries = index(&data).ok_or("git_unreadable")?;
+    // Compare both directions. Looking up only names left in the index
+    // misses staged deletions, and blob IDs alone miss executable-bit edits.
+    let tree = ask(repo, &["ls-tree", "-rz", commit])?;
+    if tree != entries { return Err("unsaved_work"); }
+    Ok(())
+}
+
+fn word(data: &[u8], at: usize) -> Option<usize> {
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    let mut value = 0usize;
+    for byte in bytes { value = (value << 8) | *byte as usize; }
+    Some(value)
+}
+
+// Plain version 2 index files with SHA-1 names. Conflicts, hidden entries,
+// split indexes and anything unfamiliar are unreadable, which keeps the clone.
+fn index(data: &[u8]) -> Option<String> {
+    let end = data.len().checked_sub(20)?;
+    if !data.starts_with(b"DIRC") || word(data, 4)? != 2 { return None; }
+    let count = word(data, 8)?;
+    if count > 2048 { return None; }
+    let mut entries = String::new();
+    let mut at = 12usize;
+    for _ in 0..count {
+        let object = data.get(at + 40..at + 60)?;
+        let flags = data.get(at + 60..at + 62)?;
+        let size = ((flags[0] as usize) << 8) | flags[1] as usize;
+        if size >= 0xfff { return None; }
+        let name = std::str::from_utf8(data.get(at + 62..at + 62 + size)?).ok()?;
+        let mut hex = String::new();
+        for byte in object { hex.push_str(&format!("{:02x}", *byte)); }
+        if name.is_empty() || name.contains('\0') || *data.get(at + 62 + size)? != 0 { return None; }
+        let mode = word(data, at + 24)?;
+        if !matches!(mode, 0o100644 | 0o100755) { return None; }
+        entries.push_str(&format!("{mode:o} blob {hex}\t{name}\0"));
+        at += (62 + size + 8) / 8 * 8;
+    }
+    while at < end {
+        if !matches!(data.get(at..at + 4)?, b"TREE" | b"EOIE" | b"IEOT") { return None; }
+        at = at.checked_add(8)?.checked_add(word(data, at + 4)?)?;
+    }
+    if at == end { Some(entries) } else { None }
+}

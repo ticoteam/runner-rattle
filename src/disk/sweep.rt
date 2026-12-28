@@ -2,6 +2,7 @@ use super::{Counter, DAY, Json, add, counters, folder_state, git, listed};
 use std::fs::{self, File, Metadata};
 use std::os::unix::fs::MetadataExt;
 mod packages;
+mod scratch;
 mod tasks;
 
 // No caller-provided path is opened. Every file lives under this fixture
@@ -319,12 +320,13 @@ struct Item {
     inode: u64,
     repos: Vec<String>,
     snapshots: Vec<String>,
+    scratch: bool,
 }
 
 impl Item {
     fn new(class: &'static str, path: String, owner: &str) -> Item {
         Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0,
-            repos: Vec::new(), snapshots: Vec::new() }
+            repos: Vec::new(), snapshots: Vec::new(), scratch: false }
     }
 
     fn check(&mut self, scope: &Scope, snapshot: &Json) -> Result<(), &'static str> {
@@ -335,6 +337,14 @@ impl Item {
             return Err("protected");
         }
         scope.mounted(snapshot, &self.path)?;
+        let scratch = self.class == "tmp" && scratch::selected(scope, snapshot, &self.path);
+        if self.inode != 0 && scratch != self.scratch {
+            return Err("changed");
+        }
+        if self.class == "tmp" && !scratch && self.path.starts_with("tmp/tico-") {
+            return Err("protected");
+        }
+        self.scratch = scratch;
         // A fixture can lower the walk's bound, never raise it.
         let cap = if snapshot.has("entry_cap") {
             snapshot.get("entry_cap").number().min(LIMIT as u64) as usize
@@ -372,9 +382,13 @@ impl Item {
                 return Err("too_many_entries");
             }
             let label = path.split('/').last().unwrap_or("");
-            let sensitive = sensitive_parent || protected(label);
+            let mut sensitive = sensitive_parent || protected(label);
             if sensitive && !packages::verified(scope, self.class, &self.path, &path, sensitive_parent) {
-                return Err("credential_name");
+                if !scratch {
+                    return Err("credential_name");
+                }
+                // A folder's own .git was cleared before its children were queued.
+                sensitive = scratch::source(scope, &repos, &path, sensitive_parent).ok_or("credential_name")?;
             }
             let meta = fs::symlink_metadata(full(&path)).map_err(|_| "unreadable")?;
             if meta.dev() != scope.device {
@@ -393,7 +407,12 @@ impl Item {
                     if name == ".git" {
                         if scope.git_enabled && matches!(self.class, "orphaned_bot_data" | "tmp") {
                             let repo = full(&path);
-                            git::clear(&repo, "")?;
+                            if scratch {
+                                scratch::clear(scope, &repo)?;
+                                self.newest = self.newest.max(scratch::touched(&repo));
+                            } else {
+                                git::clear(&repo, "")?;
+                            }
                             repos.push(repo);
                             continue;
                         }
@@ -410,6 +429,10 @@ impl Item {
             } else {
                 return Err("live_file");
             }
+        }
+        // Opting in covers clones only. A marked entry has to hold one.
+        if scratch && repos.is_empty() {
+            return Err("protected");
         }
         if recheck && repos != self.repos { return Err("changed"); }
         self.repos = repos;
@@ -432,10 +455,10 @@ impl Item {
 
     // Other repositories, package records and pending publication work
     // can take time to check. Look for new Git activity before removal.
-    fn settled(&self) -> Result<(), &'static str> {
+    fn settled(&self, scope: &Scope) -> Result<(), &'static str> {
         if self.repos.len() != self.snapshots.len() { return Err("changed"); }
         for (repo, digest) in self.repos.iter().zip(&self.snapshots) {
-            git::settled(repo)?;
+            if self.scratch { scratch::settled(scope, repo)?; } else { git::settled(repo)?; }
             if git::snapshot(repo)? != *digest { return Err("changed"); }
         }
         Ok(())
@@ -522,8 +545,9 @@ fn discover(scope: &Scope, req: &Json) -> Vec<Vec<Item>> {
     }
     let mut temps = Vec::new();
     for leaf in scope.children("tmp").unwrap_or_default() {
-        if !leaf.starts_with('.') && !leaf.starts_with("tico-") {
-            temps.push(Item::new("tmp", format!("tmp/{}", leaf), ""));
+        let path = format!("tmp/{}", leaf);
+        if !leaf.starts_with('.') && (!leaf.starts_with("tico-") || scratch::selected(scope, req, &path)) {
+            temps.push(Item::new("tmp", path, ""));
         }
     }
     groups.push(temps);
@@ -645,7 +669,7 @@ pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Optio
                 add(&mut blocked, item.class, reason, was);
             } else if crate::services::pending_under(config, &full(&item.path)) {
                 add(&mut blocked, item.class, "in_use", was);
-            } else if let Err(reason) = item.settled() {
+            } else if let Err(reason) = item.settled(&scope) {
                 add(&mut blocked, item.class, reason, was);
             } else if was != item.bytes || modified != item.newest || !item.remove() {
                 add(&mut blocked, item.class, "changed", was);

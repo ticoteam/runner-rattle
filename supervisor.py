@@ -790,6 +790,10 @@ class Processes:
                 if not (disk_blobs(self.root, cwd, args) or
                         registered_task(self.root, cwd, args, req.get("worktree_marker"))):
                     raise ValueError("invalid generated checkout operation")
+            elif args[:2] == ["ls-tree", "-rz"]:
+                if (len(args) != 3 or not re.fullmatch("[0-9a-f]{40}", args[2])
+                        or not cwd.is_relative_to(self.root / "disk-fixture/tmp")):
+                    raise ValueError("invalid disk fixture tree")
             elif args in (["remote", "get-url", "origin"], ["for-each-ref", "refs/stash"]):
                 if not cwd.is_relative_to(self.root / "disk-fixture"):
                     raise ValueError("invalid disk fixture")
