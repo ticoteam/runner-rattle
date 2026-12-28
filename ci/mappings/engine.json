@@ -1,4 +1,5 @@
 {
+  "src/runner.rs:2871": ["tests/services/inbox.py", "busy generated rewrite across idle timer, signal and supervised restart, result posted before exit and second job unclaimed"],
   "src/execute/tests.rs:1382": ["tests/lifecycle/grace.py", "regrant waits until placement ended and an unreserved answer triggers shutdown. No start and one planned hand-back"],
   "src/runner.rs:2657": ["src/events.rt", "accepted_preparation_wakes_one_claim distinguishes ready and string tickets. Managed report in tests/repositories/burst.py"],
   "src/execute/tests.rs:1342": ["tests/worktrees/lanes.py", "cancel gets Stop during checkout wait, no provider start and other claimants can acquire the same checkout"],

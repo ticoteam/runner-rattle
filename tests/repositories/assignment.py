@@ -9,12 +9,15 @@ import threading
 
 from restart import Endpoint, PI
 
-JOBS = [("blocked", "held"), ("private", "absent"), ("ready", "pi"),
+JOBS = [("blocked", "held"), ("private", "absent"), ("ready", "pi"), ("lost-rules", "pi"),
         ("branch", "pi"), ("origin", "pi"), ("replaced", "pi"), ("stale", "pi")]
 
 
 def before_claim(hub, aid):
     base, work, git = hub.base, hub.work, hub.git
+    if aid == "lost-rules":
+        (base / "AGENT.md").rename(work / "held-rules")
+        (base / "AGENT.md").symlink_to(work / "held-rules")
     if aid == "branch":
         git(base, "checkout", "-qb", "different")
     if aid == "origin":
@@ -30,6 +33,10 @@ def before_claim(hub, aid):
 
 def after_claim(hub, aid):
     base, work, git = hub.base, hub.work, hub.git
+    if aid == "lost-rules":
+        assert (base / "AGENT.md").is_symlink() and (work / "held-rules").read_text() == "registered"
+        (base / "AGENT.md").unlink()
+        (work / "held-rules").rename(base / "AGENT.md")
     if aid == "branch":
         assert git(base, "branch", "--show-current") == "different"
         git(base, "checkout", "-q", "main")
@@ -92,6 +99,10 @@ class Assignments(Endpoint):
 def exercise(root, work, create, git, binary):
     for key in ("held", "other", "available"):
         create(work / "sources" / key)
+    source = work / "sources/available"
+    (source / "AGENT.md").write_text("registered")
+    git(source, "add", "--", "AGENT.md")
+    git(source, "commit", "-qm", "add instructions")
     (root / "fake").mkdir()
     (root / "append").touch()
     observed = "(home/'observed').write_text(str(pathlib.Path.cwd().relative_to(home)))\n"
@@ -103,6 +114,7 @@ def exercise(root, work, create, git, binary):
         hub.states, hub.outcomes, hub.starts = {}, {}, []
         hub.invalid, hub.withdrawn, hub.done = False, False, threading.Event()
         cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="managed", token="synthetic",
+                   synthetic_repository_instructions={"demo/available": True},
                    projects_dir="projects", synthetic_repository_sources={
                        f"demo/{key}": key for key in ("held", "other", "available", "absent")},
                    synthetic_repository_bots=dict(pi="demo/available", held="demo/held", absent="demo/absent"))

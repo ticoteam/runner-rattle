@@ -11,6 +11,7 @@ mod credits;
 pub(crate) use credits::timestamp;
 pub(crate) use report::stamp;
 mod plans;
+mod named;
 pub(crate) mod profile;
 pub(crate) mod activation;
 pub(crate) mod slot;
@@ -141,6 +142,7 @@ struct Entry {
     generation: u64,
     signed: bool,
     signed_out: bool,
+    unknown: bool,
     account: Json,
     usage: Json,
     rejected_until: u64,
@@ -149,6 +151,11 @@ struct Entry {
 impl Entry {
     fn project(&self, now: u64, gates: &windows::Gates) -> Json {
         let mut status = Json::new();
+        if self.unknown && now >= self.rejected_until {
+            status.set("signed_in", Json::Null);
+            status.set("authenticated", Json::string("unknown"));
+            return status;
+        }
         let signed = self.signed && now >= self.rejected_until;
         status.set("signed_in", Json::Flag(signed));
         let state = if now < self.rejected_until { "rejected" } else if self.signed { "ready" } else { "missing" };
@@ -172,6 +179,7 @@ pub struct Accounts {
     epoch: u64,
     changed: bool,
     probe_requested: bool,
+    named: Option<named::Reports>,
     rows: Vec<Entry>,
     serial: u64,
     jobs: Vec<Work>,
@@ -191,13 +199,15 @@ impl Accounts {
     fn ensure(&mut self, kind: &str, name: &str) -> usize {
         if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
         self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,
-            signed: false, signed_out: false, account: Json::Null, usage: Json::Null, rejected_until: 0 });
+            signed: false, signed_out: false, unknown: false,
+            account: Json::Null, usage: Json::Null, rejected_until: 0 });
         self.rows.len() - 1
     }
 
     pub fn initialize(&mut self, config: &Json) {
         if self.enabled || !config.get("synthetic_accounts").flag() { return; }
         self.enabled = true;
+        if crate::cli::running_path().is_some() { self.named = Some(named::Reports::default()); }
         self.marks.open(config);
         self.epoch = config.get("fixture_epoch_s").number();
         self.primary = config.get("default_profile").text().to_string();
@@ -417,6 +427,7 @@ impl Accounts {
                 if self.configured.contains(&entry.profile) && !names.contains(&entry.profile) {
                     entry.generation += 1;
                     entry.removed = true;
+                    entry.unknown = false;
                     entry.signed = false;
                     entry.signed_out = false;
                     entry.usage = Json::Null;
@@ -471,12 +482,15 @@ impl Accounts {
             row.set("runtimes", view.clone());
             result.push(row);
         }
+        result.sort_by(|a, b| a.get("name").text().cmp(b.get("name").text()));
+        result.truncate(100);
         config.set("runtimes", runtimes);
         config.set("account_profiles", Json::List(result));
     }
 
     pub fn busy(&self) -> bool { self.jobs.iter().any(|w| !w.finished()) }
     pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        if let Some(named) = &mut self.named { named.shutdown(actions); }
         for row in &self.jobs { if row.live() { actions.push(kill(&row.id)); } }
     }
 }

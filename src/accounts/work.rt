@@ -285,6 +285,10 @@ impl Accounts {
         if !self.enabled { return; }
         self.now = now;
         let id = event.get("id").text();
+        if id.starts_with("svc-auth-profile-") {
+            if let Some(named) = &mut self.named { named.event(event, now); }
+            return;
+        }
         if id == "svc-auth-poll" {
             let continued = event.get("tag").text() == "claude-page";
             let index = match event.get("tag").text() {
@@ -502,6 +506,7 @@ impl Accounts {
                             for entry in &mut self.rows {
                                 if entry.profile != job.profile || (keep && entry.runtime != job.runtime) { continue; }
                                 entry.generation += 1;
+                                entry.unknown = false;
                                 entry.signed = false;
                                 entry.signed_out = true;
                                 entry.removed = !keep;
@@ -518,6 +523,7 @@ impl Accounts {
                     } else if job.login() {
                         let entry = &mut self.rows[job.owner];
                         entry.generation += 1;
+                        entry.unknown = false;
                         entry.signed = job.kind != "sign_out";
                         entry.signed_out = !entry.signed;
                         entry.removed = false;
@@ -562,6 +568,11 @@ impl Accounts {
                 job.connect = None;
                 job.workspace = None;
             }
+        }
+        if let Some(named) = &mut self.named {
+            let blocked = self.probe_requested || self.jobs.iter().any(|job|
+                job.login() && !job.profile.is_empty() && !job.finished() && !job.committed);
+            self.changed |= named.tick(config, &mut self.rows, now, self.epoch, blocked, closed, actions);
         }
     }
 }

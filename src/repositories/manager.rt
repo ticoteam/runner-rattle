@@ -47,7 +47,11 @@ impl Manager {
             return Err("Managed checkout is not ready".to_string());
         }
         let _gate = safety::guard(&path)?;
-        sync::admission(&path, &key, config.get("synthetic_repository_sources").get(&key).text())
+        sync::admission(&path, &key, config.get("synthetic_repository_sources").get(&key).text())?;
+        if config.get("synthetic_repository_instructions").get(&key).flag() {
+            sync::require_instructions(&path)?;
+        }
+        Ok(())
     }
 
     pub fn report(&self, body: &mut Json) {
@@ -144,6 +148,9 @@ impl Manager {
             let mut spec = Json::new();
             spec.set("full_name", Json::string(full));
             spec.set("source", Json::string(source));
+            if config.get("synthetic_repository_instructions").get(&key).flag() {
+                spec.set("require_instructions", Json::Flag(true));
+            }
             targets.push(spec);
         }
         let Ok(true) = safety::exists("repository-fixture") else { return self.unavailable(config) };

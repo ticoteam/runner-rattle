@@ -28,6 +28,9 @@ class Hub(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.endswith("/runner-logins"):
+            start = getattr(self.server, "start", None)
+            if start is not None and not start.exists():
+                return self.reply(dict(logins=[]))
             self.reply(dict(logins=[switch]))
         elif self.path.endswith("/runners/assignments"):
             self.reply([])
@@ -41,6 +44,9 @@ class Hub(BaseHTTPRequestHandler):
                 self.server.update()
             self.server.states.append(body["state"])
             return self.reply(dict(state=body["state"]))
+        if self.path.endswith("/runners/heartbeat") and hasattr(self.server, "start"):
+            self.server.reports.append(body.get("profiles", []))
+            return self.reply(dict(subscription_accounts=True))
         self.reply({})
 
 
@@ -55,14 +61,23 @@ def exercise(root, hub):
     (root / "fake").mkdir()
     (root / "fake/login.py").write_text("""
 from pathlib import Path
-import json, os, sys
+import json, os, sys, time
 root = Path(__file__).resolve().parents[1]
-assert sys.argv[1] in ("login", "switch") and sys.argv[2:] == ["claude", "work"]
+assert sys.argv[1] in ("login", "switch", "status") and sys.argv[2:] == ["claude", "work"]
 assert "CLAUDE_CONFIG_DIR" not in os.environ
 assert Path.cwd() == root / "profiles/work"
 assert Path.home() == Path.cwd() / "claude"
 with (root / "launch").open("a") as log:
     print(sys.argv[1], file=log)
+if sys.argv[1] == "status":
+    started = root / "started"
+    if not started.exists():
+        print(json.dumps(dict(synthetic=True, loggedIn=True, email="old@example.test")), flush=True)
+        started.touch()
+        time.sleep(12)
+    else:
+        print(json.dumps(dict(synthetic=True, loggedIn=True, email="new@example.test")))
+    sys.exit()
 if (root / "replace").exists():
     Path("claude").rename("previous")
     Path("claude").mkdir(mode=0o700)
@@ -136,6 +151,31 @@ print(json.dumps(dict(synthetic=True, verified=True)))
     managed(lambda: change(unrelated=True), "signed_in")
     managed(replace_marker, "failed")
     managed(lambda: change(operator="different"), "failed")
+    # A result has reached the runner but the child has not exited.
+    # A switch before that exit invalidates the report and requests a
+    # new one straight away, without waiting for the minute cache.
+    change(runtimes=dict(claude=dict(probe="local", installed=True)))
+    (root / "fake/tool.py").write_text("""
+import json
+print(json.dumps(dict(synthetic=True, authenticated="missing", installed=True)))
+""")
+    hub.states, hub.update, hub.reports, hub.start = [], lambda: None, [], root / "started"
+    before = launch.read_text()
+    worker = subprocess.Popen([*args, "run"], env=env, stdout=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 15
+        while "new@example.test" not in json.dumps(hub.reports) or len(hub.states) < 2:
+            assert worker.poll() is None and time.monotonic() < end, hub.states
+            time.sleep(.03)
+        assert hub.states == ["finishing", "signed_in"]
+        assert "old@example.test" not in json.dumps(hub.reports)
+        assert launch.read_text() == before + "status\nswitch\nstatus\n"
+        rows = {p["name"]: p["runtimes"] for p in hub.reports[-1]}
+        assert rows["work"]["claude"]["signed_in"]
+        assert rows["work"]["claude"]["account"]["email"] == "new@example.test"
+    finally:
+        worker.terminate()
+        assert worker.wait(timeout=10) == 0
     assert not (root / "outside").exists()
 
 

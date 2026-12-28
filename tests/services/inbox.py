@@ -45,6 +45,17 @@ class Hub(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.path.startswith("/api/v2/runners/me/events?"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'id: 1\nevent: ready\ndata: {"seq":1}\n\n')
+            self.wfile.flush()
+            if self.server.request.wait(8):
+                self.wfile.write(b'id: 2\nevent: runner\ndata: {"kind":"restart"}\n\n')
+                self.wfile.flush()
+                self.server.finished.wait(10)
+            return
         self.reply([] if self.path.endswith("/assignments") else {})
 
     def do_POST(self):
@@ -57,10 +68,15 @@ class Hub(BaseHTTPRequestHandler):
                 detail = "body.capabilities.%d: unknown" % caps.index(two)
                 return self.reply(dict(error=dict(detail=detail)), 422)
             hub.ready.set()
+            if hub.drain:
+                if data.get("restart", {}).get("since"):
+                    hub.acknowledged.set()
+                return self.reply(dict(runner_drain=True, restart=hub.request.is_set()))
         if self.path.endswith("/runner-claude-logins"):
             hub.polls.append(data)
             return self.reply(dict(inbox_rewrites=True))
         if self.path.endswith("/runner-inbox-rewrites/claim"):
+            hub.claims += 1
             assert hub.ready.wait(5)
             assert data == {} and not hub.active
             assert not hub.folder.exists() or not any(hub.folder.iterdir())
@@ -104,6 +120,12 @@ if case.startswith("claude-"):
     row = get()
     assert row == dict(runtime="claude", system="Summarize", source='{"example":1}', tools=[],
                        effort="low", model="claude-sonnet-5-6")
+    if draining:
+        import time
+        here = Path(__file__).parent
+        (here / "entered").touch(exist_ok=False)
+        while not (here / "release").exists():
+            time.sleep(.02)
     send(type="result", subtype="success", result="answer")
     done()
 init = read("initialize")
@@ -203,7 +225,9 @@ done()
 '''
 
 
-def exercise(root, hub, legacy):
+def exercise(root, hub, legacy, drain=""):
+    hub.drain, hub.claims = drain, 0
+    hub.request, hub.acknowledged, hub.finished = threading.Event(), threading.Event(), threading.Event()
     cases = claude if legacy else claude + codex + acp
     hub.legacy, hub.folder, hub.queue = legacy, root / ".rattle-rewrites", cases.copy()
     hub.ready, hub.idle = threading.Event(), threading.Event()
@@ -212,17 +236,44 @@ def exercise(root, hub, legacy):
                synthetic_accounts=True, synthetic_plans=True, synthetic_acp_plans=True,
                synthetic_attempt_plans=True, synthetic_inbox=True,
                harness_versions={k: dict(broken=["1.2.3"]) for k in ("codex", "antigravity")})
+    if drain:
+        cfg.update(synthetic_idle_exit_secs=1, synthetic_restart=True, synthetic_events=drain == "restart")
     (root / "runner.json").write_text(json.dumps(cfg))
     (root / "fake").mkdir()
-    (root / "fake/rewrite.py").write_text("cases = " + repr(cases) + "\n" + child)
+    (root / "fake/rewrite.py").write_text(f"cases = {cases!r}\ndraining = {bool(drain)!r}\n" + child)
     proc = subprocess.Popen([sys.executable, supervisor, "--root", root, "--binary", binary, "run"],
                             stdout=subprocess.DEVNULL)
     try:
+        if drain:
+            deadline = time.monotonic() + 8
+            while not (root / "fake/entered").exists():
+                assert proc.poll() is None and time.monotonic() < deadline, (drain, hub.active, hub.done)
+                time.sleep(.02)
+            time.sleep(1.3)
+            assert proc.poll() is None and hub.claims == 1 and not hub.done
+            if drain == "restart":
+                hub.request.set()
+                assert hub.acknowledged.wait(6), (hub.beats, proc.poll())
+            else:
+                proc.terminate()
+            time.sleep(.4)
+            assert proc.poll() is None and hub.claims == 1 and not hub.done
+            folder, = hub.folder.iterdir()
+            assert all((folder / name).is_dir() for name in ("home", "config", "work"))
+            (root / "fake/release").touch()
+            assert proc.wait(timeout=8) == 0
+            assert hub.claims == 1 and hub.done == {claude[0]: "answer"} and hub.queue == claude[1:]
+            assert not any(hub.folder.iterdir())
+            assert (root / "fake/done").read_text().splitlines() == claude[:1]
+            print("PASS busy inbox blocks idle and", drain, "until one result, no second claim")
+            return
         end = time.monotonic() + 40
         while not hub.idle.wait(.05):
             assert proc.poll() is None and time.monotonic() < end, ("rewrite incomplete", hub.active, len(hub.done))
     finally:
-        proc.terminate()
+        hub.finished.set()
+        if proc.poll() is None:
+            proc.terminate()
         assert proc.wait(timeout=10) == 0
     assert one in hub.beats[0] and two in hub.beats[0] and (two not in hub.beats[-1]) == legacy
     assert "model_subscriptions_v1" in hub.beats[-1] and hub.polls[0]["live"] == []
@@ -240,6 +291,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Hub) as server:
         for legacy in (True, False):
             with tempfile.TemporaryDirectory(prefix="runner-rattle-inbox-", dir="/tmp") as tmp:
                 exercise(Path(tmp), server, legacy)
+        for mode in ("stop", "restart"):
+            with tempfile.TemporaryDirectory(prefix="runner-rattle-inbox-", dir="/tmp") as tmp:
+                exercise(Path(tmp), server, True, mode)
     finally:
         server.shutdown()
         t.join(timeout=5)

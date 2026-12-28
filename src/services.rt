@@ -190,7 +190,7 @@ impl Services {
 
     pub fn close(&mut self, closed: bool) -> bool {
         self.jobs.closing = closed;
-        self.jobs.holds()
+        self.jobs.holds() || self.inbox.busy()
     }
 
     pub fn event(&mut self, e: &Json) {
@@ -248,6 +248,12 @@ impl Services {
         self.artifacts.tick(config, hub, self.now);
         self.artifacts.cleanup(config, self.now);
         self.side.preserve(config);
+        self.collect();
+        let actions = self.plan(config, assignments);
+        self.execute(hub, actions);
+    }
+
+    fn collect(&mut self) {
         let mut index = 0;
         while index < self.pending.len() {
             if let Some(reply) = self.pending[index].call.poll() {
@@ -259,7 +265,10 @@ impl Services {
                 index += 1;
             }
         }
-        for action in self.plan(config, assignments) {
+    }
+
+    fn execute(&mut self, hub: &Hub, actions: Vec<Json>) {
+        for action in actions {
             let op = action.get("op").text();
             if op == "http" {
                 let body = match action.get("body") {
@@ -308,6 +317,28 @@ impl Services {
         self.side.shutdown(&mut actions);
         *self = Self::new();
         actions
+    }
+
+    // Preserve a claimed rewrite and its outstanding request across the
+    // shutdown of other services. The closed tick can finish or time out
+    // this job, but cannot poll or claim the next one.
+    pub fn stop_accepting(&mut self) {
+        let inbox = std::mem::take(&mut self.inbox);
+        let mut calls = std::mem::take(&mut self.pending);
+        calls.retain(|call| call.event.get("id").text() == "svc-inbox");
+        self.shutdown();
+        self.inbox = inbox;
+        self.pending = calls;
+        self.jobs.closing = true;
+    }
+
+    pub fn drain_inbox(&mut self, config: &Json, hub: &Hub, now: u64) {
+        if !self.inbox.busy() { return; }
+        self.now = now;
+        self.collect();
+        let mut actions = Vec::new();
+        self.inbox.tick(config, now, true, &mut actions);
+        self.execute(hub, actions);
     }
 
     pub fn shutdown(&mut self) {

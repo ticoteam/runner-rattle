@@ -26,10 +26,11 @@ pub fn projected(a: &Json) -> Json {
 fn replace(folder: &str, body: &str) -> std::io::Result<()> {
     let tmp = format!("{folder}/lease-pending");
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp.as_str())?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(tmp.as_str(), format!("{folder}/lease-token"))?;
-    Ok(())
+    let result = file.write_all(body.as_bytes()).and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(tmp.as_str(), format!("{folder}/lease-token")));
+    // Only this successful create_new gives us ownership of the temporary.
+    if result.is_err() { let _ = fs::remove_file(tmp.as_str()); }
+    result
 }
 
 pub struct Lease {
@@ -46,8 +47,8 @@ impl Lease {
             !skills::folder(&root) || !skills::folder(&folder) {
             return Err("Invalid warm fixture directory".to_string());
         }
+        replace(&folder, &format!("fixture-{aid}")).map_err(|_| "Cannot lend warm fixture".to_string())?;
         self.folder = folder;
-        replace(&self.folder, &format!("fixture-{aid}")).map_err(|_| "Cannot lend warm fixture".to_string())?;
         Ok(format!("{}/lease-token", self.folder))
     }
 

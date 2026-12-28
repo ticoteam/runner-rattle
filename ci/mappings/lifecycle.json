@@ -241,6 +241,7 @@
   "src/profiles.rs:1351": ["tests/accounts/windows.py","limited"],
   "src/profiles.rs:1416": ["tests/accounts/cases.py","stale_reads"],
   "src/profiles.rs:1464": ["tests/accounts/cases.py","session"],
+  "src/profiles.rs:1494": ["tests/accounts/profile.py","switch during an active profile status child discards the old row and reads again"],
   "src/profiles.rs:1523": ["tests/accounts/switch.py","verify shared and isolated directory digests against Python and independent fence advancement"],
   "src/profiles.rs:1534": ["tests/accounts/cases.py","registration"],
   "src/profiles.rs:1567": ["tests/accounts/profile.py","pin a direct private directory and reject a changed profile metadata inode"],

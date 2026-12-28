@@ -86,6 +86,7 @@ elif case in ("restore", "required", "eofdone", "eofmissing"):
         assert "New session: your previous session here was not on this computer" in prompt
     record("prompt")
     if case == "restore":
+        assert Path(os.environ["TICO_LEASE_FILE"]).read_text() == "fixture-restore"
         for name in ("first", "second"):
             steer = incoming()
             assert steer["uuid"] == name and steer["priority"] == "next"
@@ -190,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                        compact_first=case in ("compact", "compactfail", "claude", "pi", "continued"))
             if case in ("continued", "mismatch", "required"):
                 job.update(continue_thread="original")
+            if case == "restore":
+                job.update(synthetic_lease=True)
             if case == "requirements":
                 job.update(run_failure=True)
             if case == "replacement":
@@ -250,6 +253,7 @@ def run(root, binary, server):
                 child.wait()
     with closing(sqlite3.connect(database)) as db:
         saved = dict(db.execute("SELECT bot,thread FROM sessions"))
+    check((root / "state-test/warm/turn-restore/lease-token").read_text() == "", "restoration fixture released")
     for case, (_, count, why) in CASES.items():
         row = server.done[case]
         validate_completion(row)

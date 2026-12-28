@@ -501,6 +501,11 @@ impl Worker {
                         action.set("encoded", Json::Text(line));
                     }
                     action.set("id", Json::string(&self.child));
+                    // A child can read its synthetic fixture file immediately
+                    // on stdin EOF. Empty it before handing off that close.
+                    if action.get("op").text() == "close" && self.attempt.get("synthetic_lease").flag() {
+                        self.revoke_material()?;
+                    }
                     if action.get("op").text() == "spawn" { self.checkout.verify(&self.cwd)?; }
                     action.set("cwd", Json::string(&self.cwd));
                     if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {

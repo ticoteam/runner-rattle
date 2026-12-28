@@ -60,6 +60,30 @@ fn clean(base: &str) -> R<()> {
     Ok(())
 }
 
+// Opted-in generated bot checkouts must have instructions in the current
+// commit. An untracked replacement cannot satisfy the admission check.
+pub(super) fn require_instructions(path: &str) -> R<()> {
+    let error = "Missing or unverified managed bot instructions";
+    let index = git(path, &["ls-files", "--stage", "-z", "--", "AGENTS.md", "AGENT.md"])?;
+    let changes = git(path, &["status", "--porcelain=v1", "--untracked-files=all", "--", "AGENTS.md", "AGENT.md"])?;
+    if !changes.is_empty() { return Err(error.to_string()); }
+    for name in ["AGENTS.md", "AGENT.md"] {
+        let file = format!("{path}/{name}");
+        if !safety::exists(&file)? { continue; }
+        let data = crate::bot_files::regular::text(&file, 262144).map_err(|_| error.to_string())?;
+        if data.trim().is_empty() { return Err(error.to_string()); }
+        let hash = git(path, &["rev-parse", "--verify", &format!("HEAD:{name}")])
+            .map_err(|_| error.to_string())?;
+        let normal = format!("100644 {} 0\t{name}", hash.trim());
+        let executable = format!("100755 {} 0\t{name}", hash.trim());
+        if index.split('\0').any(|record| record == normal || record == executable) {
+            return Ok(());
+        }
+        return Err(error.to_string());
+    }
+    Err(error.to_string())
+}
+
 fn marker(base: &str, key: &str) -> R<Json> {
     let path = format!("{base}/.git/tico-managed");
     let row = Json::parse(&safety::read(&path)?).ok_or("invalid management marker".to_string())?;
@@ -113,6 +137,13 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
     let expected = head(&source)?;
     if git(&source, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim() != "main" {
         return Err("fixture source must be on main".to_string());
+    }
+    let require = spec.get("require_instructions").flag();
+    if require {
+        if spec.get("adopt").flag() || row.get("adopted").flag() {
+            return Err("Cannot verify an adopted bot source".to_string());
+        }
+        require_instructions(&source)?;
     }
     let repair = spec.get("repair_mirror").flag();
     let mut new = !safety::exists(&mirror)?;
@@ -182,6 +213,7 @@ fn update(spec: &Json, key: &str, row: &mut Json) -> R<()> {
         git(&base, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
     }
     if head(&base)? != expected { return Err("local commits retained".to_string()); }
+    if require { require_instructions(&base)?; }
     if spec.get("configure_mirror").flag() {
         if adopted { return Err("adopted configuration retained".to_string()); }
         configure::apply(&base, &leaf, fresh, row)?;
@@ -320,7 +352,8 @@ pub(super) fn run(input: &Json) -> R<Json> {
                 }
             } else {
                 row.remove("left_at");
-                let due = match row.get("state").text() {
+                let require = wanted.get(key).get("require_instructions").flag();
+                let due = require != row.get("require_instructions").flag() || match row.get("state").text() {
                     "ready" => now.saturating_sub(row.get("last_fetch").number()) >= 900,
                     "failed" => now.saturating_sub(row.get("attempted_at").number()) >= row.get("retry_delay").number(),
                     _ => true,
@@ -328,6 +361,8 @@ pub(super) fn run(input: &Json) -> R<Json> {
                 if !selected && (due || input.get("force").flag()) {
                     selected = true;
                     out.set("selected", Json::string(key));
+                    if require { row.set("require_instructions", Json::Flag(true)); }
+                    else { row.remove("require_instructions"); }
                     match update(wanted.get(key), key, &mut row) {
                         Ok(()) => {
                             row.set("state", Json::string("ready"));

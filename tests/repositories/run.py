@@ -27,6 +27,7 @@ import configuration
 import partial
 import assignment
 import edits
+import healing
 
 
 def managed_assignments(root, work):
@@ -51,6 +52,10 @@ def catch_up(root, work):
 
 def instruction_links(root, work):
     instructions.exercise(root, work, create, git, fixture)
+
+
+def instruction_recovery(root, work):
+    healing.exercise(root, work, create, git, fixture)
 
 
 def format_guard(root, work):
@@ -459,7 +464,7 @@ mirrors.exercise(BINARY, create, git, fixture)
 configuration.exercise(BINARY, create, git, fixture)
 partial.exercise(BINARY, create, git, fixture)
 for test in (gates, synchronize, adopt, independent, managed_runner, managed_assignments, local_changes, gitrun.exercise, identities,
-             boundaries, placement, catch_up, instruction_links, format_guard):
+             boundaries, placement, catch_up, instruction_links, instruction_recovery, format_guard):
     with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as temporary:
         root = Path(temporary)
         work = root / "repository-fixture"

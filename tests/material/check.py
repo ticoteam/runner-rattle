@@ -9,13 +9,51 @@ from tempfile import TemporaryDirectory
 from threading import Thread, Event
 
 ROOT = Path(__file__).resolve().parents[2]
-CASES = ("warm", "again", "skills", "cached", "link", "none")
+LABELS = ("bare", "lend", "relend", "unlabeled", "denied", "reserved", "single")
+CASES = ("warm", "again", "skills", "cached", "link", "none", *LABELS)
 FILES = [dict(path="docs/guide.txt", content="fixture guide"), dict(path="SKILL.md", content="# Héllo")]
 CANONICAL = json.dumps(sorted(FILES, key=lambda f: f["path"]), sort_keys=True,
                        ensure_ascii=False, separators=(",", ":"))
 GOOD = hashlib.sha256(CANONICAL.encode()).hexdigest()
 BAD = "0" * 64
 BUNDLE = dict(name="sample", sha256=GOOD)
+CLAUDE = r'''
+import os, sys, json
+from pathlib import Path
+
+folder = Path(__file__).parent
+def record(name):
+    with (folder / "labels").open("a") as file:
+        print(name, file=file)
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+assert "HUB_TOKEN" not in os.environ
+record("launch")
+for line in sys.stdin:
+    req = json.loads(line)
+    name = req["message"]["content"][0]["text"]
+    option = "--resume" if name in ("lend", "relend", "unlabeled") else "--session-id"
+    sid = sys.argv[sys.argv.index(option) + 1]
+    if name != "single":
+        assert sid == "lease-claude"
+    if name in ("lend", "relend", "single"):
+        path = Path(os.environ["TICO_LEASE_FILE"])
+        assert path.read_text() == "fixture-" + name
+        assert not path.stat().st_mode & 0o077
+    else:
+        assert "TICO_LEASE_FILE" not in os.environ
+    record(name)
+    emit(type="system", subtype="init", session_id=sid)
+    emit(type="user", isReplay=True, uuid=req["uuid"])
+    emit(type="result", result=name)
+    if name == "single":
+        assert not sys.stdin.readline()
+        if not path.read_text():
+            record("released")
+        break
+'''
 FAKE = r'''
 import os, sys, json
 from pathlib import Path
@@ -95,6 +133,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             case = CASES[hub.index]
             hub.index += 1
+            if case in LABELS:
+                attempt = dict(id=case, bot="actor", config=dict(runtime="claude"),
+                               synthetic_lease=case not in ("bare", "unlabeled"),
+                               thread_id="lease-claude", prompt=case, lease_seconds=90,
+                               run_timings=True, run_timings_turn=True)
+                if case == "single":
+                    attempt["bot"] = "one"
+                    del attempt["thread_id"]
+                if case in ("denied", "reserved"):
+                    attempt.update(bot="other", config=dict(runtime="antigravity"))
+                    occupied = hub.root / "state-material/warm" / ("turn-" + case)
+                    if case == "denied":
+                        occupied = occupied / "lease-token"
+                    occupied.mkdir(parents=True)
+                    (occupied / ("control" if case == "denied" else "lease-pending")).write_text("occupied")
+                return self.reply(dict(attempt=attempt))
             if case == "link":
                 entry = next((hub.root / "state-material/skill-sessions").glob("*/.claude/skills/sample/SKILL.md"), None)
                 if entry:
@@ -115,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({})
         elif path.endswith("/started"):
             aid = path.split("/")[1]
+            if aid in ("denied", "reserved"):
+                hub.errors.append("accepted blocked launch")
             if aid in ("skills", "cached") and aid not in hub.receipts:
                 hub.errors.append("missing receipt")
             self.reply({})
@@ -126,6 +182,11 @@ class Handler(BaseHTTPRequestHandler):
                 lease = hub.root / "state-material/warm/turn-warm/lease-token"
                 if not lease.exists() or lease.read_text() != "":
                     hub.errors.append("retained lease")
+            if aid in ("lend", "relend", "single"):
+                first = "single" if aid == "single" else "lend"
+                label = hub.root / f"state-material/warm/turn-{first}/lease-token"
+                if not label.is_file() or label.read_text():
+                    hub.errors.append("retained Claude label")
             hub.done[aid] = body
             self.reply({})
             if len(hub.done) == len(CASES):
@@ -139,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
 def run(root, binary, server):
     (root / "fake").mkdir()
     (root / "fake/pi.py").write_text(FAKE)
+    (root / "fake/claude.py").write_text(CLAUDE)
+    (root / "fake/antigravity.py").write_text(
+        'from pathlib import Path\nPath(__file__).with_name("unexpected").touch()\n')
     (root / "untouched").write_text("control")
     cfg = dict(url=f"http://127.0.0.1:{server.server_port}", runner_id="material",
                token="synthetic", projects_dir="projects", keep_warm=True, capacity=1)
@@ -160,8 +224,24 @@ def run(root, binary, server):
                 runner.wait()
     for case in CASES:
         row = server.done[case]
+        if case in ("denied", "reserved"):
+            check(row["outcome"] == "failed" and not (root / "fake/unexpected").exists(), "unwritable fixture label")
+            folder = root / "state-material/warm" / ("turn-" + case)
+            if case == "denied":
+                check((folder / "lease-token/control").read_text() == "occupied", "occupied label retained")
+                check(not (folder / "lease-pending").exists(), "failed write left a temporary label")
+            else:
+                check((folder / "lease-pending").read_text() == "occupied", "unowned temporary label retained")
+                check(not (folder / "lease-token").exists(), "blocked label published")
+            print("PASS material", case)
+            continue
         check(row["outcome"] == "completed" and row["text"] == case, "material " + case)
+        if case in LABELS:
+            check(row["timings"]["warm"] == (case == "relend"), "label reuse " + case)
         print("PASS material", case)
+    check((root / "fake/labels").read_text().splitlines() == [
+          "launch", "bare", "launch", "lend", "relend", "launch", "unlabeled", "launch", "single", "released"],
+          "one process per lease mode, blank on close")
     check(server.fetches == 1, "skill cache missed")
     check(server.receipts == ["skills", "cached"] and not server.errors, "skill receipt or lease")
     check(server.linked and (root / "untouched").read_text() == "control", "link isolation")

@@ -476,6 +476,7 @@ impl Engine {
                         .map_err(|_| "restart timestamp unavailable".to_string())?;
                     self.restart_since = crate::providers::utc_date(&Json::uint(epoch.as_secs()));
                     tick.set("restart", Json::Flag(true));
+                    self.services.close(true);
                     self.beat = now;
                 }
                 tick.set("sent_ms", Json::uint(r.sent));
@@ -721,7 +722,9 @@ impl Engine {
                 schedule(&mut self.requests, "assignments", "", call, now);
             }
         }
-        if !self.stopping && matches!(self.assignments, Json::List(_)) {
+        if self.stopping {
+            self.services.drain_inbox(&self.config, &self.hub, now);
+        } else if matches!(self.assignments, Json::List(_)) {
             self.services.tick(&self.config, &self.assignments, &self.hub, now);
         }
         let mut check = event("check", "", now);
@@ -735,7 +738,8 @@ impl Engine {
             if !live { p.stop(); }
             live
         });
-        let holds = self.services.close(self.stopping || state.get("draining").flag());
+        let holds = self.services.close(self.stopping || state.get("draining").flag() ||
+            !self.restart_since.text().is_empty());
         if state.get("restart_ready").flag() && !self.stopping && !holds {
             self.stopping = true;
             self.services.shutdown();
@@ -1050,10 +1054,11 @@ impl Engine {
         if poll.get("stopping").flag() && !self.stopping {
             self.stopping = true;
             self.lifecycle.apply(&event("shutdown", "", now));
-            self.services.shutdown();
+            self.services.stop_accepting();
         }
         if poll.get("repeated_stop").flag() {
             self.lifecycle.apply(&event("shutdown", "", now));
+            if self.services.busy() { self.services.shutdown(); }
         }
         for row in poll.get("events").list() {
             let key = row.get("id").text();

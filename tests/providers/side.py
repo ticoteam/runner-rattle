@@ -25,6 +25,8 @@ import os, sys, json
 from pathlib import Path
 case = os.environ["TICO_FIXTURE_CASE"]
 provider = Path(__file__).stem
+if case == "first":
+    assert Path(os.environ["TICO_LEASE_FILE"]).read_text() == "fixture-first"
 auth = case in ("prehop", "unknownhop", "heldrefusal", "spentrefusal")
 if auth or case in ("preauth", "managed", "managed_hop", "twospent"):
     with Path(__file__).with_name(case + ".log").open("a") as trace:
@@ -141,6 +143,8 @@ class Handler(BaseHTTPRequestHandler):
                        history=[dict(id="prior", body="earlier", from_actor="bot:agent")])
             if case == "initial":
                 job["profile"] = "demo"
+            if case == "first":
+                job["synthetic_lease"] = True
             if case == "final":
                 job.update(profile="other", computer_logins_v1=True)
             if case in ("failed", "legacy"):
@@ -212,6 +216,7 @@ def run(root, binary, hub):
                 child.wait()
     saved = {}
     state = root / "state-side"
+    assert (state / "warm/turn-first/lease-token").read_text() == "", "fallback fixture released"
     assert [aid for aid, _ in hub.starts] == [
         c for c in CASES if c not in UNAVAILABLE and c not in ("preauth", "unknownhop", "heldrefusal")]
     for _, start in hub.starts:

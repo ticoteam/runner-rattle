@@ -1,0 +1,196 @@
+//! One active profile status child per synthetic runner. A response is
+//! useful only for the home and login generation that started the read.
+use super::{child, kill, label, profile::Profile, report, Entry, Json};
+
+const BUDGET: u64 = 10_000;
+const CHILD: u64 = 3_000;
+const CACHE: u64 = 60_000;
+
+struct Check {
+    index: usize,
+    generation: u64,
+    id: String,
+    deadline: u64,
+    home: Profile,
+    frame: Option<Json>,
+    killed: bool,
+    exit: Option<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct Reports {
+    active: Option<Check>,
+    inputs: String,
+    todo: Vec<usize>,
+    next: u64,
+    limit: u64,
+    serial: u64,
+}
+
+fn answer(kind: &str, frame: &Json) -> Option<(bool, Json)> {
+    if !frame.get("synthetic").flag() { return None; }
+    if kind == "claude" {
+        if let Json::Flag(signed) = frame.get("loggedIn") {
+            return Some((*signed, report::account(kind, frame)));
+        }
+    } else if kind == "codex" {
+        if frame.has("account") && matches!(frame.get("account"), Json::Null) &&
+            frame.get("requiresOpenaiAuth").flag() { return Some((false, Json::Null)); }
+        let account = report::account(kind, frame);
+        if !matches!(account, Json::Null) { return Some((true, account)); }
+    }
+    None
+}
+
+fn update(row: &mut Entry, response: Option<(bool, Json)>, seconds: u64) -> bool {
+    let Some((signed, mut account)) = response else {
+        let first = !row.unknown;
+        row.unknown = true;
+        return first;
+    };
+    if signed && !matches!(account, Json::Null) {
+        if let Some(at) = report::stamp(seconds) { account.set("checked_at", Json::Text(at)); }
+    }
+    let changed = row.unknown || row.signed != signed || row.account.stringify() != account.stringify();
+    if row.signed != signed || row.account.get("email").text() != account.get("email").text() ||
+        row.account.get("kind").text() != account.get("kind").text() {
+        row.generation += 1;
+        row.usage = Json::Null;
+    }
+    row.signed = signed;
+    row.signed_out = !signed;
+    row.account = account;
+    row.unknown = false;
+    changed
+}
+
+impl Reports {
+    pub(super) fn event(&mut self, e: &Json, now: u64) {
+        let Some(read) = &mut self.active else { return };
+        if e.get("id").text() != read.id { return; }
+        match e.get("op").text() {
+            "in" => {
+                let line = e.get("line").text();
+                read.frame = Some(if read.frame.is_none() && line.len() <= 65536 && now < read.deadline {
+                    Json::parse(line).unwrap_or(Json::Null)
+                } else { Json::Null });
+            }
+            "exit" => read.exit = Some(!read.killed && now < read.deadline &&
+                e.get("code").stringify() == "0"),
+            _ => {}
+        }
+    }
+
+    pub(super) fn shutdown(&mut self, out: &mut Vec<Json>) {
+        if let Some(read) = &mut self.active {
+            if !read.killed && read.exit.is_none() {
+                out.push(kill(&read.id));
+                read.killed = true;
+            }
+        }
+    }
+
+    pub(super) fn tick(&mut self, config: &Json, rows: &mut [Entry], now: u64,
+        epoch: u64, blocked: bool, closed: bool, out: &mut Vec<Json>) -> bool {
+        let runtimes = config.get("runtimes");
+        let enabled = |kind: &str| matches!(kind, "claude" | "codex") &&
+            label(runtimes.get(kind).get("probe").text());
+        let profiles = config.get("profiles");
+        if self.inputs.is_empty() && self.active.is_none() && (closed || blocked ||
+            profiles.fields().is_empty() || (!enabled("claude") && !enabled("codex"))) { return false; }
+        let inputs = Json::List(vec![profiles.clone(), runtimes.get("claude").get("probe").clone(),
+            runtimes.get("codex").get("probe").clone()]).stringify();
+        let invalid = closed || blocked || inputs != self.inputs ||
+            self.active.as_ref().is_some_and(|r| rows[r.index].generation != r.generation ||
+                rows[r.index].removed);
+        if invalid {
+            self.todo.clear();
+            self.next = 0;
+            self.inputs.clear();
+            self.shutdown(out);
+        }
+        let mut changed = false;
+        if let Some(read) = &self.active {
+            if read.exit.is_none() {
+                if now >= read.deadline { self.shutdown(out); }
+                return false;
+            }
+            if !invalid {
+                let row = &mut rows[read.index];
+                if now >= row.rejected_until && read.home.current(config) {
+                    let value = if read.exit == Some(true) {
+                        answer(&row.runtime, read.frame.as_ref().unwrap_or(&Json::Null))
+                    } else { None };
+                    changed |= update(row, value, epoch.saturating_add(now / 1000));
+                } else if now >= row.rejected_until {
+                    changed |= update(row, None, 0);
+                }
+            }
+            self.active = None;
+            if self.todo.is_empty() && !invalid { self.next = now.saturating_add(CACHE); }
+        }
+        if closed || blocked || now < self.next { return changed; }
+        if self.todo.is_empty() {
+            self.inputs = inputs;
+            self.limit = now.saturating_add(BUDGET);
+            let mut names: Vec<&str> = profiles.fields().iter()
+                .filter(|(name, spec)| crate::cli::profile_name(name) && !spec.get("share_operator").flag())
+                .map(|(name, _)| name.as_str()).collect();
+            names.sort();
+            names.truncate(100);
+            for name in names.into_iter().rev() {
+                for kind in ["codex", "claude"] {
+                    if !enabled(kind) { continue; }
+                    if let Some(i) = rows.iter().position(|r| r.runtime == kind && r.profile == name &&
+                        !r.removed && now >= r.rejected_until) { self.todo.push(i); }
+                }
+            }
+        }
+        while let Some(i) = self.todo.pop() {
+            let row = &mut rows[i];
+            if now >= self.limit { changed |= update(row, None, 0); continue; }
+            let Some(home) = Profile::open(config, &row.profile, &row.runtime) else {
+                changed |= update(row, None, 0);
+                continue;
+            };
+            if !home.current(config) { changed |= update(row, None, 0); continue; }
+            self.serial += 1;
+            let id = format!("svc-auth-profile-{}", self.serial);
+            let mut launch = child(&id, "status", &row.runtime, &row.profile);
+            launch.set("cwd", Json::string(&home.directory));
+            out.push(launch);
+            self.active = Some(Check {
+                index: i, generation: row.generation, id,
+                deadline: self.limit.min(now.saturating_add(CHILD)), home,
+                frame: None, killed: false, exit: None,
+            });
+            return changed;
+        }
+        self.next = now.saturating_add(CACHE);
+        changed
+    }
+}
+
+#[test]
+fn profile_status_and_account_loss() {
+    let mut accounts = super::Accounts::default();
+    let i = accounts.ensure("claude", "work");
+    let row = &mut accounts.rows[i];
+    let valid = Json::parse(r#"{"synthetic":true,"loggedIn":true,"email":"sample@example.test"}"#).unwrap();
+    assert!(update(row, answer("claude", &valid), 7));
+    assert!(row.signed && !row.unknown);
+    let original = row.generation;
+    assert!(!update(row, answer("claude", &valid), 7));
+    let invalid = Json::parse(r#"{"loggedIn":false}"#).unwrap();
+    assert!(update(row, answer("claude", &invalid), 8));
+    assert!(row.unknown && row.generation == original);
+    let out = Json::parse(r#"{"synthetic":true,"loggedIn":false}"#).unwrap();
+    assert!(update(row, answer("claude", &out), 9));
+    assert!(row.signed_out && !row.signed && !row.unknown);
+    assert!(matches!(row.account, Json::Null));
+    assert!(row.generation > original);
+    let mut codex = Json::parse(r#"{"synthetic":true,"account":null}"#).unwrap();
+    assert!(answer("codex", &codex).is_none());
+    codex.set("requiresOpenaiAuth", Json::Flag(true));
+    assert!(!answer("codex", &codex).unwrap().0);
+}
