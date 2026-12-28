@@ -1,0 +1,76 @@
+//! The fixture child can report end_turn even when its native session log
+//! records a failed request. Consult only rows appended after this prompt.
+use super::{Host, Json, acp_store, n, s};
+
+fn request(h: &Host) -> Json {
+    let mut request = Json::op("fixture_acp_steps");
+    request.set("directory", h.config.get("home").clone());
+    request.set("session", s(&h.session));
+    request
+}
+
+pub(super) fn before(h: &mut Host) {
+    h.acp_history.cursor = None;
+    if !h.config.get("supervised").flag() || !h.config.get("synthetic_acp_steps").flag() ||
+        !acp_store::conversation(&h.session) { return; }
+    if let Ok(body) = crate::process::exchange(&request(h)) {
+        if let Json::Num(value) = body.get("cursor") {
+            h.acp_history.cursor = value.parse().ok();
+        }
+    }
+}
+
+pub(super) struct Failure {
+    pub(super) answered: bool,
+    pub(super) text: String,
+}
+
+pub(super) fn after(h: &mut Host) -> Option<Failure> {
+    let cursor = h.acp_history.cursor.take()?;
+    let mut query = request(h);
+    query.set("cursor", n(cursor));
+    let result = crate::process::exchange(&query).ok()?;
+    let kinds = result.get("kinds").list();
+    if kinds.first()?.number() != 17 { return None; }
+    Some(Failure {
+        answered: kinds.iter().any(|kind| kind.number() == 15),
+        text: result.get("payload").text().to_string(),
+    })
+}
+
+fn http(text: &str) -> Option<u64> {
+    if let Some((_, line)) = text.split_once("Error ") {
+        if let Some((code, rest)) = line.split_once(", Message: ") {
+            if code.len() == 3 && rest.contains(", Status: ") { return code.parse().ok(); }
+        }
+    }
+    let object = Json::parse(text)?;
+    let code = object.get("error").get("code").number();
+    if (100..=599).contains(&code) { Some(code) } else { None }
+}
+
+impl Failure {
+    pub(super) fn lost(&self) -> bool { self.answered && http(&self.text) == Some(404) }
+
+    // Keep arbitrary session log payloads, stacks and embedded URLs out of
+    // event and completion bodies. Only fixed diagnostic labels escape.
+    pub(super) fn reason(&self, continued: bool, refused: bool) -> String {
+        let code = http(&self.text);
+        if self.text.contains("VALIDATION_REQUIRED") {
+            return "Antigravity needs account verification before it can continue".to_string();
+        }
+        if self.text.contains("QUOTA_EXHAUSTED") { return "Quota exhausted".to_string(); }
+        match code {
+            Some(404) if !self.answered && !continued =>
+                "Antigravity HTTP 404. The model is unknown or not allowed for this account".to_string(),
+            Some(404) => "Antigravity HTTP 404. Requested entity was not found".to_string(),
+            Some(429) if self.text.to_lowercase().contains("capacity") &&
+                !self.text.contains("quotaResetDelay") => "Antigravity HTTP 429. Temporary model capacity".to_string(),
+            Some(429) => "Quota exhausted".to_string(),
+            Some(401) => "Antigravity HTTP 401. Authentication required".to_string(),
+            Some(other) => format!("Antigravity stopped this turn with HTTP {other}"),
+            None if refused => "Quota exhausted".to_string(),
+            None => "Antigravity stopped this turn because of an error".to_string(),
+        }
+    }
+}

@@ -315,6 +315,8 @@ class Processes:
         op, key = req["op"], req.get("id", "")
         if op == "sqlite":
             return sqlite_bridge.action(self.root, req, self.writer)
+        if op == "fixture_acp_steps":
+            return sqlite_bridge.acp_steps(self.root, req)
         if op == "sha256":
             data = base64.b64decode(req["base64"], validate=True) if "base64" in req else req["text"].encode("utf-8")
             return dict(hex=hashlib.sha256(data).hexdigest())
@@ -419,6 +421,11 @@ class Processes:
                         if self.root / value != path or ".." in Path(value).parts:
                             raise ValueError("invalid synthetic provider path")
                         env[name] = str(path)
+                    elif name in ("HUB_WORKSPACE", "TICO_PROJECTS_DIR"):
+                        if (value != cwd.relative_to(self.root).as_posix() or
+                                not value.startswith(".rattle-personal/") or not cwd.name.startswith("page-")):
+                            raise ValueError("invalid page directory")
+                        env[name] = str(cwd)
                     elif name == "HUB_BOT" or re.fullmatch(r"TICO_FIXTURE_[A-Z0-9_]+", name):
                         if not isinstance(value, str) or len(value) > 4096 or "\0" in value:
                             raise ValueError("invalid fixture environment")

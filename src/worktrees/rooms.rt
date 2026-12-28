@@ -50,6 +50,14 @@ fn clear(config: &Json, root: &str, runner: &str, bot: &str, room: &str, attempt
 }
 
 pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<String> {
+    create(config, bot, room, attempt, false)
+}
+
+pub fn page(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<String> {
+    create(config, bot, room, attempt, true)
+}
+
+fn create(config: &Json, bot: &str, room: &str, attempt: &str, page: bool) -> Answer<String> {
     if attempt.is_empty() {
         return Err("Personal checkout needs an attempt".to_string());
     }
@@ -60,7 +68,8 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
     if storage::exists(&ledger)? || storage::exists(&path)? {
         return Err("Room already has a checkout".to_string());
     }
-    let base = config.get("repos").get(bot).text();
+    // A Make page starts empty even on a personal Assistant claim.
+    let base = if page { "" } else { config.get("repos").get(bot).text() };
     if !base.is_empty() {
         storage::relative(base)?;
         storage::identity(base)?;
@@ -80,6 +89,11 @@ pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<S
     if let Err(problem) = storage::store(&root, &ledger, &row) {
         let _ = fs::remove_dir(path.as_str());
         return Err(problem);
+    }
+    if page && crate::bot_files::regular::write(&format!("{path}/.tico-make-page-attempt"),
+        attempt.as_bytes(), 200, true).is_err() {
+        let _ = clear(config, &root, runner, bot, room, attempt);
+        return Err("Cannot record Make page origin".to_string());
     }
     if !base.is_empty() {
         if let Err(problem) = git::clone_room(base, &path) {

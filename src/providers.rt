@@ -5,6 +5,7 @@ use crate::json::Json;
 mod acp;
 mod acp_store;
 mod acp_limit;
+mod acp_steps;
 mod claude;
 mod codex;
 mod context;

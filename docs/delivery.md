@@ -72,6 +72,12 @@ The [delivery checks](../src/delivery/checks.rt) reopen mixed-kind batches, comp
 
 [Diagnostic 52307426896](https://github.com/ticoteam/runner-rattle/actions/runs/52307426896) passed the revised flood and SIGKILL restart cases on the shared-syntax path. Checked Rattle execution remains separate.
 
+## Ordinary turn reads, 2026-12-28
+
+[The shared read clock](../src/engine/goals.rt) schedules the first check when an admitted host has a running goal or accepts steering. For a running goal, the revision check precedes any input request. Following settlement the next step is at least one second away. With the synthetic event stream live, another check needs a matching notice, a failed read or the jittered recovery deadline. A notice arriving during a request stays pending. With the stream unavailable every step reads. Voice keeps its separate policy and commands still require a revision check before admission.
+
+[The loopback fixture](../tests/state/steps.py) exercises a failed input request, unrelated notifications, a burst of twenty work notices, a reset and a work notice during an outstanding read. It holds the last response to observe output delivery while completion waits. Two stream-down cases refuse the third goal or input request with an explicit stale lease. The existing ten-second salvage window then allows the child to return the answer without further control requests. Historical event acknowledgements and the filed result are checked for order and content. The short recovery clock is a unit case. No wall-time measurement of the ignored sixty-second benchmark is inferred. Outbox uploads progress independently of the read step, unlike the reference's ordered flush before a read.
+
 ## Reply selection, 2026-12-28
 
 The worker keeps the latest ordinary assistant message as a candidate reply. A top-level tool start clears that candidate. A nested tool call or a later completion of a previous tool leaves the current answer alone. Progress messages still reach the loopback hub. Blank deltas count as output while first_text requires nonblank message text or a nonblank delta other than a thought. Model calls are counted only when usage lists the requests.

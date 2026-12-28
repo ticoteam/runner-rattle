@@ -13,12 +13,14 @@ from uuid import uuid4
 from threads import Handler, ROOT
 from wire import validate_completion, validate_events, validate_start
 
+STEPS = ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link")
 CASES = ("missing", "localagain", "move", "again", "strict", "failed", "owed", "late", "network", "race",
-         "broken", "strictbroken", "afterbroken", "last")
+         "broken", "strictbroken", "afterbroken", "last") + STEPS
 REUSE = {"localagain": "missing", "again": "move", "owed": "failed",
          "strictbroken": "broken", "afterbroken": "broken", "last": "broken"}
 FAKE = r'''
-import json, os, sys
+import json, os, sqlite3, sys
+from contextlib import closing
 from pathlib import Path
 
 case = os.environ["TICO_FIXTURE_CASE"]
@@ -74,6 +76,45 @@ assert ("earlier-history" in text) == replay
 assert "audience-limited" not in text
 assert "body-" + case in text and text.endswith("header-" + case)
 record("checked")
+if case in ("logged", "prior", "early404", "continued", "twice", "refused", "cancelled", "quota", "auth", "link"):
+    db = folder.parent / "state-acp" / "fixture-agy-first.db"
+    def steps(*rows):
+        with closing(sqlite3.connect(db)) as connection, connection:
+            db.chmod(0o600)
+            connection.execute("CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+            connection.executemany("INSERT INTO steps(step_type,step_payload) VALUES(?,?)", rows)
+    def answer(key, text):
+        emit(method="session/update", params=dict(sessionId=remote, update=dict(
+             sessionUpdate="agent_message_chunk", messageId=key, content=dict(type="text", text=text))))
+    missing = b"Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: [fixture-withheld]"
+    if case == "logged":
+        steps((17, b"Error 503, Message: fixture-withheld, Status: UNAVAILABLE, Details: []"))
+    elif case == "early404":
+        steps((17, missing))
+    elif case == "quota":
+        steps((17, b'{"error":{"code":429,"reason":"QUOTA_EXHAUSTED","quotaResetDelay":"5m0s"}}'))
+    elif case == "auth":
+        steps((17, b"Error 401, Message: fixture-withheld, Status: UNAUTHENTICATED, Details: []"))
+    elif case == "link":
+        alias = db.with_suffix(".backup")
+        db.rename(alias)
+        db.symlink_to(alias)
+    elif case != "prior":
+        steps((15, b""), (17, missing))
+    answer("start", "first")
+    reason = "cancelled" if case == "cancelled" else "refusal" if case == "auth" else "end_turn"
+    emit(id=request["id"], result=dict(stopReason=reason, usage=dict(inputTokens=100, outputTokens=7)))
+    if case in ("continued", "twice", "refused"):
+        req = read("session/prompt")
+        assert req["params"] == dict(sessionId=remote, prompt=[dict(type="text", text="continue")])
+        record("checked")
+        if case == "refused":
+            emit(id=req["id"], error=dict(message="Antigravity backend unavailable"))
+        else:
+            answer("end", "second")
+            steps((17, missing) if case == "twice" else (15, b""))
+            emit(id=req["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=20, outputTokens=3)))
+    finish()
 if case == "late":
     emit(id=request["id"], error=dict(message="Session not found"))
     finish()
@@ -109,6 +150,9 @@ class Hub(Handler):
                      run_header="header-" + case)
             if case in ("strict", "strictbroken"):
                 a["continue_thread"] = hub.keys[key]
+            if case in STEPS:
+                a.update(run_failure=True, limit_resets_at=True)
+                a["config"].update(synthetic_acp_steps=True, now=1798761600)
             self.reply(dict(attempt=a))
             return
         if op == "events":
@@ -172,6 +216,7 @@ def run(root, binary, hub):
                 p.wait()
     for batch in hub.events:
         validate_events(batch)
+        assert "fixture-withheld" not in json.dumps(batch)
     with closing(sqlite3.connect(db_path)) as db:
         saved = dict(db.execute("SELECT bot,thread FROM sessions"))
     for case in CASES:
@@ -180,7 +225,9 @@ def run(root, binary, hub):
         validate_completion(row)
         expected = {"strict": "interrupted", "strictbroken": "interrupted", "broken": "failed",
                     "failed": "failed", "network": "failed",
-                    "race": "failed", "late": "failed"}.get(case, "completed")
+                    "race": "failed", "late": "failed", "logged": "failed", "early404": "failed",
+                    "twice": "failed", "refused": "failed", "cancelled": "interrupted", "quota": "failed",
+                    "auth": "failed"}.get(case, "completed")
         assert row["outcome"] == expected, "ACP outcome " + case
         if case == "strictbroken":
             assert hub.detached == [{"needs_history": True}] * 2
@@ -190,6 +237,20 @@ def run(root, binary, hub):
         calls = (fake / case).read_text().splitlines()
         assert calls.count("launch") == 1, "repeated launch " + case
         expected_calls = int(case not in ("strict", "network"))
+        if case in ("continued", "twice", "refused"):
+            expected_calls += 1
+        if case in STEPS:
+            both = case in ("continued", "twice")
+            assert (row["tokens_in"], row["tokens_out"]) == ((120, 10) if both else (100, 7)), case
+            if case == "continued":
+                assert row["text"] == "first\n\nsecond"
+            if case in ("prior", "link"):
+                assert row["text"] == "first"
+            if case == "quota":
+                assert row["failure"]["code"] == "api_error_429" and row["limited"]
+                assert row["limit_resets_at"] == "2027-01-01T00:05:00+00:00"
+            if case == "auth":
+                assert row["failure"]["code"] == "api_error_401" and not row.get("limited")
         assert calls.count("session/prompt") == calls.count("checked") == expected_calls, (
             f"prompt {case}, received {calls.count('session/prompt')}, checked {calls.count('checked')}")
         assert calls.count("session/new") == int(case in ("missing", "move", "failed", "race", "afterbroken")), "replacement " + case

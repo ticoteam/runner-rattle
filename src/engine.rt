@@ -205,6 +205,12 @@ impl Engine {
         let mut lease = event("claim", aid, now);
         if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
         let preparation = self.lifecycle.register(&lease, attempt.has("start_reservation_seconds"))?;
+        let page = matches!(attempt.get("make_page").get("task"), Json::Object(_));
+        if page {
+            attempt.set("_page_room", Json::Text(format!("page-{}", id()?)));
+            for key in ["thread_id", "continue_thread", "fork_thread", "worktrees", "_repo_rules",
+                "source_continuation", "burst_repository", "synthetic_lease"] { attempt.remove(key); }
+        }
         crate::turn::source::apply(&mut attempt);
         crate::turn::held_primary(&mut attempt);
         crate::cli::refresh_profiles(&self.config_path, &mut self.config);
@@ -231,7 +237,7 @@ impl Engine {
             if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
         }
         crate::state::claim(&self.directory, &attempt)?;
-        if self.workers.is_empty() && self.parked.is_empty() {
+        if !page && self.workers.is_empty() && self.parked.is_empty() {
             self.repositories.catalog.refresh(&self.config, &self.assignments, &attempt, &self.hub);
         }
         if self.workers.is_empty() && self.parked.is_empty() &&
@@ -240,7 +246,7 @@ impl Engine {
         }
         self.services.display(&self.config, &mut attempt);
         let login = self.services.host_identity(&self.config, &mut attempt);
-        if !matches!(attempt.get("routine"), Json::Null) {
+        if !page && !matches!(attempt.get("routine"), Json::Null) {
             let bot = attempt.get("bot").text().trim_start_matches("bot:");
             let repo = services::files::repo(&self.config, bot);
             crate::turn::playbook::annotate(&mut attempt, &repo);
@@ -248,7 +254,9 @@ impl Engine {
         let aid = attempt.get("id").text();
         let bot = attempt.get("bot").text().trim_start_matches("bot:");
         let mut checkout = checkouts::Checkout::default();
-        let workspace = if attempt.get("personal").flag() {
+        let workspace = if page {
+            worktrees::page(&self.config, bot, worktrees::room(&attempt), aid)
+        } else if attempt.get("personal").flag() {
             worktrees::personal(&self.config, bot, worktrees::room(&attempt), aid)
         } else {
             worktrees::for_turn(&self.config, &attempt)
@@ -258,7 +266,7 @@ impl Engine {
                 Ok(path)
             });
         let mut reg = event("prepared", aid, now);
-        if workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
+        if !page && workspace.is_ok() { worktrees::attach_rules(&self.config, &mut attempt); }
         let extra = crate::integrations::prepare(&self.config, &attempt);
         let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
         servers.extend_from_slice(extra.get("mcp_servers").list());
@@ -312,7 +320,7 @@ impl Engine {
         self.services.account_start(&w.attempt);
         w.admission.configure(&self.config, &w.attempt);
         w.keep = keep;
-        w.watch = self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
+        w.watch = !page && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
             && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
         if w.watch {
             w.watch_note = self.watches.note(&w.bot, w.attempt.get("thread_id").text());
@@ -346,7 +354,7 @@ impl Engine {
             reply.body = Json::new();
         }
         let body = &reply.body;
-        if !reply.ok() && !matches!(r.purpose, "faults" | "inputs") {
+        if !reply.ok() && !matches!(r.purpose, "faults" | "inputs" | "goal_step") {
             self.faults.failed(r.purpose, reply.status);
         }
         match r.purpose {
@@ -454,11 +462,29 @@ impl Engine {
                     "started" if !reply.ok() && body.get("error").get("code").text() == "burst_draining" => {
                         self.lifecycle.apply(&event("refused_burst_start", aid, now));
                     }
-                    "inputs" if reply.ok() => {
-                        let current = self.lifecycle.apply(&event("observe", aid, now));
-                        if !current.get("lost").flag() && !current.get("stopped").flag() {
-                            w.control(body);
+                    "inputs" | "goal_step" => {
+                        if !reply.ok() && body.get("error").get("code").text() == "stale_lease" {
+                            self.lifecycle.apply(&event("stale_lease", aid, now));
+                            w.reads.settled(now, false);
+                            return Ok(());
                         }
+                        let current = self.lifecycle.apply(&event("observe", aid, now));
+                        if crate::lifecycle::can_control(current.get("lost").flag(), current.get("stopped").flag(),
+                            self.stopping, current.get("draining").flag()) && !w.interrupted {
+                            if !reply.ok() {
+                                if !reply.retry() && !w.completion.has("outcome") {
+                                    w.fail(if r.purpose == "inputs" { "turn inputs unavailable" }
+                                        else { "goal revision unavailable" });
+                                }
+                            } else if r.purpose == "inputs" {
+                                w.control(body);
+                            } else if w.same_goal(body, now) && !w.completion.has("outcome") && w.host.supports_steer() {
+                                let call = self.hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
+                                schedule(&mut self.requests, "inputs", aid, call, now);
+                                return Ok(());
+                            }
+                        }
+                        w.reads.settled(now, !reply.ok());
                     }
                     "place" if reply.ok() && body.get("reserved").flag() && !body.get("stop").flag() => {
                         w.admission.reserved(r.sent);
@@ -693,9 +719,12 @@ impl Engine {
                 if w.voice.enabled() && w.started {
                     w.poll_voice(now, &self.hub, permitted && !w.interrupted, wake, interval);
                 } else if !w.voice.enabled() {
+                    w.reads.notice |= wake;
                     w.poll_goal(now, &self.hub, permitted && !w.interrupted);
                 }
-                let input_pending = w.settle_inputs(now, &self.hub, permitted);
+                let ending_read = w.reads.pending && permitted && !w.interrupted &&
+                    (w.fallback.is_some() || w.completion.has("outcome"));
+                let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted);
                 let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
                 if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
                     // Continue lease and upload work until control delivery settles.
@@ -740,7 +769,6 @@ impl Engine {
                 } else if permitted && !w.interrupted && blocked.get(slot).copied().unwrap_or(false) {
                     checkouts::wait(w, &self.hub, &mut self.requests, now);
                 } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
-                    if wake { w.next_input = now; }
                     let limit = if admission::person(w.attempt.get("message")) { state.get("capacity").number() }
                         else { state.get("routine_limit").number() };
                     let occupied = w.started || w.admission.local;
@@ -863,11 +891,15 @@ fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval
         if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot, login_busy) {
             w.fail(&reason);
         }
-    } else if w.started && !w.voice.enabled() && !w.interrupted && w.host.supports_steer() && now >= w.next_input &&
-        !queue.iter().any(|r| r.aid == aid && r.purpose == "inputs") {
-        let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
-        schedule(queue, "inputs", aid, call, now);
-        w.next_input = now + interval;
+    } else if w.started && !w.voice.enabled() && !w.interrupted &&
+        (w.goal.enabled() || w.host.supports_steer()) && w.reads.begin(now, interval) {
+        if w.goal.enabled() {
+            let call = hub.send(&format!("attempts/{aid}/goal"), "", "");
+            schedule(queue, "goal_step", aid, call, now);
+        } else {
+            let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
+            schedule(queue, "inputs", aid, call, now);
+        }
     }
 }
 

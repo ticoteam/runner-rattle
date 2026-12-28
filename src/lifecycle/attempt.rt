@@ -79,6 +79,13 @@ impl Attempt {
         }
     }
 
+    fn lose(&mut self, now: u64) -> bool {
+        if self.lost { return false; }
+        self.lost = true;
+        self.salvage_until = now.saturating_add(10_000);
+        true
+    }
+
     fn renew(&mut self, event: &Json, now: u64) -> bool {
         if self.lost {
             return false;
@@ -89,9 +96,7 @@ impl Attempt {
             return true;
         }
         if !(200..300).contains(&status) {
-            self.lost = true;
-            self.salvage_until = now.saturating_add(10_000);
-            return true;
+            return self.lose(now);
         }
         self.deadline = deadline(event, number_or(event, "sent_ms", now).min(now), 10);
         if event.get("stop").flag() {
@@ -202,6 +207,7 @@ impl Attempt {
                 return self.start(keeper, op == "acknowledged", !event.get("lend_failed").flag(), now);
             }
             "renew" => return self.renew(event, now),
+            "stale_lease" => return self.lose(now),
             "cannot_resume" => self.resumable = false,
             "refused_burst_start" => {
                 drain.refuse();

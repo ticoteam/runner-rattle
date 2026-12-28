@@ -3,6 +3,59 @@
 use super::{Call, Hub, Json, Worker};
 use crate::turn::{continuity, goals};
 
+// One ordinary turn has a single read step, including both its revision
+// check and any following input fetch. Consume the hint before the first
+// request so another one arriving during either read survives settlement.
+#[derive(Default)]
+pub(super) struct Reads {
+    next: u64,
+    recovery: u64,
+    pub(super) notice: bool,
+    pub(super) pending: bool,
+}
+
+impl Reads {
+    pub(super) fn begin(&mut self, now: u64, interval: u64) -> bool {
+        if self.pending || now < self.next { return false; }
+        if !self.notice && interval > 1000 && now < self.recovery {
+            self.next = now.saturating_add(1000);
+            return false;
+        }
+        self.pending = true;
+        self.notice = false;
+        self.recovery = now.saturating_add(interval);
+        true
+    }
+
+    pub(super) fn settled(&mut self, now: u64, failed: bool) {
+        self.pending = false;
+        self.next = now.saturating_add(1000);
+        self.notice |= failed;
+    }
+}
+
+#[test]
+fn ordinary_turn_read_steps() {
+    let mut clock = Reads::default();
+    // With a shortened recovery, a missed notice is caught on the next step.
+    for ms in [0, 2000, 4000] {
+        assert!(clock.begin(ms, 1500));
+        clock.settled(ms, false);
+        assert!(!clock.begin(ms + 1000, 1500));
+    }
+    assert!(clock.begin(6000, 15000));
+    clock.notice = true;
+    assert!(!clock.begin(7700, 15000));
+    clock.settled(7800, false);
+    assert!(!clock.begin(8799, 15000));
+    assert!(clock.begin(8800, 15000));
+    clock.settled(8900, true);
+    assert!(clock.begin(9900, 15000));
+    clock.settled(9900, false);
+    assert!(!clock.begin(10900, 15000));
+    assert!(clock.begin(11900, 1000));
+}
+
 pub struct Goal {
     row: Json,
     ready: bool,
@@ -28,6 +81,7 @@ impl Goal {
 
     pub fn request(&self) -> Json { self.row.clone() }
     pub fn ready(&self) -> bool { self.ready }
+    pub(super) fn enabled(&self) -> bool { self.enabled }
 
     pub fn declined(&mut self) {
         // A plain prompt can carry an objective. It cannot confirm the
@@ -179,6 +233,21 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn same_goal(&mut self, body: &Json, now: u64) -> bool {
+        // A goal status from the running child can finish it during the read.
+        if !self.goal.enabled { return true; }
+        let latest = body.get("goal");
+        if matches!(latest, Json::Object(_)) &&
+            latest.get("id").text() == self.goal.row.get("goal_id").text() &&
+            latest.get("updated_at").text() == self.goal.row.get("revision").text() {
+            return true;
+        }
+        self.goal.enabled = false;
+        if self.started && !self.goal.between { self.interrupt(now); }
+        else { self.completion.set("outcome", Json::string("completed")); }
+        false
+    }
+
     pub fn poll_goal(&mut self, now: u64, hub: &Hub, permitted: bool) {
         if !permitted || self.sealed || self.completion.has("outcome") {
             self.goal.pending = None;
@@ -200,18 +269,12 @@ impl Worker {
                 if !reply.retry() { self.fail("goal revision unavailable"); }
                 return;
             }
-            let latest = reply.body.get("goal");
-            if !matches!(latest, Json::Object(_)) ||
-                latest.get("id").text() != self.goal.row.get("goal_id").text() ||
-                latest.get("updated_at").text() != self.goal.row.get("revision").text() {
-                self.goal.enabled = false;
-                if self.started && !self.goal.between { self.interrupt(now); }
-                else { self.completion.set("outcome", Json::string("completed")); }
-                return;
-            }
+            if !self.same_goal(&reply.body, now) { return; }
             self.goal.ready = true;
         }
-        if (self.started || !self.goal.ready) && now >= self.goal.next {
+        // Commands that change a goal need this fence before admission.
+        // Once admitted, ordinary revision checks run in the read step.
+        if !self.started && !self.goal.ready && now >= self.goal.next {
             self.goal.pending = Some(hub.send(&format!("attempts/{}/goal", self.aid), "", ""));
             self.goal.next = now + 1000;
         }

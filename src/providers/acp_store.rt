@@ -16,6 +16,9 @@ pub(super) struct History {
     pub busy: Vec<String>,
     pub boundary: bool,
     pub notice: String,
+    pub cursor: Option<u64>,
+    pub continued: bool,
+    pub paragraph: bool,
     receipt: String,
 }
 

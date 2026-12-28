@@ -2,6 +2,9 @@
 use super::*;
 
 pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    h.acp_history.cursor = None;
+    h.acp_history.continued = false;
+    h.acp_history.paragraph = false;
     if let Err(reason) = acp_store::load(h) {
         failed(h, out, &reason);
         return;
@@ -80,6 +83,7 @@ pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
     if h.elapsed_ms.saturating_sub(started) < limit { return; }
     if h.resume_rpc() && replace_missing(h, out) { return; }
     if h.waiting == "session/prompt" {
+        if native_error(h, out, "timeout") { return; }
         failed(h, out, "Antigravity sent nothing for 15 minutes");
     } else { failed(h, out, "Antigravity did not confirm setup in time"); }
 }
@@ -135,6 +139,7 @@ fn configure(h: &mut Host, out: &mut Vec<Json>) {
         }
     }
     emit(out, status("active"));
+    acp_steps::before(h);
     let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input(&h.prompt))]);
     h.call(out, "session/prompt", params);
     h.acp_wait.push(h.rpc);
@@ -272,13 +277,16 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
             }
             if !confirm(h, out) { return; }
             let id = u.get("messageId").text();
-            let split = !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
+            let paragraph = h.acp_history.paragraph && !h.answer.is_empty();
+            h.acp_history.paragraph = false;
+            let split = !paragraph && !h.answer.is_empty() && !id.is_empty() && h.message_id.as_str() != id;
+            if paragraph { h.answer.push_str("\n\n"); }
             if split { h.answer.clear(); }
             if !id.is_empty() { h.message_id = id.to_string(); }
             let mut chunk = std::mem::take(&mut h.acp_history.notice);
             chunk.push_str(text);
             h.answer.push_str(&chunk);
-            if split || h.acp_history.boundary { delta(out, "text", &format!("\n\n{}", chunk)); }
+            if paragraph || split || h.acp_history.boundary { delta(out, "text", &format!("\n\n{}", chunk)); }
             else { delta(out, "text", &chunk); }
             h.acp_history.boundary = false;
         }
@@ -298,9 +306,8 @@ fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     }
 }
 
-fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
-    if !matches!(result, Json::Object(_)) { failed(h, out, "Missing ACP prompt result"); return; }
-    let u = result.get("usage");
+fn spent(h: &Host, out: &mut Vec<Json>) {
+    let u = &h.acp_usage;
     let cached = usage::count(u, &["cachedReadTokens"]);
     let written = usage::count(u, &["cachedWriteTokens"]);
     let input = usage::count(u, &["inputTokens"]) + cached + written;
@@ -313,6 +320,36 @@ fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
         counts.set("usage", detail);
         emit(out, counts);
     }
+}
+
+fn native_error(h: &mut Host, out: &mut Vec<Json>, stop: &str) -> bool {
+    if h.interrupted || !matches!(stop, "" | "end_turn" | "refusal" | "timeout") { return false; }
+    let Some(step) = acp_steps::after(h) else { return false };
+    if !h.acp_history.continued && matches!(stop, "" | "end_turn") && step.lost() {
+        h.acp_history.continued = true;
+        h.acp_history.paragraph = true;
+        h.acp_answer = Json::Null;
+        acp_steps::before(h);
+        let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input("continue"))]);
+        h.call(out, "session/prompt", params);
+        h.acp_wait.push(h.rpc);
+        return true;
+    }
+    spent(h, out);
+    if broken_transcript(&step.text) {
+        failed(h, out, &step.text);
+    } else {
+        let reason = step.reason(h.acp_history.continued, stop == "refusal");
+        h.acp_history.notice = step.text;
+        failed(h, out, &reason);
+    }
+    true
+}
+
+fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
+    if !matches!(result, Json::Object(_)) { failed(h, out, "Missing ACP prompt result"); return; }
+    if native_error(h, out, result.get("stopReason").text()) { return; }
+    spent(h, out);
     let error = match result.get("stopReason").text() {
         "cancelled" => { h.interrupted = true; "" }
         "max_tokens" => "Antigravity stopped: the answer reached the model's output token limit",
@@ -369,9 +406,11 @@ fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
         let now = h.config.get("now").number();
         let raw = if h.acp_history.notice.is_empty() { text } else { h.acp_history.notice.as_str() };
         if let Some(reset) = acp_limit::reset(raw, now) { event.set("resets_at", reset); }
-    } else if text.contains("401") || text.contains("UNAUTHENTICATED") {
+    } else if text.contains("401") || text.contains("UNAUTHENTICATED") || text.contains("needs account verification") {
         event.set("class", s("permission_error"));
-        event.set("code", s("api_error_401"));
+        let verify = text.contains("needs account verification");
+        event.set("code", s(if verify { "authentication_failed" } else { "api_error_401" }));
+        if verify { event.set("auth_rejected", Json::Flag(true)); }
         event.set("retryable", Json::Flag(false));
     }
     finish(h, out, event);
@@ -394,19 +433,18 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
         h.acp_wait.retain(|held| *held != id);
         if id == h.rpc { h.acp_answer = f.clone(); }
         let counts = f.get("result").get("usage");
-        for key in ["inputTokens", "outputTokens", "cachedReadTokens"] {
+        for key in ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"] {
             let amount = usage::count(counts, &[key]);
             if amount > 0 { h.acp_usage.set(key, n(h.acp_usage.get(key).number().saturating_add(amount))); }
         }
         if !h.acp_wait.is_empty() { return; }
         let last = h.acp_answer.clone();
-        if !null(last.get("error")) { failed(h, out, last.get("error").get("message").text()); return; }
-        let mut result = last.get("result").clone();
-        let mut combined = result.get("usage").clone();
-        if !matches!(combined, Json::Object(_)) { combined = Json::new(); }
-        for (key, amount) in h.acp_usage.fields() { combined.set(key, amount.clone()); }
-        result.set("usage", combined);
-        settle(h, out, &result);
+        if !null(last.get("error")) {
+            spent(h, out);
+            failed(h, out, last.get("error").get("message").text());
+            return;
+        }
+        settle(h, out, last.get("result"));
         return;
     }
     if id != h.rpc { return; }

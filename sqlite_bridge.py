@@ -194,3 +194,61 @@ def action(root, req, writer=None):
                 return {"rows": [dict(row) for row in cursor]}
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
         return {"error": "SQLite storage operation failed"}
+
+
+def acp_steps(root, req):
+    """Read a private, disposable ACP snapshot with a fixed, read-only query."""
+    try:
+        home, session = req["directory"], req["session"]
+        if (root.parent != Path("/tmp").resolve() or root.resolve() != root
+                or not root.name.startswith("runner-rattle-") or root.stat().st_uid != os.getuid()
+                or root.stat().st_mode & 0o077 or not re.fullmatch(r"state-[A-Za-z0-9._-]{1,220}", home)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session)):
+            return {}
+        directory = os.open(root / home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            meta = os.fstat(directory)
+            if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+                return {}
+            try:
+                descriptor = os.open("fixture-agy-" + session + ".db",
+                                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                return {"cursor": 0}
+        finally:
+            os.close(directory)
+        with os.fdopen(descriptor, "rb") as source:
+            meta = os.fstat(source.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1
+                    or meta.st_mode & 0o077 or not 0 < meta.st_size <= 1 << 20):
+                return {}
+            snapshot = source.read((1 << 20) + 1)
+            if len(snapshot) != meta.st_size or os.fstat(source.fileno()).st_mtime_ns != meta.st_mtime_ns:
+                return {}
+        # The disposable database has no journal sidecars. Keep SQLite away
+        # from the filesystem even if the provider replaces the file.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.deserialize(snapshot)
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            schema = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='steps'").fetchone()
+            if not schema:
+                return {"cursor": 0}
+            if not schema[0].upper().startswith("CREATE TABLE "):
+                return {}
+            if "cursor" not in req:
+                row = db.execute("SELECT max(idx) FROM steps").fetchone()
+                return {"cursor": 0 if row[0] is None else int(row[0]) + 1}
+            after = req["cursor"]
+            if type(after) is not int or after < 0:
+                return {}
+            kinds = [int(t) for t, in db.execute(
+                "SELECT step_type FROM steps WHERE idx>=? ORDER BY idx DESC LIMIT 257", (after,))]
+            if not kinds or len(kinds) > 256:
+                return {}
+            body, = db.execute(
+                "SELECT substr(CAST(step_payload AS BLOB),1,16384) FROM steps WHERE idx>=? ORDER BY idx DESC LIMIT 1",
+                (after,)).fetchone()
+            return {"kinds": kinds, "payload": (body or b"").decode("utf-8", "replace")}
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
+        return {}

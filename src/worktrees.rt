@@ -11,7 +11,7 @@ mod rules;
 pub use rules::attach_rules;
 pub use turns::{for_turn, lane};
 pub use maintenance::Maintenance;
-pub use rooms::{personal, clear_personal, sweep_personal};
+pub use rooms::{personal, page, clear_personal, sweep_personal};
 pub(crate) use git::rebuildable;
 
 use crate::json::Json;
@@ -19,6 +19,9 @@ use crate::json::Json;
 type Answer<T> = Result<T, String>;
 
 pub fn room(attempt: &Json) -> &str {
+    if matches!(attempt.get("make_page").get("task"), Json::Object(_)) {
+        return attempt.get("_page_room").text();
+    }
     let conversation = attempt.get("conversation");
     let root = conversation.get("root_id").text();
     if !root.is_empty() {
