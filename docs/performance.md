@@ -360,5 +360,28 @@ The hub includes the driver and observation overhead. Timings exclude
 the final provider messages, completion delivery and shutdown. At-rest
 equality and terminal messages are checked after sampling. Interval CPU
 can include time waiting for the last provider and scanning process data.
-This is a separate burst workload without tools or lost replies. No
-measurements from this new mode are available yet.
+Both optional modes omit tools and lost replies. No measurements from
+these new modes are available yet.
+
+| Mode argument | Emission per provider | Output file |
+| --- | --- | --- |
+| Omitted | Original single fragment | `measurements/overlap-TURNS-ROUND.json` |
+| `stream` | Burst of 2,000 eight-byte fragments | `measurements/stream-TURNS-ROUND.json` |
+| `paced` | 2,000 nine-byte fragments on 10 ms deadlines | `measurements/paced-TURNS-ROUND.json` |
+
+For a 30-turn first round in the prepared disposable measurement job, the
+two commands are below. The application binary, supervisor, child reaper
+and fixtures must come from the recorded application revision. The two
+Python measurement files come from the recorded driver.
+
+```sh
+MEASURE_FLAVOR=managed-burst python3 ci/overlap.py bazel-bin/runner.optimized 30 1 stream
+MEASURE_FLAVOR=managed-paced python3 ci/overlap.py bazel-bin/runner.optimized 30 1 paced
+```
+
+The paced provider sends its first fragment immediately and schedules
+the last at 19.990 seconds on its monotonic clock. Late writes do not move
+later deadlines. The record includes emission durations, maximum lateness
+and counts of writes at least one interval late. Both the last send and
+the hub receipt must reach the final deadline before the test can pass.
+The paced second barrier allows 140 seconds including emission.

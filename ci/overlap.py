@@ -15,9 +15,11 @@ from time import monotonic, sleep
 assert __debug__ and os.getenv("GITHUB_ACTIONS") == "true" and sys.platform == "linux"
 binary = Path(sys.argv[1]).resolve()
 size, iteration = map(int, sys.argv[2:4])
-assert sys.argv[4:] in ([], ["stream"])
-streaming = bool(sys.argv[4:])
+assert sys.argv[4:] in ([], ["stream"], ["paced"])
+prefix = sys.argv[4] if len(sys.argv) == 5 else "overlap"
+streaming = prefix != "overlap"
 assert size in (1, 10, 30)
+Path("measurements").mkdir(exist_ok=True)
 ids = [f"pi-{i:02d}" for i in range(size)]
 fixture = r'''
 import json, os, re, sys, time
@@ -37,11 +39,22 @@ for line in sys.stdin:
     while not (home/"release").exists():
         time.sleep(.01)
     if streaming:
-        pieces = [f"{aid[-2:]}:{i:04d}." for i in range(2000)]
+        tag = "p" if paced else ""
+        pieces = [f"{tag}{aid[-2:]}:{i:04d}." for i in range(2000)]
+        max_late, overdue = 0, 0
         start = time.monotonic_ns()
-        for piece in pieces:
+        for i, piece in enumerate(pieces):
+            if paced:
+                deadline = start + i * 10_000_000
+                while (remaining := deadline - time.monotonic_ns()) > 0:
+                    time.sleep(remaining / 1e9)
+                max_late = max(max_late, -remaining)
+                overdue += -remaining >= 10_000_000
             emit(type="message_update", assistantMessageEvent=dict(type="text_delta", delta=piece))
-        (home / ("emitted-" + aid)).write_text(str(start))
+        ended = time.monotonic_ns()
+        temp = home / ("writing-" + aid)
+        temp.write_text(json.dumps([start, ended, max_late, overdue]))
+        temp.rename(home / ("emitted-" + aid))
         while not (home/"settle").exists():
             time.sleep(.01)
         emit(type="message_end", message=dict(role="assistant", content="".join(pieces)))
@@ -189,11 +202,11 @@ def exercise(home, h):
     h.done, h.guard, h.failure = Event(), Lock(), None
     if streaming:
         from stream_roles import Stream
-        h.stream = Stream(ids)
+        h.stream = Stream(ids, prefix == "paced")
     h.claims, h.asks, h.starts, h.events, h.finished = {}, defaultdict(int), {}, defaultdict(list), set()
     Thread(target=h.serve_forever, daemon=True).start()
     (home/"fake").mkdir()
-    (home/"fake/pi.py").write_text(f"streaming = {streaming}\n" + fixture)
+    (home/"fake/pi.py").write_text(f"streaming = {streaming}\npaced = {prefix == 'paced'}\n" + fixture)
     config = dict(url=f"http://127.0.0.1:{h.server_port}", runner_id="overlap", projects_dir="bots",
                   capacity=size, start_places=True, token="synthetic")
     (home/"runner.json").write_text(json.dumps(config))
@@ -252,6 +265,5 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as folder:
         finally:
             server.shutdown()
 line = json.dumps(record, sort_keys=True)
-prefix = "stream" if streaming else "overlap"
 Path(f"measurements/{prefix}-{size}-{iteration}.json").write_text(line + "\n")
 print(prefix.upper(), line, flush=True)
