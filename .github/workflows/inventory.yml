@@ -2,7 +2,7 @@ name: Pinned reference inventory
 on:
   push:
     branches: [mchusma/runner-rattle]
-    paths: ['ci/inventory.py', 'ci/source_tokens.py', '.github/workflows/inventory.yml', 'docs/coverage.md']
+    paths: ['ci/inventory.py', 'ci/mappings/**', 'ci/source_tokens.py', '.github/workflows/inventory.yml', 'docs/coverage.md']
 permissions:
   contents: read
 jobs:

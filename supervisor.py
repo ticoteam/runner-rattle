@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import signal
 import subprocess
 import sys
 import threading
 import sqlite_bridge
+import child_reaper
 
 PROVIDERS = {"pi", "codex", "claude", "antigravity", "job", "sidejob",
              "watcher", "mcp", "browser", "screen", "search", "tool", "login", "rewrite"}
@@ -73,15 +75,41 @@ def send(stream, value):
 
 def stop(proc):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        proc.terminate()
         proc.wait(timeout=1)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        pass
+    except subprocess.TimeoutExpired:
+        if getattr(proc, "subreaper", False):
+            proc.send_signal(signal.SIGUSR2)
+            try:
+                proc.wait(timeout=2)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        proc.kill()
+        proc.wait(timeout=2)
+
+
+def launch(root, cwd, script, args, env, record):
+    # Keep children of separate attempts in separate subreaper trees. The
+    # temporary signal mask belongs only to this thread across spawn.
+    status = -1
+    if record:
+        status = os.open(root / "fixture-reap.status",
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, child_reaper.MASK)
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", str(Path(child_reaper.__file__).resolve()),
+             str(os.getpid()), str(status), str(script), *args], cwd=cwd,
+            pass_fds=(status,) if record else (), env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            text=True, encoding="utf8", errors="replace")
+        proc.subreaper = True
+        return proc
+    finally:
+        if status >= 0:
+            os.close(status)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 class Pipes:
@@ -89,6 +117,7 @@ class Pipes:
     def __init__(self, proc):
         self.proc = proc
         self.closed = threading.Event()
+        self.exited = threading.Event()
         self.pending = queue.Queue(maxsize=64)
         self.tail = bytearray()
         self.truncated = False
@@ -96,9 +125,21 @@ class Pipes:
         self.stderr.start()
         threading.Thread(target=self.write, daemon=True).start()
 
+    def chunks(self, stream):
+        # Once wait completes, drain buffered bytes but never wait indefinitely
+        # for a second writer to close its inherited copy of a descriptor.
+        with stream:
+            while True:
+                if select.select([stream], [], [], .1)[0]:
+                    chunk = os.read(stream.fileno(), 16384)
+                    if not chunk:
+                        return
+                    yield chunk
+                elif self.exited.is_set():
+                    return
+
     def drain(self):
-        stream = self.proc.stderr.buffer
-        while chunk := stream.read1(16384):
+        for chunk in self.chunks(self.proc.stderr):
             self.tail.extend(chunk)
             self.truncated |= len(self.tail) > 131072
             del self.tail[:-131072]
@@ -128,8 +169,10 @@ class Pipes:
 
 
 class Processes:
-    def __init__(self, root):
+    def __init__(self, root, reaping=False):
         self.root = root
+        self.reaping = reaping
+        self.reap_signal = ""
         self.writer = sqlite_bridge.Writer()
         self.live = {}
         self.pipes = {}
@@ -140,16 +183,29 @@ class Processes:
                         GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
                         TICO_SYNTHETIC="1")
 
+    def output(self, key, proc, pipes):
+        buf = bytearray()
+        for block in pipes.chunks(proc.stdout):
+            lines = block.split(b"\n")
+            buf.extend(lines[0])
+            for end in lines[1:]:
+                self.events.put(dict(op="in", id=key, line=buf.rstrip(b"\r").decode("utf8", "replace")))
+                buf = bytearray(end)
+        if buf:
+            self.events.put(dict(op="in", id=key, line=buf.rstrip(b"\r").decode("utf8", "replace")))
+
     def monitor(self, key, proc, pipes):
-        for raw in proc.stdout:
-            self.events.put(dict(op="in", id=key, line=raw.rstrip("\r\n")))
+        output = threading.Thread(target=self.output, args=(key, proc, pipes), daemon=True)
+        output.start()
         code = proc.wait()
+        pipes.exited.set()
         pipes.closed.set()
         try:
             pipes.pending.put_nowait(None)
         except queue.Full:
             pass
-        pipes.stderr.join(timeout=.1)
+        output.join()
+        pipes.stderr.join()
         tail = bytes(pipes.tail)
         if pipes.truncated:
             # Never forward a partial first line after truncation.
@@ -173,7 +229,11 @@ class Processes:
                     self.live.pop(item["id"], None)
                     self.pipes.pop(item["id"], None)
                 batch.append(item)
-            return dict(events=batch, stopping=self.stopping, live=len(self.live))
+            response = dict(events=batch, stopping=self.stopping, live=len(self.live))
+            if self.reaping and self.reap_signal:
+                response["reap_signal"] = self.reap_signal
+                self.reap_signal = ""
+            return response
         if op == "git":
             args = req["args"]
             cwd = below(self.root, req["cwd"])
@@ -268,11 +328,9 @@ class Processes:
                     raise ValueError("invalid job working directory")
                 env.update(HOME=str(cwd), TICO_JOB_ID=cwd.parent.name,
                            TMPDIR=str(cwd.parent / "tmp"), OUT=str(cwd.parent / "out"))
-            proc = subprocess.Popen(
-                [sys.executable, "-I", str(script), *req["args"]], cwd=cwd,
-                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, start_new_session=True,
-                text=True, encoding="utf8", errors="replace")
+            if self.reaping and (key != "fixture-reap" or req["provider"] != "claude"):
+                raise ValueError("expected fake Claude")
+            proc = launch(self.root, cwd, script, req["args"], env, self.reaping)
             self.live[key] = proc
             self.pipes[key] = Pipes(proc)
             threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key]), daemon=True).start()
@@ -284,8 +342,11 @@ class Processes:
             if key in self.live:
                 self.pipes[key].offer(None)
         elif op == "signal":
-            if key in self.live and self.live[key].poll() is None:
-                os.killpg(self.live[key].pid, signal.SIGKILL if req["signal"] == "KILL" else signal.SIGTERM)
+            if key in self.live:
+                signals = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGUSR2}
+                if self.reaping:
+                    signals["KEEP"] = signal.SIGUSR1
+                self.live[key].send_signal(signals[req["signal"]])
         else:
             raise ValueError("unknown operation")
         return {}
@@ -302,11 +363,15 @@ def main():
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         parser.error("temporary directory must be private")
     os.umask(0o077)
-    children = Processes(root)
-    def shutdown(*_):
+    children = Processes(root, command[:1] == ["--reap"])
+    def shutdown(signo, _):
+        if children.reaping:
+            children.reap_signal = "INT" if signo == signal.SIGINT else "TERM"
         children.stopping = True
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
+    if children.reaping:
+        signal.signal(signal.SIGUSR1, lambda *_: setattr(children, "reap_signal", "KEEP"))
     proc = subprocess.Popen([str(args.binary.resolve(strict=True)), *command],
                             cwd=root, env=children.env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, start_new_session=True)

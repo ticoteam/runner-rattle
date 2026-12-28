@@ -1,0 +1,37 @@
+# Performance evidence
+
+## Diagnostic cohort D1, December 28, 2026
+
+**Single round on the shared Rust syntax only. No checked Rattle result.** Each row below is from [4f51ac1, Actions 52292370161](https://github.com/ticoteam/runner-rattle/actions/runs/52292370161), adaptive policy. Standard hosted Ubuntu 24.04 x64. The resources-diagnostics artifact preserves the raw timing and resource rows. The [delivery notes](delivery.md) describe the separate simulated and journal-with-modeled-transport lanes.
+
+| Turns | Exact rows | Uploads | Polls | First p95 ms from generation / commit | Control p95 ms from generation / commit | Writer / poll handler p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,012 | 384 | 19 | 1.974 / 0.840 | 1.830 / 0.868 | 3.171 / 1.571 |
+| 10 | 20,120 | 511 | 190 | 12.227 / 0.885 | 6.191 / 3.772 | 9.809 / 10.413 |
+| 30 | 60,360 | 1,409 | 540 | 28.618 / 0.899 | 31.470 / 18.111 | 39.714 / 37.135 |
+
+Ingress is after parsing and before acquiring the synthetic writer lock. Control excludes sequence 1, deltas and tokens. The two clocks begin at actual producer release and at local durability respectively. The producer uses one multiplexed thread. Simultaneous rows collected by a lane can share a transaction. A durable sync includes a journal write and SQLite mirror through the process adapter. The hub is an in-memory loopback HTTP server with a timed shared writer. Its equality checks compare every event, including payload, at rest and at ingress. This workload bypasses provider and scheduler startup.
+
+| Turns | Wall s | CPU s runner / adapter / hub | Average cores summed | Reported RSS KiB runner / adapter / hub | SQLite calls |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle | 60.077 | 0.063 / 0.112 / 0.085 | 0.0043 | 18,784 / 21,064 / 21,064 | 2 |
+| 1 | 20.202 | 0.442 / 0.830 / 0.252 | 0.0754 | 19,312 / 21,052 / 22,332 | 2,669 |
+| 10 | 20.665 | 2.763 / 5.896 / 0.441 | 0.4403 | 18,732 / 21,352 / 32,456 | 21,049 |
+| 30 | 21.681 | 4.334 / 8.649 / 1.171 | 0.6528 | 18,592 / 21,492 / 55,496 | 30,972 |
+
+Rusage snapshots cover three processes. The Python supervisor runs the fixed SQL statements and waits for the only child, the runner. The hub uses threads within the Python benchmark driver. Its snapshot includes initialization and excludes post-run equality checks. RSS is a high-water mark, which can include memory inherited at fork before exec. Adding the peaks would overstate concurrent memory.
+
+| Turns | Outer wall s | User + system s | Average cores | Max process RSS KiB | FS blocks in / out | Switches voluntary / involuntary | Exit |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle | 60.523 | 0.202 + 0.075 | 0.0046 | 21,136 | 0 / 624 | 2,386 / 1 | 0 |
+| 1 | 20.704 | 0.972 + 0.574 | 0.0747 | 23,612 | 0 / 79,136 | 24,435 / 2 | 0 |
+| 10 | 20.789 | 6.082 + 3.062 | 0.4399 | 36,808 | 0 / 720,800 | 155,710 / 38 | 0 |
+| 30 | 21.998 | 9.658 + 4.599 | 0.6481 | 66,608 | 0 / 1,142,216 | 190,106 / 123 | 0 |
+
+Outer wait4 includes validation, waited children and shutdown. Each phase stands alone. Never add a parent measurement to nested observations. The 30-turn supervisor used 10.891 CPU seconds in the [previous diagnostic](https://github.com/ticoteam/runner-rattle/actions/runs/52291358568) with a fresh SQLite connection per request. Connection reuse cut that observed number to 8.649 s, but scheduler load, batching and runner CPU changed too. This is a reason to investigate the bridge, insufficient evidence for a speedup claim.
+
+## Checked cohort protocol
+
+The trusted branch push that changes ci/study.baseline selects a frozen source revision. The study workflow requires a completed exact fixed-point compiler cache. It measures five cold workers with empty Bazel application caches and five warm workers seeded by the first unedited cold disk caches in the same run. Compiler construction is separate. Fresh input checkout, swap provisioning, Bazel launcher and compiler cache restoration are repeated. The proof target includes dependencies. The compiler fuses some checking with ordinary builds. A checked no-op and an executable behavior change from dev to dev-probe run after the debug build. A fingerprint and changed output prove the edit took effect. The edited variant never enters the shared disk cache. Tests rerun with result caching disabled.
+
+An independent worker checks the optimized executable, records startup and runs five rounds of simulation, wall-clock modeled transport, loopback HTTP and idle. Fixed pacing is a measurement control only. The report uses within-round nearest-rank percentiles and the median and range over five rounds. Raw JSON retains resource counters, statuses, source and compiler fingerprints. The report rejects skipped jobs, diagnostic binaries, mixed revisions, duplicate rounds and failed phases. Failed workers keep their raw artifacts. The report itself runs before its own billing record is final. Job creation to start is the observed queue interval. Workflow creation to job completion approximates push to result and includes dependency waits. Unknown billed durations remain absent. No Rust baseline is pooled with the rewrite.

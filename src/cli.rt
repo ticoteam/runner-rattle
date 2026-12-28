@@ -54,12 +54,27 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     body.set("code", Json::string("synthetic"));
     body.set("label", Json::string(flag(args, "--label")));
     body.set("platform", Json::string("linux"));
-    let mut config = Hub::new(url)?.request("runners/enroll", &body.stringify())?;
+    // No device inspection. The opt-in synthetic marker gives this fixture
+    // a fixed, public label to exercise new and old hub contracts.
+    if code.get("synthetic_device_id").flag() {
+        body.set("device_id", Json::Text("ab".repeat(32)));
+    }
+    let hub = Hub::new(url)?;
+    let mut reply = hub.blocking("runners/enroll", &body.stringify());
+    let detail = reply.body.get("error").get("detail").text();
+    if reply.status == 422 && body.has("device_id") && detail.contains("body.device_id")
+        && detail.to_ascii_lowercase().contains("extra") {
+        body.remove("device_id");
+        reply = hub.blocking("runners/enroll", &body.stringify());
+    }
+    if !reply.ok() { return Err(format!("synthetic registration failed (HTTP {})", reply.status)); }
+    let mut config = reply.body;
     if !safe(config.get("runner_id").text()) || config.get("token").text() != "synthetic" {
         return Err("invalid synthetic registration".to_string());
     }
     config.set("url", Json::string(url));
     config.set("projects_dir", Json::string(projects));
+    if body.has("device_id") { config.set("device_id", body.get("device_id").clone()); }
     if !flag(args, "--environment").is_empty() {
         config.set("environment", Json::string(flag(args, "--environment")));
     }
@@ -71,25 +86,59 @@ fn simulate(path: &str, args: &[String]) -> ResultDoc {
     Ok(out)
 }
 
+fn profile_name(name: &str) -> bool {
+    name.len() <= 80 && name.split('-').all(|part| !part.is_empty() &&
+        part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+fn fixture_folder(path: &str) -> bool {
+    fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn add_profile(name: &str, shared: bool) -> ResultDoc {
+    let dir = format!("profiles/{name}");
+    if !fixture_folder("profiles") && fs::create_dir("profiles").is_err() {
+        return Err("invalid profiles directory".to_string());
+    }
+    // Supervisor enforces a private disposable root and a 077 umask.
+    fs::create_dir(&dir).map_err(|_| "cannot create new fixture profile".to_string())?;
+    let mut meta = Json::new();
+    meta.set("name", Json::string(name));
+    meta.set("share_operator", Json::Flag(shared));
+    save(&format!("{dir}/profile.json"), &meta, true)?;
+    if !shared {
+        for runtime in ["codex", "claude", "antigravity", "pi"] {
+            fs::create_dir(format!("{dir}/{runtime}")).map_err(|_| "cannot create fixture home".to_string())?;
+        }
+    }
+    let mut entry = Json::new();
+    entry.set("dir", Json::Text(dir));
+    entry.set("share_operator", Json::Flag(shared));
+    Ok(entry)
+}
+
 fn profile(path: &str, config: &mut Json, args: &[String]) -> ResultDoc {
-    let name = arg(args, 2);
+    let first = arg(args, 2);
+    let shared = first == "--share-operator" || arg(args, 3) == "--share-operator";
+    let name = if first == "--share-operator" { arg(args, 3) } else { first };
     let mut entries = config.get("profiles").clone();
     if !matches!(entries, Json::Object(_)) { entries = Json::new(); }
     let mut out = Json::new();
     match arg(args, 1) {
-        "add" if safe(name) && !entries.has(name) => {
-            let dir = format!("profiles/{name}");
-            fs::create_dir_all(&dir).map_err(|_| "cannot create profile".to_string())?;
-            out.set("dir", Json::string(&dir));
-            out.set("share_operator", Json::Flag(args.iter().any(|s| s == "--share-operator")));
+        "add" if profile_name(name) && !entries.has(name) && args.len() == (if shared { 4 } else { 3 }) => {
+            out = add_profile(name, shared)?;
             entries.set(name, out.clone());
             config.set("profiles", entries);
             if !config.has("default_profile") { config.set("default_profile", Json::string(name)); }
             save(path, config, false)?;
             out.set("profile", Json::string(name));
         }
-        "list" => out.set("profiles", entries),
-        "login" if name == config.get("default_profile").text() && entries.has(name) => {
+        "list" if args.len() == 2 => out.set("profiles", entries),
+        "login" if args.len() == 4 && !shared && profile_name(name) &&
+            name == config.get("default_profile").text() && entries.has(name) => {
+            let path = format!("profiles/{name}");
+            if entries.get(name).get("dir").text() != path || !fixture_folder("profiles") ||
+                !fixture_folder(&path) { return Err("invalid profile directory".to_string()); }
             let runtime = arg(args, 3);
             if config.get("synthetic_accounts").flag() {
                 return crate::accounts::cli(config, runtime, name, "login");
@@ -203,11 +252,14 @@ pub fn command(mut args: Vec<String>) -> ResultDoc {
                 out.set("assignments", assignments);
                 out.set("eligible", hub.request("runners/eligible", "")?);
             } else {
+                crate::accounts::Accounts::default().project(&mut config, 0);
                 let ready = services::readiness(&config, &assignments);
                 let rows = ready.get("bots").fields().iter().map(|(_, row)| row.clone()).collect();
                 out.set("checks", Json::List(rows));
                 out.set("readiness", ready);
                 out.set("repositories", hub.request("runners/me/repositories", "")?);
+                out.set("credentials_directory", Json::Text(format!("{}/secrets", config.get("projects_dir").text())));
+                out.set("note", Json::string("Synthetic repository, runtime and sign-in checks only. No model calls were made."));
             }
             Ok(out)
         }

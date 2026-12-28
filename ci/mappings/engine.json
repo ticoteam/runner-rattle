@@ -1,0 +1,102 @@
+{
+  "src/follow/tests/fv_trace.rs:194": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain normal"
+  ],
+  "src/follow/tests/fv_trace.rs:224": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain decide-race"
+  ],
+  "src/follow/tests/fv_trace.rs:286": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain drain"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:247": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost handoff"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:266": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-before-release"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:291": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-after-park"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:332": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-kept"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:365": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost turn-running"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:391": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost interrupt-ends"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:438": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost interrupt-timeout"
+  ],
+  "src/upload_pace.rs:355": [
+    "src/delivery/checks.rt",
+    "timing window and clamp"
+  ],
+  "src/upload_pace.rs:370": [
+    "src/delivery/checks.rt",
+    "timing smoothing"
+  ],
+  "src/upload_pace.rs:390": [
+    "src/delivery/checks.rt",
+    "timing active window"
+  ],
+  "src/upload_pace.rs:423": [
+    "src/delivery/checks.rt",
+    "timing first delta at 30 turns"
+  ],
+  "src/upload_pace.rs:449": [
+    "src/delivery/checks.rt",
+    "timing diagnostic after delta"
+  ],
+  "src/upload_pace.rs:475": [
+    "src/delivery/checks.rt",
+    "timing age, bytes and 100 rows"
+  ],
+  "src/upload_pace.rs:524": [
+    "src/delivery/checks.rt",
+    "outage"
+  ],
+  "src/upload_pace.rs:544": [
+    "src/delivery/checks.rt",
+    "timing partial checkpoint"
+  ],
+  "src/upload_pace.rs:566": [
+    "src/delivery/checks.rt",
+    "timing voice, tokens and control"
+  ],
+  "src/upload_pace/streamed.rs:430": [
+    "src/delivery/checks.rt",
+    "outage and interrupted_prefix"
+  ],
+  "src/upload_pace/streamed.rs:502": [
+    "src/delivery/checks.rt",
+    "sizing"
+  ],
+  "src/upload_pace/streamed.rs:516": [
+    "src/delivery/checks.rt",
+    "sizing with refusal"
+  ],
+  "src/upload_pace/streamed.rs:525": [
+    "src/delivery/checks.rt",
+    "timing second delta during upload"
+  ],
+  "src/upload_pace/streamed.rs:555": [
+    "src/delivery/checks.rt",
+    "timing single-turn age boundary"
+  ],
+  "src/upload_pace/streamed.rs:784": [
+    "ci/paced.py",
+    "verify real HTTP"
+  ]
+}

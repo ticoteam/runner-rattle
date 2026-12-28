@@ -138,6 +138,20 @@ def run(root, binary, hub):
                 child.kill()
                 child.wait()
     check(not hub.leaked, "unmasked diagnostic data")
+    telemetry = (root / "state-diag/flight.ndjson").read_text()
+    check(not any(s in telemetry for s in [OLD, NEW, SHAPE, "private-synthetic", str(root)]),
+          "private material in flight record")
+    records = [json.loads(line) for line in telemetry.splitlines()]
+    check(records[0]["kind"] == "runner.start" and records[-1]["kind"] == "runner.process",
+          "writer shutdown did not flush")
+    sample = records[-1]
+    check(sample["turns"] == 0 and sample["dropped"] == 0 and sample["rss_bytes"] > 0
+          and min(sample[key] for key in ("cpu_user_ms", "cpu_system_ms", "children_cpu_ms")) >= 0,
+          "process counters")
+    check([(r["attempt"], r["bot"], r["runtime"], r["outcome"]) for r in records
+           if r["kind"] == "runner.turn"] == [
+               ("before", "diagnostics", "pi", "completed"), ("after", "diagnostics", "pi", "failed")],
+          "turn metadata")
     check(hub.done["before"]["outcome"] == "completed", "first process turn")
     check(hub.done["after"]["error"] == "Process exited (exit code 7)", "opaque exit reason")
     check(len(hub.tails) == 2 and hub.tails[0] == hub.tails[1], "retry changed snapshot")

@@ -117,7 +117,7 @@ impl Stream {
             cursor = format!("Last-Event-ID: {}\r\n", n);
         }
         let kind = if docker { "docker" } else { "linux" };
-        let msg = format!("GET /api/v2/runners/me/events?{}kind={} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nAuthorization: Bearer synthetic\r\n{}Connection: close\r\n\r\n", query, kind, address, cursor);
+        let msg = format!("GET /api/v2/runners/me/events?{}kind={} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nUser-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n{}Connection: close\r\n\r\n", query, kind, address, cursor);
         Some(Self { socket, request: msg.into_bytes(), sent: 0, decoder: Decoder::default(), last: now })
     }
 

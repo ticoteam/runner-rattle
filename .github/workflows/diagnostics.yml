@@ -2,7 +2,7 @@ name: Dialect diagnostics (no proof)
 on:
   push:
     branches: [mchusma/runner-rattle]
-    paths: ['src/**', 'tests/**', 'ci/**', 'supervisor.py', '.github/workflows/diagnostics.yml']
+    paths: ['src/**', 'tests/**', 'ci/**', 'supervisor.py', 'child_reaper.py', 'sqlite_bridge.py', '.github/workflows/diagnostics.yml']
 permissions:
   contents: read
 jobs:

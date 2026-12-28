@@ -3,7 +3,7 @@ run-name: Rattle graph • see checked job for compilation, proof and test statu
 on:
   push:
     branches: [mchusma/runner-rattle]
-    paths: ['src/**', 'proofs/**', 'specs/**', 'tests/**', 'supervisor.py', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/**']
+    paths: ['src/**', 'proofs/**', 'specs/**', 'tests/**', 'supervisor.py', 'child_reaper.py', 'sqlite_bridge.py', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/**']
   workflow_dispatch:
 permissions:
   contents: read

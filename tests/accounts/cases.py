@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 assert __debug__
 binary = Path(sys.argv[1]).resolve()
@@ -104,6 +105,29 @@ def plans():
     assert not states[-1]["profiles"][0]["runtimes"]["codex"]["signed_in"]
 
 
+def stale_reads():
+    # A usage read sees the old account. The new sign-in must invalidate it.
+    start = [tick, answer("refresh", dict(refreshes=[login])), tick,
+             answer("logins", dict(logins=[dict(login, id="new", kind="sign_in")])), tick]
+    states = run(*start,
+                 dict(op="in", id="svc-auth-2", line=json.dumps(account)),
+                 dict(op="exit", id="svc-auth-2", code=0), tick,
+                 dict(op="in", id="svc-auth-1", line=json.dumps(usage)),
+                 dict(op="exit", id="svc-auth-1", code=0), tick)
+    current = states[-1]["profiles"][0]["runtimes"]["codex"]
+    assert current["signed_in"] and current["account"]["email"] == "fixture@example.test"
+    assert states[-1]["actions"][0]["body"]["state"] == "failed" and "weekly" not in current
+    first = dict(login, id="first", kind="sign_in")
+    other = dict(login, id="other", profile="other", kind="sign_out")
+    states = run(tick, answer("logins", dict(logins=[first, other])), tick,
+                 dict(op="in", id="svc-auth-2", line=json.dumps(account)),
+                 dict(op="in", id="svc-auth-1", line=json.dumps(account)),
+                 dict(op="exit", id="svc-auth-1", code=0), dict(op="exit", id="svc-auth-2", code=0), tick,
+                 dict(op="forget", runtime="codex", profile="demo"))
+    assert [p["runtimes"]["codex"]["signed_in"] for p in states[-2]["profiles"]] == [True, False]
+    assert "account" not in states[-1]["profiles"][0]["runtimes"]["codex"]
+
+
 def refusals():
     common = dict(op="check", runtime="pi", bot="first", grant_revision=1,
                   available=dict(computer=True, terminal=True, shared=True))
@@ -129,14 +153,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, data):
+    def reply(self, data, status=200):
         payload = json.dumps(data).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
     def do_GET(self):
+        self.server.headers_seen.append((self.command, self.path, self.headers))
         if self.path.endswith("/runner-logins"):
             self.reply({"logins": [login]})
         elif self.path.endswith("/runner-subscription-refreshes"):
@@ -145,9 +170,17 @@ class Handler(BaseHTTPRequestHandler):
             self.reply([])
 
     def do_POST(self):
+        self.server.headers_seen.append((self.command, self.path, self.headers))
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         frames.append((self.path, data))
-        if self.path.endswith("/jobs/claim"):
+        if self.path.endswith("/runners/enroll"):
+            if data["label"] == "invalid":
+                self.reply(dict(error=dict(detail="body.label: Extra input")), 422)
+            elif data["label"] == "legacy" and "device_id" in data:
+                self.reply(dict(error=dict(detail="body.device_id: Extra input")), 422)
+            else:
+                self.reply(dict(runner_id="registration", token="synthetic", synthetic_accounts=True))
+        elif self.path.endswith("/jobs/claim"):
             if self.server.claimed:
                 self.reply({})
             else:
@@ -170,13 +203,67 @@ class Handler(BaseHTTPRequestHandler):
             if not shown and self.server.release.exists():
                 released.set()
             self.reply(dict(usage=[dict(id="usage", subscription="plan", provider="codex", synthetic=True)],
-                            revisions=[dict(subscription="owned", revision=4, synthetic=True)]))
+                            revisions=[dict(subscription="owned", revision=4, synthetic=True)] if shown else []))
         else:
             self.reply({})
         if self.path.endswith("/runners/heartbeat"):
             if any(row["name"] == "demo" and row["runtimes"]["codex"]["signed_in"]
                    for row in data.get("profiles", [])):
                 done.set()
+
+
+def registration(root, cmd, url):
+    (root / "fixture.json").write_text(json.dumps(dict(code="synthetic", synthetic_device_id=True)))
+
+    def call(name, *args, ok=True):
+        result = subprocess.run([*cmd, "--config", name + ".json", *args], timeout=10,
+                                capture_output=True, text=True)
+        assert (result.returncode == 0) == ok
+        if ok:
+            return json.loads(result.stdout)
+
+    for label in ["invalid", "legacy", "modern"]:
+        args = ("enroll", "--code-file", "fixture.json", "--label", label, "--projects", "bots",
+                "--environment", "test", "--url", url)
+        call(label, *args, ok=label != "invalid")
+        path = root / (label + ".json")
+        if label == "invalid":
+            assert not path.exists()
+            continue
+        row = json.loads(path.read_text())
+        assert row.get("device_id") == ("ab" * 32 if label == "modern" else None)
+        assert row["environment"] == "test" and path.stat().st_mode & 0o777 == 0o600
+        call(label, *args, ok=False)
+    assert [(b["label"], "device_id" in b) for path, b in frames if path.endswith("/enroll")] == [
+        ("invalid", True), ("legacy", True), ("legacy", False), ("modern", True)]
+    for name in ["a--b", "UP", "-bad", "x" * 81, "bad.", "a_b"]:
+        call("modern", "profile", "add", name, ok=False)
+    assert call("modern", "profile", "add", "--share-operator", "dev-1")["share_operator"]
+    call("modern", "profile", "login", "dev-1", "codex", ok=False)
+    assert call("modern", "profile", "add", "dev-2")["default_profile"] == "dev-1"
+    assert call("modern", "profile", "list")["profiles"]["dev-2"]["dir"] == "profiles/dev-2"
+    folder = root / "profiles" / "dev-2"
+    assert json.loads((folder / "profile.json").read_text()) == dict(name="dev-2", share_operator=False)
+    assert (folder / "claude").stat().st_mode & 0o777 == 0o700
+    (folder.parent / "link").symlink_to(folder, target_is_directory=True)
+    call("modern", "profile", "add", "link", ok=False)
+
+
+def headers(records):
+    keys = set()
+    assert {method for method, _, _ in records} == {"GET", "POST"}
+    for method, path, fields in records:
+        assert fields["User-Agent"] == "Tico-Client/0.2.1" and fields["Accept"] == "application/json"
+        assert fields["Authorization"] == "Bearer synthetic"
+        if method == "GET":
+            assert "Idempotency-Key" not in fields and "Content-Type" not in fields
+        else:
+            assert fields["Idempotency-Key"] and fields["Content-Type"] == "application/json"
+            if path.endswith("/runners/enroll"):
+                key = uuid.UUID(fields["Idempotency-Key"])
+                assert key.version == 4 and key not in keys
+                keys.add(key)
+    assert len(keys) == 4
 
 
 def exercise(root):
@@ -199,6 +286,7 @@ for line in sys.stdin:
 """)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.claimed = False
+        hub.headers_seen = []
         hub.release = root / "fake" / "release"
         hub.observed = []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
@@ -207,6 +295,7 @@ for line in sys.stdin:
                         profiles=dict(demo=dict(dir="profiles/demo")), default_profile="demo")
         (root / "runner.json").write_text(json.dumps(settings))
         cmd = [sys.executable, supervisor, "--root", root, "--binary", binary]
+        registration(root, cmd, settings["url"])
         output = subprocess.run([*cmd, "profile", "login", "demo", "codex"], text=True,
                                 capture_output=True, timeout=12, check=True)
         assert json.loads(output.stdout)["signed_in"] and "omit-this" not in output.stdout
@@ -231,11 +320,13 @@ for line in sys.stdin:
             hub.shutdown()
             thread.join(timeout=5)
         assert runner.returncode == 0
+        headers(hub.headers_seen)
 
 
 identity()
 session()
 plans()
+stale_reads()
 refusals()
 with tempfile.TemporaryDirectory(prefix="runner-rattle-accounts-", dir="/tmp") as tmp:
     exercise(Path(tmp))

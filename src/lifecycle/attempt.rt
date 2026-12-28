@@ -69,8 +69,7 @@ impl Attempt {
             if !self.started {
                 self.return_once("waiting", drain);
             } else if drain.capped(now, limit, self.resumable) {
-                let reason = if self.resumable { "capped" } else { "held" };
-                self.return_once(reason, drain);
+                self.return_once("capped", drain);
             }
         }
     }

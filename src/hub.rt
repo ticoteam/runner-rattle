@@ -1,5 +1,6 @@
 //! Loopback-only synthetic HTTP/1.1 transport. A pending upload never owns
-//! the execution loop. The fake hub answers with a length and closes.
+//! the execution loop. A complete framed reply can precede peer shutdown.
+mod framing;
 use crate::json::Json;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -56,9 +57,21 @@ impl Hub {
             return call;
         }
         let method = if body.is_empty() { "GET" } else { "POST" };
-        let id = if key.is_empty() { String::new() } else { format!("Idempotency-Key: {key}\r\n") };
+        let path = path.replace('#', "%23");
+        let mut api = String::new();
+        if prefix == "/api/v2/" {
+            api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n");
+            if !body.is_empty() {
+                let key = if key.is_empty() {
+                    let Ok(fresh) = crate::engine::id() else { return call };
+                    fresh
+                } else { key.to_string() };
+                api.push_str(&format!("Idempotency-Key: {key}\r\n"));
+            }
+        }
+        if !body.is_empty() { api.push_str("Content-Type: application/json\r\n"); }
         let port = self.port;
-        let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAuthorization: Bearer synthetic\r\n{id}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n{api}Content-Length: {}\r\n\r\n", body.len());
         call.bytes = head.into_bytes();
         call.bytes.extend_from_slice(body.as_bytes());
         if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {
@@ -67,15 +80,18 @@ impl Hub {
         call
     }
 
-    pub fn request(&self, path: &str, body: &str) -> Result<Json, String> {
+    pub fn blocking(&self, path: &str, body: &str) -> Reply {
         let mut req = self.send(path, "", body);
         loop {
-            if let Some(r) = req.poll() {
-                if r.ok() { return Ok(r.body); }
-                return Err(format!("hub {path} failed (HTTP {})", r.status));
-            }
+            if let Some(r) = req.poll() { return r; }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    pub fn request(&self, path: &str, body: &str) -> Result<Json, String> {
+        let r = self.blocking(path, body);
+        if r.ok() { Ok(r.body) }
+        else { Err(format!("hub {path} failed (HTTP {})", r.status)) }
     }
 }
 
@@ -91,12 +107,16 @@ impl Call {
                 Err(_) => return Some(Reply::failed()),
             }
         }
+        let before = self.response.len();
         let mut buffer = [0u8; 8192];
         loop {
             match socket.read(&mut buffer) {
                 Ok(0) => return Some(decode(&self.response).unwrap_or_else(Reply::failed)),
                 Ok(n) => self.response.extend_from_slice(&buffer[..n]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if self.response.len() == before { return None; }
+                    return framing::parse(&self.response, false);
+                }
                 Err(_) => return Some(Reply::failed()),
             }
             if self.response.len() > 8_388_608 { return Some(Reply::failed()); }
@@ -105,22 +125,7 @@ impl Call {
 }
 
 fn decode(bytes: &[u8]) -> Option<Reply> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    let mut headers = head.lines();
-    let status = headers.next()?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    for line in headers {
-        let (name, value) = line.split_once(':')?;
-        if name.eq_ignore_ascii_case("content-length") && value.trim().parse::<usize>().ok()? != body.len() {
-            return None;
-        }
-    }
-    let payload = match Json::parse(body) {
-        Some(obj) => obj,
-        None if status >= 400 => Json::Null,
-        None => return None,
-    };
-    Some(Reply { status, body: payload })
+    framing::parse(bytes, true)
 }
 
 #[test]

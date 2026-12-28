@@ -242,7 +242,7 @@ def attempts():
         op("claim", "a", cannot_resume=True), op("start", "a"), op("heartbeat", restart=True),
         op("tick", "a", at_ms=300_000), op("tick", "a", at_ms=1_200_000),
     ], runner_drain=True)
-    assert not states[3]["return_reason"] and states[4]["return_reason"] == "held"
+    assert not states[3]["return_reason"] and states[4]["return_reason"] == "capped"
     states = run([
         op("burst", burst_lease=dict(confirmed_at_ms=1, run_seconds=240)),
         op("claim", "a"), op("start", "a"),
@@ -255,6 +255,31 @@ def attempts():
     lost_waiting = run([op("claim", "w"), op("renew", "w", status=409), op("start", "w")], refused=(2,))
     assert lost_waiting[1]["stopped"] and lost_waiting[1]["lost"]
     print("Lifecycle renewal, stop, salvage, restart, burst and worker ownership passed")
+
+
+def boundaries():
+    beginning = [op("claim", "a"), op("start", "a")]
+    states = run([*beginning, op("claim", "b", cannot_resume=True), op("start", "b"),
+                  op("heartbeat"), op("heartbeat", at_ms=59_000), op("tick", at_ms=60_000),
+                  op("tick", "b", at_ms=61_000)], **update, capacity=2, drain_timeout_seconds=60)
+    assert not states[5]["return_due"] and states[6]["return_due"] == ["a", "b"]
+    assert states[7]["return_reason"] == "capped" and states[7]["handed_back"] == 2
+    states = run([*beginning, op("shutdown"), op("heartbeat"), op("heartbeat", desired=""),
+                  op("claim", "b"), op("start", "b"), op("tick", "a", at_ms=61_000),
+                  op("tick", "a", at_ms=299_999), op("tick", "a", at_ms=300_000)],
+                 **update, capacity=2, drain_timeout_seconds=60, refused=(6,))
+    assert states[6]["return_reason"] == "waiting"
+    assert not states[7]["return_reason"] and not states[8]["return_reason"]
+    assert states[9]["return_reason"] == "capped"
+    states = run([*beginning, op("heartbeat"), op("check", at_ms=1_800_000),
+                  op("exit", "a"), op("heartbeat", main_busy=True), op("check"),
+                  op("heartbeat"), op("check")], **update)
+    assert states[3]["pending"] and not states[6]["posts"] and states[8]["posts"] == 1
+    # The stale poll saw the sidecar start, then an overlapping launch failed.
+    states = run([op("heartbeat"), op("endpoint", state="restarting", to=update["desired"]),
+                  op("poll_begin"), op("endpoint", start_code=500), op("check"),
+                  op("poll_end"), op("check")], kind="docker", **update)
+    assert not states[4]["running"] and states[5]["running"] and states[6]["blocked"]
 
 
 def sessions():
@@ -273,6 +298,13 @@ def sessions():
     assert states[4]["killed"] == [1] and not states[4]["parked"]
     assert states[5]["handle"] == 2 and states[7]["return_reason"] == "capped"
     assert states[-1]["restart_ready"] and not states[-1]["parked"]
+    parked = [op("claim", "a", thread="one"), op("start", "a"), op("finish", "a", background=True)]
+    states = run([*parked, op("tick", at_ms=120_000), op("tick", at_ms=14_520_000)])
+    assert states[3]["working"] == ["a"] and states[-1]["killed"] == [1]
+    states = run([*parked, op("claim", "b", thread="two", at_ms=1), op("start", "b"),
+                  op("finish", "b"), op("shutdown")], keep_limit=1)
+    assert states[5]["killed"] == [1] and states[5]["parked"][0]["owner"] == "b"
+    assert states[6]["killed"] == [1, 2] and not states[6]["parked"]
     print("Lifecycle keeper expiry, credential clearing, lane exclusion and shutdown passed")
 
 
@@ -280,4 +312,5 @@ drain_cases()
 release_cases()
 updates()
 attempts()
+boundaries()
 sessions()

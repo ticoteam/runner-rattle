@@ -3,6 +3,8 @@
 mod redaction;
 pub mod diagnostics;
 mod report;
+mod writer;
+pub use writer::begin;
 
 pub use redaction::{redact, tail};
 use crate::json::Json;
@@ -23,6 +25,7 @@ struct Timeline {
     dir: String,
     aid: String,
     marks: Json,
+    metadata: Json,
 }
 
 // The scheduler issues every phase for a given attempt on its owning thread.
@@ -42,7 +45,7 @@ fn path(dir: &str, index: usize) -> String {
     else { format!("{}/flight.ndjson.{}", dir, index) }
 }
 
-fn append(dir: &str, kind: &str, mut fields: Json) -> Option<()> {
+fn append(dir: &str, fields: Json) -> Option<()> {
     fs::create_dir_all(dir).ok()?;
     let lock = format!("{}/flight.lock", dir);
     let guard = OpenOptions::new().write(true).create(true).mode(0o600)
@@ -62,10 +65,6 @@ fn append(dir: &str, kind: &str, mut fields: Json) -> Option<()> {
             }
         }
     }
-    let t = now_ms();
-    fields.set("v", Json::uint(1));
-    fields.set("ts", Json::Num(format!("{}.{}{}{}", t / 1000, t / 100 % 10, t / 10 % 10, t % 10)));
-    fields.set("kind", Json::string(kind));
     let row = format!("{}\n", fields.stringify());
     let mut writer = OpenOptions::new().append(true).create(true).mode(0o600)
         .custom_flags(0x20000).open(file.as_str()).ok()?;
@@ -73,6 +72,7 @@ fn append(dir: &str, kind: &str, mut fields: Json) -> Option<()> {
 }
 
 fn simple(dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
+    if !enabled(dir) { return; }
     let mut row = Json::new();
     if kind == "heartbeat" {
         if ms < 1000 && ok { return; }
@@ -88,17 +88,38 @@ fn simple(dir: &str, kind: &str, ms: u64, ok: bool, tries: u64, verb: &str) {
         if !ok { row.set("fault", Json::string("io")); }
     }
     row.set("ms", Json::uint(ms));
-    let _ = append(dir, if kind == "heartbeat" { "runner.heartbeat" } else { "runner.git" }, row);
+    writer::emit(dir, if kind == "heartbeat" { "runner.heartbeat" } else { "runner.git" }, row);
+}
+
+fn enabled(dir: &str) -> bool {
+    !dir.is_empty() && std::env::var("TICO_FLIGHT_RECORDER").ok().as_deref() != Some("0")
+}
+
+pub fn describe(dir: &str, aid: &str, bot: &str, runtime: &str, outcome: &str) {
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let Some(t) = active.iter_mut().find(|t| t.aid == aid && t.dir == dir) else { return };
+        if !bot.is_empty() && bot.len() <= 100 && bot.bytes().all(|b|
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            t.metadata.set("bot", Json::string(bot));
+        }
+        if matches!(runtime, "claude" | "claude-code" | "codex" | "antigravity" | "pi") {
+            t.metadata.set("runtime", Json::string(runtime));
+        }
+        if matches!(outcome, "completed" | "interrupted" | "failed") {
+            t.metadata.set("outcome", Json::string(outcome));
+        }
+    });
 }
 
 pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
-    if dir.is_empty() || std::env::var("TICO_FLIGHT_RECORDER").ok().as_deref() == Some("0") { return; }
+    if !enabled(dir) { return; }
     if phase == "heartbeat" || phase == "git" {
         simple(dir, phase, elapsed_ms, true, 1, aid);
         return;
     }
     if phase == "start" {
-        let _ = append(dir, "runner.start", Json::new());
+        writer::emit(dir, "runner.start", Json::new());
         return;
     }
     if aid.is_empty() || aid.len() > 200 || !aid.bytes().all(|b|
@@ -117,7 +138,9 @@ pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
         let index = match active.iter().position(|t| t.aid == aid && t.dir == dir) {
             Some(i) => i,
             None if name == "claimed" && active.len() < 4096 => {
-                active.push(Timeline { dir: dir.to_string(), aid: aid.to_string(), marks: Json::new() });
+                active.push(Timeline { dir: dir.to_string(), aid: aid.to_string(), marks: Json::new(),
+                    metadata: Json::new() });
+                writer::active(active.len());
                 active.len() - 1
             }
             None => return None,
@@ -128,13 +151,14 @@ pub fn record(dir: &str, aid: &str, phase: &str, elapsed_ms: u64) {
         }
         if name != "done" { return None; }
         let done = active.swap_remove(index);
-        let mut row = Json::new();
+        writer::active(active.len());
+        let mut row = done.metadata;
         row.set("attempt", Json::Text(done.aid));
         row.set("phases", done.marks);
         row.set("total_ms", Json::uint(elapsed_ms));
         Some(row)
     });
-    if let Some(row) = row { let _ = append(dir, "runner.turn", row); }
+    if let Some(row) = row { writer::emit(dir, "runner.turn", row); }
 }
 
 pub fn summary(config: &Json, args: &[String]) -> Result<String, String> {

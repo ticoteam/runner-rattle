@@ -80,6 +80,10 @@ impl Worker {
     }
 
     pub fn mark(&self, phase: &str, now: u64) {
+        if phase == "complete" {
+            crate::flight::describe(&self.directory, &self.aid, &self.bot,
+                self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text());
+        }
         crate::flight::record(&self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
     }
 

@@ -18,6 +18,7 @@ mod integrations;
 mod disk;
 mod state;
 mod repositories;
+mod reap;
 pub mod accounts;
 pub mod events;
 
@@ -42,6 +43,7 @@ fn main() {
         "--lifecycle" => lines(lifecycle::request),
         "--services" => lines(services::request),
         "--accounts" => lines(accounts::request),
+        "--reap" => std::process::exit(reap::command(&args[1..])),
         "--repositories" => lines(repositories::request),
         "--repositories-git" => println!("{}", repositories::fixture().stringify()),
         "--turn" => lines(turn::request),

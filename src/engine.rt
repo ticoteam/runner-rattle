@@ -21,7 +21,7 @@ pub fn safe(name: &str) -> bool {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn id() -> Result<String, String> {
+pub(crate) fn id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|_| "random identifier generation failed".to_string())?;
@@ -519,7 +519,7 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
     let recovery = crate::state::startup(&directory)?;
     worktrees::sweep_personal(&config)?;
-    crate::flight::record(&directory, "", "start", 0);
+    let _flight = crate::flight::begin(&directory);
     if config.get("capacity").number() == 0 { config.set("capacity", Json::uint(1)); }
     let hub = Hub::new(config.get("url").text())?;
     let assignments = hub.request("runners/assignments", "")?;

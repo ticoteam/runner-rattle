@@ -1,0 +1,127 @@
+//! The scheduler owns the sender. Only the recorder thread reads process stats.
+use super::{append, now_ms, Json};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::thread::{Builder, JoinHandle};
+use std::time::{Instant, Duration};
+
+struct Counter {
+    dropped: AtomicU64,
+    active: AtomicU64,
+}
+struct Pipe {
+    sender: SyncSender<Json>,
+    count: Arc<Counter>,
+}
+std::thread_local! {
+    static WRITER: RefCell<Option<Pipe>> = RefCell::new(None);
+}
+
+pub struct Recorder(Option<JoinHandle<()>>);
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            WRITER.with(|slot| { slot.borrow_mut().take(); });
+            let _ = thread.join();
+            super::ACTIVE.with(|turns| turns.borrow_mut().clear());
+        }
+    }
+}
+
+fn sample(count: &Counter) -> Json {
+    let mut row = Json::new();
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(size) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = size.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    row.set("rss_bytes", Json::uint(kb.saturating_mul(1024)));
+                }
+            }
+        }
+    }
+    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+        // Linux x86-64 exports USER_HZ=100. The comm field can contain spaces and ")".
+        if let Some((_, tail)) = stat.rsplit_once(')') {
+            let times: Vec<u64> = tail.split_whitespace().skip(11).take(4)
+                .filter_map(|v| v.parse::<u64>().ok()).map(|v| v.saturating_mul(10)).collect();
+            if times.len() == 4 {
+                row.set("cpu_user_ms", Json::uint(times[0]));
+                row.set("cpu_system_ms", Json::uint(times[1]));
+                row.set("children_cpu_ms", Json::uint(times[2].saturating_add(times[3])));
+            }
+        }
+    }
+    row.set("turns", Json::uint(count.active.load(Ordering::Relaxed)));
+    row.set("dropped", Json::uint(count.dropped.swap(0, Ordering::Relaxed)));
+    envelope("runner.process", row)
+}
+
+fn listen(dir: String, receiver: Receiver<Json>, count: Arc<Counter>) {
+    let period = Duration::from_secs(60);
+    let mut last = Instant::now();
+    loop {
+        let wait = period.saturating_sub(last.elapsed());
+        match receiver.recv_timeout(wait) {
+            Ok(row) => {
+                if append(&dir, row).is_none() { count.dropped.fetch_add(1, Ordering::Relaxed); }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = append(&dir, sample(&count));
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if last.elapsed() >= period {
+            let row = sample(&count);
+            let dropped = row.get("dropped").number();
+            if append(&dir, row).is_none() { count.dropped.fetch_add(dropped + 1, Ordering::Relaxed); }
+            last = Instant::now();
+        }
+    }
+}
+
+pub fn begin(directory: &str) -> Recorder {
+    if !super::enabled(directory) || WRITER.with(|slot| slot.borrow().is_some()) {
+        return Recorder(None);
+    }
+    let (sender, receiver) = sync_channel(4096);
+    let count = Arc::new(Counter { dropped: AtomicU64::new(0), active: AtomicU64::new(0) });
+    let view = count.clone();
+    let dir = directory.to_string();
+    let Ok(thread) = Builder::new().name("flight".to_string())
+        .spawn(move || listen(dir, receiver, view)) else { return Recorder(None) };
+    WRITER.with(|slot| *slot.borrow_mut() = Some(Pipe { sender, count }));
+    emit(directory, "runner.start", Json::new());
+    Recorder(Some(thread))
+}
+
+fn envelope(kind: &str, mut fields: Json) -> Json {
+    let t = now_ms();
+    fields.set("v", Json::uint(1));
+    fields.set("ts", Json::Num(format!("{}.{}{}{}", t / 1000, t / 100 % 10, t / 10 % 10, t % 10)));
+    fields.set("kind", Json::string(kind));
+    fields
+}
+
+pub fn emit(dir: &str, kind: &str, fields: Json) {
+    let row = envelope(kind, fields);
+    WRITER.with(|slot| {
+        if let Some(pipe) = slot.borrow().as_ref() {
+            if pipe.sender.try_send(row).is_err() { pipe.count.dropped.fetch_add(1, Ordering::Relaxed); }
+        } else {
+            // Synchronous direct --flight replay can read each record immediately.
+            let _ = append(dir, row);
+        }
+    });
+}
+
+pub fn active(turns: usize) {
+    WRITER.with(|slot| {
+        if let Some(pipe) = slot.borrow().as_ref() {
+            pipe.count.active.store(turns as u64, Ordering::Relaxed);
+        }
+    });
+}

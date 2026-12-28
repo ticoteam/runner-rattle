@@ -42,6 +42,9 @@ def save(name, rows):
 # Only assign a candidate area where a corresponding use or test exists.
 # A per-feature match still needs review and a checked result.
 AREAS = {
+    "accounts": ("src/accounts.rt", "tests/accounts/run.sh"),
+    "diagnostics": ("src/engine/diagnostics.rt", "tests/flight/diagnostics.py"),
+    "material": ("src/engine/material.rt", "tests/material/check.py"),
     "pacing": ("src/delivery.rt", "tests/delivery/test.sh"),
     "storage": ("src/state.rt", "tests/state/run.py"),
     "bench": ("src/delivery/workload.rt", "tests/delivery/run.sh"),
@@ -66,6 +69,9 @@ AREAS = {
     "integrations": ("src/integrations.rt", "tests/integrations/check.py"),
 }
 NAMES = {
+    "accounts": "accounts login login_tests signin claude_login model_subscriptions subscription_refresh",
+    "diagnostics": "run_diagnostics",
+    "material": "company_skills warm env",
     "worktrees": "worktrees gitcred gittests",
     "repositories": "repositories",
     "checkout_groups": "checkout_groups",
@@ -76,10 +82,10 @@ NAMES = {
     "events": "events",
     "cli": "cli_contract cli_compat main commands profiles config",
     "manifest": "manifest harness_tools",
-    "turn": "prompt instructions sessions continuity turn_limits",
+    "turn": "prompt instructions sessions continuity turn_limits fallback goals",
     "storage": "state",
-    "wire": "wire client",
-    "engine": "runner execute drive lanes",
+    "wire": "wire client device_id",
+    "engine": "runner execute drive lanes lock",
     "services": "jobs sidejobs files_publish watchers readiness readiness_extra declared_access job_probes fetchrepo inbox_rewrites job_repo",
     "flight": "flight",
     "redaction": "redact",
@@ -268,6 +274,25 @@ omissions = [
          references=special["mail"], candidate=None, test_candidate=None, checked_result="skipped",
          upgrade_gap="Existing installations retain retired local mail data and connector artifacts."),
 ]
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate reviewed fixture")
+    return dict(pairs)
+
+
+indexed = {f"{row['reference']}:{row['line']}": row for row in tests}
+for file in sorted(Path("ci/mappings").glob("*.json")):
+    for key, link in json.loads(file.read_text(), object_pairs_hook=unique).items():
+        row = indexed[key]
+        if row["status"] == "omitted-fresh-install" or row.get("review_file"):
+            raise ValueError(f"invalid or duplicate fixture for {key}")
+        test, scenario = link
+        where = Path(test)
+        if (not test.startswith(("src/", "tests/", "ci/")) or ".." in where.parts
+                or not where.is_file() or not scenario.strip()):
+            raise ValueError(f"invalid fixture for {key}")
+        row.update(status="partial-fixture", test_candidate=test,
+                   related_scenario=scenario, review_file=file.as_posix())
 test_gaps = [row for row in tests if row["status"] in ("individual-gap", "unmapped-gap")]
 tables = dict(files=files, tests=tests, test_gaps=test_gaps, features=features, platforms=guards, manifests=manifests,
               cli=cli, omissions=omissions, extraction_gaps=gaps)

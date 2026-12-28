@@ -14,9 +14,16 @@ with tempfile.TemporaryDirectory(prefix="runner-rattle-pipes-", dir="/tmp") as t
     fake = root / "fake"
     fake.mkdir()
     (fake / "pi.py").write_text("""
-import sys, time
+import os, pathlib, subprocess, sys, time
 if sys.argv[1] == 'blocked':
     time.sleep(60)
+elif sys.argv[1] == 'orphan':
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    pathlib.Path("child-id").write_text(str(child.pid))
+    sys.stderr.write('last error')
+    sys.stdout.write('last line')
+    sys.exit(6)
 else:
     sys.stderr.buffer.write(b'z' * 200000 + b'\\nfinal')
     for line in sys.stdin:
@@ -46,6 +53,15 @@ else:
             assert time.monotonic() < end
             for e in host.action(dict(op="poll", ms=50))["events"]:
                 assert e["id"] == "blocked" and e["code"] == -9
+        host.action(dict(op="spawn", id="orphan", provider="pi", args=["orphan"]))
+        rows = []
+        while host.live:
+            assert time.monotonic() < end
+            rows.extend(host.action(dict(op="poll", ms=50))["events"])
+        assert [row["op"] for row in rows] == ["in", "exit"]
+        assert rows[0]["line"] == "last line"
+        assert rows[1]["code"] == 6 and rows[1]["stderr"] == "last error"
+        assert not (Path("/proc") / (root/"child-id").read_text()).exists()
     finally:
         for child in host.live.values():
             supervisor.stop(child)
