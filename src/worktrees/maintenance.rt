@@ -12,7 +12,7 @@ pub struct Maintenance {
     actions: Vec<Json>,
     report: Json,
     attempts: Json,
-    backups: Json,
+    copies: super::review::copies::Copies,
     deferred: bool,
     pressure: Option<urgent::Retry>,
 }
@@ -36,7 +36,7 @@ impl Maintenance {
     pub fn new() -> Maintenance {
         Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
             listing: None, next: 0, actions: Vec::new(), report: Json::Null,
-            attempts: Json::new(), backups: Json::new(), deferred: false, pressure: None }
+            attempts: Json::new(), copies: super::review::copies::Copies::default(), deferred: false, pressure: None }
     }
 
     pub fn loading(&self) -> bool {
@@ -179,18 +179,14 @@ impl Maintenance {
                 result.set("backed_up", Json::string(copy));
             }
             let open_review = matches!(listed.get("prs_finished"), Json::Flag(false));
-            if idle && !release_requested && config.get("synthetic_backup").flag() && (!closed || open_review)
-                && row.get("state").text() == "present"
-                && row.get("unpushed").number() > 0 && row.get("head").text() != row.get("backup_head").text()
-                && now >= self.backups.get(id).number() {
-                let delay = if let Ok(backup) = invoke("backup") {
-                    result.set("backed_up", backup.get("backup_head").clone());
-                    300_000
-                } else {
-                    result.set("backup_error", Json::string("Cannot update the synthetic local backup"));
-                    3_600_000
+            if config.get("synthetic_backup").flag() {
+                let root = config.get("projects_dir").text();
+                let place = super::review::copies::Place {
+                    id, root: if root.is_empty() { "projects" } else { root },
+                    base: config.get("repos").get(repo).text(),
                 };
-                self.backups.set(id, Json::uint(now.saturating_add(delay)));
+                let allowed = idle && !release_requested && (!closed || open_review);
+                self.copies.pass(&place, row, allowed, now, || invoke("backup"), &mut result);
             }
         }
         // Report only fixed descriptions. A fresh inspection is more useful

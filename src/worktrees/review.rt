@@ -1,6 +1,7 @@
 //! One low-space review of generated session folders. All pages must
 //! succeed before any action. An idle open task also requires a verified
 //! local assignment and explicit approval of its exact starting commit.
+pub(super) mod copies;
 mod idle;
 use super::{Json, command, storage};
 use crate::hub::{Call, Hub};

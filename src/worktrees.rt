@@ -352,7 +352,8 @@ fn recorded(config: &Json, args: &[String], releasing: bool, mut progress: Optio
         if info.get("operation_in_progress").flag() { return Err("Git operation in progress".to_string()); }
         if info.get("unpushed").number() > 0 {
             let revision = info.get("head").text();
-            git::backup(&base, task, revision, row.get("backup_head").text())?;
+            let prior = review::copies::prior(&base, task, revision, row.get("backup_head").text())?;
+            git::backup(&base, task, revision, &prior)?;
             row.set("backup_head", Json::string(revision));
             storage::store(&root, &marker, &row)?;
         }

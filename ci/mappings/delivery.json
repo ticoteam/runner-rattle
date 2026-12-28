@@ -1,4 +1,7 @@
 {
+  "src/gittests.rs:4412": ["tests/worktrees/copy_retry.py","retries, local persistence and timeout, synchronous copy"],
+  "src/gittests.rs:4570": ["tests/worktrees/copy_retry.py","ownership, refusal before redirected local writes"],
+  "src/gittests.rs:4647": ["tests/worktrees/copy_retry.py","ownership, fetched backup does not count as publication"],
   "src/fetch_fresh.rs:766": ["tests/worktrees/freshness.py","confirmed local publication, missed fetch and invalidation"],
   "src/gittests.rs:1804": ["tests/worktrees/freshness.py","busy gate blocks refresh, no instruction healing"],
   "src/gittests.rs:2697": ["tests/worktrees/freshness.py","held local clones across heartbeat requests"],
