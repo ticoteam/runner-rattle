@@ -404,12 +404,50 @@ def acp_steer(program, version):
         compare(host.events[-2]["status"], "completed", "latest ACP prompt wins")
 
 
+def native_goals(program, provider):
+    with fake(program, provider, keep=True, compact_at="12345", effort="high") as host:
+        row = dict(action="task", objective="ship")
+        host.send("turn", prompt="project prompt", goal=row)
+        if provider == "claude":
+            compare([f["message"]["content"][0]["text"] for f in host.frames],
+                    ["/goal ship", "project prompt"], "Claude task goal order")
+            check(host.frames[0]["uuid"] != host.frames[1]["uuid"], "Claude duplicate input")
+            for status in (dict(met=False), dict(failed=True), dict(sentinel=True, met=True)):
+                host.incoming(dict(type="attachment", attachment=dict(type="goal_status", **status)))
+            compare([e["status"] for e in host.events if e["kind"] == "goal"],
+                    ["active", "stopped", "cleared"], "Claude goal statuses")
+            return
+        host.ack("initialize")
+        settings = host.frames[-1]["params"]["config"]
+        compare(settings["model_auto_compact_token_limit"], 12345, "compaction threshold")
+        compare(settings["model_reasoning_effort"], "high", "resume effort")
+        host.ack("thread/start", thread=dict(id="demo"))
+        compare(host.frames[-1]["params"], dict(threadId="demo", status="active", objective="ship"),
+                "Codex task goal")
+        host.ack("thread/goal/set", goal=dict(status="active"))
+        compare(host.frames[-1]["params"]["input"][0]["text"], "project prompt", "task prompt")
+        host.ack("turn/start", turn=dict(id="first"))
+        for count in (10, 14, 14, 2):
+            tokens = dict(inputTokens=count, outputTokens=1, totalTokens=count + 1)
+            host.incoming(dict(method="thread/tokenUsage/updated", params=dict(
+                threadId="demo", turnId="first", tokenUsage=dict(total=tokens, last=dict(inputTokens=3)))))
+        compare([e["usage"]["input"] for e in host.events if e["kind"] == "tokens"],
+                [3, 4, 0, 0], "Codex request increments")
+        host.incoming(dict(method="turn/completed", params=dict(threadId="demo", turn=dict(id="first"))))
+        host.send("turn", prompt="none", goal=dict(action="pause"))
+        compare(host.frames[-1]["params"], dict(threadId="demo", status="paused"), "pause request")
+        host.incoming(dict(id=host.frames[-1]["id"], error=dict(message="unsupported")))
+        host.ack("thread/goal/clear")
+        compare(host.events[-1]["kind"], "turn_completed", "clear fallback")
+
+
 def main(program, fixtures=None):
     program = str(Path(program).resolve())
     cases = [(p, session, p) for p in ("pi", "antigravity", "codex", "claude")]
     cases += [("codex/" + k, codex_retry, k) for k in ("recovery", "deadline", "quota", "capacity")]
     cases += [("pi/" + k, pi_controls, k) for k in ("compact", "clear_timeout", "queue")]
     cases += [("acp/" + k, acp_steer, k) for k in ("1.4.9", "v1.5.0", "agy_acp_server_2.0.1")]
+    cases += [(p + "/native_goal", native_goals, p) for p in ("claude", "codex")]
     if fixtures is not None:
         base = Path(fixtures)
         recorded = sorted(base.glob("*/replay/*/input.json"))

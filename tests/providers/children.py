@@ -11,6 +11,8 @@ PROVIDERS = ("codex", "claude", "antigravity", "pi")
 TURNS = [(p, n) for p in PROVIDERS for n in ("first", "second")]
 TURNS += [(p, "steer") for p in PROVIDERS]
 TURNS += [("codex", case) for case in ("drop", "refused", "carry")]
+TURNS += [("codex", "goal"), ("codex", "stale-goal")]
+GOAL = dict(id="sample-goal", status="active", updated_at="r1", objective="sample objective")
 SUPERVISOR = Path(__file__).resolve().parents[2] / "supervisor.py"
 
 # The child asserts all setup frames before producing a reply. A missing
@@ -39,7 +41,7 @@ def checked(prompt, resumed):
     if prompt in ("first", "second"):
         assert prompt == ("second" if resumed else "first")
     else:
-        assert prompt in ("steer", "drop", "refused", "carry") and not resumed
+        assert prompt in ("steer", "drop", "refused", "carry", "goal") and not resumed
     return prompt
 
 if provider == "pi":
@@ -82,12 +84,26 @@ elif provider == "codex":
     if resumed:
         assert request["params"]["threadId"] == session
     emit(id=request["id"], result=dict(thread=dict(id=session)))
-    params = rpc("turn/start", turn=dict(id="sample-turn"))
+    first = json.loads(sys.stdin.readline())
+    if first["method"] == "thread/goal/set":
+        assert first["params"]["objective"].startswith("sample objective ")
+        assert first["params"]["status"] == "active"
+        emit(id=first["id"], result=dict(goal=dict(status="active")))
+        first = receive("turn/start")
+    assert first["method"] == "turn/start"
+    emit(id=first["id"], result=dict(turn=dict(id="sample-turn")))
+    params = first["params"]
     assert params["threadId"] == session and params["summary"] == "auto"
     prompt = checked(params["input"][0]["text"], resumed)
     common = dict(threadId=session, turnId="sample-turn")
     emit(method="turn/started", params=dict(threadId=session, turn=dict(id="sample-turn")))
-    if prompt not in ("first", "second"):
+    if prompt == "goal":
+        emit(method="turn/completed", params=dict(threadId=session, turn=dict(id="sample-turn", status="completed")))
+        common["turnId"] = "continued"
+        emit(method="turn/started", params=dict(threadId=session, turn=dict(id="continued")))
+        emit(method="thread/goal/updated", params=dict(threadId=session, goal=dict(
+            status="complete", note="done", objective="sample objective")))
+    elif prompt not in ("first", "second"):
         steer = receive("turn/steer")
         assert steer["params"]["clientUserMessageId"] == "m1"
         assert steer["params"]["expectedTurnId"] == "sample-turn"
@@ -160,6 +176,10 @@ class FakeHub(BaseHTTPRequestHandler):
         self.wfile.write(wire)
 
     def do_GET(self):
+        if self.path.endswith("/goal"):
+            self.server.goals.add(self.path.split("/")[-2])
+            self.answer(dict(goal=GOAL))
+            return
         self.answer([])
 
     def do_POST(self):
@@ -173,13 +193,22 @@ class FakeHub(BaseHTTPRequestHandler):
             provider, prompt = TURNS[i]
             hub.started += 1
             suffix = "" if prompt in ("first", "second") else "-" + prompt
-            self.answer(dict(attempt=dict(id=f"p{i}", bot="fixture-" + provider + suffix,
-                prompt=prompt, config=dict(runtime=provider), lease_seconds=90)))
+            attempt = dict(id=f"p{i}", bot="fixture-" + provider + suffix,
+                prompt=prompt, config=dict(runtime=provider), lease_seconds=90, run_session=True)
+            if prompt == "goal":
+                attempt.update(chat_goal=GOAL, task=dict(goal=dict(goal_id=GOAL["id"])))
+            if prompt == "stale-goal":
+                attempt.update(message=dict(refs=dict(goal_action="clear",
+                               goal_id=GOAL["id"], goal_revision="r0")))
+            self.answer(dict(attempt=attempt))
+        elif self.path.endswith("/started"):
+            hub.begun.add(self.path.split("/")[-2])
+            self.answer({})
         elif self.path.endswith("/inputs"):
             aid = self.path.split("/")[-2]
             _, case = TURNS[int(aid[1:])]
             messages = []
-            if case not in ("first", "second"):
+            if case in ("steer", "drop", "refused", "carry"):
                 m1 = dict(id="m1", body="fixture update", from_actor="human:sample")
                 messages = [m1, m1]
                 if case in ("carry", "refused"):
@@ -244,8 +273,17 @@ def run(root, binary, hub):
     for i, (provider, prompt) in enumerate(TURNS):
         aid = f"p{i}"
         completion = hub.done[aid]
+        if prompt == "stale-goal":
+            check(aid in hub.goals and aid not in hub.begun, "stale controller launched")
+            check(completion["outcome"] == "completed", "stale control unsettled")
+            print("PASS supervisor revision gate")
+            continue
         events = hub.events[aid]
         label = f"{provider} {prompt}"
+        check(completion["session"]["kind"] == ("resumed" if prompt == "second" else "new"), label + " report")
+        if prompt == "goal":
+            statuses = [e for e in events.values() if e["kind"] == "goal"]
+            check(len(statuses) == 1 and statuses[0]["payload"]["status"] == "met", "native goal")
         expected = []
         if prompt == "steer":
             expected = ["m1", "m1"] if provider == "claude" else ["m1"]
@@ -263,7 +301,7 @@ def run(root, binary, hub):
         check(completion.get("tokens_in") == 5 and completion.get("tokens_out") == 1, label + " usage")
         check(list(events) == list(range(1, completion["last_seq"] + 1)), label + " event order")
         kinds = [row["kind"] for row in events.values()]
-        count = 2 if prompt in ("refused", "carry") else 1
+        count = 2 if prompt in ("refused", "carry", "goal") else 1
         check(kinds.count("turn_completed") == count and kinds.index("delta") < kinds.index("message"),
               label + " terminal order")
         print("PASS supervisor", label)
@@ -272,6 +310,7 @@ def run(root, binary, hub):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), FakeHub) as hub:
         hub.done, hub.events, hub.end, hub.acks = {}, {}, Event(), {}
+        hub.goals, hub.begun = set(), set()
         hub.started, hub.inconsistent = 0, False
         Thread(target=hub.serve_forever, daemon=True).start()
         try:

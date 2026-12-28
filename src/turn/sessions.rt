@@ -97,20 +97,30 @@ fn compatible(record: &Json, a: &Json, logical: &str) -> bool {
         record.get("fence").number() == a.get("session_fence").number()
 }
 
-pub fn session(a: &Json, dir: &str) -> String {
-    if !reusable(a) { return String::new(); }
-    let Some(store) = open(dir, false) else { return String::new() };
+pub fn record(a: &Json, dir: &str) -> Json {
+    if !reusable(a) { return Json::Null; }
+    let Some(store) = open(dir, false) else { return Json::Null };
     let logical = key(a);
     let mut record = store.records.get(&scope(a, &logical));
     if matches!(record, Json::Null) && logical.starts_with("root:") && a.get("session_fence").number() == 0 {
         let old = format!("conversation:{}", text(a.get("conversation"), "root_id"));
         record = store.records.get(&scope(a, &old));
     }
-    if compatible(record, a, &logical) { text(record, "session").to_string() }
-    else { String::new() }
+    if compatible(record, a, &logical) { record.clone() }
+    else { Json::Null }
+}
+
+pub fn session(a: &Json, dir: &str) -> String {
+    let saved = record(a, dir);
+    if !text(&saved, "refused").is_empty() { return String::new(); }
+    text(&saved, "session").to_string()
 }
 
 pub fn remember(a: &Json, dir: &str, id: &str) -> bool {
+    update(a, dir, id, &Json::Null)
+}
+
+pub fn update(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
     if !reusable(a) { return true; }
     if id.is_empty() || id.len() > 1024 { return false; }
     let Some(mut store) = open(dir, true) else { return false };
@@ -120,14 +130,22 @@ pub fn remember(a: &Json, dir: &str, id: &str) -> bool {
     let clear = epoch(a, &logical);
     let fence = a.get("session_fence").number();
     if prior.get("epoch").number() > clear || prior.get("fence").number() > fence { return false; }
-    if compatible(prior, a, &logical) && text(prior, "session") == id { return true; }
+    let same = compatible(prior, a, &logical) && text(prior, "session") == id;
+    if same && null_changes(changes) && text(prior, "refused").is_empty() { return true; }
+    if !same && !null_changes(changes) { return false; }
     let mut row = Json::new();
     row.set("scope", Json::string(&name));
     row.set("epoch", Json::uint(clear));
     row.set("fence", Json::uint(fence));
     row.set("session", Json::string(id));
+    if same && prior.has("revision") && !changes.has("revision") {
+        row.set("revision", prior.get("revision").clone());
+    }
+    for (key, value) in changes.fields() { row.set(key, value.clone()); }
     let encoded = format!("{}\n", row.stringify());
     if store.file.set_len(store.length).is_err() || store.file.write_all(encoded.as_bytes()).is_err()
         || store.file.sync_all().is_err() { return false; }
     match File::open(dir) { Ok(d) => d.sync_all().is_ok(), Err(_) => false }
 }
+
+fn null_changes(changes: &Json) -> bool { matches!(changes, Json::Null) }

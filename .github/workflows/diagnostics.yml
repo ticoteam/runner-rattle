@@ -21,6 +21,7 @@ jobs:
           sparse-checkout: |
             formal
             runner-rs
+            runner_support
           persist-credentials: false
       - name: Exercise common syntax and synthetic tests
         run: bash ci/dialect.sh

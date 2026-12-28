@@ -41,6 +41,7 @@ pub struct Worker {
     pub directory: String,
     pub interrupted: bool,
     pub inputs: super::inputs::Inputs,
+    pub goal: super::goals::Goal,
     pub fallback: Option<Json>,
     pub tools_ran: bool,
     pub keep: bool,
@@ -61,11 +62,12 @@ impl Worker {
         }
         let child = format!("turn-{aid}");
         let inputs = super::inputs::Inputs::open(directory, &aid)?;
+        let goal = super::goals::Goal::new(&attempt);
         Ok(Worker {
             aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
             started: false, exited: true, sealed: recovering, stopping: 0,
             next_start: 0, next_input: 0, outbox, upload: None, completion: Json::new(),
-            directory: directory.to_string(), interrupted: false, inputs,
+            directory: directory.to_string(), interrupted: false, inputs, goal,
             fallback: None, tools_ran: false, keep: false,
         })
     }
@@ -96,6 +98,8 @@ impl Worker {
             "" => "codex", other => other,
         };
         let session = turn::session(&self.attempt, &self.directory);
+        self.prepare_session(&session)?;
+        open.set("goal", self.goal.request());
         if !session.is_empty() { self.attempt.set("resumed", Json::Flag(true)); }
         open.set("op", Json::string("open"));
         open.set("keep", Json::Flag(self.keep));
@@ -116,11 +120,14 @@ impl Worker {
         self.started = true;
         self.exited = false;
         self.attempt.set("resumed", Json::Flag(true));
+        let session = self.host.session_id().to_string();
+        self.prepare_session(&session)?;
         self.begin(now)
     }
 
     fn begin(&mut self, now: u64) -> Result<(), String> {
         let mut begin = Json::op("turn");
+        begin.set("goal", self.goal.request());
         begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
         begin.set("prompt", Json::Text(turn::prompt(&self.attempt)));
         begin.set("uuid", Json::string(&id()?));
@@ -155,7 +162,9 @@ impl Worker {
                             let status = if self.interrupted || payload.get("status").text() == "interrupted" {
                                 "interrupted"
                             } else { "completed" };
-                            self.completion.set("outcome", Json::string(status));
+                            if self.interrupted || !self.goal.continuing(&payload) {
+                                self.completion.set("outcome", Json::string(status));
+                            }
                         }
                         "turn_failed" => {
                             if !self.interrupted && !self.tools_ran {
@@ -173,6 +182,7 @@ impl Worker {
                         }
                         _ => {}
                     }
+                    if kind == "goal" { self.goal.event(&mut payload); }
                     rows.push((kind, payload));
                 }
                 "error" => return Err(action.get("error").text().to_string()),
@@ -233,6 +243,7 @@ impl Worker {
     }
 
     pub fn finish(&mut self, now: u64, park: bool) -> Result<Json, String> {
+        self.finish_session()?;
         self.mark("completed", now);
         let parent = turn::parent(&self.attempt);
         if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }

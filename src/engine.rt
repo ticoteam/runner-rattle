@@ -2,6 +2,8 @@
 //! progress independently of the child stream and of other attempts.
 mod worker;
 mod inputs;
+mod goals;
+mod negotiation;
 use crate::{delivery, process, services, worktrees};
 use crate::hub::{Call, Hub, Reply};
 use crate::lifecycle::Lifecycle;
@@ -56,6 +58,7 @@ struct Engine {
     config: Json,
     assignments: Json,
     published: Json,
+    negotiation: negotiation::Negotiation,
     page: Json,
     services: services::Services,
     lifecycle: Lifecycle,
@@ -86,7 +89,11 @@ impl Engine {
         body.set("version", Json::string("0.5.4"));
         body.set("platform", Json::string("linux"));
         body.set("capacity", self.config.get("capacity").clone());
-        body.set("capabilities", Json::List(Vec::new()));
+        body.set("capabilities", negotiation::capabilities(&self.config));
+        let report = self.config.get("fixture_reports");
+        for name in ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions"] {
+            if report.has(name) { body.set(name, report.get(name).clone()); }
+        }
         body.set("readiness", services::readiness(&self.config, &self.assignments));
         body.set("compute_running", self.services.running());
         self.lifecycle.update_fields(&mut body);
@@ -95,9 +102,14 @@ impl Engine {
         self.page = services::instructions(&cfg, &self.assignments, &self.published);
         body.set("agent_instructions", self.page.get("agent_instructions").clone());
         body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
-        let call = self.hub.send("runners/heartbeat", "", &body.stringify());
-        schedule(&mut self.requests, "heartbeat", "", call, now);
+        self.negotiation.begin(body, now);
+        self.post_heartbeat(now);
         self.beat = now + 10_000;
+    }
+
+    fn post_heartbeat(&mut self, now: u64) {
+        let call = self.hub.send("runners/heartbeat", "", &self.negotiation.body.stringify());
+        schedule(&mut self.requests, "heartbeat", "", call, now);
     }
 
     fn claim_body(&self) -> String {
@@ -135,6 +147,9 @@ impl Engine {
 
     fn admit(&mut self, mut attempt: Json, now: u64, replay: bool) -> Result<(), String> {
         if replay { attempt.remove("start_reserved"); }
+        if self.config.get("features").get("run_session").flag() {
+            attempt.set("run_session", Json::Flag(true));
+        }
         let aid = attempt.get("id").text();
         if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
             return Err("invalid or duplicate attempt".to_string());
@@ -195,13 +210,19 @@ impl Engine {
                 tick.set("job_hold", Json::Flag(self.services.holds_restart()));
                 tick.set("at_ms", Json::uint(now));
                 let limit = body.get("turns_at_once").number();
-                tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.config.get("capacity").clone() });
+                tick.set("capacity", if limit > 0 { Json::uint(limit) } else { self.negotiation.body.get("capacity").clone() });
                 self.places = body.get("start_places").flag();
+                if body.has("features") { self.config.set("features", body.get("features").clone()); }
                 self.lifecycle.apply(&tick);
                 self.services.listed(body);
                 self.ready = true;
             }
-            "heartbeat" => { self.beat = now + 1000; }
+            "heartbeat" => {
+                let detail = body.get("error").get("detail").text();
+                if !self.stopping && self.negotiation.retry(reply.status, detail, now, &mut self.page) {
+                    self.post_heartbeat(now);
+                } else { self.beat = now + 1000; }
+            }
             "assignments" if reply.ok() => self.assignments = body.clone(),
             "claim" => {
                 self.next_claim = now + self.wait;
@@ -317,8 +338,10 @@ impl Engine {
                 if w.started && !w.completion.has("outcome") {
                     w.tick(now)?;
                 }
-                let input_pending = w.settle_inputs(now, &self.hub, !s.get("lost").flag() &&
-                    !s.get("stopped").flag() && !self.stopping && !state.get("draining").flag());
+                let permitted = !s.get("lost").flag() && !s.get("stopped").flag() &&
+                    !self.stopping && !state.get("draining").flag();
+                w.poll_goal(now, &self.hub, permitted && !w.interrupted);
+                let input_pending = w.settle_inputs(now, &self.hub, permitted);
                 if input_pending {
                     // Continue lease and upload work until control delivery settles.
                 } else if w.fallback.is_some() && !s.get("lost").flag() && !self.stopping {
@@ -389,6 +412,7 @@ impl Engine {
 }
 
 fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+    if !w.goal.ready() { return; }
     let aid = w.aid.as_str();
     if !w.started && now >= w.next_start &&
         !queue.iter().any(|r| r.aid == aid && matches!(r.purpose, "place" | "started")) {
@@ -430,11 +454,13 @@ pub fn run(mut config: Json) -> Result<Json, String> {
     let mut runner = Engine {
         hub, directory, lifecycle: Lifecycle::new(&config), config, assignments,
         page: Json::new(), published: Json::new(),
+        negotiation: negotiation::Negotiation::new(),
         services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
         load: delivery::Load::new(), claim: None, lanes: true, places: false,
         ready: false, beat: 0, next_claim: 0, wait: 250, stopping: false, live: 0, finished: 0,
     };
     let origin = Instant::now();
+    runner.lifecycle.dedicated(&runner.config);
     loop {
         let now = origin.elapsed().as_millis() as u64;
         runner.advance(now)?;

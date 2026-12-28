@@ -1,0 +1,76 @@
+//! Native goal wire values and per-thread revision checks.
+use super::*;
+
+// SPDX-License-Identifier: Apache-2.0
+// Static goal instruction from ticoteam/tico c4cf6bd113, runner-rs/src/goals.rs.
+// Adapted for this renderer's objective size check. See LICENSE.
+const CLAUSE: &str = "Or, if the only work left is waiting on someone or something else (an answer, a review or merge, another bot, a deploy, a set time), the goal also holds for now when the last message says \"Waiting on: <what>\". Don't poll for it: a reply, a task answer, a watcher or a routine wakes the bot.";
+
+pub fn objective(raw: &str) -> String {
+    let full = format!("{} {}", raw.trim_end(), CLAUSE);
+    if full.chars().count() <= 4000 { full } else { raw.to_string() }
+}
+
+pub fn human(value: &Json) -> Json {
+    if let Some(shorter) = value.text().strip_suffix(CLAUSE) {
+        Json::string(shorter.trim_end())
+    } else { value.clone() }
+}
+
+pub fn waiting(raw: &str) -> String {
+    for line in raw.lines() {
+        let line = line.trim().trim_matches(|c| matches!(c, '*' | '_' | '\'' | '"' | ' '));
+        if line.to_lowercase().starts_with("waiting on:") {
+            let what = line[11..].trim_matches(|c| matches!(c, '*' | '_' | '\'' | '"' | ' ' | '\\'));
+            if !what.is_empty() && !what.starts_with('<') {
+                return format!("Waiting on: {}", what.chars().take(300).collect::<String>());
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn request(a: &Json, prior: &Json) -> Json {
+    let goal = a.get("chat_goal");
+    let refs = a.get("message").get("refs");
+    let control = text(refs, "goal_action");
+    let task = text(a.get("task").get("goal"), "goal_id");
+    let mut req = Json::new();
+    if !control.is_empty() {
+        req.set("action", Json::string(control));
+        req.set("goal_id", refs.get("goal_id").clone());
+        req.set("revision", refs.get("goal_revision").clone());
+        req.set("objective", Json::Text(objective(text(refs, "goal_objective"))));
+        return req;
+    }
+    let gid = text(goal, "id");
+    if text(goal, "status") != "active" || gid.is_empty() || yes(refs.get("command")) { return req; }
+    req.set("goal_id", Json::string(gid));
+    req.set("revision", goal.get("updated_at").clone());
+    let stamp = format!("{}@{}", gid, text(goal, "updated_at"));
+    if gid == task && stamp.as_str() != prior.text() {
+        req.set("action", Json::string("task"));
+        req.set("objective", Json::Text(objective(text(goal, "objective"))));
+        req.set("stamp", Json::Text(stamp));
+    } else { req.set("action", Json::string("continue")); }
+    req
+}
+
+pub fn claude(f: &Json) -> Option<Json> {
+    let a = if matches!(f.get("attachment"), Json::Object(_)) { f.get("attachment") } else { f };
+    if text(a, "type") != "goal_status" { return None; }
+    let met = yes(a.get("met"));
+    let state = if yes(a.get("sentinel")) {
+        if met { "cleared" } else { "active" }
+    } else if yes(a.get("failed")) { "stopped" } else if met { "met" } else { "active" };
+    let mut row = Json::new();
+    row.set("kind", Json::string("goal"));
+    row.set("status", Json::string(state));
+    row.set("objective", human(a.get("condition")));
+    row.set("note", Json::string(text(a, "reason")));
+    if state == "active" && !a.has("sentinel") {
+        row.set("tried", Json::Flag(true));
+        row.set("record", f.get("uuid").clone());
+    }
+    Some(row)
+}

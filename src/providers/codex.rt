@@ -22,6 +22,23 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>) {
 }
 
 fn prompt(h: &mut Host, out: &mut Vec<Json>) {
+    let action = h.goal.get("action").text();
+    if !matches!(action, "" | "continue") {
+        let mut params = tag("threadId", &h.thread);
+        if action == "clear" { h.call(out, "thread/goal/clear", params); return; }
+        if action == "pause" { params.set("status", s("paused")); }
+        else {
+            params.set("status", s("active"));
+            params.set("objective", h.goal.get("objective").clone());
+            if action != "task" { h.prompt = h.goal.get("objective").text().to_string(); }
+        }
+        h.call(out, "thread/goal/set", params);
+        return;
+    }
+    begin_prompt(h, out);
+}
+
+fn begin_prompt(h: &mut Host, out: &mut Vec<Json>) {
     if h.prompt == "/compact" {
         let params = tag("threadId", &h.thread);
         h.call(out, "thread/compact/start", params);
@@ -71,6 +88,11 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
     if frame.get("id").number() != h.rpc || !h.active || h.waiting.is_empty() { return; }
     let result = frame.get("result");
     if !null(frame.get("error")) {
+        if h.waiting == "thread/goal/set" && h.goal.get("action").text() == "pause" {
+            let params = tag("threadId", &h.thread);
+            h.call(out, "thread/goal/clear", params);
+            return;
+        }
         publish(out, &h.thread, &h.turn, error(frame.get("error"), false));
         h.active = false;
         h.stop(out, true);
@@ -82,7 +104,11 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             let mut args = policy(h);
             args.set("sandbox", s("danger-full-access"));
             let env = obj(vec![("inherit", s("core")), ("set", Json::new())]);
-            let mut config = obj(vec![("shell_environment_policy", env), ("model_auto_compact_token_limit", n(250000))]);
+            let setting = h.config.get("compact_at");
+            let threshold = setting.number().max(setting.text().trim().parse::<u64>().unwrap_or(0));
+            let mut config = obj(vec![("shell_environment_policy", env), ("features.memories", Json::Flag(false)),
+                ("model_auto_compact_token_limit", n(if threshold == 0 { 250000 } else { threshold }))]);
+            if !h.effort.is_empty() { config.set("model_reasoning_effort", s(&h.effort)); }
             let servers = mcp::settings(h);
             if !servers.fields().is_empty() { config.set("mcp_servers", servers); }
             args.set("config", config);
@@ -106,7 +132,8 @@ fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
             if !id.is_empty() { h.turn = id.to_string(); h.accepted_turn = true; }
             h.waiting.clear();
         }
-        "thread/compact/start" => {
+        "thread/goal/set" if h.goal_active => begin_prompt(h, out),
+        "thread/goal/set" | "thread/goal/clear" | "thread/compact/start" => {
             publish(out, &h.thread, &h.turn, obj(vec![("kind", s("turn_completed")), ("status", s("completed"))]));
             h.active = false;
             h.waiting.clear();
@@ -294,13 +321,21 @@ fn rates(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
     }
 }
 
-fn meter(out: &mut Vec<Json>, p: &Json) {
+fn meter(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
+    let thread = p.get("threadId").text();
     let total = p.get("tokenUsage").get("total");
     let last = p.get("tokenUsage").get("last");
+    let before = h.codex_totals.get(thread);
     let mut event = usage::tokens(total.get("inputTokens").number(), total.get("outputTokens").number(),
         total.get("totalTokens").number());
-    event.set("usage", usage::increment(last.get("inputTokens").number(), last.get("cachedInputTokens").number(),
-        last.get("outputTokens").number()));
+    let mut change = Json::new();
+    for (wire, field) in [("inputTokens", "input"), ("cachedInputTokens", "cached"), ("outputTokens", "output")] {
+        let value = if null(before) { last.get(wire).number() }
+            else { total.get(wire).number().saturating_sub(before.get(wire).number()) };
+        change.set(field, n(value));
+    }
+    h.codex_totals.set(thread, total.clone());
+    event.set("usage", change);
     publish(out, p.get("threadId").text(), p.get("turnId").text(), event);
 }
 
@@ -342,7 +377,13 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         if thread != h.thread.as_str() { return; }
         let id = if turn.is_empty() { p.get("turn").get("id").text() } else { turn };
         if !id.is_empty() && id == h.prior_turn.as_str() { return; }
-        if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
+        if method == "turn/started" && !h.active && h.goal_active && id != h.turn.as_str() {
+            h.prior_turn = h.turn.clone();
+            h.active = true;
+            h.turn = id.to_string();
+            h.seen.clear();
+            h.retry_since = None;
+        } else if !id.is_empty() && (!h.active || (h.waiting != "turn/start" && id != h.turn.as_str())) { return; }
     }
     if !h.children.has(thread) && h.turn.as_str() == turn &&
        (matches!(method, "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" |
@@ -353,6 +394,26 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         h.retry_error = Json::Null;
     }
     match method {
+        "thread/goal/cleared" if thread == h.thread.as_str() => {
+            h.goal_active = false;
+            publish(out, thread, "", obj(vec![("kind", s("goal")), ("status", s("cleared")), ("note", s(""))]));
+        }
+        "thread/goal/updated" if thread == h.thread.as_str() => {
+            let goal = p.get("goal");
+            let raw = goal.get("status").text();
+            let state = match raw {
+                "completed" | "complete" => "met",
+                "blocked" => "paused",
+                "usageLimited" | "budgetLimited" | "budget_limited" => "stopped",
+                "active" | "paused" | "met" | "stopped" => raw,
+                _ => return,
+            };
+            h.goal_active = state == "active";
+            let note = goal.get("note").text();
+            let note = if note.is_empty() && state == "stopped" { raw } else { note };
+            publish(out, thread, "", obj(vec![("kind", s("goal")), ("status", s(state)),
+                ("note", s(note)), ("objective", crate::turn::goals::human(goal.get("objective")))]));
+        }
         "thread/started" => {
             let info = p.get("thread");
             let parent = info.get("source").get("subAgent").get("thread_spawn").get("parent_thread_id");
@@ -378,7 +439,7 @@ pub fn receive(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
         "item/agentMessage/delta" => publish(out, thread, turn, obj(vec![("kind", s("delta")), ("text", p.get("delta").clone())])),
         "item/started" | "item/completed" => handle_item(h, out, p, method == "item/completed"),
         "error" | "turn/completed" => ended(h, out, p, method == "error"),
-        "thread/tokenUsage/updated" => meter(out, p),
+        "thread/tokenUsage/updated" => meter(h, out, p),
         "account/rateLimits/updated" => rates(h, out, p),
         _ => {}
     }

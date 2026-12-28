@@ -1,0 +1,98 @@
+"""Replay rollback responses against the real heartbeat client."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread, Event
+import json
+import subprocess
+import sys
+import tempfile
+
+assert __debug__
+BOTS = ["oak", "pine", "ash", "elm"]
+
+
+class Endpoint(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, data):
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self.answer(200, [dict(bot=b, runner_id="older") for b in BOTS])
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        h = self.server
+        if self.path.endswith("/heartbeat"):
+            h.beats.append(data)
+            i = len(h.beats)
+            extra = ": Extra inputs are not permitted"
+            if i == 1:
+                return self.answer(413, {})
+            errors = {2: "body.capabilities.0: unknown; body.capabilities[2]: unknown",
+                      3: "body.capacity: too high",
+                      4: "body.readiness.StructuredReadiness.isolated" + extra,
+                      5: "body.profiles.0.runtimes.pi.weekly" + extra,
+                      6: "body.worktrees.0.backed_up" + extra,
+                      7: "body.compute_running" + extra}
+            if i in errors:
+                return self.answer(422, dict(error=dict(code="validation", detail=errors[i])))
+            self.answer(200, {"turns_at_once": 1})
+            if i >= 9:
+                h.done.set()
+        else:
+            if self.path.endswith("/claim") and len(h.beats) < 8:
+                h.premature = True
+            self.answer(200, {})
+
+
+def run(root, binary, hub):
+    hub.beats, hub.premature, hub.done = [], False, Event()
+    Thread(target=hub.serve_forever, daemon=True).start()
+    for bot in BOTS:
+        folder = root / "projects" / ("bot-" + bot)
+        folder.mkdir(parents=True)
+        (folder / "AGENTS.md").write_text("rules for " + bot)
+    reports = dict(profiles=[dict(runtimes=dict(pi=dict(weekly=1, five_hour=2)))],
+                   worktrees=[dict(task="abc", backed_up=True)])
+    cfg = dict(url=f"http://127.0.0.1:{hub.server_port}", runner_id="older", token="synthetic",
+               projects_dir="projects", capacity=64, fixture_reports=reports)
+    (root / "runner.json").write_text(json.dumps(cfg))
+    proc = subprocess.Popen([sys.executable, Path(__file__).resolve().parents[1] / "supervisor.py",
+                             "--root", root, "--binary", binary, "run"], stdout=subprocess.DEVNULL)
+    try:
+        assert hub.done.wait(15), (len(hub.beats), proc.poll())
+        assert not hub.premature
+        first, split, *rest = hub.beats
+        caps = first["capabilities"]
+        assert len(caps) >= 4
+        reduced = [name for i, name in enumerate(caps) if i not in (0, 2)]
+        assert all(beat["capabilities"] == reduced for beat in rest)
+        assert first["capacity"] == 64 and hub.beats[3]["capacity"] == 32
+        accepted, next_page = hub.beats[7:9]
+        for beat in (accepted, next_page):
+            assert "compute_running" not in beat
+            assert "isolated" not in beat["readiness"]
+            assert beat["profiles"] == [dict(runtimes=dict(pi=dict(five_hour=2)))]
+            assert beat["worktrees"] == [dict(task="abc")]
+        assert len(split["agent_instructions"]) == 2
+        assert split["agent_instructions"] == accepted["agent_instructions"]
+        assert not set(accepted["agent_instructions"]).intersection(next_page["agent_instructions"])
+        assert accepted["agent_instructions"] | next_page["agent_instructions"] == first["agent_instructions"]
+        assert sorted(first["agent_instructions"]) == sorted(BOTS)
+        print("Heartbeat negotiation retained accepted fields and published each half once")
+    finally:
+        proc.terminate()
+        assert proc.wait(timeout=10) == 0
+        hub.shutdown()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="runner-rattle-", dir="/tmp") as tmp:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            run(Path(tmp), Path(sys.argv[1]).resolve(), server)

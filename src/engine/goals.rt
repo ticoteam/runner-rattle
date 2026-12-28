@@ -1,0 +1,137 @@
+//! Goal controls are fenced by the hub revision. Polls share the existing
+//! nonblocking loopback client with input and event delivery.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::{continuity, goals};
+
+pub struct Goal {
+    row: Json,
+    ready: bool,
+    enabled: bool,
+    across: bool,
+    between: bool,
+    paused: bool,
+    tries: u64,
+    tried: Vec<String>,
+    pending: Option<Call>,
+    next: u64,
+}
+
+impl Goal {
+    pub fn new(a: &Json) -> Goal {
+        let row = goals::request(a, &Json::Null);
+        let enabled = row.has("action");
+        let ready = a.get("message").get("refs").get("goal_action").text().is_empty();
+        let across = matches!(a.get("config").get("runtime").text(), "codex" | "");
+        Goal { row, ready, enabled, across, between: false, paused: false,
+            tries: 0, tried: Vec::new(), pending: None, next: 0 }
+    }
+
+    pub fn request(&self) -> Json { self.row.clone() }
+    pub fn ready(&self) -> bool { self.ready }
+
+    pub fn event(&mut self, event: &mut Json) {
+        let record = event.get("record").text().to_string();
+        if event.get("tried").flag() && (record.is_empty() || !self.tried.contains(&record)) {
+            self.tried.push(record);
+            self.tries += 1;
+        }
+        event.remove("tried");
+        event.remove("record");
+        if self.row.has("goal_id") {
+            event.set("goal_id", self.row.get("goal_id").clone());
+            event.set("revision", self.row.get("revision").clone());
+        }
+        if event.get("status").text() == "met" {
+            let waiting = goals::waiting(event.get("note").text());
+            if !waiting.is_empty() {
+                event.set("status", Json::string("paused"));
+                event.set("note", Json::Text(waiting));
+            }
+        }
+        if !self.across && self.tries >= 30 && event.get("status").text() == "active" {
+            event.set("status", Json::string("paused"));
+            event.set("note", Json::string("Goal paused after 30 tries without progress"));
+            self.paused = true;
+        }
+        self.enabled = self.row.has("goal_id") && event.get("status").text() == "active";
+    }
+
+    pub fn continuing(&mut self, result: &Json) -> bool {
+        if !self.enabled || !self.across || result.get("status").text() != "completed" { return false; }
+        self.tries += 1;
+        if self.tries >= 100 {
+            self.paused = true;
+            self.enabled = false;
+            return false;
+        }
+        self.between = true;
+        true
+    }
+}
+
+impl Worker {
+    pub fn prepare_session(&mut self, session: &str) -> Result<(), String> {
+        let a = &mut self.attempt;
+        let prior = continuity::revision(a, &self.directory, session);
+        self.goal.row = goals::request(a, &prior);
+        self.goal.across = matches!(a.get("config").get("runtime").text(), "codex" | "");
+        self.goal.enabled = self.goal.row.has("action") &&
+            !matches!(self.goal.row.get("action").text(), "pause" | "clear");
+        if a.get("run_session").flag() || a.get("features").get("run_session").flag() {
+            self.completion.set("session", continuity::report(a, &self.directory, session));
+        }
+        let notice = continuity::notice(a, &self.directory, session);
+        if !notice.is_empty() { a.set("session_notice", Json::Text(notice)); }
+        else { a.remove("session_notice"); }
+        Ok(())
+    }
+
+    pub fn finish_session(&mut self) -> Result<(), String> {
+        let stamp = if matches!(self.attempt.get("config").get("runtime").text(),
+            "codex" | "" | "claude" | "claude-code") {
+            self.goal.row.get("stamp").clone()
+        } else { Json::Null };
+        if !continuity::finish(&self.attempt, &self.directory, &self.completion, &stamp) {
+            return Err("session metadata unavailable".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn poll_goal(&mut self, now: u64, hub: &Hub, permitted: bool) {
+        if !permitted || self.sealed || self.completion.has("outcome") {
+            self.goal.pending = None;
+            return;
+        }
+        if self.goal.paused {
+            self.interrupt(now);
+            return;
+        }
+        if self.host.is_active() { self.goal.between = false; }
+        if !self.goal.enabled {
+            if self.goal.between { self.completion.set("outcome", Json::string("completed")); }
+            return;
+        }
+        if let Some(call) = &mut self.goal.pending {
+            let Some(reply) = call.poll() else { return };
+            self.goal.pending = None;
+            if !reply.ok() {
+                if !reply.retry() { self.fail("goal revision unavailable"); }
+                return;
+            }
+            let latest = reply.body.get("goal");
+            if !matches!(latest, Json::Object(_)) ||
+                latest.get("id").text() != self.goal.row.get("goal_id").text() ||
+                latest.get("updated_at").text() != self.goal.row.get("revision").text() {
+                self.goal.enabled = false;
+                if self.started && !self.goal.between { self.interrupt(now); }
+                else { self.completion.set("outcome", Json::string("completed")); }
+                return;
+            }
+            self.goal.ready = true;
+        }
+        if (self.started || !self.goal.ready) && now >= self.goal.next {
+            self.goal.pending = Some(hub.send(&format!("attempts/{}/goal", self.aid), "", ""));
+            self.goal.next = now + 1000;
+        }
+    }
+}

@@ -52,7 +52,18 @@ pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
         h.start(out, argv);
     }
     let uuid = id(h, req);
-    send_user(out, &uuid, &h.prompt, false);
+    match h.goal.get("action").text() {
+        "" | "continue" => send_user(out, &uuid, &h.prompt, false),
+        "pause" | "clear" => send_user(out, &uuid, "/goal clear", false),
+        action => {
+            let line = format!("/goal {}", h.goal.get("objective").text());
+            send_user(out, &uuid, &line, false);
+            if action == "task" {
+                let second = id(h, &Json::Null);
+                send_user(out, &second, &h.prompt, false);
+            }
+        }
+    }
     let mut active = status("active");
     active.set("tool_events", Json::Flag(true));
     active.set("warm", Json::Flag(warm));
@@ -247,6 +258,10 @@ pub fn exited(h: &mut Host, out: &mut Vec<Json>) {
 }
 
 pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    if let Some(event) = crate::turn::goals::claude(f) {
+        emit(out, event);
+        return;
+    }
     let parent = f.get("parent_tool_use_id").text();
     let msg = f.get("message");
     match f.get("type").text() {

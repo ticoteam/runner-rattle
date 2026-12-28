@@ -27,6 +27,9 @@ pub struct Host {
     recorded: Vec<String>,
     refused: Vec<String>,
     accepted_turn: bool,
+    goal: Json,
+    goal_active: bool,
+    codex_totals: Json,
     acp_init: Json,
     acp_options: Json,
     acp_step: u8,
@@ -58,6 +61,7 @@ pub struct Host {
 
 impl Host {
     pub fn session_id(&self) -> &str { self.session.as_str() }
+    pub fn is_active(&self) -> bool { self.active }
 
     pub fn supports_steer(&self) -> bool {
         if !self.active || self.closing || self.interrupted || self.prompt == "/compact" { return false; }
@@ -87,6 +91,7 @@ impl Host {
             thread: String::new(), effort: String::new(), running: false,
             closing: false, interrupted: false, active: false, confirmed: false,
             steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
+            goal: Json::Null, goal_active: false, codex_totals: Json::new(),
             rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
             acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
             acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(),
@@ -107,6 +112,9 @@ impl Host {
         self.recorded.clear();
         self.refused.clear();
         self.accepted_turn = false;
+        self.goal = if req.has("goal") { req.get("goal").clone() }
+            else if self.turns == 0 { self.config.get("goal").clone() } else { Json::Null };
+        self.goal_active = self.goal.has("action") && !matches!(self.goal.get("action").text(), "pause" | "clear");
         self.acp_wait.clear();
         self.acp_answer = Json::Null;
         self.acp_usage = Json::new();

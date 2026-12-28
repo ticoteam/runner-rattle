@@ -75,7 +75,28 @@ def continuity(call):
     task = dict(claim, task=dict(id="job"), config=dict(runtime="pi", model="first", task_model_fallback=True))
     check(call("remember", task, session_id="side"), "task-model save")
     check(not call("session", dict(task, config=dict(task["config"], model="second"))), "model isolation")
+    check(call("session_status", cleared) == dict(kind="resumed", why=None, detail=None), "resume report")
+    failed = dict(outcome="failed", thread_id="s1", error="invalid_encrypted_content")
+    check(call("session_finish", dict(cleared, resumed=True), completion=failed), "mark rejected")
+    check(not call("session", cleared), "rejected transcript reused")
+    check(call("session_status", cleared)["why"] == "resume_failed", "refusal report")
+    check(call("remember", cleared, session_id="s2"), "replace transcript")
+    check(not call("session_finish", dict(cleared, resumed=True), completion=failed), "old thread marked replacement")
+    check(call("session", cleared) == "s2", "replacement lost")
     print("PASS session continuity")
+
+
+def goals(call):
+    a = dict(chat_goal=dict(id="goal", status="active", updated_at="one", objective="ship"),
+             task=dict(goal=dict(goal_id="goal")))
+    req = call("goal", a)
+    check(req["action"] == "task" and req["objective"].startswith("ship "), "task goal")
+    check(call("goal", a, revision=req["stamp"])["action"] == "continue", "duplicate revision")
+    a["chat_goal"].update(updated_at="two", objective="x" * 4000)
+    check(call("goal", a, revision=req["stamp"])["objective"] == "x" * 4000, "objective length")
+    a["message"] = dict(refs=dict(goal_action="pause", goal_id="goal", goal_revision="three"))
+    check(call("goal", a)["action"] == "pause", "goal control precedence")
+    print("PASS goal revision and objective")
 
 
 def fallback(call):
@@ -121,6 +142,7 @@ def main(binary, testdata):
             return json.loads(proc.stdout)
         snapshots(call, Path(testdata))
         continuity(call)
+        goals(call)
         fallback(call)
 
 

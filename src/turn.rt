@@ -2,6 +2,8 @@
 use crate::json::Json;
 
 mod context;
+pub mod continuity;
+pub mod goals;
 mod labels;
 mod sessions;
 
@@ -104,9 +106,12 @@ pub fn fallback(attempt: &Json, failure: &Json) -> Option<Json> {
 
 pub fn prompt(attempt: &Json) -> String {
     let message = attempt.get("message");
-    if !attempt.has("message") && attempt.has("prompt") { return text(attempt, "prompt").to_string(); }
     if yes(message.get("refs").get("command")) { return text(message, "body").to_string(); }
-    context::render(attempt)
+    let body = if !attempt.has("message") && attempt.has("prompt") {
+        text(attempt, "prompt").to_string()
+    } else { context::render(attempt) };
+    let notice = text(attempt, "session_notice");
+    if notice.is_empty() { body } else { format!("{}\n\n{}", notice, body) }
 }
 
 pub fn input(message: &Json, late: bool) -> String {
@@ -130,6 +135,9 @@ pub fn request(req: &Json) -> Json {
         "key" => Json::string(&key(a)),
         "session" => Json::string(&session(a, dir)),
         "remember" => Json::Flag(remember(a, dir, text(req, "session_id"))),
+        "session_status" => continuity::report(a, dir, &session(a, dir)),
+        "session_finish" => Json::Flag(continuity::finish(a, dir, req.get("completion"), req.get("revision"))),
+        "goal" => goals::request(a, req.get("revision")),
         "prompt" => Json::string(&prompt(a)),
         "fallback" => fallback(a, req.get("failure")).unwrap_or(Json::Null),
         "input" => Json::string(&input(a.get("message"), req.get("late").flag())),

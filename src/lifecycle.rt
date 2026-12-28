@@ -5,6 +5,7 @@ mod drain;
 mod follow;
 mod guards;
 mod keeper;
+mod renew;
 mod version;
 
 use crate::json::Json;
@@ -30,6 +31,7 @@ pub struct Lifecycle {
     drain: Drain,
     follower: Follower,
     remote: Remote,
+    renewer: renew::Renewer,
     processes: u64,
     pending: bool,
     job_hold: bool,
@@ -42,8 +44,14 @@ impl Lifecycle {
             start_places: config.get("start_places").flag(), attempts: Vec::new(),
             keeper: Keeper::new(number_or(config, "keep_limit", 8)),
             drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
+            renewer: renew::Renewer::default(),
             processes: 0, pending: false, job_hold: false,
         }
+    }
+
+    pub fn dedicated(&mut self, config: &Json) {
+        self.renewer.configure(config);
+        self.keeper.record_history(false);
     }
 
     pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) {
@@ -115,6 +123,7 @@ impl Lifecycle {
                 self.pending = false;
                 self.drain.confirm(event, self.now);
                 self.attempts.push(Attempt::new(event, self.now));
+                self.renewer.add(aid, self.now);
             }
             "end_ran" | "background" => {
                 self.keeper.by_owner(aid, op == "end_ran", event.get("busy").flag());
@@ -135,7 +144,9 @@ impl Lifecycle {
                         return false;
                     }
                 }
-                return self.attempts[i].event(op, event, self.now, &mut self.keeper, &mut self.drain);
+                let ok = self.attempts[i].event(op, event, self.now, &mut self.keeper, &mut self.drain);
+                if !self.attempts[i].active { self.renewer.remove(aid); }
+                return ok;
             }
         }
         true
@@ -149,7 +160,7 @@ impl Lifecycle {
             if a.id == aid {
                 a.observe(out, self.now);
             }
-            if a.due(self.now) {
+            if a.due(self.now) && !self.renewer.registered(&a.id) {
                 due.push(Json::string(&a.id));
             }
             if a.active && !a.returning.is_empty() {
@@ -179,6 +190,9 @@ impl Lifecycle {
         let mut ok = now >= self.now;
         if ok {
             self.now = now;
+            while let Some(reply) = self.renewer.receive() {
+                self.dispatch("renew", &reply);
+            }
             if let Json::Flag(hold) = event.get("job_hold") { self.job_hold = *hold; }
             self.tick();
             if op == "check" {

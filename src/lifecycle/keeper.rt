@@ -21,19 +21,22 @@ pub struct Keeper {
     generation: u64,
     parked: Vec<Session>,
     killed: Vec<u64>,
+    history: bool,
 }
 
 impl Keeper {
     pub fn new(limit: u64) -> Self {
-        Self { limit: limit as usize, ..Self::default() }
+        Self { limit: limit as usize, history: true, ..Self::default() }
     }
+
+    pub fn record_history(&mut self, enabled: bool) { self.history = enabled; }
 
     fn find(&self, thread: &str) -> Option<usize> {
         self.parked.iter().position(|s| s.thread == thread)
     }
 
     pub fn kill(&mut self, handle: u64) {
-        if handle != 0 && !self.killed.contains(&handle) {
+        if self.history && handle != 0 && !self.killed.contains(&handle) {
             self.killed.push(handle);
         }
     }

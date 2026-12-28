@@ -1,0 +1,66 @@
+//! Continuity metadata belongs to the same fenced row as the confirmed id.
+use super::*;
+
+// SPDX-License-Identifier: Apache-2.0
+// Static interruption notice adapted from runner-rs/src/continuity.rs at
+// ticoteam/tico c4cf6bd113. See LICENSE. Other state transitions are local.
+const INTERRUPTED: &str = "Your previous turn in this session was interrupted before it finished (a restart or a Stop), and it may already have done part of its work. Check what it did (\u{60}git status\u{60}, \u{60}git log\u{60}, \u{60}tico task show\u{60}) before repeating any step.";
+
+pub fn revision(a: &Json, dir: &str, session: &str) -> Json {
+    let saved = sessions::record(a, dir);
+    if !session.is_empty() && session == text(&saved, "session") { saved.get("revision").clone() }
+    else { Json::Null }
+}
+
+pub fn notice(a: &Json, dir: &str, session: &str) -> String {
+    if session.is_empty() { return String::new(); }
+    let saved = sessions::record(a, dir);
+    if session == text(&saved, "session") && saved.get("interrupted").flag() {
+        INTERRUPTED.to_string()
+    } else { String::new() }
+}
+
+pub fn report(a: &Json, dir: &str, session: &str) -> Json {
+    let saved = sessions::record(a, dir);
+    let mut row = Json::new();
+    let resumed = !session.is_empty();
+    row.set("kind", Json::string(if resumed { "resumed" } else { "new" }));
+    let reason = if resumed { "" } else if a.get("fallback_side").flag() { "fallback_side" }
+        else if yes(a.get("fork_thread")) { "forked" } else if yes(a.get("fresh_session")) { "fresh" }
+        else { present(text(&saved, "refused"), "none_saved") };
+    row.set("why", if reason.is_empty() { Json::Null } else { Json::string(reason) });
+    row.set("detail", if reason == "resume_failed" {
+        Json::string("the provider refused its transcript")
+    } else { Json::Null });
+    row
+}
+
+fn refusal(error: &str) -> &str {
+    let lower = error.to_lowercase();
+    if lower.contains("invalid_encrypted_content") ||
+        (lower.contains("signature") && (lower.contains("thinking") || lower.contains("invalid_request"))) {
+        return "resume_failed";
+    }
+    for marker in ["no rollout found", "no conversation found", "thread not found", "session not found",
+        "no such session", "no such thread", "unknown thread", "invalid session identifier"] {
+        if lower.contains(marker) { return "not_found"; }
+    }
+    ""
+}
+
+pub fn finish(a: &Json, dir: &str, result: &Json, revision: &Json) -> bool {
+    let id = text(result, "thread_id");
+    if id.is_empty() { return true; }
+    let mut changes = Json::new();
+    let outcome = text(result, "outcome");
+    if outcome == "interrupted" { changes.set("interrupted", Json::Flag(true)); }
+    if outcome == "failed" && yes(a.get("resumed")) {
+        let reason = refusal(text(result, "error"));
+        if !reason.is_empty() { changes.set("refused", Json::string(reason)); }
+    }
+    if outcome == "completed" && !revision.text().is_empty() {
+        changes.set("revision", revision.clone());
+    }
+    if changes.fields().is_empty() && !sessions::record(a, dir).get("interrupted").flag() { return true; }
+    sessions::update(a, dir, id, &changes)
+}
