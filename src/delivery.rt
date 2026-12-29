@@ -118,18 +118,40 @@ fn legacy_event(row: &Json) -> Json {
 
 impl Row {
     fn new(event: &Json, at: u64) -> Row {
-        let projected = if event.fields().len() != 3 || !public_kind(event.get("kind").text()) ||
-            !matches!(event.get("payload"), Json::Object(_)) {
-            Some(legacy_event(event))
-        } else { None };
-        let event = projected.as_ref().unwrap_or(event);
-        let kind = event.get("kind").text();
+        let fields = event.fields();
+        let standard = fields.len() == 3
+            && fields[0].0.as_str() == "seq"
+            && fields[1].0.as_str() == "kind"
+            && fields[2].0.as_str() == "payload"
+            && public_kind(fields[1].1.text())
+            && matches!(fields[2].1, Json::Object(_));
+        if standard {
+            let kind = fields[1].1.text();
+            let mut wire = String::from("{\"seq\":");
+            fields[0].1.encode_into(&mut wire);
+            wire.push_str(",\"kind\":");
+            fields[1].1.encode_into(&mut wire);
+            wire.push_str(",\"payload\":");
+            let start = wire.len();
+            fields[2].1.encode_into(&mut wire);
+            let bytes = wire.len() - start;
+            wire.push('}');
+            return Row {
+                at,
+                visible: kind == "delta" || kind == "message",
+                urgent: kind != "delta" && kind != "tokens",
+                bytes,
+                wire,
+            };
+        }
+        let projected = legacy_event(event);
+        let kind = projected.get("kind").text();
         Row {
             at,
             visible: kind == "delta" || kind == "message",
             urgent: kind != "delta" && kind != "tokens",
-            bytes: event.get("payload").stringify().len(),
-            wire: event.stringify(),
+            bytes: projected.get("payload").stringify().len(),
+            wire: projected.stringify(),
         }
     }
 
@@ -251,6 +273,16 @@ impl Outbox {
         self.closed() || (self.rows.is_empty() && self.completion.is_none())
     }
 
+    pub(crate) fn has_urgent_or_first(&self) -> bool {
+        if self.closed() || self.broken || self.flight.is_some() {
+            return false;
+        }
+        if self.completion.is_some() || self.through > self.ack {
+            return true;
+        }
+        self.rows.iter().any(|r| r.urgent || (r.visible && (self.voice || !self.shown)))
+    }
+
     pub fn active(&self, now: u64) -> bool {
         if self.closed() {
             return false;
@@ -292,6 +324,7 @@ impl Outbox {
             return true;
         }
         let mut events = Vec::new();
+        let mut ready_rows = Vec::new();
         let mut seq = self.last_seq();
         for (kind, payload) in batch {
             if kind.is_empty() || seq == u64::MAX {
@@ -302,14 +335,14 @@ impl Outbox {
             row.set("seq", Json::uint(seq));
             row.set("kind", Json::string(kind));
             row.set("payload", payload.clone());
+            ready_rows.push(Row::new(&row, now));
             events.push(row);
         }
         let entries = Json::List(events);
-        if !self.save("events", entries.clone()) {
+        if !self.save("events", entries) {
             return false;
         }
-        for row in entries.list() {
-            let ready = Row::new(row, now);
+        for ready in ready_rows {
             self.emitted |= ready.visible;
             self.rows.push_back(ready);
         }

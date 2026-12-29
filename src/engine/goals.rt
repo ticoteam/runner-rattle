@@ -83,6 +83,7 @@ impl Goal {
     pub fn request(&self) -> Json { self.row.clone() }
     pub fn ready(&self) -> bool { self.ready }
     pub(super) fn enabled(&self) -> bool { self.enabled }
+    pub(super) fn has_pending(&self) -> bool { self.pending.is_some() }
 
     pub fn declined(&mut self) {
         // A plain prompt can carry an objective. It cannot confirm the

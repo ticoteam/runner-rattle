@@ -41,9 +41,11 @@ pub(crate) fn id() -> Result<String, String> {
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     let mut text = String::new();
+    const HEX: &[u8] = b"0123456789abcdef";
     for (i, b) in bytes.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) { text.push('-'); }
-        text.push_str(&format!("{:02x}", *b));
+        text.push(HEX[(*b >> 4) as usize] as char);
+        text.push(HEX[(*b & 15) as usize] as char);
     }
     Ok(text)
 }
@@ -652,13 +654,13 @@ impl Engine {
                             w.reads.settled(now, false);
                             return Ok(());
                         }
-                        let current = self.lifecycle.apply(&event("observe", aid, now));
+                        let current = self.lifecycle.observe_attempt(aid, now);
                         if reply.ok() && r.purpose == "inputs" {
                             // The hub already handed these over. Even if a stop
                             // won the race, carry their ids to the result.
                             w.buffer_inputs(body);
-                        } else if crate::lifecycle::can_control(current.get("lost").flag(), current.get("stopped").flag(),
-                            self.stopping, current.get("draining").flag()) && !w.interrupted {
+                        } else if crate::lifecycle::can_control(current.lost, current.stopped,
+                            self.stopping, current.draining) && !w.interrupted {
                             if !reply.ok() {
                                 if !reply.retry() && !w.completion.has("outcome") {
                                     w.fail(if r.purpose == "inputs" { "turn inputs unavailable" }
@@ -903,9 +905,9 @@ impl Engine {
                     self.lifecycle.apply(&event("cannot_resume", &w.aid, now));
                     w.admission.extended_drain = true;
                 }
-                let s = self.lifecycle.apply(&event("observe", &w.aid, now));
-                let release = s.get("lost").flag() || s.get("stopped").flag() ||
-                    !s.get("return_reason").text().is_empty() || self.stopping || w.interrupted;
+                let s = self.lifecycle.observe_attempt(&w.aid, now);
+                let release = s.lost || s.stopped ||
+                    !s.return_reason.is_empty() || self.stopping || w.interrupted;
                 if !w.outbox.settle_drain(now * 1000, release) {
                     return Err("cannot persist provider output".to_string());
                 }
@@ -919,40 +921,40 @@ impl Engine {
                         Err(reason) => w.fail(&reason),
                     }
                 }
-                if !w.interrupted && !w.completion.has("outcome") && !s.get("stopped").flag() &&
-                    crate::lifecycle::expired_before_start(now, s.get("deadline_ms").number(),
+                if !w.interrupted && !w.completion.has("outcome") && !s.stopped &&
+                    crate::lifecycle::expired_before_start(now, s.deadline_ms,
                         w.started, starting || w.admission.unconfirmed()) {
                     w.fail("Lease expired before the turn started");
                 }
                 // Resolve an ambiguous in-flight key even when a drain closes
                 // admission. Never create a fresh start during a drain.
                 if !w.started && !w.interrupted && !w.completion.has("outcome") && !starting &&
-                    w.admission.unconfirmed() && s.get("return_reason").text().is_empty() &&
+                    w.admission.unconfirmed() && s.return_reason.is_empty() &&
                     (self.stopping || state.get("draining").flag()) &&
-                    !s.get("lost").flag() && !s.get("stopped").flag() &&
-                    now < s.get("deadline_ms").number() {
+                    !s.lost && !s.stopped &&
+                    now < s.deadline_ms {
                     if now >= w.next_start {
                         w.admission.send(&w.aid, &self.hub, &mut self.requests, now);
                         w.next_start = now.saturating_add(1000);
                     }
                     starting = true;
                 }
-                if !s.get("return_reason").text().is_empty() && !w.interrupted &&
-                    !s.get("lost").flag() && !s.get("stopped").flag() {
+                if !s.return_reason.is_empty() && !w.interrupted &&
+                    !s.lost && !s.stopped {
                     // At a drain deadline, cancel unanswered polls. Already
                     // received messages and pending receipts still settle
                     // through Inputs, including reads during interruption.
-                    if s.get("return_reason").text() == "capped" && w.reads.pending {
+                    if s.return_reason == "capped" && w.reads.pending {
                         self.requests.retain(|r| r.aid != w.aid || !matches!(r.purpose, "inputs" | "goal_step"));
                         w.reads.settled(now, false);
                     }
                     w.hand_back(now, !w.started)?;
                 }
-                if s.get("stopped").flag() || !s.get("return_reason").text().is_empty() ||
+                if s.stopped || !s.return_reason.is_empty() ||
                     ((self.stopping || state.get("draining").flag()) && !w.started && !starting) {
-                    if !w.completion.has("outcome") || (s.get("stopped").flag() && w.recovery.restarting) {
-                        let why = s.get("stop_reason").text();
-                        if w.started && !w.interrupted && !s.get("lost").flag() && !why.is_empty() {
+                    if !w.completion.has("outcome") || (s.stopped && w.recovery.restarting) {
+                        let why = s.stop_reason.as_str();
+                        if w.started && !w.interrupted && !s.lost && !why.is_empty() {
                             let mut note = Json::new();
                             note.set("end_reason", Json::string(why));
                             if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
@@ -966,7 +968,7 @@ impl Engine {
                 if (w.started || w.host.prestart()) && !w.completion.has("outcome") {
                     if let Err(reason) = w.tick(now) { w.fail(&reason); }
                 }
-                let permitted = crate::lifecycle::can_control(s.get("lost").flag(), s.get("stopped").flag(),
+                let permitted = crate::lifecycle::can_control(s.lost, s.stopped,
                     self.stopping, state.get("draining").flag());
                 if permitted && w.watch && w.started && !w.exited && !w.interrupted &&
                     !w.completion.has("outcome") && !w.reads.pending {
@@ -982,7 +984,7 @@ impl Engine {
                     continue;
                 }
                 let serve = permitted && w.started && !release && !w.completion.has("outcome") &&
-                    w.fallback.is_none() && now < s.get("deadline_ms").number();
+                    w.fallback.is_none() && now < s.deadline_ms;
                 if w.started { w.material.model.serve(&self.hub, serve); }
                 w.host.poll_gateway(if serve { Some(&self.hub) } else { None });
                 if w.recovery.ready {
@@ -991,7 +993,7 @@ impl Engine {
                     } else { w.interrupt(now); }
                 }
                 w.drive_busy(now, permitted);
-                let prepared = s.get("prepared_handle").number();
+                let prepared = s.prepared_handle;
                 // A cold launch can allocate its child before start ACK.
                 // Retire an incompatible keeper first, then recheck every
                 // poll so stops added while waiting also hold the launch.
@@ -1031,7 +1033,7 @@ impl Engine {
                      self.requests.iter().any(|r| r.purpose == "inputs" && r.aid == w.aid));
                 // A local cutoff closes steering. A read receipt for input
                 // already delivered still belongs to the current lease.
-                let receipts = crate::lifecycle::can_receipt(s.get("lost").flag(), s.get("stopped").flag());
+                let receipts = crate::lifecycle::can_receipt(s.lost, s.stopped);
                 let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted, receipts);
                 let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
                 if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
@@ -1101,17 +1103,17 @@ impl Engine {
                             permitted && !w.interrupted, &mut w.completion);
                     }
                     let outcome = w.completion.get("outcome").text();
-                    let settled_stop = s.get("stopped").flag() && w.interrupted && w.started &&
-                        outcome == "interrupted" && s.get("return_reason").text().is_empty() &&
+                    let settled_stop = s.stopped && w.interrupted && w.started &&
+                        outcome == "interrupted" && s.return_reason.is_empty() &&
                         !w.completion.has("fallback") && !w.attempt.get("fallback_side").flag() &&
                         !crate::turn::sessions::side(&w.attempt) &&
-                        crate::lifecycle::stop_window(now, s.get("deadline_ms").number(), w.stopping,
-                            w.host.settled_codex_stop(), s.get("lost").flag());
-                    let park = !clearing && w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.get("lost").flag() &&
+                        crate::lifecycle::stop_window(now, s.deadline_ms, w.stopping,
+                            w.host.settled_codex_stop(), s.lost);
+                    let park = !clearing && w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.lost &&
                         !self.stopping && !state.get("draining").flag() &&
-                        (settled_stop || (!s.get("stopped").flag() && outcome == "completed")) &&
+                        (settled_stop || (!s.stopped && outcome == "completed")) &&
                         w.host.quiet_child(&w.child);
-                    if !park && !s.get("lost").flag() && w.owns_codex() && w.reap_codex(now)? {
+                    if !park && !s.lost && w.owns_codex() && w.reap_codex(now)? {
                         // Keep streaming journaled output while cleanup owns
                         // the child. The independent lease stays active.
                         w.upload(&self.hub, &mut self.load, now * 1000);
@@ -1163,7 +1165,7 @@ impl Engine {
                     let busy = park && w.host.background(now);
                     if busy { finished.set("background", Json::Flag(true)); }
                     finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
-                    w.stream.submit(&self.hub, &w.aid, s.get("lost").flag() || w.admission.returned);
+                    w.stream.submit(&self.hub, &w.aid, s.lost || w.admission.returned);
                     if !memory && w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
                         !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
                         self.services.completed(&self.config, &w.attempt, &w.cwd)?;
@@ -1176,7 +1178,7 @@ impl Engine {
                         let kept = Parked {
                             thread: w.keeper_thread.clone(),
                             scope: std::mem::take(&mut w.scope),
-                            handle: s.get("handle").number(), owner: w.aid.clone(), busy,
+                            handle: s.handle, owner: w.aid.clone(), busy,
                             child: std::mem::take(&mut w.child),
                             host: std::mem::replace(&mut w.host, crate::providers::Host::new()),
                         };
@@ -1259,9 +1261,25 @@ impl Engine {
         Ok(())
     }
 
-    fn poll(&mut self, now: u64) -> Result<(), String> {
-        let ms = if self.requests.is_empty() && self.workers.is_empty() { 100 } else { 3 };
+    fn poll(&mut self, origin: &Instant) -> Result<(), String> {
+        let inflight = !self.requests.is_empty()
+            || self.workers.iter().any(|w| w.upload.is_some() || w.stream.has_pending()
+                || w.goal.has_pending() || w.inputs.has_pending()
+                || w.threads.has_pending() || w.material.has_pending()
+                || w.admission.release_pending.is_some());
+        let ms = if self.requests.is_empty() && self.workers.is_empty() {
+            100
+        } else if inflight {
+            1
+        } else if self.workers.iter().any(|w| !w.started || w.sealed || w.interrupted
+            || w.completion.has("outcome") || w.fallback.is_some()
+            || w.checkout.pending() || w.outbox.has_urgent_or_first()) {
+            2
+        } else {
+            10
+        };
         let mut poll = process::poll(ms)?;
+        let now = origin.elapsed().as_millis() as u64;
         self.live = poll.get("live").number();
         self.usage_reader = poll.get("usage_reader").flag();
         if poll.get("stopping").flag() && !self.stopping {
@@ -1345,12 +1363,19 @@ impl Engine {
             }
         }
         // Only paced, later text may cross a poll boundary. Check every owner
-        // even when another owner's journal failed.
+        // even when another owner's journal failed. Pipeline urgent/first-text
+        // uploads immediately so earlier turns hit the hub while later ones sync.
         let mut saved = true;
         for worker in &mut self.workers {
             let release = self.stopping || worker.interrupted || worker.exited ||
                 worker.completion.has("outcome") || worker.fallback.is_some();
-            if !worker.outbox.settle_drain(now * 1000, release) || worker.outbox.failed() { saved = false; }
+            if !worker.outbox.settle_drain(now * 1000, release) || worker.outbox.failed() {
+                saved = false;
+            } else if !worker.sealed && worker.upload.is_none() && !worker.stream.has_pending()
+                && worker.outbox.has_urgent_or_first() {
+                worker.upload(&self.hub, &mut self.load, now * 1000);
+                if worker.outbox.failed() { saved = false; }
+            }
         }
         if !saved { return Err("cannot persist provider output".to_string()); }
         Ok(())
@@ -1526,7 +1551,7 @@ pub fn run(path: &str, id: &str) -> Result<Json, String> {
             let since = *flush_since.get_or_insert(now);
             if now.saturating_sub(since) >= 2000 { break; }
         } else { flush_since = None; }
-        runner.poll(now)?;
+        runner.poll(&origin)?;
     }
     let mut summary = Json::new();
     if timed_out { summary.set("stop_deadline", Json::Flag(true)); }

@@ -50,6 +50,8 @@ impl Material {
         self.done && self.plans.ready() && self.exit.ready() && self.model.ready()
     }
 
+    pub(super) fn has_pending(&self) -> bool { self.pending.is_some() }
+
     fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
         if self.done { return; }
         if self.deadline == 0 { self.deadline = now.saturating_add(30000); }

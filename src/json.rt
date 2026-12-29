@@ -51,6 +51,14 @@ impl Json {
             items.push((key.to_string(), value));
         }
     }
+    pub fn set_owned(&mut self, key: String, value: Json) {
+        if let Json::Object(items) = self {
+            for (k, v) in items.iter_mut() {
+                if k.as_str() == key.as_str() { *v = value; return; }
+            }
+            items.push((key, value));
+        }
+    }
     pub fn remove(&mut self, key: &str) {
         if let Json::Object(items) = self {
             items.retain(|(k, _)| k.as_str() != key);
@@ -75,6 +83,9 @@ impl Json {
         let mut out = String::new();
         self.encode(&mut out);
         out
+    }
+    pub fn encode_into(&self, out: &mut String) {
+        self.encode(out);
     }
     fn encode(&self, out: &mut String) {
         match self {
@@ -106,17 +117,31 @@ impl Json {
 
 fn quote(value: &str, out: &mut String) {
     out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push(c),
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 32 {
+            if i > start { out.push_str(&value[start..i]); }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {
+                    let hex = b"0123456789abcdef";
+                    out.push_str("\\u00");
+                    out.push(hex[(b >> 4) as usize] as char);
+                    out.push(hex[(b & 15) as usize] as char);
+                }
+            }
+            start = i + 1;
         }
+        i += 1;
     }
+    if start < bytes.len() { out.push_str(&value[start..]); }
     out.push('"');
 }
 
@@ -174,14 +199,15 @@ impl<'a> Parser<'a> {
     }
     fn string(&mut self) -> Option<String> {
         if !self.take(b'"') { return None; }
-        let mut s = String::new();
+        let first = self.pos;
+        while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' {
+            self.pos += 1;
+        }
+        if self.take(b'"') {
+            return Some(std::str::from_utf8(&self.input[first..self.pos - 1]).ok()?.to_string());
+        }
+        let mut s = std::str::from_utf8(&self.input[first..self.pos]).ok()?.to_string();
         loop {
-            let start = self.pos;
-            while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' {
-                self.pos += 1;
-            }
-            s.push_str(std::str::from_utf8(&self.input[start..self.pos]).ok()?);
-            if self.take(b'"') { return Some(s); }
             if !self.take(b'\\') { return None; }
             let escape = self.peek();
             self.pos += 1;
@@ -192,6 +218,12 @@ impl<'a> Parser<'a> {
                 b'u' => self.unicode()?,
                 _ => return None,
             });
+            let start = self.pos;
+            while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' {
+                self.pos += 1;
+            }
+            s.push_str(std::str::from_utf8(&self.input[start..self.pos]).ok()?);
+            if self.take(b'"') { return Some(s); }
         }
     }
     fn value(&mut self, depth: u32) -> Option<Json> {
@@ -212,7 +244,7 @@ impl<'a> Parser<'a> {
                     let k = self.string()?;
                     self.space();
                     if !self.take(b':') { return None; }
-                    obj.set(&k, self.value(depth + 1)?);
+                    obj.set_owned(k, self.value(depth + 1)?);
                     self.space();
                     if self.take(b'}') { return Some(obj); }
                     if !self.take(b',') { return None; }

@@ -127,6 +127,17 @@ fn number_or(obj: &Json, key: &str, fallback: u64) -> u64 {
     }
 }
 
+pub struct AttemptView {
+    pub lost: bool,
+    pub stopped: bool,
+    pub stop_reason: String,
+    pub return_reason: &'static str,
+    pub deadline_ms: u64,
+    pub prepared_handle: u64,
+    pub handle: u64,
+    pub draining: bool,
+}
+
 pub struct Lifecycle {
     now: u64,
     capacity: u64,
@@ -313,6 +324,39 @@ impl Lifecycle {
         out.set("restart_ready", Json::Flag(restarting && free && !self.busy() && !self.job_hold));
         self.follower.observe(out);
         self.keeper.observe(out);
+    }
+
+    pub(crate) fn observe_attempt(&mut self, aid: &str, now: u64) -> AttemptView {
+        if now >= self.now {
+            let moved = now > self.now;
+            self.now = now;
+            let mut received = false;
+            while let Some(reply) = self.renewer.receive() {
+                self.dispatch("renew", &reply);
+                received = true;
+            }
+            if moved || received {
+                self.tick();
+                self.attempts.retain(|a| a.registered());
+            }
+        }
+        let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);
+        let draining = self.drain.active(self.now) || update;
+        for a in &self.attempts {
+            if a.id == aid {
+                return a.view(&self.keeper, draining);
+            }
+        }
+        AttemptView {
+            lost: false,
+            stopped: false,
+            stop_reason: String::new(),
+            return_reason: "",
+            deadline_ms: 0,
+            prepared_handle: 0,
+            handle: 0,
+            draining,
+        }
     }
 
     pub fn register(&mut self, claim: &Json, managed: bool) -> Result<Option<Preparation>, String> {

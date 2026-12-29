@@ -110,14 +110,23 @@ SQL = {
 }
 
 
+_TMP_REAL = Path("/tmp").resolve()
+_UID = os.getuid()
+_DIR_RE = re.compile(r"state-[a-zA-Z0-9._-]{1,220}")
+_SELECT_OPS = frozenset(k for k, v in SQL.items() if v.startswith("SELECT "))
+
+
 def database(root, directory):
-    if (root.parent != Path("/tmp").resolve() or root.resolve() != root
-            or not root.name.startswith("runner-rattle-") or root.stat().st_uid != os.getuid()
-            or root.stat().st_mode & 0o077 or not re.fullmatch(r"state-[a-zA-Z0-9._-]{1,220}", directory)):
+    if (root.parent != _TMP_REAL or root.resolve() != root
+            or not root.name.startswith("runner-rattle-")
+            or not _DIR_RE.fullmatch(directory)):
+        raise ValueError
+    root_info = root.stat()
+    if root_info.st_uid != _UID or root_info.st_mode & 0o077:
         raise ValueError
     folder = root / directory
     info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != _UID:
         raise ValueError
     if info.st_mode & 0o777 != 0o700:
         folder.chmod(0o700)
@@ -127,7 +136,7 @@ def database(root, directory):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != _UID:
             raise ValueError
         if info.st_mode & 0o777 != 0o600:
             path.chmod(0o600)
@@ -140,7 +149,11 @@ def connect(path):
         path.chmod(0o600)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
+        # WAL + NORMAL stays crash-safe across process kills (SIGKILL) and
+        # immediately visible to external readers while avoiding an extra
+        # fsync on every mirrored write (the .outbox journal already syncs).
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
         return db
     except Exception:
         db.close()
@@ -152,11 +165,32 @@ class Writer:
     def __init__(self):
         self.db = None
         self.identity = None
+        self.root = None
+        self.directory = None
+        self.path_str = None
+
+    def open_or_verify(self, root, directory):
+        if self.db is not None:
+            if root != self.root or directory != self.directory:
+                raise ValueError("registration changed")
+            info = os.lstat(self.path_str)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_dev != self.identity.st_dev or info.st_ino != self.identity.st_ino):
+                raise ValueError("registration changed")
+            return nullcontext(self.db)
+        path = database(root, directory)
+        self.db = connect(path)
+        self.identity = path.stat()
+        self.root = root
+        self.directory = directory
+        self.path_str = str(path)
+        return nullcontext(self.db)
 
     def use(self, path):
         if self.db is None:
             self.db = connect(path)
             self.identity = path.stat()
+            self.path_str = str(path)
         elif not os.path.samestat(path.lstat(), self.identity):
             raise ValueError("registration changed")
         return nullcontext(self.db)
@@ -165,12 +199,17 @@ class Writer:
         if self.db is not None:
             self.db.close()
             self.db = None
+            self.identity = None
+            self.root = None
+            self.directory = None
+            self.path_str = None
 
 
 def action(root, req, writer=None):
     try:
-        path = database(root, req["directory"])
-        with (writer.use(path) if writer else closing(connect(path))) as db:
+        directory = req["directory"]
+        ctx = writer.open_or_verify(root, directory) if writer else closing(connect(database(root, directory)))
+        with ctx as db:
             statements = req["statements"]
             if not statements:
                 raise ValueError
@@ -190,11 +229,30 @@ def action(root, req, writer=None):
                                    "WHERE phase NOT IN ('synced','historical')")
                 return {"rows": []}
             with db:
-                for name, params in statements:
+                n = len(statements)
+                i = 0
+                cursor = None
+                while i < n:
+                    name, params = statements[i]
                     if not isinstance(params, list):
                         raise ValueError
-                    cursor = db.execute(SQL[name], params)
-                return {"rows": [dict(row) for row in cursor]}
+                    sql = SQL[name]
+                    if name not in _SELECT_OPS and i + 1 < n and statements[i + 1][0] == name:
+                        batch = [params]
+                        j = i + 1
+                        while j < n and statements[j][0] == name:
+                            nxt = statements[j][1]
+                            if not isinstance(nxt, list):
+                                raise ValueError
+                            batch.append(nxt)
+                            j += 1
+                        cursor = db.executemany(sql, batch)
+                        i = j
+                    else:
+                        cursor = db.execute(sql, params)
+                        i += 1
+                rows = [dict(row) for row in cursor] if cursor and cursor.description else []
+                return {"rows": rows}
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
         return {"error": "SQLite storage operation failed"}
 

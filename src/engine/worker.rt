@@ -831,7 +831,7 @@ impl Worker {
         // The quiet check and session writes can overlap a stop response.
         // Take one last observation before freezing the completion bytes.
         if park && self.completion.get("outcome").text() == "completed" &&
-            lifecycle.apply(&event("observe", &self.aid, now)).get("stopped").flag() {
+            lifecycle.observe_attempt(&self.aid, now).stopped {
             self.interrupted = true;
             self.completion.set("outcome", Json::string("interrupted"));
         }

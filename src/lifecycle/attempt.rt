@@ -236,6 +236,19 @@ impl Attempt {
         else { None }
     }
 
+    pub fn view(&self, keeper: &Keeper, draining: bool) -> super::AttemptView {
+        super::AttemptView {
+            lost: self.lost,
+            stopped: self.stopped,
+            stop_reason: self.stop_reason.clone(),
+            return_reason: self.returning,
+            deadline_ms: self.deadline,
+            prepared_handle: self.prepared(keeper).unwrap_or(0),
+            handle: self.handle,
+            draining,
+        }
+    }
+
     pub fn observe(&self, out: &mut Json, now: u64) {
         out.set("aid", Json::string(&self.id));
         out.set("started", Json::Flag(self.started));

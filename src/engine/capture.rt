@@ -146,6 +146,8 @@ impl Stream {
         }
     }
 
+    pub fn has_pending(&self) -> bool { self.posting.is_some() }
+
     pub fn pending(&mut self) -> bool {
         if let Some(call) = &mut self.posting {
             if call.poll().is_none() { return true; }

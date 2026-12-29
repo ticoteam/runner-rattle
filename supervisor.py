@@ -1,11 +1,11 @@
 """Development process I/O, local Git, digest and fixed SQLite operations."""
 import argparse
 import base64
+from collections import deque
 import hashlib
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import select
 import struct
@@ -571,16 +571,24 @@ def launch(root, cwd, script, args, env, record, scope_pid=False):
             [REAPER, str(os.getpid()), str(status), str(notify), str(control), sys.executable, "-I",
              str(script), *args], cwd=cwd,
             pass_fds=tuple(fd for fd in (status, notify, control) if fd >= 0), env=env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-            text=True, encoding="utf8", errors="replace")
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
         proc.subreaper = True
         proc.can_keep = bool(record)
+        try:
+            proc.pidfd = os.pidfd_open(proc.pid, os.PIDFD_NONBLOCK)
+        except (AttributeError, OSError):
+            proc.pidfd = -1
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(stream.fileno(), False)
         if notify >= 0:
             os.close(notify)
             notify = -1
             # Background RSS samples and generated scope receipts refer
             # to the child itself, not the per-child reaper.
             if not select.select([read], [], [], 2)[0] or not (pid := os.read(read, 32)):
+                if proc.pidfd >= 0:
+                    os.close(proc.pidfd)
+                    proc.pidfd = -1
                 stop(proc)
                 raise ValueError("child failed to start")
             proc.worker_pid = int(pid)
@@ -624,64 +632,276 @@ def quiet_claude(proc):
         return False
 
 
-class Pipes:
-    """Isolate a fixture that stops reading from every other process."""
-    def __init__(self, proc):
+LINE_LIMIT = 64 * 1024 * 1024
+STDERR_LIMIT = 131072
+STDIN_QUEUE_LIMIT = 64
+
+
+class ChildStream:
+    """Event-driven nonblocking pipes and exit tracking for one fixture child."""
+    __slots__ = (
+        "key", "proc", "observe_eof", "stdin_stream", "stdout_stream", "stderr_stream",
+        "stdin_fd", "stdout_fd", "stderr_fd", "pidfd", "stdin_queue", "stdin_buf",
+        "stdin_off", "stdin_registered", "closed", "exited", "reap_reported",
+        "reap_retry_at", "out_buf", "out_failed", "err_tail", "err_truncated", "seen_lines",
+    )
+
+    def __init__(self, key, proc, observe_eof, selector):
+        self.key = key
         self.proc = proc
-        self.closed = threading.Event()
-        self.exited = threading.Event()
-        self.pending = queue.Queue(maxsize=64)
-        self.tail = bytearray()
-        self.truncated = False
-        self.stderr = threading.Thread(target=self.drain, daemon=True)
-        self.stderr.start()
-        threading.Thread(target=self.write, daemon=True).start()
+        self.observe_eof = observe_eof
+        self.stdin_stream = proc.stdin
+        self.stdout_stream = proc.stdout
+        self.stderr_stream = proc.stderr
+        self.stdin_fd = proc.stdin.fileno()
+        self.stdout_fd = proc.stdout.fileno()
+        self.stderr_fd = proc.stderr.fileno()
+        self.pidfd = getattr(proc, "pidfd", -1)
+        self.stdin_queue = deque()
+        self.stdin_buf = None
+        self.stdin_off = 0
+        self.stdin_registered = False
+        self.closed = False
+        self.exited = False
+        self.reap_reported = False
+        self.reap_retry_at = 0.0
+        self.out_buf = bytearray()
+        self.out_failed = False
+        self.err_tail = bytearray()
+        self.err_truncated = False
+        self.seen_lines = 0
+        selector.register(self.stdout_fd, selectors.EVENT_READ, ("stdout", self))
+        selector.register(self.stderr_fd, selectors.EVENT_READ, ("stderr", self))
+        if self.pidfd >= 0:
+            selector.register(self.pidfd, selectors.EVENT_READ, ("pidfd", self))
 
-    def chunks(self, stream):
-        # Once wait completes, drain buffered bytes but never wait indefinitely
-        # for a second writer to close its inherited copy of a descriptor.
-        with stream:
-            while True:
-                if select.select([stream], [], [], .1)[0]:
-                    chunk = os.read(stream.fileno(), 16384)
-                    if not chunk:
-                        return
-                    yield chunk
-                elif self.exited.is_set():
-                    return
+    def _unregister(self, selector, fd):
+        if fd >= 0:
+            try:
+                selector.unregister(fd)
+            except (KeyError, ValueError):
+                pass
 
-    def drain(self):
-        for chunk in self.chunks(self.proc.stderr):
-            self.tail.extend(chunk)
-            self.truncated |= len(self.tail) > 131072
-            del self.tail[:-131072]
+    def close_stdin(self, selector):
+        if self.stdin_registered:
+            self._unregister(selector, self.stdin_fd)
+            self.stdin_registered = False
+        self.stdin_buf = None
+        self.stdin_off = 0
+        self.stdin_queue.clear()
+        self.closed = True
+        if self.stdin_fd >= 0:
+            self.stdin_fd = -1
+            try:
+                self.stdin_stream.close()
+            except OSError:
+                pass
 
-    def write(self):
-        try:
-            with self.proc.stdin as stream:
-                while not self.closed.is_set():
-                    frame = self.pending.get()
-                    if frame is None:
-                        break
-                    if isinstance(frame, tuple):
-                        stream.write(frame[0] + "\n")
-                        stream.flush()
-                    else:
-                        send(stream, frame)
-        except BrokenPipeError:
-            pass
-        finally:
-            self.closed.set()
+    def close_stdout(self, selector):
+        if self.stdout_fd >= 0:
+            self._unregister(selector, self.stdout_fd)
+            self.stdout_fd = -1
+            try:
+                self.stdout_stream.close()
+            except OSError:
+                pass
 
-    def offer(self, frame):
-        if self.closed.is_set():
+    def close_stderr(self, selector):
+        if self.stderr_fd >= 0:
+            self._unregister(selector, self.stderr_fd)
+            self.stderr_fd = -1
+            try:
+                self.stderr_stream.close()
+            except OSError:
+                pass
+
+    def close_pidfd(self, selector):
+        if self.pidfd >= 0:
+            self._unregister(selector, self.pidfd)
+            fd = self.pidfd
+            self.pidfd = -1
+            self.proc.pidfd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def close_all(self, selector):
+        self.close_stdin(selector)
+        self.close_stdout(selector)
+        self.close_stderr(selector)
+        self.close_pidfd(selector)
+
+    def offer(self, frame, selector):
+        if self.closed:
             if frame is None:
                 return
             raise BrokenPipeError()
-        try:
-            self.pending.put_nowait(frame)
-        except queue.Full:
+        if len(self.stdin_queue) >= STDIN_QUEUE_LIMIT:
             raise BlockingIOError("fixture stopped reading")
+        if frame is None:
+            payload = None
+        elif isinstance(frame, tuple):
+            payload = (frame[0] + "\n").encode("utf-8")
+        else:
+            payload = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
+        self.stdin_queue.append(payload)
+        self.flush_stdin(selector)
+
+    def flush_stdin(self, selector):
+        while not self.closed:
+            if self.stdin_buf is None:
+                if not self.stdin_queue:
+                    if self.stdin_registered:
+                        self._unregister(selector, self.stdin_fd)
+                        self.stdin_registered = False
+                    return
+                nxt = self.stdin_queue.popleft()
+                if nxt is None:
+                    self.close_stdin(selector)
+                    return
+                self.stdin_buf = nxt
+                self.stdin_off = 0
+            try:
+                written = os.write(self.stdin_fd, memoryview(self.stdin_buf)[self.stdin_off:])
+            except BlockingIOError:
+                if not self.stdin_registered:
+                    selector.register(self.stdin_fd, selectors.EVENT_WRITE, ("stdin", self))
+                    self.stdin_registered = True
+                return
+            except OSError:
+                self.close_stdin(selector)
+                return
+            if written <= 0:
+                self.close_stdin(selector)
+                return
+            self.stdin_off += written
+            if self.stdin_off >= len(self.stdin_buf):
+                self.stdin_buf = None
+                self.stdin_off = 0
+
+    def _emit_line(self, raw_bytes, events_out):
+        line = raw_bytes.removesuffix(b"\r").decode("utf8")
+        self.seen_lines += 1
+        events_out.append(dict(op="in", id=self.key, line=line))
+
+    def read_stdout(self, selector, events_out, max_bytes=262144):
+        if self.stdout_fd < 0 or self.out_failed:
+            return
+        total = 0
+        pending = self.out_buf
+        while total < max_bytes:
+            try:
+                chunk = os.read(self.stdout_fd, 65536)
+            except BlockingIOError:
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                if pending:
+                    try:
+                        self._emit_line(pending, events_out)
+                    except UnicodeDecodeError:
+                        self.out_failed = True
+                        try:
+                            self.proc.send_signal(signal.SIGUSR2)
+                        except ProcessLookupError:
+                            pass
+                    pending.clear()
+                self.close_stdout(selector)
+                if self.observe_eof and not self.exited and not self.out_failed and self.proc.poll() is None:
+                    events_out.append(dict(op="eof", id=self.key))
+                return
+            total += len(chunk)
+            try:
+                if b"\n" not in chunk:
+                    if len(pending) + len(chunk) > LINE_LIMIT:
+                        raise ValueError("provider line exceeds limit")
+                    pending.extend(chunk)
+                    continue
+                parts = chunk.split(b"\n")
+                first = parts[0]
+                if len(pending) + len(first) > LINE_LIMIT:
+                    raise ValueError("provider line exceeds limit")
+                if pending:
+                    pending.extend(first)
+                    self._emit_line(pending, events_out)
+                    pending.clear()
+                else:
+                    self._emit_line(first, events_out)
+                for middle in parts[1:-1]:
+                    if len(middle) > LINE_LIMIT:
+                        raise ValueError("provider line exceeds limit")
+                    self._emit_line(middle, events_out)
+                tail = parts[-1]
+                if tail:
+                    if len(tail) > LINE_LIMIT:
+                        raise ValueError("provider line exceeds limit")
+                    pending.extend(tail)
+            except ValueError:
+                pending.clear()
+                self.out_failed = True
+                self.close_stdout(selector)
+                try:
+                    self.proc.send_signal(signal.SIGUSR2)
+                except ProcessLookupError:
+                    pass
+                return
+
+    def read_stderr(self, selector, max_bytes=262144):
+        if self.stderr_fd < 0:
+            return
+        total = 0
+        while total < max_bytes:
+            try:
+                chunk = os.read(self.stderr_fd, 65536)
+            except BlockingIOError:
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.close_stderr(selector)
+                return
+            total += len(chunk)
+            self.err_tail.extend(chunk)
+            if len(self.err_tail) > STDERR_LIMIT:
+                self.err_truncated = True
+                del self.err_tail[:-STDERR_LIMIT]
+
+    def try_reap(self, selector, events_out):
+        if self.exited:
+            return True
+        try:
+            code = self.proc.poll()
+        except OSError:
+            if not self.reap_reported:
+                events_out.append(dict(op="reap_failed", id=self.key))
+                self.reap_reported = True
+            self.reap_retry_at = time.monotonic() + 0.25
+            return False
+        if code is None:
+            return False
+        self.exited = True
+        self.close_pidfd(selector)
+        self.close_stdin(selector)
+        # Drain all buffered bytes without waiting for an inherited pipe writer.
+        self.read_stdout(selector, events_out, max_bytes=1 << 30)
+        if self.stdout_fd >= 0:
+            if self.out_buf and not self.out_failed:
+                try:
+                    self._emit_line(self.out_buf, events_out)
+                except UnicodeDecodeError:
+                    pass
+                self.out_buf.clear()
+            self.close_stdout(selector)
+        self.read_stderr(selector, max_bytes=1 << 30)
+        self.close_stderr(selector)
+        tail = bytes(self.err_tail)
+        if self.err_truncated:
+            # Never forward a partial first line after truncation.
+            tail = tail.partition(b"\n")[2]
+        events_out.append(dict(op="exit", id=self.key, code=code, stderr=tail.decode("utf8", "replace")))
+        return True
 
 
 def records(chunks, limit=64*1024*1024):
@@ -699,6 +919,17 @@ def records(chunks, limit=64*1024*1024):
         yield pending.removesuffix(b"\r").decode("utf8")
 
 
+def _urgent_event(item, pipes):
+    if item["op"] != "in":
+        return True
+    child = pipes.get(item["id"])
+    if child is None or child.seen_lines <= 5:
+        return True
+    line = item["line"]
+    # Only steady-state mid-turn text deltas are eligible for brief batching.
+    return '"text_delta"' not in line or '"tool' in line or '"voice' in line
+
+
 class Processes:
     def __init__(self, root, reaping=False):
         self.root = root
@@ -708,7 +939,12 @@ class Processes:
         self.writer = sqlite_bridge.Writer()
         self.live = {}
         self.pipes = {}
-        self.events = queue.Queue(maxsize=512)
+        self.events = deque()
+        self._bg_lock = threading.Lock()
+        self._bg_events = deque()
+        self.selector = selectors.DefaultSelector()
+        self._wake_r, self._wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.selector.register(self._wake_r, selectors.EVENT_READ, ("wake", None))
         self.stopping = False
         self.repeated_stop = False
         self.stop_signal = ""
@@ -718,43 +954,83 @@ class Processes:
                         GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0",
                         TICO_SYNTHETIC="1")
 
-    def output(self, key, proc, pipes, observe_eof):
-        try:
-            for line in records(pipes.chunks(proc.stdout)):
-                self.events.put(dict(op="in", id=key, line=line))
-            if observe_eof and not pipes.exited.is_set():
-                self.events.put(dict(op="eof", id=key))
-        except ValueError:
-            # A failed stream is unusable. End only this child's process tree.
-            proc.send_signal(signal.SIGUSR2)
-
-    def monitor(self, key, proc, pipes, observe_eof):
-        output = threading.Thread(target=self.output, args=(key, proc, pipes, observe_eof), daemon=True)
-        output.start()
-        reported = False
-        while True:
+    def wake(self):
+        if self._wake_w >= 0:
             try:
-                code = proc.wait()
-                break
+                os.write(self._wake_w, b"\x01")
             except OSError:
-                # A failed wait does not discharge ownership of the child.
-                if not reported:
-                    self.events.put(dict(op="reap_failed", id=key))
-                    reported = True
-                time.sleep(.25)
-        pipes.exited.set()
-        pipes.closed.set()
+                pass
+
+    def close(self):
+        for child in list(self.pipes.values()):
+            child.close_all(self.selector)
+        self.pipes.clear()
+        if self._wake_r >= 0:
+            try:
+                self.selector.unregister(self._wake_r)
+            except (KeyError, ValueError):
+                pass
+            try:
+                os.close(self._wake_r)
+            except OSError:
+                pass
+            self._wake_r = -1
+        if self._wake_w >= 0:
+            try:
+                os.close(self._wake_w)
+            except OSError:
+                pass
+            self._wake_w = -1
+        self.selector.close()
+        self.writer.close()
+
+    def __del__(self):
         try:
-            pipes.pending.put_nowait(None)
-        except queue.Full:
+            self.close()
+        except Exception:
             pass
-        output.join()
-        pipes.stderr.join()
-        tail = bytes(pipes.tail)
-        if pipes.truncated:
-            # Never forward a partial first line after truncation.
-            tail = tail.partition(b"\n")[2]
-        self.events.put(dict(op="exit", id=key, code=code, stderr=tail.decode("utf8", "replace")))
+
+    def _drain_bg(self):
+        with self._bg_lock:
+            while self._bg_events:
+                self.events.append(self._bg_events.popleft())
+
+    def _poll_once(self, timeout):
+        now = time.monotonic()
+        fallback = False
+        for child in self.pipes.values():
+            if not child.exited and (child.pidfd < 0 or child.reap_retry_at > 0):
+                fallback = True
+                if child.reap_retry_at > now:
+                    timeout = min(timeout, child.reap_retry_at - now)
+                else:
+                    timeout = min(timeout, 0.01)
+        try:
+            ready = self.selector.select(timeout)
+        except InterruptedError:
+            ready = []
+        for key, _ in ready:
+            kind, child = key.data
+            if kind == "stdout":
+                child.read_stdout(self.selector, self.events)
+            elif kind == "stderr":
+                child.read_stderr(self.selector)
+            elif kind == "stdin":
+                child.flush_stdin(self.selector)
+            elif kind == "pidfd":
+                child.try_reap(self.selector, self.events)
+            elif kind == "wake":
+                try:
+                    os.read(self._wake_r, 4096)
+                except OSError:
+                    pass
+        if fallback:
+            now = time.monotonic()
+            for child in list(self.pipes.values()):
+                if not child.exited and (child.pidfd < 0 or (child.reap_retry_at > 0 and now >= child.reap_retry_at)):
+                    child.reap_retry_at = 0.0
+                    child.try_reap(self.selector, self.events)
+        self._drain_bg()
 
     def background_git(self, key, proc):
         code = 1
@@ -767,7 +1043,9 @@ class Processes:
             timed_out = True
         except (OSError, ValueError):
             pass
-        self.events.put(dict(op="exit", id=key, code=0 if code == 0 else 1, timed_out=timed_out))
+        with self._bg_lock:
+            self._bg_events.append(dict(op="exit", id=key, code=0 if code == 0 else 1, timed_out=timed_out))
+        self.wake()
 
     def launch_git(self, key, cwd, args):
         # Open the working directory while the caller still owns its gates.
@@ -794,17 +1072,41 @@ class Processes:
             data = base64.b64decode(req["base64"], validate=True) if "base64" in req else req["text"].encode("utf-8")
             return dict(hex=hashlib.sha256(data).hexdigest())
         if op == "poll":
+            self._drain_bg()
+            if not self.events:
+                timeout = min(req["ms"], 1000) / 1000
+                self._poll_once(timeout)
+                # Briefly coalesce steady-state mid-turn streaming deltas across
+                # concurrent children without delaying first text, controls or HTTP.
+                if (req["ms"] >= 5 and not self.stopping and 0 < len(self.events) < 64
+                        and len(self.live) >= 2
+                        and not any(_urgent_event(ev, self.pipes) for ev in self.events)):
+                    deadline = time.monotonic() + 0.002
+                    while len(self.events) < 64 and not self.stopping:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        before = len(self.events)
+                        self._poll_once(rem)
+                        if len(self.events) == before:
+                            break
+                        if any(_urgent_event(self.events[i], self.pipes) for i in range(before, len(self.events))):
+                            break
+            else:
+                # Nonblocking sweep to advance writable stdin / ready stdout without stalling.
+                self._poll_once(0)
             batch = []
-            for i in range(128):
-                try:
-                    item = self.events.get(timeout=0 if i else min(req["ms"], 1000) / 1000)
-                except queue.Empty:
+            for _ in range(512):
+                if not self.events:
                     break
+                item = self.events.popleft()
                 if item["op"] == "exit":
                     ended = self.live.pop(item["id"], None)
                     if ended and ended.selection is not None:
                         ended.selection.close()
-                    self.pipes.pop(item["id"], None)
+                    pipe = self.pipes.pop(item["id"], None)
+                    if pipe is not None:
+                        pipe.close_all(self.selector)
                 batch.append(item)
             response = dict(events=batch, stopping=self.stopping, repeated_stop=self.repeated_stop,
                             live=len(self.live))
@@ -1090,8 +1392,7 @@ class Processes:
                 return dict(error="fixture process record unavailable")
             proc.fixture_claude = owned
             self.live[key] = proc
-            self.pipes[key] = Pipes(proc)
-            threading.Thread(target=self.monitor, args=(key, proc, self.pipes[key], observe), daemon=True).start()
+            self.pipes[key] = ChildStream(key, proc, observe, self.selector)
             if req["provider"] == "job" or scope_pid:
                 return dict(pid=proc.worker_pid)
         elif op == "out":
@@ -1099,12 +1400,12 @@ class Processes:
                 line = req["encoded"]
                 if not isinstance(line, str) or "\n" in line or "\r" in line:
                     raise ValueError("expected one provider record")
-                self.pipes[key].offer((line,))
+                self.pipes[key].offer((line,), self.selector)
             else:
-                self.pipes[key].offer(req["frame"])
+                self.pipes[key].offer(req["frame"], self.selector)
         elif op == "close":
             if key in self.live:
-                self.pipes[key].offer(None)
+                self.pipes[key].offer(None, self.selector)
         elif op == "signal":
             if key in self.live:
                 signals = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGUSR2}
@@ -1150,10 +1451,14 @@ def main():
         else:
             children.stop_signal = "INT" if signo == signal.SIGINT else "TERM"
         children.stopping = True
+        children.wake()
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     if children.reaping:
-        signal.signal(signal.SIGUSR1, lambda *_: setattr(children, "reap_signal", "KEEP"))
+        def keep_signal(*_):
+            children.reap_signal = "KEEP"
+            children.wake()
+        signal.signal(signal.SIGUSR1, keep_signal)
     proc = subprocess.Popen([str(args.binary.resolve(strict=True)), *command],
                             cwd=root, env=children.env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, start_new_session=True)
@@ -1190,7 +1495,7 @@ def main():
             stop(proc)
         for child in children.live.values():
             stop(child)
-        children.writer.close()
+        children.close()
 
 
 if __name__ == "__main__":

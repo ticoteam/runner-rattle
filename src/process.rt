@@ -14,8 +14,11 @@ pub fn exchange(request: &Json) -> Result<Json, String> {
 }
 
 fn transact(request: &Json) -> Result<Json, String> {
+    let mut frame = String::from("@");
+    request.encode_into(&mut frame);
+    frame.push('\n');
     let mut stream = io::stdout();
-    writeln!(stream, "@{}", request.stringify()).and_then(|_| stream.flush())
+    stream.write_all(frame.as_bytes()).and_then(|_| stream.flush())
         .map_err(|_| "cannot contact supervisor".to_string())?;
     let mut line = String::new();
     io::stdin().read_line(&mut line).map_err(|_| "supervisor read failed".to_string())?;

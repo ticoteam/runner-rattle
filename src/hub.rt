@@ -120,7 +120,10 @@ impl Hub {
         call.bytes = head.into_bytes();
         call.bytes.extend_from_slice(body);
         if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {
-            if socket.set_nonblocking(true).is_ok() { call.socket = Some(socket); }
+            if socket.set_nonblocking(true).is_ok() {
+                call.socket = Some(socket);
+                call.flush_write();
+            }
         }
         call
     }
@@ -141,6 +144,18 @@ impl Hub {
 }
 
 impl Call {
+    fn flush_write(&mut self) {
+        let Some(socket) = self.socket.as_mut() else { return };
+        while self.written < self.bytes.len() {
+            match socket.write(&self.bytes[self.written..]) {
+                Ok(0) => { self.socket = None; return; }
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => { self.socket = None; return; }
+            }
+        }
+    }
+
     pub(crate) fn sent(&self) -> bool {
         self.socket.is_some() && self.written == self.bytes.len()
     }

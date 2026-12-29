@@ -146,7 +146,7 @@ fn overlaps(first: &str, next: &str) -> bool {
 }
 
 pub(super) fn blocked(workers: &[Worker], config: &Json) -> Vec<bool> {
-    if workers.len() < 2 { return Vec::new(); }
+    if workers.len() < 2 || workers.iter().all(already_holds) { return Vec::new(); }
     let projects = config.get("projects_dir").text();
     let projects = if projects.is_empty() { "projects" } else { projects };
     let scoped = |w: &Worker| !w.cwd.is_empty() && w.cwd != projects && !(w.sealed && w.exited);

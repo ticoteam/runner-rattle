@@ -26,6 +26,8 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn has_pending(&self) -> bool { self.ack.is_some() }
+
     pub fn open(directory: &str, aid: &str) -> Result<Inputs, String> {
         if !safe(aid) { return Err(IO_ERROR.to_string()); }
         let path = format!("{directory}/inputs-{aid}.ndjson");

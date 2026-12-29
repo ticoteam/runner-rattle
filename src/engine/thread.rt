@@ -16,6 +16,8 @@ pub struct Threads {
 }
 
 impl Threads {
+    pub(super) fn has_pending(&self) -> bool { self.pending.is_some() }
+
     pub fn told<'a>(&'a self, candidate: &'a str) -> &'a str {
         if self.fresh && !self.previous.is_empty() { &self.previous } else { candidate }
     }
