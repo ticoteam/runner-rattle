@@ -1,0 +1,163 @@
+//! Resolve Codex wall times with a synthetic clock and optional UTC offset
+//! transitions. The machine's timezone is deliberately outside this model.
+use super::{Json, usage};
+use crate::accounts::timestamp;
+
+const END: i64 = 4_102_444_800;
+
+struct Period {
+    start: i64,
+    end: i64,
+    offset: i64,
+}
+
+fn integer(field: &Json) -> Option<i64> {
+    let Json::Num(raw) = field else { return None };
+    raw.parse().ok()
+}
+
+fn periods(settings: &Json) -> Option<Vec<Period>> {
+    if !settings.has("synthetic_codex_zone") {
+        return Some(vec![Period { start: 0, end: END, offset: 0 }]);
+    }
+    let changes = settings.get("synthetic_codex_zone").list();
+    if changes.is_empty() || changes.len() > 32 { return None; }
+    let mut result: Vec<Period> = Vec::new();
+    for change in changes {
+        let start = integer(change.get("at"))?;
+        let minutes = integer(change.get("minutes"))?;
+        if !(0..END).contains(&start) || !(-840..=840).contains(&minutes) { return None; }
+        if let Some(prev) = result.last_mut() {
+            if start <= prev.start { return None; }
+            prev.end = start;
+        } else if start != 0 {
+            return None;
+        }
+        result.push(Period { start, end: END, offset: minutes * 60 });
+    }
+    Some(result)
+}
+
+fn digits(raw: &str, min: usize, max: usize) -> Option<i64> {
+    if raw.len() < min || raw.len() > max || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+// Use a UTC calendar as a coordinate system for local wall times. A minute
+// may have no inverse in a spring gap or two in an autumn overlap.
+fn wall_time(raw: &str, today: i64) -> Option<i64> {
+    if !raw.is_ascii() || raw.len() > 32 { return None; }
+    let fields: Vec<&str> = raw.split(' ').collect();
+    let (midnight, clock, meridiem) = match fields.as_slice() {
+        [clock, meridiem] => (today, *clock, *meridiem),
+        [month, ordinal, year, clock, meridiem] => {
+            let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let m = months.iter().position(|name| name == month)? + 1;
+            let suffix = ordinal.len().checked_sub(3)?;
+            if !matches!(&ordinal[suffix..], "st," | "nd," | "rd," | "th,") { return None; }
+            let d = digits(&ordinal[..suffix], 1, 2)?;
+            let y = digits(year, 4, 4)?;
+            let day = timestamp(&format!("{:04}-{:02}-{:02}T00:00:00Z", y, m, d))?;
+            (day as i64, *clock, *meridiem)
+        }
+        _ => return None,
+    };
+    let (hours, minutes) = clock.split_once(':')?;
+    let h = digits(hours, 1, 2)?;
+    let m = digits(minutes, 2, 2)?;
+    if !(1..=12).contains(&h) || m > 59 { return None; }
+    let half = match meridiem { "AM" => 0, "PM" => 12, _ => return None };
+    Some(midnight + ((h % 12 + half) * 60 + m) * 60)
+}
+
+fn reset(settings: &Json, message: &str, failed_ms: Option<u64>, now: u64) -> Option<Json> {
+    let base = integer(settings.get("fixture_epoch_s"))?;
+    if !(0..END).contains(&base) { return None; }
+    let failed = base + (failed_ms.unwrap_or(now) / 1000) as i64;
+    let settled = base + (now / 1000) as i64;
+    let zones = periods(settings)?;
+    let local = failed + zones.iter().find(|z| failed >= z.start && failed < z.end)?.offset;
+    if !(0..END).contains(&local) { return None; }
+    let marker = "ry again at ";
+    for (i, _) in message.match_indices(marker) {
+        if i == 0 || !matches!(message.as_bytes()[i - 1], b't' | b'T') { continue; }
+        let tail = &message[i + marker.len()..];
+        let Some(end) = tail.bytes().take(33).position(|b| b == b'.') else { continue };
+        let Some(wall) = wall_time(&tail[..end], local - local % 86400) else { continue };
+        let named = zones.iter().rev().find_map(|z| {
+            let instant = wall - z.offset;
+            if instant >= z.start && instant < z.end { Some(instant) } else { None }
+        })?;
+        // The provider omits seconds. Wait until the named minute has passed.
+        let at = named + 60;
+        if at <= failed || at <= settled || at >= END { return None; }
+        return Some(usage::date(&Json::uint(at as u64)));
+    }
+    None
+}
+
+pub fn apply(settings: &Json, attempt: &Json, completion: &mut Json, failed_ms: Option<u64>, now: u64) {
+    if !completion.get("limited").flag() || completion.has("limit_resets_at") ||
+        completion.get("outcome").text() != "failed" ||
+        !matches!(attempt.get("config").get("runtime").text(), "" | "codex") {
+        return;
+    }
+    if let Some(value) = reset(settings, completion.get("error").text(), failed_ms, now) {
+        completion.set("limit_resets_at", value);
+    }
+}
+
+#[test]
+fn codex_wall_time_is_bound_to_failure_day() {
+    let mut settings = Json::parse(r#"{"synthetic_codex_zone":[{"at":0,"minutes":120}]}"#).unwrap();
+    settings.set("fixture_epoch_s", Json::uint(timestamp("2026-11-28T11:00:00Z").unwrap()));
+    let query = |text: &str| reset(&settings, text, None, 0).unwrap_or(Json::Null);
+    assert_eq!(query("usage limit, try again at 3:37 PM.").text(), "2026-11-28T13:38:00+00:00");
+    assert_eq!(query("Try again at Dec 1st, 2026 12:05 AM.").text(), "2026-11-30T22:06:00+00:00");
+    for invalid in ["9:00 AM", "13:00 PM", "Foo 1st, 2026 9:00 AM", "Feb 30th, 2027 9:00 AM",
+                    "11:60 PM", "11:5 PM", "11:59", "11:59 pm"] {
+        assert!(query(&format!("Try again at {}.", invalid)).text().is_empty());
+    }
+    assert!(query("Try again later.").text().is_empty());
+    let text = "Try again at 11:59 PM.";
+    let failed = (10 * 60 + 58) * 60000;
+    assert_eq!(reset(&settings, text, Some(failed), failed + 10000).unwrap().text(), "2026-11-28T22:00:00+00:00");
+    assert!(reset(&settings, text, Some(failed), failed + 180000).is_none());
+}
+
+#[test]
+fn codex_offset_transition_and_utc_default() {
+    let text = "try again at 1:30 AM.";
+    let mut settings = Json::new();
+    assert!(reset(&settings, text, None, 0).is_none());
+    let base = timestamp("2026-11-01T04:00:00Z").unwrap();
+    settings.set("fixture_epoch_s", Json::uint(base));
+    assert_eq!(reset(&settings, "Try again at 4:00 AM.", None, 0).unwrap().text(), "2026-11-01T04:01:00+00:00");
+    let mut zones = Json::parse(r#"[{"at":0,"minutes":-240},{"at":0,"minutes":-300}]"#).unwrap();
+    settings.set("synthetic_codex_zone", zones.clone());
+    assert!(reset(&settings, text, None, 0).is_none());
+    if let Json::List(rows) = &mut zones { rows[1].set("at", Json::uint(base + 7200)); }
+    settings.set("synthetic_codex_zone", zones.clone());
+    assert_eq!(reset(&settings, text, None, 0).unwrap().text(), "2026-11-01T06:31:00+00:00");
+    if let Json::List(rows) = &mut zones { rows[1].set("minutes", Json::Num("-180".to_string())); }
+    settings.set("synthetic_codex_zone", zones);
+    assert!(reset(&settings, "try again at 2:30 AM.", None, 0).is_none());
+}
+
+#[test]
+fn codex_text_requires_codex_and_a_limit() {
+    let settings = Json::parse(r#"{"fixture_epoch_s":1760000000}"#).unwrap();
+    let mut result = Json::parse(r#"{"outcome":"failed","error":"Try again at 3:37 PM.","limited":true}"#).unwrap();
+    let attempt = Json::parse(r#"{"limit_resets_at":true,"config":{"runtime":"claude"}}"#).unwrap();
+    apply(&settings, &attempt, &mut result, None, 0);
+    assert!(!result.has("limit_resets_at"));
+    let codex = Json::parse(r#"{"features":{"limit_resets_at":true},"config":{"runtime":"codex"}}"#).unwrap();
+    result.set("limited", Json::Flag(false));
+    apply(&settings, &codex, &mut result, None, 0);
+    assert!(!result.has("limit_resets_at"));
+    result.set("limited", Json::Flag(true));
+    apply(&settings, &codex, &mut result, None, 0);
+    assert_eq!(result.get("limit_resets_at").text(), "2025-10-09T15:38:00+00:00");
+}

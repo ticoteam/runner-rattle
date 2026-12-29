@@ -1,0 +1,107 @@
+// Synthetic checkout ownership model. Inputs describe inode observations and
+// named fault points. Never change OS users, groups, permissions or ACLs.
+use super::{Json, R};
+
+fn reserved(gid: u64) -> bool { (20000..=59999).contains(&gid) }
+
+// The mask in st_mode alone cannot tell us who could use the group.
+// Replacing an ACL with a denied named user could grant new access.
+fn shared_access(root: &Json, mode: u64, acl: &str) -> bool {
+    mode & 0o070 == 0o070 && matches!(acl, "absent" | "runner" | "group-full") &&
+        (!root.has("user_permissions") || matches!(root.get("user_permissions"),
+            Json::List(users) if users.iter().all(|v| v.number() == 7)))
+}
+
+fn allocate(map: &Json, path: &str, current: u64, system: &Json) -> R<u64> {
+    let available = |id| !map.fields().iter().any(|(key, old)| key != path && old.number() == id)
+        && !system.list().iter().any(|other| other.number() == id);
+    if reserved(current) && available(current) { return Ok(current); }
+    let saved = map.get(path).number();
+    if reserved(saved) && available(saved) { return Ok(saved); }
+    (20000..=59999).find(|id| available(*id)).ok_or("no free checkout group".to_string())
+}
+
+pub(super) fn scan(req: &Json) -> R<Json> {
+    let mut map = Json::new();
+    let mut lost = req.get("lost").flag();
+    if req.has("map") && !matches!(req.get("map"), Json::Object(_)) {
+        lost = true;
+    }
+    for (key, value) in req.get("map").fields() {
+        if !matches!(value, Json::Num(text) if text.parse::<u32>().is_ok()) {
+            map = Json::new();
+            lost = true;
+            break;
+        }
+        if reserved(value.number()) { map.set(key, value.clone()); }
+    }
+    let mut clean = !req.get("listing_failed").flag() &&
+        (!req.has("listings") || matches!(req.get("listings"), Json::List(results)
+            if results.iter().all(|entry| matches!(entry.text(), "ok" | "missing" | "not-directory"))));
+    let mut outcomes = Vec::new();
+    let mut allowed = Json::new();
+    for root in req.get("roots").list() {
+        let path = root.get("path").text();
+        let user = root.get("owner").text();
+        let acl = root.get("acl").text();
+        let current = root.get("gid").number();
+        let mode = root.get("mode").number();
+        let fresh = root.get("fresh").flag();
+        let mut row = root.clone();
+        let held = user == "runner";
+        let interrupted = held && (reserved(current) || map.has(path) ||
+            (lost && matches!(acl, "absent" | "runner")));
+        if !path.split('/').all(super::names::component) || root.get("symlink").flag() {
+            return Err("untrusted checkout path".to_string());
+        }
+        if (root.has("probe") && !matches!(root.get("probe").text(), "present" | "missing")) ||
+            (held && lost && acl == "unknown" && !interrupted) {
+            clean = false;
+            row.set("unresolved", Json::Flag(true));
+        } else if (user == "bot" || interrupted) && (fresh ||
+            (root.get("checkout").flag() && root.get("probe").text() != "missing")) {
+            let gid = allocate(&map, path, current, req.get("system"))?;
+            map.set(path, Json::uint(gid));
+            let shared = !fresh && shared_access(root, mode, acl);
+            row.set("borrow_gid", Json::uint(if shared { current } else { gid }));
+            row.set("owner", Json::string("bot"));
+            let fail = root.get("fail").text();
+            if fail != "acl" && fail != "group" {
+                row.set("acl", Json::string("runner"));
+                row.set("gid", Json::uint(gid));
+                if fail != "mode" {
+                    row.set("mode", Json::uint((mode & 0o7000) | 0o770));
+                }
+            }
+            if fail.is_empty() {
+                allowed.set(path, Json::uint(gid));
+            } else {
+                clean = false;
+                row.set("failed", Json::Flag(true));
+            }
+        }
+        outcomes.push(row);
+    }
+    let mut grants = Json::new();
+    for action in req.get("actions").list() {
+        let uid = action.get("uid").number().to_string();
+        if action.get("op").text() == "revoke" {
+            grants.remove(&uid);
+            continue;
+        }
+        let mut gids = Vec::new();
+        for old in grants.get(&uid).list() { gids.push(old.number()); }
+        for path in action.get("paths").list() {
+            let gid = allowed.get(path.text()).number();
+            if reserved(gid) && !gids.contains(&gid) { gids.push(gid); }
+        }
+        gids.sort();
+        grants.set(&uid, Json::List(gids.into_iter().map(Json::uint).collect()));
+    }
+    let mut out = Json::new();
+    out.set("map", map);
+    out.set("roots", Json::List(outcomes));
+    out.set("grants", grants);
+    out.set("lost", Json::Flag(lost && !(clean && req.get("complete").flag())));
+    Ok(out)
+}

@@ -1,0 +1,46 @@
+//! Display observations are synthetic labels. Nothing here inspects a
+//! running process, physical display, lock file or operating-system socket.
+use super::{Json, valid_id};
+
+fn number(text: &str) -> Option<u64> {
+    let digits = text.trim().strip_prefix(':')?;
+    if !(1..=5).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    digits.parse::<u64>().ok()
+}
+
+fn holder(config: &Json, n: u64) -> Option<&Json> {
+    config.get("synthetic_integrations").get("display_slots").list().iter().find(|row| {
+        number(row.get("display").text()) == Some(n) &&
+            (row.get("live_lock").flag() || row.get("listening").flag())
+    })
+}
+
+pub fn occupied(config: &Json, n: u64) -> bool { holder(config, n).is_some() }
+
+pub fn main_screen(config: &Json) -> Result<u64, String> {
+    let settings = config.get("synthetic_integrations");
+    let requested = settings.get("display_override").text().trim();
+    let chosen = if requested.is_empty() {
+        (99..=120).find(|n| !occupied(config, *n))
+            .ok_or_else(|| "Displays :99 to :120 are all in use".to_string())?
+    } else {
+        let n = number(requested).ok_or_else(|| "Expected a display such as :101".to_string())?;
+        if let Some(slot) = holder(config, n) {
+            let name = slot.get("fixture_owner").text();
+            let reason = if slot.get("live_lock").flag() && valid_id(name) {
+                format!("Display :{n} is in use by {name}")
+            } else { format!("Display :{n} is in use") };
+            return Err(reason);
+        }
+        n
+    };
+    let receipt = settings.get("display_start");
+    if !matches!(receipt, Json::Null) {
+        let expected = receipt.get("fixture_owner").text();
+        if !valid_id(expected) || receipt.get("locked_by").text() != expected ||
+            number(receipt.get("display").text()) != Some(chosen) || !receipt.get("listening").flag() {
+            return Err(format!("Could not confirm ownership of display :{chosen}"));
+        }
+    }
+    Ok(chosen)
+}

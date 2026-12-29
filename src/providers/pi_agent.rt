@@ -1,0 +1,216 @@
+//! Disposable settings for an explicitly enabled fake Pi child. Model
+//! labels and defaults adapted from runner-rs/src/hosts/pi.rs at c4cf6bd113.
+//! See LICENSE and NOTICE. No real agent directory is inspected.
+use super::{Host, Json, mcp, n, obj, pi_relay::Relay, s, tag};
+use crate::hub::Hub;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+
+fn positive(data: &Json, fallback: u64) -> u64 {
+    let value = data.number();
+    if value == 0 || value > i64::MAX as u64 { fallback } else { value }
+}
+
+fn bypass(value: &str) -> String {
+    let mut hosts: Vec<&str> = value.split(',').map(str::trim).filter(|name|
+        name.len() <= 100 && (name.ends_with(".test") || name.eq_ignore_ascii_case("localhost") ||
+            matches!(*name, "127.0.0.1" | "::1")) &&
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
+    ).take(24).collect();
+    for local in ["localhost", "127.0.0.1", "::1"] {
+        if !hosts.iter().any(|name| name.eq_ignore_ascii_case(local)) { hosts.push(local); }
+    }
+    hosts.join(",")
+}
+
+fn reserve(window: u64, configured: &Json) -> u64 {
+    let at = match configured {
+        Json::Text(raw) => raw.trim().parse::<u64>().unwrap_or(0),
+        Json::Num(raw) => raw.parse::<f64>().unwrap_or(0.0) as u64,
+        Json::Flag(true) => 1,
+        _ => 0,
+    };
+    let trigger = if at == 0 { 250000 } else { at };
+    let cap = window.saturating_sub(100000).max(16384);
+    window.saturating_sub(trigger).clamp(16384, cap)
+}
+
+fn entry(config: &Json, id: &str, name: &str) -> Json {
+    let mut input = vec![s("text")];
+    if config.get("gateway_inputs").get(id).list().iter().any(|v| v.text() == "image") {
+        input.push(s("image"));
+    }
+    let limits = config.get("gateway_limits").get(id);
+    obj(vec![
+        ("id", s(id)), ("name", s(name)), ("input", Json::List(input)), ("reasoning", Json::Flag(true)),
+        ("thinkingLevelMap", tag("max", "xhigh")), ("contextWindow", n(positive(limits.get("contextWindow"), 200000))),
+        ("maxTokens", n(positive(limits.get("maxTokens"), 32000))),
+    ])
+}
+
+fn gateway(config: &Json, model: &str) -> Option<(Json, Json)> {
+    let url = config.get("synthetic_gateway_url").text().trim().trim_end_matches('/');
+    if !crate::integrations::local_url(url) || model.len() > 120 || !crate::engine::safe(model) { return None; }
+    let mut rows = Vec::new();
+    for (id, label) in [("xlow", "X-Low"), ("low", "Low"), ("medium", "Medium"),
+                        ("high", "High"), ("xhigh", "X-High")] {
+        for (suffix, title) in [("", ""), ("-fast", " Fast")] {
+            let key = format!("tico-{id}{suffix}-1.0");
+            let name = format!("Tico {label}{title} 1.0");
+            rows.push(entry(config, &key, &name));
+        }
+    }
+    if !rows.iter().any(|row| row.get("id").text() == model) { rows.push(entry(config, model, model)); }
+    let provider = obj(vec![
+        ("baseUrl", s(url)), ("api", s("openai-completions")), ("apiKey", s("$TICO_FIXTURE_GATEWAY_LABEL")),
+        ("models", Json::List(rows)),
+    ]);
+    let models = obj(vec![("providers", obj(vec![("tico", provider)]))]);
+    let window = positive(config.get("gateway_limits").get(model).get("contextWindow"), 200000);
+    let settings = obj(vec![
+        ("retry", obj(vec![("enabled", Json::Flag(false))])),
+        ("shellCommandPrefix", s("unset TICO_FIXTURE_GATEWAY_LABEL")),
+        ("compaction", obj(vec![("reserveTokens", n(reserve(window, config.get("compact_at"))))])),
+    ]);
+    Some((models, settings))
+}
+
+fn servers(h: &Host) -> Json {
+    let mut result = Json::new();
+    for (name, row) in h.config.get("synthetic_repository_mcp").fields() {
+        if name == "tico" || !crate::engine::safe(name) { continue; }
+        let mut server = tag("exposure", "deferred");
+        match row.get("type").text() {
+            "http" if crate::integrations::local_url(row.get("url").text()) => {
+                server.set("url", row.get("url").clone());
+            }
+            "stdio" if row.get("command").text() == "fixture-tool" => {
+                server.set("command", s("fixture-tool"));
+                let mut env = Json::new();
+                for key in ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY",
+                            "GEMINI_API_KEY", "HUB_TOKEN", "TICOAI_GATEWAY_KEY", "TICO_FIXTURE_GATEWAY_LABEL"] {
+                    env.set(key, s(""));
+                }
+                server.set("env", env);
+            }
+            _ => continue,
+        }
+        result.set(name, server);
+    }
+    for (name, row) in mcp::settings(h).fields() {
+        if crate::engine::safe(name) { result.set(name, row.clone()); }
+    }
+    obj(vec![("mcpServers", result)])
+}
+
+pub(super) struct Agent {
+    root: File,
+    dir: File,
+    leaf: String,
+    relay: Option<Relay>,
+}
+
+fn path(dir: &File, name: &str) -> String {
+    format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name)
+}
+
+impl Agent {
+    fn revoke(&mut self) {
+        if let Some(relay) = &mut self.relay {
+            if relay.pause() { let _ = fs::remove_file(path(&self.dir, "relay.json")); }
+        }
+    }
+
+    pub(super) fn grant(&mut self) -> Option<()> {
+        self.revoke();
+        let Some(relay) = &mut self.relay else { return Some(()) };
+        let label = relay.grant()?.to_string();
+        self.save("relay.json", tag("label", &label))
+    }
+
+    fn save(&self, name: &str, doc: Json) -> Option<()> {
+        let data = doc.stringify();
+        if data.len() > 262144 { return None; }
+        let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(0x20000)
+            .open(path(&self.dir, name)).ok()?;
+        out.write_all(data.as_bytes()).ok()?;
+        out.sync_all().ok()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let target = path(&self.root, &self.leaf);
+        let Ok(saved) = self.dir.metadata() else { return };
+        let Ok(current) = fs::symlink_metadata(&target) else { return };
+        if !current.is_dir() || current.dev() != saved.dev() || current.ino() != saved.ino() { return; }
+        // Only a freshly created private directory, still identified by
+        // both open descriptors. Nested symlinks are unlinked, never followed.
+        let _ = fs::remove_dir_all(target);
+    }
+}
+
+impl Host {
+    // Only the engine can supply this hub. A parked, stopped or unowned
+    // process may still have a listener, but never an upstream call.
+    pub(crate) fn poll_gateway(&mut self, hub: Option<&Hub>) {
+        let permitted = self.active && !self.interrupted && !self.closing && hub.is_some();
+        self.poll_tool(if permitted { hub } else { None });
+        let Some(agent) = &mut self.pi_agent else { return };
+        if !permitted { agent.revoke(); }
+        if let Some(relay) = &mut agent.relay {
+            relay.poll(if permitted { hub } else { None });
+        }
+    }
+}
+
+pub(super) fn prepare(h: &mut Host) -> Option<()> {
+    if !h.config.get("supervised").flag() || !h.config.get("synthetic_pi_agent").flag() { return Some(()); }
+    let home = h.config.get("home").text();
+    if !home.starts_with("state-") || !crate::engine::safe(home) { return None; }
+    let model = h.config.get("model").text().trim();
+    let mut relay = None;
+    let config = if model.starts_with("tico-") && h.config.get("synthetic_pi_relay").flag() {
+        if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") { return None; }
+        let listener = Relay::start()?;
+        let mut spec = h.config.clone();
+        spec.set("synthetic_gateway_url", Json::Text(listener.url()?));
+        relay = Some(listener);
+        Some(gateway(&spec, model)?)
+    } else if model.starts_with("tico-") { Some(gateway(&h.config, model)?) } else { None };
+    let root = OpenOptions::new().read(true).custom_flags(0x30000).open(home).ok()?;
+    let leaf = format!("pi-agent-{}", crate::engine::id().ok()?);
+    let target = path(&root, &leaf);
+    fs::create_dir(&target).ok()?;
+    let dir = OpenOptions::new().read(true).custom_flags(0x30000).open(&target).ok()?;
+    let agent = Agent { root, dir, leaf, relay };
+    agent.dir.set_permissions(fs::Permissions::from_mode(0o700)).ok()?;
+    agent.save("mcp.json", servers(h))?;
+    if let Some((models, settings)) = config {
+        agent.save("models.json", models)?;
+        agent.save("settings.json", settings)?;
+    } else { agent.save("settings.json", Json::new())?; }
+    let mut env = h.config.get("fixture_env").clone();
+    if !matches!(env, Json::Object(_)) { env = Json::new(); }
+    if model.starts_with("tico-") {
+        // The supervisor never imports the machine's actual proxy settings.
+        env.set("TICO_FIXTURE_NO_PROXY", s(&bypass(h.config.get("synthetic_no_proxy").text())));
+        env.set("TICO_FIXTURE_LOWER_NO_PROXY", s(&bypass(h.config.get("synthetic_lower_no_proxy").text())));
+    }
+    env.set("TICO_FIXTURE_PI_DIR", s(&format!("{home}/{}", agent.leaf)));
+    h.config.set("fixture_env", env);
+    h.pi_agent = Some(agent);
+    Some(())
+}
+
+#[test]
+fn reserve_uses_window_and_minimum_compaction_point() {
+    assert_eq!(reserve(200000, &n(150000)), 50000);
+    assert_eq!(reserve(200000, &n(250000)), 16384);
+    assert_eq!(reserve(200000, &n(10)), 100000);
+    assert_eq!(reserve(200000, &Json::Null), 16384);
+    assert_eq!(reserve(1000000, &s("600000")), 400000);
+    assert_eq!(reserve(100000, &n(50000)), 16384);
+}

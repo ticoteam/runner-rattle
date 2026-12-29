@@ -1,0 +1,158 @@
+//! Optional, private frame traces of synthetic providers. Only the scheduler
+//! writes this file. The capture is best effort and never enters the event log.
+use super::{safe, Call, Hub, Json};
+use crate::flight::Masks;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::time::Instant;
+
+const LIMIT: usize = 5_000_000;
+const MARKS: usize = 100_000;
+
+struct Log {
+    handle: File,
+    path: String,
+    provider: String,
+    began: Instant,
+    size: usize,
+    missed: usize,
+}
+
+#[derive(Default)]
+pub struct Stream {
+    file: Option<Log>,
+    posting: Option<Call>,
+}
+
+fn scrub(value: &mut Json, masks: &Masks) {
+    match value {
+        Json::Text(s) => *s = masks.apply(s),
+        Json::Object(fields) => for (key, item) in fields {
+            *key = masks.apply(key);
+            scrub(item, masks);
+        },
+        Json::List(items) => for item in items { scrub(item, masks); },
+        _ => {}
+    }
+}
+
+fn expire(folder: &str) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        if !name.strip_suffix(".ndjson").is_some_and(safe) { continue; }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if meta.is_file() && meta.nlink() == 1 &&
+            meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() >= 604800) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+impl Log {
+    fn open(dir: &str, aid: &str) -> Option<Log> {
+        if !safe(aid) || !crate::services::files::safe(dir, false) { return None; }
+        let folder = format!("{dir}/captures");
+        if !crate::services::files::safe(&folder, true) { return None; }
+        expire(&folder);
+        let path = format!("{folder}/{aid}.ndjson");
+        let handle = OpenOptions::new().read(true).write(true).create_new(true)
+            .mode(0o600).custom_flags(0x20000).open(path.as_str()).ok()?;
+        Some(Log { handle, path, provider: String::new(), began: Instant::now(), size: 0, missed: 0 })
+    }
+
+    fn write(&mut self, dir: &str, key: &str, value: Json) -> bool {
+        let mut row = Json::new();
+        row.set("ms", Json::uint(self.began.elapsed().as_millis() as u64));
+        row.set("dir", Json::string(dir));
+        row.set(key, value);
+        let mut data = format!("{}\n", row.stringify());
+        if data.len() > LIMIT.saturating_sub(self.size) {
+            self.missed = self.missed.saturating_add(data.len());
+            row.remove(key);
+            row.set("dir", Json::string("skipped"));
+            row.set("bytes", Json::uint(data.len() as u64));
+            data = format!("{}\n", row.stringify());
+            if self.size + data.len() > LIMIT + MARKS { return true; }
+        }
+        if self.handle.write_all(data.as_bytes()).is_err() { return false; }
+        self.size += data.len();
+        true
+    }
+
+    fn body(&mut self) -> Option<String> {
+        if self.provider.is_empty() || self.size == 0 { return None; }
+        self.handle.rewind().ok()?;
+        let mut text = String::new();
+        (&mut self.handle).take((LIMIT + MARKS + 1) as u64).read_to_string(&mut text).ok()?;
+        if text.len() != self.size { return None; }
+        let mut body = Json::new();
+        body.set("provider", Json::string(&self.provider));
+        body.set("frames", Json::Text(text));
+        body.set("dropped_bytes", Json::uint(self.missed as u64));
+        body.set("truncated", Json::Flag(self.missed > 0));
+        Some(body.stringify())
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path.as_str());
+    }
+}
+
+impl Stream {
+    pub fn new(a: &Json, dir: &str, recovering: bool) -> Stream {
+        let mut stream = Stream::default();
+        if !recovering && a.get("config").get("capture_stream").text() == "on" {
+            stream.file = Log::open(dir, a.get("id").text());
+        }
+        stream
+    }
+
+    pub fn attached(&mut self, provider: &str) {
+        let Some(log) = &mut self.file else { return };
+        let name = match provider {
+            "claude" | "claude-code" | "claude_code" => "claude",
+            "agy" | "antigravity" => "antigravity",
+            "pi" => "pi",
+            _ => "codex",
+        };
+        if log.provider.is_empty() { log.provider = name.to_string(); }
+        if !log.write("start", "provider", Json::string(name)) { self.file = None; }
+    }
+
+    pub fn enabled(&self) -> bool { self.file.is_some() }
+
+    pub fn frame(&mut self, dir: &str, line: &str, masks: &Masks) {
+        let Some(log) = &mut self.file else { return };
+        if line.trim().is_empty() { return; }
+        let raw = line.trim();
+        // Browser login prompts may carry a one-use value that the runner
+        // has never been given. Do not put the link in the trace.
+        let mut frame = if dir == "in" && raw.starts_with(crate::providers::ACP_SIGN_IN) {
+            Json::string("[sign-in prompt omitted]")
+        } else { Json::parse(raw).unwrap_or_else(|| Json::string(raw)) };
+        scrub(&mut frame, masks);
+        if !log.write(dir, "frame", frame) { self.file = None; }
+    }
+
+    pub fn submit(&mut self, hub: &Hub, aid: &str, lost: bool) {
+        let Some(mut log) = self.file.take() else { return };
+        if lost { return; }
+        if let Some(body) = log.body() {
+            self.posting = Some(hub.send(&format!("attempts/{aid}/capture"), &format!("capture:{aid}"), &body));
+        }
+    }
+
+    pub fn has_pending(&self) -> bool { self.posting.is_some() }
+
+    pub fn pending(&mut self) -> bool {
+        if let Some(call) = &mut self.posting {
+            if call.poll().is_none() { return true; }
+            self.posting = None;
+        }
+        false
+    }
+}

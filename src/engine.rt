@@ -1,0 +1,1566 @@
+//! One scheduler owns the admission, lease and upload state. HTTP requests
+//! progress independently of the child stream and of other attempts.
+mod worker;
+mod cleanup;
+mod retiring;
+mod admission;
+mod users;
+mod checkouts;
+mod capture;
+mod thread;
+mod timings;
+mod resume;
+pub(crate) use resume::claude_program;
+mod capacity;
+mod inputs;
+mod goals;
+mod voice;
+mod material;
+mod diagnostics;
+mod faults;
+mod negotiation;
+mod heartbeat;
+use crate::{delivery, process, services, worktrees};
+use crate::hub::{Call, Hub, Reply};
+use crate::lifecycle::Lifecycle;
+use crate::json::Json;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::time::Instant;
+use worker::{Parked, Worker};
+
+pub fn safe(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 200 && name != "." && name != ".." &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| "random identifier generation failed".to_string())?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let mut text = String::new();
+    const HEX: &[u8] = b"0123456789abcdef";
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) { text.push('-'); }
+        text.push(HEX[(*b >> 4) as usize] as char);
+        text.push(HEX[(*b & 15) as usize] as char);
+    }
+    Ok(text)
+}
+
+fn event(op: &str, aid: &str, now: u64) -> Json {
+    let mut msg = Json::op(op);
+    msg.set("at_ms", Json::uint(now));
+    msg.set("aid", Json::string(aid));
+    msg
+}
+
+struct Pending {
+    purpose: &'static str,
+    aid: String,
+    call: Call,
+    sent: u64,
+}
+
+fn schedule(queue: &mut Vec<Pending>, purpose: &'static str, aid: &str, call: Call, sent: u64) {
+    queue.push(Pending { purpose, aid: aid.to_string(), call, sent });
+}
+
+struct Claim {
+    key: String,
+    body: String,
+    since: u64,
+    lanes: bool,
+    freed: bool,
+}
+
+struct Engine {
+    flight: std::rc::Rc<crate::flight::Flight>,
+    config_path: String,
+    hub: Hub,
+    directory: String,
+    config: Json,
+    assignments: Json,
+    assignment_wait: u64,
+    sync_due: bool,
+    published: Json,
+    restart_since: Json,
+    reports: heartbeat::History,
+    negotiation: negotiation::Negotiation,
+    diagnostics: diagnostics::Queue,
+    faults: faults::HealthLog,
+    watches: crate::afterwatch::Watches,
+    health: crate::health::Health,
+    page: Json,
+    services: services::Services,
+    repositories: crate::repositories::Manager,
+    worktree_maintenance: worktrees::Maintenance,
+    disk_maintenance: crate::disk::Maintenance,
+    events: crate::events::Events,
+    lifecycle: Lifecycle,
+    workers: Vec<Worker>,
+    parked: Vec<Parked>,
+    retiring: retiring::Retiring,
+    users: users::Pool,
+    requests: Vec<Pending>,
+    load: delivery::Load,
+    claim: Option<Claim>,
+    lanes_after: u64,
+    legacy_once: bool,
+    places: bool,
+    ready: bool,
+    beat: u64,
+    working: Vec<Json>,
+    next_claim: u64,
+    wait: u64,
+    stopping: bool,
+    idle: crate::isolation::Idle,
+    empty_claim: bool,
+    slept: bool,
+    live: u64,
+    usage_reader: bool,
+    finished: u64,
+}
+
+impl Engine {
+    fn has(&self, purpose: &str, aid: &str) -> bool {
+        self.requests.iter().any(|r| r.purpose == purpose && r.aid == aid)
+    }
+
+    fn heartbeat(&mut self, now: u64, sample: bool) {
+        self.repositories.catalog.bootstrap(&mut self.config, &self.assignments, now);
+        self.repositories.backlog(&self.config, &self.assignments);
+        crate::cli::refresh_profiles(&self.config_path, &mut self.config);
+        self.services.prepare(&mut self.config, &self.assignments, now);
+        let mut body = Json::new();
+        body.set("version", Json::string("0.5.4"));
+        body.set("platform", Json::string("linux"));
+        body.set("capacity", self.config.get("capacity").clone());
+        body.set("capabilities", negotiation::capabilities(&self.config, &self.assignments));
+        let report = self.config.get("fixture_reports");
+        services::fixture_reports(&mut body, report);
+        let device = if report.has("device_id") { report.get("device_id") } else { self.config.get("device_id") };
+        if device.text().len() == 64 && device.text().bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
+            body.set("device_id", device.clone());
+        }
+        let since = if self.restart_since.text().is_empty() { report.get("restart").get("since") }
+            else { &self.restart_since };
+        if let Json::Text(since) = since {
+            let mut status = Json::new();
+            status.set("since", Json::Text(since.chars().take(40).collect()));
+            body.set("restart", status);
+        }
+        if !self.working.is_empty() {
+            body.set("kept_sessions", Json::List(self.working.clone()));
+        } else if let Json::List(entries) = report.get("kept_sessions") {
+            let ids = entries.iter().filter(|id| safe(id.text())).take(256).cloned().collect();
+            body.set("kept_sessions", Json::List(ids));
+        }
+        self.worktree_maintenance.report(&mut body);
+        if self.config.has("account_profiles") {
+            body.set("profiles", self.config.get("account_profiles").clone());
+        }
+        let mut readiness = services::readiness(&self.config, &self.assignments);
+        self.services.health(&mut readiness);
+        self.faults.report(&mut readiness);
+        self.disk_maintenance.report(&self.config, &mut readiness);
+        if negotiation::takes_compute(&self.config) {
+            body.set("compute_running", self.services.running());
+        } else {
+            readiness.remove("compute");
+        }
+        body.set("readiness", readiness);
+        self.lifecycle.update_fields(&mut body);
+        let stable = body.clone();
+        if !sample { self.repositories.report(&mut body); }
+        let mut cfg = self.config.clone();
+        cfg.set("heartbeat_bytes", Json::uint(body.stringify().len() as u64 + 64));
+        self.page = services::instructions(&cfg, &self.assignments, &self.published);
+        let instructing = !self.page.get("agent_instructions").fields().is_empty() ||
+            !self.page.get("mail_agent_instructions").fields().is_empty();
+        if !self.reports.send(&stable, now, sample, instructing) { return; }
+        body.set("agent_instructions", self.page.get("agent_instructions").clone());
+        body.set("mail_agent_instructions", self.page.get("mail_agent_instructions").clone());
+        self.negotiation.begin(body, now);
+        self.post_heartbeat(now);
+        self.beat = now + if self.events.live() { 60_000 } else { 15_000 };
+    }
+
+    fn post_heartbeat(&mut self, now: u64) {
+        let call = self.hub.send("runners/heartbeat", "", &self.negotiation.body.stringify());
+        schedule(&mut self.requests, "heartbeat", "", call, now);
+    }
+
+    fn claim_body(&self, lanes: bool) -> String {
+        let mut body = Json::new();
+        body.set("next_run", Json::Flag(true));
+        let mut busy = Vec::new();
+        for w in &self.workers {
+            if crate::lifecycle::free_lane(w.exited, w.sealed, w.checkout.has_copy()) { continue; }
+            busy.push(if lanes { format!("{}|{}", w.bot, w.lane) } else { w.bot.clone() });
+        }
+        busy.sort();
+        busy.dedup();
+        let list = Json::List(busy.into_iter().map(Json::Text).collect());
+        if lanes {
+            body.set("busy_lanes", list);
+            body.set("busy_bots", Json::List(Vec::new()));
+            if self.places { body.set("start_places", Json::Flag(true)); }
+        } else { body.set("busy_bots", list); }
+        body.stringify()
+    }
+
+    fn claim(&mut self, now: u64, blocked: bool) -> Result<(), String> {
+        if !self.ready || now < self.next_claim || self.has("claim", "") { return Ok(()); }
+        if self.claim.as_ref().is_some_and(|c| now - c.since >= 60_000) { self.claim = None; }
+        if self.claim.is_none() {
+            let maintaining = self.repositories.loading() || self.worktree_maintenance.loading();
+            if !crate::lifecycle::new_claim(blocked, self.stopping, maintaining) { return Ok(()); }
+            let lanes = now >= self.lanes_after && !self.legacy_once;
+            self.claim = Some(Claim { key: id()?, body: self.claim_body(lanes), since: now, lanes, freed: false });
+            self.legacy_once = false;
+        }
+        if let Some(c) = &self.claim {
+            let call = self.hub.send("jobs/claim", &c.key, &c.body);
+            schedule(&mut self.requests, "claim", "", call, now);
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, mut attempt: Json, now: u64, replay: bool, sent: u64) -> Result<(), String> {
+        let push_window = worktrees::pushes::Pushes::at_claim();
+        // A claim cannot assert facts about the machine or a local checkout.
+        for key in ["_cloud_machine", "_session", "branch_sync_problem", "repo_sync_problem"] {
+            attempt.remove(key);
+        }
+        let aid = attempt.get("id").text();
+        if !safe(aid) || self.workers.iter().any(|w| w.aid == aid) {
+            return Err("invalid or duplicate attempt".to_string());
+        }
+        // Registration must precede any blocking fixture I/O, including
+        // profile refresh, the durable claim and repository preparation.
+        let mut lease = event("claim", aid, now);
+        if attempt.has("lease_seconds") { lease.set("lease_seconds", attempt.get("lease_seconds").clone()); }
+        let mismatch = admission::mismatch(attempt.get("config"));
+        let preparation = self.lifecycle.register(&lease,
+            !self.stopping && !mismatch && attempt.has("start_reservation_seconds"))?;
+        if self.stopping || self.lifecycle.returning_before_start() {
+            // An ambiguous claim may already hold a lease. Resolve it even
+            // during shutdown, without preparing a checkout or a provider.
+            if replay { attempt.remove("start_reserved"); }
+            crate::state::claim(&self.directory, &attempt)?;
+            let mut w = Worker::new(self.flight.clone(), attempt, &self.directory, String::new(), false)?;
+            w.claimed = now;
+            w.mark("claimed", now);
+            w.hand_back(now, true)?;
+            w.interrupt(now);
+            self.workers.push(w);
+            return Ok(());
+        }
+        if mismatch {
+            // Keep the lease and deliver a durable runner failure without
+            // preparing a checkout, account, place, or provider process.
+            crate::state::claim(&self.directory, &attempt)?;
+            let rejected = admission::reject_pair(self.flight.clone(), attempt, &self.directory, now)?;
+            self.workers.push(rejected);
+            return Ok(());
+        }
+        let page = matches!(attempt.get("make_page").get("task"), Json::Object(_));
+        let relationship = !page && attempt.get("lane").text().starts_with("entity:");
+        let disposable = page || relationship;
+        if disposable {
+            if page { attempt.set("_page_room", Json::Text(format!("page-{}", id()?))); }
+            for key in ["thread_id", "continue_thread", "fork_thread", "worktrees", "_repo_rules",
+                "source_continuation", "burst_repository", "synthetic_lease"] { attempt.remove(key); }
+        }
+        crate::turn::source::apply(&mut attempt);
+        let plans_ok = crate::accounts::activation::prepare(&self.config, &mut attempt);
+        crate::turn::held_primary(&mut attempt);
+        crate::cli::refresh_profiles(&self.config_path, &mut self.config);
+        let profile = crate::accounts::select(&self.config, &attempt, true);
+        let requested = attempt.get("profile").text().to_string();
+        attempt.set("_requested_profile", Json::Text(requested));
+        attempt.remove("_selected_profile");
+        if let Ok(name) = &profile {
+            if self.config.get("synthetic_accounts").flag() && (!name.is_empty() || attempt.has("profile")) {
+                attempt.set("profile", Json::string(name));
+                attempt.set("_selected_profile", Json::string(name));
+            }
+        }
+        let profile = match crate::accounts::profile::bind(&self.config, &mut attempt) {
+            Ok(()) => profile,
+            Err(message) => Err(message),
+        };
+        let billing = crate::providers::meter::selected_billing(&self.config, &attempt);
+        attempt.set("_billing", billing);
+        if replay { attempt.remove("start_reserved"); }
+        if !attempt.get("continue_thread").text().is_empty() {
+            attempt.set("continuing", Json::Flag(true));
+        }
+        attempt.set("capacity_continue", Json::Flag(self.config.get("features").get("capacity_continue").flag()));
+        for name in ["run_session", "run_notes", "usage_requests", "usage_request_main", "usage_cache_writes",
+            "usage_cache_write_1h", "run_timings", "run_timings_turn", "run_failure", "limit_resets_at",
+            "attempt_thread", "source_continue", "turn_memory_limit"] {
+            if self.config.get("features").get(name).flag() { attempt.set(name, Json::Flag(true)); }
+        }
+        crate::state::claim(&self.directory, &attempt)?;
+        if !disposable && self.workers.is_empty() && self.parked.is_empty() {
+            self.repositories.catalog.refresh(&self.config, &self.assignments, &attempt, &self.hub);
+            // A claim and an SSE push may be readable on the same pass.
+            // Drain queued invalidations before choosing a staged revision.
+            if self.config.get("synthetic_turn_fetch").flag() && self.config.get("sync_bots").flag() {
+                self.events.poll(now);
+                self.services.pushed(self.events.pushed());
+            }
+        }
+        let fetch = if !disposable && self.workers.is_empty() && self.parked.is_empty() {
+            self.services.before_turn(&mut self.config, &self.assignments, &mut attempt, now)
+        } else { None };
+        if matches!(fetch, Some((true, _))) { self.beat = now; }
+        self.services.display(&self.config, &mut attempt);
+        let browser_exit = self.services.exits.prepare(&self.config, &mut attempt, now);
+        let login = self.services.host_identity(&self.config, &mut attempt);
+        if !disposable && !matches!(attempt.get("routine"), Json::Null) {
+            let bot = attempt.get("bot").text().trim_start_matches("bot:");
+            let repo = services::files::repo(&self.config, bot);
+            crate::turn::playbook::annotate(&mut attempt, &repo);
+        }
+        let aid = attempt.get("id").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        let mut checkout = checkouts::Checkout::default();
+        let mut history = None;
+        let workspace = if page {
+            worktrees::page(&self.config, bot, worktrees::room(&attempt), aid)
+        } else if relationship {
+            worktrees::relationship::create(&self.directory, aid)
+        } else if attempt.get("config").get("memory_pass").flag() {
+            worktrees::memory::create(&self.config, &attempt)
+        } else if attempt.get("personal").flag() {
+            worktrees::personal_for_turn(&self.config, &attempt)
+        } else if let Some(target) = checkout.reserve(&self.config, &attempt) {
+            // Only a lane reservation. The scheduler captures and verifies
+            // the actual checkout before attempting to obtain a start.
+            Ok(target)
+        } else {
+            worktrees::for_attempt(&self.config, &attempt, self.workers.is_empty() && self.parked.is_empty())
+        }.and_then(|path| crate::repositories::burst::admit(&self.config, &attempt, path))
+            .and_then(|path| {
+                if !relationship && !checkout.pending() {
+                    if self.config.get("synthetic_history").flag() && !disposable && !page &&
+                        !attempt.get("personal").flag() && attempt.get("task").get("id").text().is_empty() &&
+                        attempt.get("config").get("shared_from").text().is_empty() &&
+                        self.config.get("repos").get(bot).text() == path.as_str() &&
+                        path == format!("projects/bot-{bot}") {
+                        history = Some(worktrees::initial_history(&path));
+                    }
+                    if !disposable && self.workers.is_empty() && self.parked.is_empty() {
+                        crate::bot_files::standing::ensure(&self.config, &attempt, &path)?;
+                    }
+                    checkout = checkouts::Checkout::capture(&self.config, &attempt, &path)?;
+                }
+                Ok(path)
+            });
+        let mut reg = event("prepared", aid, now);
+        if !disposable && !checkout.pending() {
+            if let Ok(cwd) = &workspace { checkouts::annotate(&self.config, &mut attempt, cwd); }
+        }
+        let extra = crate::integrations::prepare(&self.config, &attempt);
+        let tool = attempt.get("integrations").get("fixture_tool").flag();
+        let permit_tool = self.config.get("synthetic_tool_relay").flag() &&
+            self.config.get("synthetic_integrations").get("isolated").flag() &&
+            attempt.get("config").get("runtime").text() == "pi" &&
+            crate::events::voice_call(&attempt).is_empty();
+        let mut servers = services::mcp_for_run(&self.config, &attempt).get("servers").list().to_vec();
+        servers.extend_from_slice(extra.get("mcp_servers").list());
+        let mut spec = attempt.get("config").clone();
+        if !servers.is_empty() { spec.set("mcp_servers", Json::List(servers)); }
+        // A claim cannot opt its child into network service or choose
+        // another endpoint. Only the existing synthetic hub can reply.
+        spec.remove("synthetic_pi_relay");
+        spec.remove("_broken_codex");
+        let broken = self.config.get("harness_versions").get("codex").get("broken");
+        if !broken.list().is_empty() && matches!(spec.get("runtime").text(), "" | "codex") {
+            spec.set("_broken_codex", broken.clone());
+        }
+        if self.config.get("synthetic_pi_relay").flag() && spec.get("runtime").text() == "pi" &&
+            spec.get("synthetic_pi_agent").flag() && spec.get("model").text().trim().starts_with("tico-") {
+            let origin = self.config.get("url").text().trim_end_matches('/');
+            let url = format!("{origin}/v1/gateway");
+            spec.remove("synthetic_gateway_url");
+            if self.config.get("synthetic_integrations").get("isolated").flag() &&
+                extra.get("env").get("TICOAI_GATEWAY_URL").text() == url.as_str() {
+                spec.set("synthetic_pi_relay", Json::Flag(true));
+            }
+        }
+        if matches!(spec, Json::Object(_)) { attempt.set("config", spec); }
+        let logical = format!("{}|{}", attempt.get("bot").text().trim_start_matches("bot:"), crate::turn::key(&attempt));
+        let thread = if attempt.get("thread_id").text().is_empty() &&
+            !attempt.get("conversation").get("id").text().is_empty() {
+            logical.as_str()
+        } else { attempt.get("thread_id").text() };
+        let program = resume::program(&self.config, &attempt);
+        let keeper_plan = crate::accounts::activation::keeper_plan(&attempt);
+        let keep = self.config.get("keep_warm").flag() && !thread.is_empty() && program.is_some()
+            && !worktrees::notes::selected(&self.config, &attempt)
+            && !attempt.get("config").get("memory_pass").flag()
+            && (!attempt.get("_managed_plans").flag() || (plans_ok && keeper_plan.is_some()))
+            && matches!(attempt.get("browser_exit"), Json::Null)
+            && !attempt.get("integrations").get("screen").flag()
+            && !attempt.get("continuing").flag()
+            && (!attempt.get("company_skills").flag() || matches!(attempt.get("config").get("runtime").text(), "codex" | ""))
+            && crate::events::voice_call(&attempt).is_empty()
+            && !attempt.get("personal").flag() && !attempt.get("fresh_session").flag()
+            && !attempt.get("lane").text().starts_with("entity:")
+            && !attempt.has("fork_thread") && !attempt.get("make_page").has("task")
+            && !crate::turn::sessions::stateless_chat(&attempt);
+        if keep { reg.set("thread", Json::string(thread)); }
+        let keeper_thread = if self.config.get("keep_warm").flag() { thread.to_string() }
+            else { String::new() };
+        // Pi changes effort over stdin. Other launch inputs still select
+        // a fresh process, including model and synthetic grant changes.
+        let mut launch = attempt.get("config").clone();
+        if launch.get("runtime").text() == "pi" { launch.remove("reasoning_effort"); }
+        let identity = Json::List(vec![attempt.get("bot").clone(), attempt.get("profile").clone(),
+            login, program.unwrap_or(Json::Null),
+            Json::Flag(tool),
+            crate::turn::environment::projected(&attempt),
+            attempt.get("synthetic_lease").clone(),
+            Json::Text(crate::accounts::binding(&attempt)),
+            attempt.get("synthetic_subscription").get("revision").clone(),
+            keeper_plan.cloned().unwrap_or(Json::Null),
+            launch, Json::Text(crate::turn::key(&attempt)),
+            attempt.get("session_fence").clone(), attempt.get("session_epoch").clone(),
+            attempt.get("bot_session_epoch").clone(),
+            checkout.key(workspace.as_deref().unwrap_or(""))]);
+        reg.set("inputs", Json::Text(identity.stringify()));
+        // The lease is registered before local reads. Retire a changed
+        // transcript before the lifecycle offers its handle for reuse.
+        if keep {
+            let mut index = 0;
+            while index < self.parked.len() {
+                if self.parked[index].host.plan_intact() && self.parked[index].host.transcript_current() &&
+                    self.parked[index].host.quiet_child(&self.parked[index].child) { index += 1; }
+                else {
+                    let old = self.parked.remove(index);
+                    self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                    self.retiring.retire(old);
+                }
+            }
+        }
+        if !self.lifecycle.apply(&reg).get("ok").flag() { return Err("invalid lease preparation".to_string()); }
+        let mut w = Worker::new(self.flight.clone(), attempt, &self.directory, workspace.clone().unwrap_or_default(), false)?;
+        w.pushes = push_window;
+        w.checkout = checkout;
+        if plans_ok && w.material.plans.ready() { self.services.account_start(&w.attempt); }
+        w.admission.configure(&self.config, &w.attempt);
+        w.keep = keep;
+        w.keeper_thread = keeper_thread;
+        w.tool = tool && permit_tool;
+        w.watch = !disposable && self.config.get("synthetic_afterwatch").flag() && !w.attempt.get("personal").flag()
+            && !w.attempt.get("config").get("memory_pass").flag()
+            && matches!(w.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code");
+        if w.watch {
+            w.watch_note = self.watches.note(&w.bot, w.attempt.get("thread_id").text());
+        }
+        w.outbox.voice = !crate::events::voice_call(&w.attempt).is_empty();
+        w.claimed = now;
+        if w.attempt.get("start_reserved").flag() { w.admission.grant = Some(sent); }
+        if let Some(watch) = preparation {
+            if watch.released() {
+                w.admission.release();
+                w.admission.release_pending = Some(watch);
+            }
+        }
+        w.mark("claimed", now);
+        if let Some(state) = history {
+            crate::flight::record(&self.flight, &self.directory, &w.aid, state, 0);
+        }
+        if let Some((_, phase)) = fetch { w.mark(phase, now); }
+        if w.attempt.get("_payer_unavailable").flag() {
+            w.admission.yielding = true;
+            w.completion.set("outcome", Json::string("interrupted"));
+        } else if tool && !permit_tool { w.fail("Synthetic tool requires an isolated Pi fixture"); }
+        else if !plans_ok { w.fail("Invalid synthetic subscription request"); }
+        else if let Err(reason) = browser_exit { w.fail(reason); }
+        else if let Err(reason) = profile {
+            w.fail(&reason);
+            crate::providers::failure::unavailable(&w.attempt, &reason, &mut w.completion);
+        }
+        else if let Err(reason) = workspace { w.fail(&reason); }
+        if !w.completion.has("outcome") {
+            match crate::isolation::scope::Scope::parse(self.config.get("synthetic_turn_limits")) {
+                Ok(scope) => w.scope = scope,
+                Err(reason) => {
+                    let mut row = Json::new();
+                    row.set("error", Json::string(reason));
+                    if !w.outbox.append("error", &row, now.saturating_mul(1000)) {
+                        return Err("Cannot journal invalid turn limits".to_string());
+                    }
+                    w.fail(reason);
+                    w.completion.set("text", Json::string(reason));
+                    w.completion.set("retryable", Json::Flag(false));
+                }
+            }
+        }
+        self.workers.push(w);
+        Ok(())
+    }
+
+    fn receive(&mut self, r: Pending, mut reply: Reply, now: u64, origin: &Instant) -> Result<(), String> {
+        let aid = &r.aid;
+        if reply.ok() && matches!(r.purpose, "heartbeat" | "claim" | "place" | "renew")
+            && !crate::hub::wire::readable(r.purpose, &reply.body) {
+            // A malformed success cannot grant a place, extend a lease or
+            // establish idle. Keep it distinct from validation rollback (422).
+            reply.status = 400;
+            reply.body = Json::new();
+        }
+        let body = &reply.body;
+        if !reply.ok() && !matches!(r.purpose, "faults" | "inputs" | "goal_step") {
+            self.faults.failed(r.purpose, reply.status);
+        }
+        match r.purpose {
+            "faults" => {}
+            "heartbeat" if reply.ok() => {
+                self.reports.accept(now);
+                self.negotiation.accepted(body);
+                let mut grants = Json::new();
+                for key in ["voice_inputs_v1", "relay_hints_v1"] {
+                    let sent = self.negotiation.body.get("capabilities").list().iter().any(|v| v.text() == key);
+                    grants.set(key, Json::Flag(sent && (!body.has(key) || body.get(key).flag())));
+                }
+                self.events.accepted(&grants);
+                services::publish(&mut self.published, &self.page);
+                if self.page.get("more").flag() && !self.page.get("agent_instructions").fields().is_empty() {
+                    self.beat = now;
+                }
+                crate::flight::record(&self.flight, &self.directory, "", "heartbeat", now - r.sent);
+                let mut tick = body.clone();
+                tick.set("op", Json::string("heartbeat"));
+                // Restart is a one-way request. Only a fixture with a
+                // replacement process owner may accept it. A later false
+                // response cannot cancel the original request.
+                tick.remove("restart");
+                if body.get("restart").flag() && self.config.get("synthetic_restart").flag() &&
+                    self.restart_since.text().is_empty() {
+                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| "restart timestamp unavailable".to_string())?;
+                    self.restart_since = crate::providers::utc_date(&Json::uint(epoch.as_secs()));
+                    tick.set("restart", Json::Flag(true));
+                    self.services.close(true);
+                    self.beat = now;
+                }
+                tick.set("sent_ms", Json::uint(r.sent));
+                tick.set("job_hold", Json::Flag(self.services.holds_restart()));
+                tick.set("at_ms", Json::uint(now));
+                let machine = self.config.get("capacity").number();
+                tick.set("capacity", Json::uint(crate::cli::sizing::limit(body, machine)));
+                self.places = body.get("start_places").flag();
+                tick.set("start_places", Json::Flag(self.places));
+                self.events.after_preparation(self.negotiation.body.get("readiness").get("bots"));
+                self.health.enabled = body.get("performance").flag();
+                if body.has("features") { self.config.set("features", body.get("features").clone()); }
+                self.lifecycle.apply(&tick);
+                self.services.listed(body);
+                self.services.exits.heartbeat(body, r.sent);
+                self.worktree_maintenance.accept(&self.config, body);
+                self.ready = true;
+            }
+            "heartbeat" => {
+                self.empty_claim = false;
+                let detail = crate::hub::wire::detail(reply.status, body);
+                if !self.stopping && self.negotiation.retry(reply.status, &detail, now, &mut self.page) {
+                    self.post_heartbeat(now);
+                } else { self.beat = now + 1000; }
+            }
+            "assignments" if reply.ok() && matches!(body, Json::List(_)) => {
+                self.assignments = body.clone();
+                // Only a fresh answer can authorize local cleanup. Cached
+                // heartbeat samples cannot renew that permission.
+                self.worktree_maintenance.assigned(&self.config, &self.assignments, now);
+                self.assignment_wait = 1000;
+                if !self.stopping { self.heartbeat(now, false); }
+            }
+            "assignments" => {
+                self.sync_due = true;
+                self.worktree_maintenance.assigned(&self.config, &Json::Null, now);
+                // The first successful read establishes which bots exist.
+                // A transient failure must not look like an empty assignment.
+                self.empty_claim = false;
+                self.beat = now.saturating_add(self.assignment_wait);
+                self.assignment_wait = (self.assignment_wait * 2).min(10_000);
+            }
+            "claim" => {
+                self.empty_claim = false;
+                self.next_claim = now + self.wait;
+                if reply.retry() { return Ok(()); }
+                let original = self.claim.take();
+                let replay = original.as_ref().is_some_and(|c| c.since != r.sent);
+                let freed = original.as_ref().is_some_and(|c| c.freed);
+                if reply.status == 422 && original.is_some_and(|c| c.lanes) {
+                    if crate::hub::wire::detail(reply.status, body).contains("start_places") {
+                        self.places = false;
+                        self.lifecycle.apply(&event("rollback_places", "", now));
+                        self.legacy_once = true;
+                    } else { self.lanes_after = now.saturating_add(600_000); }
+                    self.next_claim = now;
+                } else if reply.ok() {
+                    let mut burst = event("burst", "", now);
+                    burst.set("burst_lease", body.get("burst_lease").clone());
+                    burst.set("sent_ms", Json::uint(r.sent));
+                    self.lifecycle.apply(&burst);
+                    if matches!(body.get("attempt"), Json::Object(_)) {
+                        self.admit(body.get("attempt").clone(), now, replay, r.sent)?;
+                        self.wait = crate::lifecycle::claim_wait(self.wait, true);
+                        self.next_claim = now;
+                    } else if freed {
+                        // The empty answer only covers lanes in the original
+                        // request. Rebuild it once without entering idle backoff.
+                        self.next_claim = now;
+                    } else {
+                        self.empty_claim = true;
+                        self.wait = crate::lifecycle::claim_wait(self.wait, false);
+                        self.next_claim = now.saturating_add(self.events.empty_claim(now, self.wait));
+                    }
+                }
+            }
+            "renew" => {
+                let mut renewal = event("renew", aid, now);
+                renewal.set("sent_ms", Json::uint(r.sent));
+                renewal.set("status", Json::uint(reply.status));
+                for key in ["stop", "stop_reason", "lease_seconds"] {
+                    if body.has(key) { renewal.set(key, body.get(key).clone()); }
+                }
+                self.lifecycle.apply(&renewal);
+            }
+            _ => {
+                let Some(w) = self.workers.iter_mut().find(|w| w.aid == *aid && !w.sealed) else { return Ok(()) };
+                if r.purpose == "started" && !reply.ok() && !reply.retry() {
+                    self.lifecycle.apply(&event("start_rejected", aid, now));
+                }
+                match r.purpose {
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "payer_wait" => {
+                        w.admission.returned = true;
+                        w.interrupt(now);
+                    }
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "burst_draining" => {
+                        self.lifecycle.apply(&event("refused_burst_start", aid, now));
+                    }
+                    "inputs" | "goal_step" => {
+                        if !reply.ok() && body.get("error").get("code").text() == "stale_lease" {
+                            self.lifecycle.apply(&event("stale_lease", aid, now));
+                            w.reads.settled(now, false);
+                            return Ok(());
+                        }
+                        let current = self.lifecycle.observe_attempt(aid, now);
+                        if reply.ok() && r.purpose == "inputs" {
+                            // The hub already handed these over. Even if a stop
+                            // won the race, carry their ids to the result.
+                            w.buffer_inputs(body);
+                        } else if crate::lifecycle::can_control(current.lost, current.stopped,
+                            self.stopping, current.draining) && !w.interrupted {
+                            if !reply.ok() {
+                                if !reply.retry() && !w.completion.has("outcome") {
+                                    w.fail(if r.purpose == "inputs" { "turn inputs unavailable" }
+                                        else { "goal revision unavailable" });
+                                }
+                            } else if !w.completion.has("outcome") && w.same_goal(body, now) && w.host.supports_steer() {
+                                let call = self.hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
+                                schedule(&mut self.requests, "inputs", aid, call, now);
+                                return Ok(());
+                            }
+                        }
+                        w.reads.settled(now, !reply.ok());
+                    }
+                    "place" if reply.ok() && body.get("reserved").flag() && !body.get("stop").flag() => {
+                        w.admission.reserved(r.sent);
+                        w.next_start = now;
+                    }
+                    "place" | "waiting" | "waiting_legacy" if body.get("stop").flag() => {
+                        w.admission.release();
+                        w.interrupt(now);
+                    }
+                    "place" if reply.ok() || reply.retry() => w.admission.release(),
+                    "waiting" if reply.status == 422 => {
+                        let call = self.hub.send(&format!("attempts/{aid}/start-place"), "",
+                            r#"{"waiting":"pre-start requirements"}"#);
+                        schedule(&mut self.requests, "waiting_legacy", aid, call, now);
+                    }
+                    "waiting" | "waiting_legacy" if !reply.ok() && !reply.retry() => w.fail("hub refused wait"),
+                    "started" if !reply.ok() && body.get("error").get("code").text() == "start_wait" => {
+                        match w.admission.refused(now) {
+                            Some(due) => w.next_start = due,
+                            None => {
+                                w.interrupted = true;
+                                w.fail("start refused after five attempts");
+                            }
+                        }
+                    }
+                    "started" if reply.ok() => {
+                        let state = self.lifecycle.apply(&event("acknowledged", aid, now));
+                        if !state.get("ok").flag() || state.get("stopped").flag() {
+                            w.interrupt(now);
+                        } else {
+                            let handle = state.get("handle").number();
+                            let parked = self.parked.iter().position(|p| p.handle == handle);
+                            let result = if w.prepared_handle.is_some_and(|picked| picked != handle || parked.is_none()) {
+                                Err("Prepared provider exited during start. Held for review".to_string())
+                            } else if let Some(index) = parked {
+                                w.resume(self.parked.remove(index), &mut self.retiring, now)
+                            } else { w.start(now) };
+                            if let Err(reason) = result { w.fail(&reason); }
+                        }
+                    }
+                    "started" if reply.retry() => {
+                        // A slow response or local preparation can exhaust
+                        // the dispatch timer. Pace retries from observation.
+                        w.next_start = (origin.elapsed().as_millis() as u64).saturating_add(1000);
+                    }
+                    "started" | "place" if !reply.retry() && !reply.ok() => w.fail("hub refused start"),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, now: u64, origin: &Instant) -> Result<(), String> {
+        if !self.stopping {
+            for aid in self.watches.tick(&self.hub, now)? {
+                if let Some(item) = self.parked.iter_mut().find(|p| p.owner == aid) {
+                    item.parked_frame("unheard", None, now, &mut self.watches)?;
+                }
+            }
+        }
+        self.diagnostics.poll(&self.hub, &self.directory, now,
+            self.config.get("features").get("run_diagnostics").flag());
+        let mut i = 0;
+        while i < self.requests.len() {
+            if let Some(reply) = self.requests[i].call.poll() {
+                let req = self.requests.remove(i);
+                self.receive(req, reply, now, origin)?;
+            } else { i += 1; }
+        }
+        if !self.stopping {
+            if self.lifecycle.poll_update(&self.hub, now) { self.beat = now; }
+            self.events.poll(now);
+            // Invalidate the local sweep before it can act, even when an
+            // assignment wake is queued behind another maintenance request.
+            let current = crate::lifecycle::keep_sweep(self.sync_due, self.has("assignments", ""),
+                self.events.assignment_pending(), self.config.get("synthetic_events").flag() && !self.events.live());
+            self.worktree_maintenance.guard_assignments(!current);
+            self.services.harness_hint(self.events.live(), self.events.wants("config", None));
+            if self.config.has("harness_versions") {
+                let mut active = Vec::new();
+                for w in &self.workers {
+                    for attempt in std::iter::once(&w.attempt).chain(w.fallback.iter()) {
+                        let runtime = match attempt.get("config").get("runtime").text() {
+                            "claude-code" | "claude_code" => "claude",
+                            "agy" => "antigravity",
+                            name => name,
+                        };
+                        if !active.iter().any(|r| r == runtime) { active.push(runtime.to_string()); }
+                    }
+                }
+                self.services.harness_activity(self.events.take("harness"), self.claim.is_some(), &active, now);
+            }
+            self.services.screen_wake(self.events.take("screen"), self.events.screen_pushed());
+            if self.services.readiness_changed() { self.beat = now; }
+            for key in ["logins", "refresh", "claude_logins", "keys"] {
+                if self.events.take(key) { self.services.account_hint(key); }
+            }
+            self.services.pushed(self.events.pushed());
+            if self.parked.is_empty() && self.claim.is_none() {
+                self.worktree_maintenance.disk_budget(self.disk_maintenance.session_budget(&self.config));
+                if !self.workers.iter().any(|w| w.checkout.pending()) &&
+                    self.worktree_maintenance.due(&self.config, now, self.workers.is_empty()) {
+                    let active: Vec<(&Json, &str)> = self.workers.iter()
+                        .map(|w| (&w.attempt, w.cwd.as_str())).collect();
+                    if self.worktree_maintenance.tick(&self.config, &self.hub, now, &active) {
+                        self.beat = now;
+                    }
+                    if let Some((count, bytes)) = self.worktree_maintenance.take_idle_tally() {
+                        if self.disk_maintenance.sessions(count, bytes) { self.beat = now; }
+                    }
+                }
+                if self.workers.is_empty() && self.disk_maintenance.tick(&self.config, now) {
+                    self.worktree_maintenance.expedite(self.disk_maintenance.urgent(&self.config));
+                    self.beat = now;
+                }
+            }
+            if self.workers.is_empty() && self.parked.is_empty() && self.claim.is_none() &&
+                self.repositories.tick(&mut self.config, &self.hub, now) {
+                self.beat = now;
+            }
+            if matches!(self.assignments, Json::List(_)) &&
+                self.workers.is_empty() && self.parked.is_empty() && !self.retiring.pending() && self.claim.is_none() &&
+                self.services.refresh(&mut self.config, &self.assignments, now) {
+                self.beat = now;
+            }
+            // An outstanding claim can still return empty. Consume any wake
+            // only once that response can no longer overwrite the deadline.
+            if self.claim.is_none() && self.events.take("claim") { self.next_claim = now; }
+            if !self.has("heartbeat", "") && !self.has("assignments", "") {
+                if self.events.wants("sync", Some(15_000)) {
+                    self.sync_due = true;
+                    self.beat = now;
+                }
+                if self.events.wants("heartbeat", None) { self.beat = now; }
+            }
+            if self.events.take("importers") { self.services.hint(); }
+            self.services.relays(self.events.relays());
+        }
+        if !self.stopping && self.ready && self.events.live() && now < self.beat &&
+            now >= self.reports.sample_at && !self.has("heartbeat", "") && !self.has("assignments", "") &&
+            !self.has("faults", "") && matches!(self.assignments, Json::List(_)) {
+            self.heartbeat(now, true);
+        }
+        if !self.stopping && now >= self.beat && !self.has("heartbeat", "") &&
+            !self.has("assignments", "") && !self.has("faults", "") {
+            // Report surviving locations before another maintenance pass can
+            // encounter the same error. Keep active leases moving during I/O.
+            if let Some(payload) = self.faults.drain(&self.directory, now) {
+                let call = self.hub.send("runners/errors", "", &payload);
+                schedule(&mut self.requests, "faults", "", call, now);
+            } else if !self.sync_due && matches!(self.assignments, Json::List(_)) {
+                self.heartbeat(now, false);
+            } else {
+                self.sync_due = false;
+                let call = self.hub.send("runners/assignments", "", "");
+                schedule(&mut self.requests, "assignments", "", call, now);
+            }
+        }
+        if self.stopping {
+            self.services.drain_inbox(&self.config, &self.hub, now);
+        } else if matches!(self.assignments, Json::List(_)) {
+            self.services.tick(&self.config, &self.assignments, &self.hub, now);
+        }
+        let mut check = event("check", "", now);
+        check.set("job_hold", Json::Flag(self.services.holds_restart()));
+        check.set("processes", Json::uint(self.live.saturating_sub(self.services.resident() + self.parked.len() as u64)));
+        check.set("usage_reader", Json::Flag(self.usage_reader));
+        check.set("pending_claim", Json::Flag(self.claim.is_some()));
+        check.set("first_delivery", Json::Flag(self.workers.iter().any(|w| w.sealed && w.outbox.hold_update())));
+        let state = self.lifecycle.apply(&check);
+        // Report the sorted attempt owners of active background sessions.
+        // A change, including a successful end_kept, needs a fresh heartbeat.
+        let owners: Vec<Json> = state.get("working").list().iter().filter(|id| safe(id.text())).take(256).cloned().collect();
+        if self.working.len() != owners.len() ||
+            self.working.iter().enumerate().any(|(i, prior)| prior.text() != owners[i].text()) {
+            self.working = owners;
+            self.beat = now;
+        }
+        self.services.account_keepers(state.get("parked"));
+        let mut index = 0;
+        while index < self.parked.len() {
+            let handle = self.parked[index].handle;
+            if state.get("parked").list().iter().any(|s| s.get("handle").number() == handle) {
+                index += 1;
+            } else {
+                self.retiring.retire(self.parked.remove(index));
+            }
+        }
+        let holds = self.services.close(self.stopping || state.get("draining").flag() ||
+            !self.restart_since.text().is_empty());
+        if state.get("restart_ready").flag() && !self.stopping && !holds {
+            self.stopping = true;
+            self.services.shutdown();
+        }
+        // A successful empty response starts the interval. A fresh poll can
+        // overlap the interval, but sleep must wait for its response. Failed
+        // claims (including ambiguous reservations) reset the interval.
+        let busy = self.stopping || state.get("draining").flag() || !self.empty_claim ||
+            !self.workers.is_empty() || self.watches.watching() || self.services.busy() || holds;
+        let settling = self.claim.is_some() || self.has("heartbeat", "") ||
+            self.has("assignments", "") || self.repositories.pending() || self.worktree_maintenance.pending();
+        if self.idle.due(now, busy, settling) {
+            self.slept = true;
+            self.stopping = true;
+            self.lifecycle.apply(&event("shutdown", "", now));
+            self.services.shutdown();
+            for p in self.parked.drain(..) { self.retiring.retire(p); }
+        }
+        for a in state.get("renew_due").list() {
+            let aid = a.text();
+            if !self.has("renew", aid) {
+                let call = self.hub.send(&format!("attempts/{aid}/renew"), "", "{}");
+                schedule(&mut self.requests, "renew", aid, call, now);
+            }
+        }
+        self.load.turns = self.workers.iter().filter(|w| w.outbox.active(now * 1000)).count() as u64;
+        let active = self.workers.iter().filter(|w| !w.sealed).count() as u64;
+        if !self.stopping { self.health.tick(&self.config, &self.hub, now, active); }
+        let snapshot = self.health.snapshot(self.config.get("features").get("load_snapshot").flag(), active);
+        let mut places = self.workers.iter().filter(|w| !w.sealed && (w.started || w.admission.local)).count() as u64;
+        let mut login_busy = self.workers.iter_mut().any(|w|
+            w.admission.owns_login(now, w.started, w.exited, w.sealed || w.interrupted || w.fallback.is_some()));
+        let blocked = checkouts::blocked(&self.workers, &self.config);
+        for (slot, w) in self.workers.iter_mut().enumerate() {
+            let memory = w.attempt.get("config").get("memory_pass").flag() &&
+                worktrees::memory::active(&self.config, &w.bot, &w.aid, &w.cwd);
+            if !w.sealed {
+                if w.started && !w.admission.extended_drain && (w.voice.enabled() || !w.can_continue()) {
+                    self.lifecycle.apply(&event("cannot_resume", &w.aid, now));
+                    w.admission.extended_drain = true;
+                }
+                let s = self.lifecycle.observe_attempt(&w.aid, now);
+                let release = s.lost || s.stopped ||
+                    !s.return_reason.is_empty() || self.stopping || w.interrupted;
+                if !w.outbox.settle_drain(now * 1000, release) {
+                    return Err("cannot persist provider output".to_string());
+                }
+                let mut starting = self.requests.iter().any(|r| r.purpose == "started" && r.aid == w.aid);
+                if let Some(watch) = &w.admission.release_pending {
+                    let Some(outcome) = watch.poll() else { continue };
+                    w.admission.release_pending = None;
+                    match outcome {
+                        Ok(true) => w.interrupt(now),
+                        Ok(false) => {}
+                        Err(reason) => w.fail(&reason),
+                    }
+                }
+                if !w.interrupted && !w.completion.has("outcome") && !s.stopped &&
+                    crate::lifecycle::expired_before_start(now, s.deadline_ms,
+                        w.started, starting || w.admission.unconfirmed()) {
+                    w.fail("Lease expired before the turn started");
+                }
+                // Resolve an ambiguous in-flight key even when a drain closes
+                // admission. Never create a fresh start during a drain.
+                if !w.started && !w.interrupted && !w.completion.has("outcome") && !starting &&
+                    w.admission.unconfirmed() && s.return_reason.is_empty() &&
+                    (self.stopping || state.get("draining").flag()) &&
+                    !s.lost && !s.stopped &&
+                    now < s.deadline_ms {
+                    if now >= w.next_start {
+                        w.admission.send(&w.aid, &self.hub, &mut self.requests, now);
+                        w.next_start = now.saturating_add(1000);
+                    }
+                    starting = true;
+                }
+                if !s.return_reason.is_empty() && !w.interrupted &&
+                    !s.lost && !s.stopped {
+                    // At a drain deadline, cancel unanswered polls. Already
+                    // received messages and pending receipts still settle
+                    // through Inputs, including reads during interruption.
+                    if s.return_reason == "capped" && w.reads.pending {
+                        self.requests.retain(|r| r.aid != w.aid || !matches!(r.purpose, "inputs" | "goal_step"));
+                        w.reads.settled(now, false);
+                    }
+                    w.hand_back(now, !w.started)?;
+                }
+                if s.stopped || !s.return_reason.is_empty() ||
+                    ((self.stopping || state.get("draining").flag()) && !w.started && !starting) {
+                    if !w.completion.has("outcome") || (s.stopped && w.recovery.restarting) {
+                        let why = s.stop_reason.as_str();
+                        if w.started && !w.interrupted && !s.lost && !why.is_empty() {
+                            let mut note = Json::new();
+                            note.set("end_reason", Json::string(why));
+                            if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot record stop reason".to_string());
+                            }
+                        }
+                        w.interrupt(now);
+                    }
+                }
+                if w.interrupted && now >= w.stopping && !w.completion.has("outcome") { w.fail("interrupted"); }
+                if (w.started || w.host.prestart()) && !w.completion.has("outcome") {
+                    if let Err(reason) = w.tick(now) { w.fail(&reason); }
+                }
+                let permitted = crate::lifecycle::can_control(s.lost, s.stopped,
+                    self.stopping, state.get("draining").flag());
+                if permitted && w.watch && w.started && !w.exited && !w.interrupted &&
+                    !w.completion.has("outcome") && !w.reads.pending {
+                    if let Some(transfer) = crate::providers::transfer_ready(&w.host) {
+                        self.watches.keep(&w.aid, &w.bot, w.host.session_id(), &transfer, now)?;
+                        w.transferred(now)?;
+                    }
+                }
+                if permitted && !w.interrupted && !w.completion.has("outcome") && w.checkout.pending() {
+                    checkouts::progress(w, &self.config, &self.hub, &mut self.requests, now,
+                        blocked.get(slot).copied().unwrap_or(false))?;
+                    // Recheck cancellation and the lease after synchronous Git.
+                    continue;
+                }
+                let serve = permitted && w.started && !release && !w.completion.has("outcome") &&
+                    w.fallback.is_none() && now < s.deadline_ms;
+                if w.started { w.material.model.serve(&self.hub, serve); }
+                w.host.poll_gateway(if serve { Some(&self.hub) } else { None });
+                if w.recovery.ready {
+                    if permitted && !w.interrupted {
+                        if let Err(reason) = w.resume_prompt(now) { w.fail(&reason); }
+                    } else { w.interrupt(now); }
+                }
+                w.drive_busy(now, permitted);
+                let prepared = s.prepared_handle;
+                // A cold launch can allocate its child before start ACK.
+                // Retire an incompatible keeper first, then recheck every
+                // poll so stops added while waiting also hold the launch.
+                if permitted && !w.started && !w.interrupted && !w.completion.has("outcome") &&
+                    !blocked.get(slot).copied().unwrap_or(false) && !w.keeper_thread.is_empty() {
+                    if let Some(i) = self.parked.iter().position(|p|
+                        p.thread == w.keeper_thread && p.handle != prepared) {
+                        let old = self.parked.remove(i);
+                        self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                        self.retiring.retire(old);
+                    }
+                }
+                let allocated = self.parked.iter().find(|p| p.handle == prepared);
+                let held = self.health.held.filter(|_| admission::fresh_allocation(
+                    w.started, w.host.allocated(), allocated.is_some(), w.admission.unconfirmed()));
+                if held.is_none() && !w.started && permitted && !w.interrupted && !w.completion.has("outcome") {
+                    if !w.material.plans.ready() {
+                        match w.material.plans.poll(&mut w.attempt, &self.hub, &mut self.services, now) {
+                            Ok(true) => w.admission.configure(&self.config, &w.attempt),
+                            Ok(false) => {}
+                            Err(reason) => w.fail(reason),
+                        }
+                    }
+                    if w.material.plans.ready() { w.poll_material(&self.hub, now, &self.services.exits); }
+                }
+                let call_id = crate::events::voice_call(&w.attempt);
+                let wake = self.events.inputs(&w.aid, &w.bot, call_id, now);
+                let interval = self.events.interval(&w.aid, call_id);
+                if w.voice.enabled() && w.started {
+                    w.poll_voice(now, &self.hub, permitted && !w.interrupted, wake, interval);
+                } else if !w.voice.enabled() {
+                    w.reads.notice |= wake;
+                    w.poll_goal(now, &self.hub, permitted && !w.interrupted);
+                }
+                let ending_read = w.reads.pending && (w.fallback.is_some() || w.completion.has("outcome")) &&
+                    ((permitted && !w.interrupted) ||
+                     self.requests.iter().any(|r| r.purpose == "inputs" && r.aid == w.aid));
+                // A local cutoff closes steering. A read receipt for input
+                // already delivered still belongs to the current lease.
+                let receipts = crate::lifecycle::can_receipt(s.lost, s.stopped);
+                let input_pending = ending_read || w.settle_inputs(now, &self.hub, permitted, receipts);
+                let thread_pending = w.poll_thread(&self.hub, permitted && !w.interrupted, now);
+                if input_pending || (thread_pending && (w.fallback.is_some() || w.completion.has("outcome"))) {
+                    // Continue lease and upload work until control delivery settles.
+                } else if w.fallback.is_some() && permitted && !w.interrupted {
+                    // A fallback retains the acknowledged server place. Only
+                    // local pressure can delay a new allocation at this point.
+                    if !w.exited || self.health.held.is_none() {
+                        let ready = if w.exited && !w.recovery.restarting {
+                            if let Some(next) = &mut w.fallback {
+                                w.material.plans.poll(next, &self.hub, &mut self.services, now)
+                            } else { Ok(false) }
+                        } else { Ok(true) };
+                        match ready {
+                            Ok(true) => {
+                                if let Err(reason) = w.switch_provider(now) { w.fail(&reason); }
+                            }
+                            Ok(false) => {}
+                            Err(reason) => {
+                                w.fail(reason);
+                                w.completion.set("limited", Json::Flag(true));
+                            }
+                        }
+                    }
+                } else if (memory || (w.watch && !w.keep) || worktrees::notes::selected(&self.config, &w.attempt)) &&
+                    w.completion.has("outcome") && !w.exited {
+                    // Keep renewing while the provider releases its private checkout.
+                    if w.owns_codex() {
+                        w.reap_codex(now)?;
+                    } else if w.stopping == 0 {
+                        w.close()?;
+                        w.stopping = now.saturating_add(2000);
+                    } else if now >= w.stopping {
+                        w.kill();
+                        w.stopping = now.saturating_add(2000);
+                    }
+                } else if w.completion.has("outcome") {
+                    let grant = self.lifecycle.desired_features().unwrap_or(self.config.get("features"))
+                        .get("run_pushes").flag();
+                    let count_pushes = w.pushes.eligible(grant, &w.attempt,
+                        permitted && w.started && !w.voice.enabled());
+                    if count_pushes && w.pushes.pending(&self.hub, now) {
+                        w.upload(&self.hub, &mut self.load, now * 1000);
+                        if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+                        continue;
+                    }
+                    if w.watch && w.exited && w.started && !w.admission.returned {
+                        let receipt = crate::afterwatch::sweep_report(&w.directory, &w.aid);
+                        if receipt.is_none() && now < w.sweep_deadline { continue; }
+                        let note = receipt.unwrap_or_else(||
+                            crate::isolation::sweep::diagnostic(&[], w.sweep_deadline != 0));
+                        if note.has("text") && !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                            return Err("cannot journal process cleanup".to_string());
+                        }
+                        w.sweep_deadline = 0;
+                    }
+                    let clearing = w.cleanup.begun(&w.child);
+                    if !clearing || memory || (w.watch && !w.keep) || worktrees::notes::selected(&self.config, &w.attempt) {
+                        if permitted { w.settle_model_exit(now)?; }
+                        if w.auth_refused && permitted && !w.interrupted &&
+                            w.completion.get("outcome").text() == "failed" {
+                            if let Some(summary) = self.services.refused(&w.attempt, now) {
+                                w.completion.set("auth_rejected", summary);
+                            }
+                        }
+                        crate::repositories::burst::finish(&self.config, &w.attempt, &w.cwd, w.started,
+                            permitted && !w.interrupted, &mut w.completion);
+                    }
+                    let outcome = w.completion.get("outcome").text();
+                    let settled_stop = s.stopped && w.interrupted && w.started &&
+                        outcome == "interrupted" && s.return_reason.is_empty() &&
+                        !w.completion.has("fallback") && !w.attempt.get("fallback_side").flag() &&
+                        !crate::turn::sessions::side(&w.attempt) &&
+                        crate::lifecycle::stop_window(now, s.deadline_ms, w.stopping,
+                            w.host.settled_codex_stop(), s.lost);
+                    let park = !clearing && w.keep && w.host.parkable() && !w.voice.enabled() && !w.exited && !s.lost &&
+                        !self.stopping && !state.get("draining").flag() &&
+                        (settled_stop || (!s.stopped && outcome == "completed")) &&
+                        w.host.quiet_child(&w.child);
+                    if !park && !s.lost && w.owns_codex() && w.reap_codex(now)? {
+                        // Keep streaming journaled output while cleanup owns
+                        // the child. The independent lease stays active.
+                        w.upload(&self.hub, &mut self.load, now * 1000);
+                        if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+                        continue;
+                    }
+                    if let Some(data) = &snapshot { w.completion.set("load_snapshot", data.clone()); }
+                    self.services.usage(&mut w.windows, now);
+                    self.services.limits(&w.attempt, &mut w.completion, now);
+                    crate::providers::codex_reset::apply(&self.config, &w.attempt, &mut w.completion,
+                        w.recovery.failed_ms, now);
+                    if park && !settled_stop && self.config.get("synthetic_afterwatch").flag() && !w.completion.has("fallback") &&
+                        !w.attempt.get("fallback_side").flag() && !crate::turn::sessions::side(&w.attempt) {
+                        w.host.allow_late(self.config.get("synthetic_watch_grants"));
+                    }
+                    if memory {
+                        let owned = w.checkout.owns_copy(&w.cwd);
+                        if let Some(text) = worktrees::memory::settle(&self.config, &w.bot, &w.aid, owned) {
+                            let mut note = Json::new();
+                            note.set("text", Json::Text(text));
+                            if !w.admission.returned && !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot journal memory checkout disposition".to_string());
+                            }
+                        }
+                    }
+                    if permitted && w.started && !w.interrupted && w.completion.get("outcome").text() == "completed" &&
+                        !w.completion.has("fallback") && worktrees::notes::selected(&self.config, &w.attempt) {
+                        let warning = if w.checkout.verify(&w.cwd).is_err() ||
+                            worktrees::notes::save(&self.config, &w.attempt, &w.cwd).is_err() {
+                            "Local notes could not be committed. Review the generated checkout."
+                        } else if worktrees::notes::publish(&self.config, &w.attempt, &w.cwd).is_err() {
+                            "Local notes were committed but not published. Review the generated checkout."
+                        } else {
+                            self.services.published(&mut self.config, &w.attempt, &w.cwd, now);
+                            ""
+                        };
+                        if !warning.is_empty() {
+                            let mut note = Json::new();
+                            note.set("text", Json::string(warning));
+                            if !w.outbox.append("diagnostic", &note, now.saturating_mul(1000)) {
+                                return Err("cannot journal the local notes warning".to_string());
+                            }
+                        }
+                    }
+                    if count_pushes {
+                        w.pushes.record(&self.config, &w.attempt, &w.bot, &mut w.completion);
+                    }
+                    let mut finished = w.finish(now, park, &mut self.lifecycle)?;
+                    let busy = park && w.host.background(now);
+                    if busy { finished.set("background", Json::Flag(true)); }
+                    finished.set("delivery_pending", Json::Flag(!w.outbox.closed()));
+                    w.stream.submit(&self.hub, &w.aid, s.lost || w.admission.returned);
+                    if !memory && w.completion.get("outcome").text() == "completed" && !w.lane.starts_with("entity:") &&
+                        !matches!(w.attempt.get("make_page").get("task"), Json::Object(_)) {
+                        self.services.completed(&self.config, &w.attempt, &w.cwd)?;
+                    }
+                    if w.started { self.services.after_usage(&self.config, &w.attempt, now); }
+                    let settled = self.lifecycle.apply(&finished);
+                    let retire = settled.get("lost").flag() || (settled.get("stopped").flag() && !settled_stop);
+                    self.services.account_end(&w.aid, park && !retire, now);
+                    if park {
+                        let kept = Parked {
+                            thread: w.keeper_thread.clone(),
+                            scope: std::mem::take(&mut w.scope),
+                            handle: s.handle, owner: w.aid.clone(), busy,
+                            child: std::mem::take(&mut w.child),
+                            host: std::mem::replace(&mut w.host, crate::providers::Host::new()),
+                        };
+                        w.exited = true;
+                        if retire {
+                            self.lifecycle.apply(&event("end_ran", &w.aid, now));
+                            self.retiring.retire(kept);
+                        } else {
+                            self.parked.push(kept);
+                        }
+                    }
+                    self.next_claim = now;
+                } else if permitted && !w.interrupted && (blocked.get(slot).copied().unwrap_or(false) ||
+                    (!w.started && self.retiring.waiting(&w.keeper_thread))) {
+                    checkouts::wait(w, &self.hub, &mut self.requests, now);
+                } else if permitted && !w.interrupted && !w.waiting_capacity() && now > w.claimed {
+                    if !w.started && !w.recovery.probed {
+                        w.recovery.probed = !self.services.claude_pending(&mut self.config, &self.assignments,
+                            &mut w.attempt, now.saturating_sub(w.claimed));
+                    }
+                    let room = admission::room(places, state.get("capacity").number(),
+                        state.get("routine_limit").number(), admission::person(w.attempt.get("message")));
+                    let occupied = w.started || w.admission.local;
+                    if (w.started || w.recovery.probed) &&
+                        (occupied || !w.attempt.has("start_reservation_seconds") || held.is_some() || room) {
+                        let idle = if self.users.full() {
+                            self.parked.iter().find(|p| !p.busy && p.host.idle_pi() && !self.lifecycle.preparing(p.handle))
+                        } else { None };
+                        drive(w, &self.hub, &mut self.requests, now, interval, allocated, held, &snapshot,
+                            &mut login_busy, &mut self.users, idle);
+                        if let Some(i) = self.parked.iter().position(|p| self.users.retiring(&p.child)) {
+                            let old = self.parked.remove(i);
+                            self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                            self.retiring.retire(old);
+                        }
+                        if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
+                            self.lifecycle.apply(&event("start_sent", &w.aid, now));
+                        }
+                        if !occupied && w.admission.local { places = admission::enter(places); }
+                        if occupied && !w.started && !w.admission.local { places = admission::leave(places); }
+                    }
+                }
+            }
+            if w.sealed && !w.exited && now >= w.stopping { w.kill(); w.stopping = now + 2000; }
+            if w.sealed && w.exited { self.users.release(&w.child); }
+            let pending = w.sealed && !w.outbox.closed();
+            self.services.usage(&mut w.windows, now);
+            w.upload(&self.hub, &mut self.load, now * 1000);
+            if pending && w.outbox.closed() {
+                self.lifecycle.apply(&event("delivered", &w.aid, now));
+            }
+            if w.outbox.failed() { return Err("cannot persist delivery state".to_string()); }
+            if w.exited && w.outbox.closed() && w.lane.starts_with("entity:") &&
+                w.cwd == format!("{}/tmp/relationship-runs/{}", self.directory, w.aid) {
+                worktrees::relationship::clear(&self.directory, &w.aid)?;
+            }
+            if !memory && w.exited && w.outbox.closed() && w.checkout.owns_copy(&w.cwd) {
+                let room = worktrees::room(&w.attempt);
+                if crate::services::pending_under(&self.config, &w.cwd) {
+                    self.services.defer_personal(&w.cwd, &w.bot, room, &w.aid);
+                } else {
+                    worktrees::clear_personal(&self.config, &w.bot, room, &w.aid)?;
+                }
+            }
+        }
+        let before = self.workers.len();
+        for w in &mut self.workers {
+            if w.exited && w.outbox.closed() {
+                self.events.forget(&w.aid);
+                w.mark("complete", now);
+            }
+        }
+        self.workers.retain(|w| !w.exited || !w.outbox.closed());
+        if self.workers.len() < before {
+            if let Some(claim) = &mut self.claim { claim.freed = true; }
+            else { self.next_claim = now; }
+        }
+        self.finished += (before - self.workers.len()) as u64;
+        self.claim(now, state.get("blocked").flag())?;
+        Ok(())
+    }
+
+    fn poll(&mut self, origin: &Instant) -> Result<(), String> {
+        let inflight = !self.requests.is_empty()
+            || self.workers.iter().any(|w| w.upload.is_some() || w.stream.has_pending()
+                || w.goal.has_pending() || w.inputs.has_pending()
+                || w.threads.has_pending() || w.material.has_pending()
+                || w.admission.release_pending.is_some());
+        let ms = if self.requests.is_empty() && self.workers.is_empty() {
+            100
+        } else if inflight {
+            1
+        } else if self.workers.iter().any(|w| !w.started || w.sealed || w.interrupted
+            || w.completion.has("outcome") || w.fallback.is_some()
+            || w.checkout.pending() || w.outbox.has_urgent_or_first()) {
+            2
+        } else {
+            10
+        };
+        // A reused process can have many prior lines before a new turn's first text.
+        let coalesce = ms == 10 && self.workers.len() >= 2 &&
+            self.workers.iter().all(|w| w.outbox.shown() && !w.outbox.voice);
+        let mut poll = process::poll_streams(ms, coalesce)?;
+        let now = origin.elapsed().as_millis() as u64;
+        self.live = poll.get("live").number();
+        self.usage_reader = poll.get("usage_reader").flag();
+        if poll.get("stopping").flag() && !self.stopping {
+            self.stopping = true;
+            let signal = poll.get("stop_signal").text();
+            let drains = self.config.get("kind").text() == "docker" || self.config.get("stop_drain").flag();
+            let immediate = crate::lifecycle::force_stop(signal == "INT", signal == "TERM", drains);
+            let mut request = event("shutdown", "", now);
+            request.set("immediate", Json::Flag(immediate));
+            self.lifecycle.apply(&request);
+            self.services.stop_accepting();
+            if immediate && self.services.busy() { self.services.shutdown(); }
+        }
+        if poll.get("repeated_stop").flag() {
+            self.lifecycle.apply(&event("shutdown", "", now));
+            if self.services.busy() { self.services.shutdown(); }
+        }
+        let batch = match poll.take("events") {
+            Json::List(items) => items,
+            _ => Vec::new(),
+        };
+        for row in batch {
+            let key = row.get("id").text();
+            if key.starts_with("svc-copy-") {
+                if self.worktree_maintenance.copy_event(&row, now) { self.beat = now; }
+                continue;
+            }
+            if key.starts_with("svc-") { self.services.event(&row); continue; }
+            if row.get("op").text() == "exit" { self.retiring.exited(key); }
+            if row.get("op").text() == "exit" && !self.workers.iter().any(|w| w.child == key) {
+                self.users.release(key);
+            }
+            if self.watches.event(&row) { continue; }
+            if let Some(i) = self.parked.iter().position(|p| p.child == key) {
+                if row.get("op").text() == "in" {
+                    if self.parked[i].host.parked() {
+                        self.parked[i].parked_frame("in", Json::parse(row.get("line").text()), now, &mut self.watches)?;
+                    } else { self.watches.late(&self.parked[i].owner, row.get("line").text()); }
+                }
+                if matches!(row.get("op").text(), "exit" | "eof") {
+                    let old = self.parked.remove(i);
+                    self.lifecycle.apply(&event("end_ran", &old.owner, now));
+                    if row.get("op").text() == "eof" { self.retiring.retire(old); }
+                }
+                continue;
+            }
+            if let Some(w) = self.workers.iter_mut().find(|w| w.child == key) {
+                if row.get("op").text() == "reap_failed" {
+                    w.cleanup.reap_failed(key);
+                    continue;
+                }
+                let mut req = row;
+                if matches!(req.get("op").text(), "in" | "eof") { req.set("elapsed_ms", Json::uint(now)); }
+                if let Some(frame) = Json::parse(req.get("line").text()) { req.set("frame", frame); }
+                if w.watch && !w.exited && !w.sealed && !w.interrupted && !self.stopping &&
+                    req.get("frame").get("type").text() == "fixture_background_kept" {
+                    self.watches.keep(&w.aid, &w.bot, w.host.session_id(), req.get("frame"), now)?;
+                    // The detached child still owns its label until its exit event.
+                    w.sweep_deadline = now.saturating_add(2000);
+                    w.child.clear();
+                    w.keep = false;
+                    w.exited = true;
+                    w.completion.set("outcome", Json::string("completed"));
+                    continue;
+                }
+                w.outbox.begin_drain();
+                if let Err(reason) = w.handle(&req, now) { w.fail(&reason); }
+            }
+        }
+        for item in &mut self.parked {
+            item.host.poll_gateway(None);
+            if item.host.pausing() || (!self.stopping && item.host.wake_due(now)) {
+                item.parked_frame("tick", None, now, &mut self.watches)?;
+            }
+            let busy = item.host.background(now);
+            if busy != item.busy {
+                item.busy = busy;
+                let mut status = event("background", &item.owner, now);
+                status.set("busy", Json::Flag(busy));
+                self.lifecycle.apply(&status);
+            }
+        }
+        // Only paced, later text may cross a poll boundary. Check every owner
+        // even when another owner's journal failed. Pipeline urgent/first-text
+        // uploads immediately so earlier turns hit the hub while later ones sync.
+        let mut saved = true;
+        for worker in &mut self.workers {
+            let release = self.stopping || worker.interrupted || worker.exited ||
+                worker.completion.has("outcome") || worker.fallback.is_some();
+            if !worker.outbox.settle_drain(now * 1000, release) || worker.outbox.failed() {
+                saved = false;
+            } else if !worker.sealed && worker.upload.is_none() && !worker.stream.has_pending()
+                && worker.outbox.has_urgent_or_first() {
+                worker.upload(&self.hub, &mut self.load, now * 1000);
+                if worker.outbox.failed() { saved = false; }
+            }
+        }
+        if !saved { return Err("cannot persist provider output".to_string()); }
+        Ok(())
+    }
+}
+
+fn drive(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64, interval: u64,
+    allocated: Option<&Parked>, held: Option<u64>, snapshot: &Option<Json>, login_busy: &mut bool,
+    pool: &mut users::Pool, idle: Option<&Parked>) {
+    let aid = w.aid.as_str();
+    let pending = queue.iter().any(|r| r.aid == aid &&
+        matches!(r.purpose, "place" | "started" | "waiting" | "waiting_legacy"));
+    if let Some(pct) = held {
+        if !pending && now >= w.next_start && w.attempt.has("start_reservation_seconds") {
+            w.admission.release();
+            let mut wait = Json::new();
+            wait.set("waiting", Json::Text(format!("computer busy: memory {pct}%")));
+            let call = hub.send(&format!("attempts/{aid}/start-place"), "", &wait.stringify());
+            schedule(queue, "waiting", aid, call, now);
+            w.next_start = now + 1000;
+        }
+        return;
+    }
+    if !w.goal.ready() || !w.material.ready() { return; }
+    if !w.started && now >= w.next_start &&
+        !pending {
+        if let Err(reason) = admission::advance(w, hub, queue, now, allocated, snapshot, login_busy, pool, idle) {
+            w.fail(&reason);
+        }
+    } else if w.started && !w.voice.enabled() && !w.interrupted &&
+        (w.goal.enabled() || w.host.supports_steer()) && w.reads.begin(now, interval) {
+        if w.goal.enabled() {
+            let call = hub.send(&format!("attempts/{aid}/goal"), "", "");
+            schedule(queue, "goal_step", aid, call, now);
+        } else {
+            let call = hub.send(&format!("attempts/{aid}/inputs"), "", "{}");
+            schedule(queue, "inputs", aid, call, now);
+        }
+    }
+}
+
+struct Registration(std::sync::Arc<File>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Closing our descriptor alone cannot release an inherited open description.
+        let _ = self.0.unlock();
+    }
+}
+
+fn registration(path: &str) -> Result<Registration, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::MetadataExt;
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(0x20000 | 0x800)
+        .open(path).map_err(|_| "cannot open runner lock".to_string())?;
+    if !lock.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+        return Err("invalid runner lock".to_string());
+    }
+    lock.try_lock().map_err(|_| "another runner owns this registration".to_string())?;
+    Ok(Registration(std::sync::Arc::new(lock)))
+}
+
+#[test]
+fn registration_releases_even_with_a_retained_file() {
+    let dir = format!("/tmp/rattle-registration-{}", std::process::id());
+    fs::create_dir(&dir).unwrap();
+    let path = format!("{dir}/lock");
+    let first = registration(&path).unwrap();
+    let retained = first.0.clone();
+    assert!(registration(&path).is_err());
+    drop(first);
+    let next = registration(&path).unwrap();
+    drop(retained);
+    drop(next);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&dir).unwrap();
+}
+
+pub fn run(path: &str, id: &str) -> Result<Json, String> {
+    let directory = format!("state-{id}");
+    fs::create_dir_all(&directory).map_err(|_| "cannot create state directory".to_string())?;
+    if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
+        return Err("invalid fixture state directory".to_string());
+    }
+    let _registration = registration(&format!("{directory}/lock"))?;
+    let mut config = crate::cli::locked(path, id)?;
+    config.remove("_server_trust");
+    // Refuse a bad setting before recovery touches any saved attempt.
+    let retry_ms = delivery::retry_ms(&config)?;
+    faults::install(&directory);
+    let recovery = crate::state::startup(&directory)?;
+    crate::accounts::slot::sweep(&directory);
+    crate::providers::agy_scratch::sweep(&directory);
+    worktrees::sweep_personal(&config)?;
+    worktrees::relationship::sweep(&directory);
+    let (flight, _recorder) = crate::flight::begin(&directory);
+    let sized = crate::cli::sizing::machine(&config);
+    config.set("capacity", Json::uint(sized));
+    let hub = Hub::new(config.get("url").text())?;
+    // Do not seal an interrupted attempt before the first maintenance read
+    // settles. The updater observes claimed/running throughout reconciliation.
+    // A failed read still permits replay. Admission waits for a valid list.
+    let mut faults = faults::HealthLog::default();
+    if let Some(payload) = faults.drain(&directory, 0) {
+        let _ = hub.blocking("runners/errors", &payload);
+    }
+    let initial = hub.blocking("runners/assignments", "");
+    let assignments = if initial.ok() && matches!(initial.body, Json::List(_)) {
+        initial.body
+    } else {
+        faults.failed("assignments", if initial.ok() { 400 } else { initial.status });
+        Json::Null
+    };
+    let mut workers = Vec::new();
+    for aid in recovery {
+        if !crate::state::refresh(&directory, &aid)? { continue; }
+        let mut job = Json::new();
+        job.set("id", Json::string(&aid));
+        workers.push(Worker::new(flight.clone(), job, &directory, String::new(), true)?);
+    }
+    let mut runner = Engine {
+        flight,
+        config_path: path.to_string(),
+        idle: crate::isolation::Idle::new(config.get("synthetic_idle_exit_secs")),
+        empty_claim: false, slept: false,
+        watches: crate::afterwatch::Watches::open(&config, &directory)?,
+        health: crate::health::Health::default(),
+        events: crate::events::Events::new(&config),
+        repositories: crate::repositories::Manager::new(),
+        worktree_maintenance: worktrees::Maintenance::new(),
+        disk_maintenance: crate::disk::Maintenance::new(),
+        users: users::Pool::new(&config),
+        hub, directory, lifecycle: Lifecycle::new(&config), config, assignments, assignment_wait: 1000, sync_due: false,
+        page: Json::new(), published: Json::new(), restart_since: Json::Null,
+        reports: heartbeat::History::default(),
+        negotiation: negotiation::Negotiation::new(),
+        diagnostics: diagnostics::Queue::new(),
+        faults,
+        services: services::Services::new(), workers, parked: Vec::new(), requests: Vec::new(),
+        retiring: retiring::Retiring::default(),
+        load: delivery::Load::configured(retry_ms), claim: None, lanes_after: 0, legacy_once: false, places: false,
+        ready: false, beat: 0, working: Vec::new(), next_claim: 0, wait: 250, stopping: false, live: 0,
+        usage_reader: false, finished: 0,
+    };
+    let origin = Instant::now();
+    runner.lifecycle.dedicated(&runner.config);
+    runner.events.wants("sync", Some(15_000));
+    if matches!(runner.assignments, Json::List(_)) {
+        runner.worktree_maintenance.assigned(&runner.config, &runner.assignments, 0);
+        runner.heartbeat(0, false);
+    }
+    else { runner.beat = 1000; }
+    let mut flush_since = None;
+    let mut timed_out = false;
+    loop {
+        let now = origin.elapsed().as_millis() as u64;
+        if runner.lifecycle.stop_deadline(now) {
+            // A closing process must not stay alive forever behind a lost
+            // final reply. Leave the durable prefix for startup recovery.
+            runner.services.shutdown();
+            timed_out = true;
+            break;
+        }
+        let advanced = runner.advance(now, &origin);
+        crate::flight::flush_git(&runner.flight, &runner.directory);
+        advanced?;
+        if runner.stopping && runner.claim.is_none() && !runner.services.busy() &&
+            runner.parked.is_empty() && !runner.retiring.pending() &&
+            runner.workers.iter().all(|w| w.exited && w.sealed) {
+            // A sealed worker has committed its terminal payload. Drain normally
+            // while the hub is reachable. Leave failed uploads to startup replay.
+            if runner.workers.is_empty() { break; }
+            let since = *flush_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 2000 { break; }
+        } else { flush_since = None; }
+        runner.poll(&origin)?;
+    }
+    let mut summary = Json::new();
+    if timed_out { summary.set("stop_deadline", Json::Flag(true)); }
+    if !runner.workers.is_empty() { summary.set("pending_uploads", Json::uint(runner.workers.len() as u64)); }
+    if runner.slept { summary.set("slept", Json::Flag(true)); }
+    if !runner.restart_since.text().is_empty() { summary.set("restart_since", runner.restart_since); }
+    summary.set("finished", Json::uint(runner.finished));
+    Ok(summary)
+}

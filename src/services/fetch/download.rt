@@ -1,0 +1,100 @@
+//! Clone missing checkouts beside the heartbeat. The supervisor owns the Git
+//! child. Its exit wakes a heartbeat, which checks and places the result.
+use super::{Fetches, Stage, files, place};
+use crate::json::Json;
+
+pub(super) struct Download {
+    id: String,
+    bot: String,
+    source: String,
+    dest: String,
+    stage: Stage,
+    sync: bool,
+    code: Option<u64>,
+}
+
+impl Download {
+    pub(super) fn serves(&self, bot: &str, source: &str, dest: &str) -> bool {
+        self.bot == bot && self.source == source && self.dest == dest
+    }
+
+    /// Place a finished clone and clean up only our own temporary folder.
+    pub(super) fn finish(self) -> Option<String> {
+        let parent = match self.dest.rsplit_once('/') {
+            Some((parent, _)) => files::safe(parent, false),
+            None => true,
+        };
+        let revision = if self.code == Some(0) && parent {
+            place(&self.source, &self.stage, &self.dest, self.sync)
+        } else { None };
+        self.stage.cleanup((self.code == Some(0) && revision.is_none()).then_some(self.source.as_str()));
+        revision
+    }
+
+    pub(super) fn discard(self) {
+        self.stage.cleanup((self.code == Some(0)).then_some(self.source.as_str()));
+    }
+}
+
+impl Fetches {
+    pub(super) fn begin(&mut self, bot: &str, source: &str, dest: &str, sync: bool) -> bool {
+        let Some(stage) = self.reserve(source, dest) else { return false; };
+        let id = format!("svc-fetch-{}", self.serial);
+        if !stage.start(source, Some(&id)) {
+            stage.cleanup(None);
+            return false;
+        }
+        let download = Download { id, bot: bot.to_string(), source: source.to_string(),
+            dest: dest.to_string(), stage, sync, code: None };
+        self.downloads.push(download);
+        true
+    }
+
+    pub fn event(&mut self, e: &Json) {
+        if e.get("op").text() != "exit" || !e.has("code") { return; }
+        let id = e.get("id").text();
+        if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
+            download.code = Some(e.get("code").number());
+            self.changed = true;
+        }
+    }
+
+    /// Whether a download ended since the last heartbeat was requested.
+    pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+
+    pub(super) fn ended(&mut self) -> Vec<Download> {
+        let mut done = Vec::new();
+        let mut index = 0;
+        while index < self.downloads.len() {
+            if self.downloads[index].code.is_some() {
+                done.push(self.downloads.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        done
+    }
+}
+
+#[test]
+fn only_a_known_exit_ends_a_download_and_wakes_once() {
+    let mut fetches = Fetches::default();
+    for id in ["svc-fetch-1", "svc-fetch-2"] {
+        fetches.downloads.push(Download { id: id.to_string(), bot: "slow".to_string(),
+            source: "source".to_string(), dest: "bot-slow".to_string(),
+            stage: Stage { dir: String::new(), handle: std::fs::File::open(".").unwrap(),
+                checkout: std::fs::File::open(".").unwrap() },
+            sync: true, code: None });
+    }
+    let mut e = Json::op("exit");
+    e.set("id", Json::string("svc-fetch-3"));
+    e.set("code", Json::uint(0));
+    fetches.event(&e);
+    assert!(!fetches.changed() && fetches.ended().is_empty());
+    e.set("id", Json::string("svc-fetch-2"));
+    fetches.event(&e);
+    assert!(fetches.changed() && !fetches.changed());
+    let done = fetches.ended();
+    assert!(done.len() == 1 && done[0].serves("slow", "source", "bot-slow"));
+    assert!(fetches.downloads.len() == 1 && fetches.ended().is_empty());
+}

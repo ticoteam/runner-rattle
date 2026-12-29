@@ -1,0 +1,77 @@
+//! Hold every participating managed base across cache removal. A legacy
+//! folder-only fixture has no base and uses just the task registry gate.
+use super::{Json, Scope, full, git, overlaps};
+use crate::bot_files::regular;
+use crate::repositories::{Gate, guard};
+
+fn component(part: &str) -> bool {
+    !part.is_empty() && part.len() <= 100 && !part.contains("__") &&
+        part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+type Link = (String, String, String, String);
+
+fn links(snapshot: &Json, folder: &str) -> Option<Vec<Link>> {
+    let rows = snapshot.get("worktrees").list();
+    if rows.len() > 256 { return None; }
+    let mut found = Vec::new();
+    for row in rows {
+        let path = row.get("path").text();
+        let mut parts = path.split('/');
+        if parts.next() != Some("tasks") || parts.next() != Some(folder) { continue; }
+        if parts.clone().next().is_none() ||
+            parts.any(|p| matches!(p, "" | "." | ".." | ".git") || p.contains('\\')) { return None; }
+        let owner = row.get("owner").text();
+        let task = row.get("task_id").text();
+        let repo = row.get("repo").text();
+        if owner.strip_prefix("bot:")?.is_empty() || task.is_empty() ||
+            (row.has("repo") && repo.is_empty()) { return None; }
+        let record = (owner.to_string(), task.to_string(), path.to_string(), repo.to_string());
+        if !found.contains(&record) {
+            if found.iter().any(|other: &Link| other.2 == path) { return None; }
+            found.push(record);
+        }
+    }
+    found.sort();
+    if found.is_empty() { None } else { Some(found) }
+}
+
+fn marker(scope: &Scope, base: &str, repo: &str) -> Option<String> {
+    let path = format!("{base}/.git/tico-managed");
+    let meta = scope.safe(&path)?;
+    if !meta.is_file() || meta.len() > 4096 { return None; }
+    let row = Json::parse(&regular::text(&full(&path), 4096).ok()?)?;
+    let head = row.get("revision").text();
+    if row.get("name").text() != repo || !matches!(row.get("adopted"), Json::Flag(false)) ||
+        !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    Some(head.to_string())
+}
+
+pub(super) fn gates(scope: &Scope, folder: &str, snapshot: &Json, live: &Json) -> Result<Vec<Gate>, &'static str> {
+    let initial = links(snapshot, folder).ok_or("changed")?;
+    if initial != links(live, folder).ok_or("changed")? { return Err("changed"); }
+    let mut roots = Vec::new();
+    let mut locks = Vec::new();
+    for (_, _, _, repo) in initial {
+        if repo.is_empty() || roots.contains(&repo) { continue; }
+        let Some((owner, name)) = repo.split_once('/') else { return Err("changed") };
+        if !scope.git_enabled || !component(owner) || !component(name) || roots.len() >= 16 {
+            return Err("changed");
+        }
+        let base = format!("workspace/repos/{owner}__{name}");
+        for state in [snapshot, live] {
+            scope.mounted(state, &base)?;
+            for group in ["held", "keep"] {
+                if overlaps(state.get(group), &base) { return Err("in_use"); }
+            }
+        }
+        let head = marker(scope, &base, &repo).ok_or("changed")?;
+        let root = full(&base);
+        git::check_metadata(&root)?;
+        locks.push(guard(&root).map_err(|_| "in_use")?);
+        if marker(scope, &base, &repo) != Some(head.clone()) { return Err("changed"); }
+        git::check_base(&root, &head)?;
+        roots.push(repo);
+    }
+    Ok(locks)
+}

@@ -1,0 +1,209 @@
+// Disk pressure and cleanup of disposable fixtures. Snapshots of the volume,
+// process holds and assignments are supplied by the synthetic machine.
+mod sweep;
+mod git;
+mod maintenance;
+mod volumes;
+pub use maintenance::{Maintenance, SessionBudget};
+use crate::json::Json;
+
+const GB: u64 = 1_073_741_824;
+const DAY: u64 = 86_400;
+
+pub(crate) fn same_request(snapshot: &str) -> bool {
+    !snapshot.is_empty() && sweep::fixture_request().is_some_and(|req| req.stringify() == snapshot)
+}
+
+pub fn low_mark(total: u64) -> u64 {
+    (total / 100 * 15).max(10 * GB).min(total / 4).min(40 * GB)
+}
+
+fn threshold(req: &Json) -> Json {
+    let total = req.get("total_bytes").number();
+    let free = req.get("free_bytes").number();
+    let low = low_mark(total);
+    let daily = total / 100 * 35;
+    let now = req.get("now").number();
+    let mut out = Json::new();
+    out.set("low_bytes", Json::uint(low));
+    out.set("sweep_bytes", Json::uint(daily));
+    let mut mode = "idle";
+    if free < low {
+        if !req.has("last_low") || now.saturating_sub(req.get("last_low").number()) >= 1800 {
+            mode = "low";
+            out.set("target", Json::uint(low.saturating_add(5 * GB)));
+        }
+    } else if free < daily {
+        if !req.has("last_daily") || now.saturating_sub(req.get("last_daily").number()) >= DAY {
+            mode = "daily";
+            out.set("target", Json::uint(daily));
+        }
+    }
+    out.set("mode", Json::string(mode));
+    out
+}
+
+fn listed(items: &Json, value: &str) -> bool {
+    items.list().iter().any(|item| item.text() == value)
+}
+
+// A subtask can be using its parent's checkout. A second bot can also
+// occupy the task itself even if the owner is otherwise idle.
+fn occupied(snapshot: &Json, owner: &str, task: &str) -> bool {
+    if !snapshot.has("live_turns") { return false; }
+    let Json::List(turns) = snapshot.get("live_turns") else { return true };
+    if turns.len() > 256 { return true; }
+    for turn in turns {
+        let bot = turn.get("bot").text().strip_prefix("bot:").unwrap_or("");
+        let active = turn.get("task").get("id").text();
+        let lane = turn.get("lane").text();
+        let lane_task = lane.strip_prefix("task:").unwrap_or("");
+        if bot.is_empty() || (lane != "main" && (lane_task.is_empty() || active.is_empty())) ||
+            (bot == owner && lane == "main") || active == task || lane_task == task ||
+            turn.get("task").get("session_task_id").text() == task { return true; }
+    }
+    false
+}
+
+#[test]
+fn open_task_move_is_destination_specific() {
+    let mut snapshot = Json::parse(r#"{"runner_id":"r1","worktrees":[{"path":"tasks/mine/app","owner":"bot:pi","task_id":"mine","task_status":"open","full_name":"org/product","detail_json":"{\"left_behind\":\"r2\"}"}]}"#).unwrap();
+    assert_eq!(folder_state(&snapshot, "mine"), "closed");
+    snapshot.set("runner_id", Json::string("r2"));
+    assert_eq!(folder_state(&snapshot, "mine"), "open");
+    snapshot.set("runner_id", Json::string("r1"));
+    snapshot.set("busy_tasks", Json::List(vec![Json::string("mine")]));
+    assert_eq!(folder_state(&snapshot, "mine"), "running");
+}
+
+// Group every task link by the first directory below tasks. The most
+// restrictive owner wins. A missing listing never counts as a finished task.
+fn folder_state(snapshot: &Json, folder: &str) -> &'static str {
+    let mut rank = 0u8;
+    for link in snapshot.get("worktrees").list() {
+        let mut path = link.get("path").text().split('/');
+        if path.next() != Some("tasks") || path.next() != Some(folder) {
+            continue;
+        }
+        let bot = link.get("owner").text().strip_prefix("bot:").unwrap_or("");
+        let task = link.get("task_id").text();
+        let Some(details) = crate::worktrees::cleanup_detail(link) else {
+            rank = rank.max(3);
+            continue;
+        };
+        let finished = matches!(link.get("task_status").text(), "done" | "closed" | "declined")
+            || link.get("bot_state").text() == "archived"
+            || details.get("delete_requested").flag() || details.get("left_behind").flag()
+            || crate::worktrees::moved_to(&details, snapshot.get("runner_id").text()).is_some();
+        let priority = if bot.is_empty() || task.is_empty() {
+            3
+        } else if occupied(snapshot, bot, task) || link.get("busy").flag() || listed(snapshot.get("busy_bots"), bot)
+            || listed(snapshot.get("busy_tasks"), task) {
+            4
+        } else if !finished {
+            2
+        } else if (details.has("cleanup_gave_up") && !matches!(details.get("cleanup_gave_up"), Json::Flag(false))) ||
+            !(matches!(details.get("error"), Json::Null | Json::Flag(false)) ||
+                matches!(details.get("error"), Json::Text(text) if text.is_empty())) {
+            3
+        } else {
+            1
+        };
+        if priority > rank {
+            rank = priority;
+        }
+    }
+    match rank {
+        1 => "closed",
+        2 => "open",
+        3 => "kept",
+        4 => "running",
+        _ => "unknown",
+    }
+}
+
+fn compact(report: &Json) -> Json {
+    let mut small = report.clone();
+    small.remove("volumes");
+    small.remove("blocked");
+    let mut list = Vec::new();
+    for row in report.get("classes").list() {
+        let mut entry = row.clone();
+        entry.remove("reclaimed_bytes");
+        list.push(entry);
+    }
+    small.set("classes", Json::List(list));
+    small
+}
+
+struct Counter {
+    kind: String,
+    cause: String,
+    bytes: u64,
+    count: u64,
+}
+
+fn add(tally: &mut Vec<Counter>, kind: &str, cause: &str, bytes: u64) {
+    for row in tally.iter_mut() {
+        if row.kind == kind && row.cause == cause {
+            row.bytes = row.bytes.saturating_add(bytes);
+            row.count += 1;
+            return;
+        }
+    }
+    tally.push(Counter { kind: kind.to_string(), cause: cause.to_string(), bytes, count: 1 });
+}
+
+fn counters(mut rows: Vec<Counter>, blocked: bool) -> Json {
+    if blocked {
+        rows.sort_by(|a, b| (b.bytes, b.count).cmp(&(a.bytes, a.count)));
+        rows.truncate(5);
+    }
+    let mut values = Vec::new();
+    for item in rows {
+        let mut row = Json::new();
+        row.set("kind", Json::Text(item.kind));
+        row.set("count", Json::uint(item.count));
+        row.set("bytes", Json::uint(item.bytes));
+        if blocked {
+            row.set("cause", Json::Text(item.cause));
+        }
+        values.push(row);
+    }
+    Json::List(values)
+}
+
+// The line protocol owns a buffered stdin reader. Git has a separate,
+// single-request entry point because supervisor replies also use stdin.
+pub fn git_fixture() -> Json {
+    let Some(req) = sweep::fixture_request() else { return Json::op("refused") };
+    handle(&req, true, &Json::Null)
+}
+
+pub fn request(req: &Json) -> Json {
+    handle(req, false, &Json::Null)
+}
+
+fn handle(req: &Json, git_enabled: bool, config: &Json) -> Json {
+    match req.get("op").text() {
+        "folder" => Json::string(folder_state(req, req.get("folder").text())),
+        "compact" => compact(req.get("report")),
+        "threshold" => threshold(req),
+        "plan" | "apply" | "migrated" => {
+            if !matches!(req.get("total_bytes"), Json::Num(_))
+                || !matches!(req.get("free_bytes"), Json::Num(_)) || req.get("now").number() == 0 {
+                return Json::op("missing_volume");
+            }
+            let mut policy = threshold(req);
+            if req.get("op").text() == "migrated" {
+                policy.set("mode", Json::string("migrated"));
+                policy.set("target", Json::uint(u64::MAX));
+            }
+            if policy.get("mode").text() == "idle" {
+                return policy;
+            }
+            sweep::run(req, &policy, git_enabled, config).unwrap_or_else(|| Json::op("refused"))
+        }
+        _ => Json::op("unsupported"),
+    }
+}

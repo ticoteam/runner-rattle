@@ -1,0 +1,311 @@
+//! Goal controls are fenced by the hub revision. Polls share the existing
+//! nonblocking loopback client with input and event delivery.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::{continuity, goals};
+
+// One ordinary turn has a single read step, including both its revision
+// check and any following input fetch. Consume the hint before the first
+// request so another one arriving during either read survives settlement.
+#[derive(Default)]
+pub(super) struct Reads {
+    next: u64,
+    recovery: u64,
+    pub(super) notice: bool,
+    pub(super) pending: bool,
+}
+
+impl Reads {
+    pub(super) fn begin(&mut self, now: u64, interval: u64) -> bool {
+        if self.pending || now < self.next { return false; }
+        if !self.notice && interval > 1000 && now < self.recovery {
+            self.next = now.saturating_add(1000);
+            return false;
+        }
+        self.pending = true;
+        self.notice = false;
+        self.recovery = now.saturating_add(interval);
+        true
+    }
+
+    pub(super) fn settled(&mut self, now: u64, failed: bool) {
+        self.pending = false;
+        self.next = now.saturating_add(1000);
+        self.notice |= failed;
+    }
+}
+
+#[test]
+fn ordinary_turn_read_steps() {
+    let mut clock = Reads::default();
+    // With a shortened recovery, a missed notice is caught on the next step.
+    for ms in [0, 2000, 4000] {
+        assert!(clock.begin(ms, 1500));
+        clock.settled(ms, false);
+        assert!(!clock.begin(ms + 1000, 1500));
+    }
+    assert!(clock.begin(6000, 15000));
+    clock.notice = true;
+    assert!(!clock.begin(7700, 15000));
+    clock.settled(7800, false);
+    assert!(!clock.begin(8799, 15000));
+    assert!(clock.begin(8800, 15000));
+    clock.settled(8900, true);
+    assert!(clock.begin(9900, 15000));
+    clock.settled(9900, false);
+    assert!(!clock.begin(10900, 15000));
+    assert!(clock.begin(11900, 1000));
+}
+
+pub struct Goal {
+    row: Json,
+    ready: bool,
+    enabled: bool,
+    across: bool,
+    between: bool,
+    paused: bool,
+    controls: bool,
+    tries: u64,
+    tried: Vec<String>,
+    pending: Option<Call>,
+    next: u64,
+}
+
+impl Goal {
+    pub fn new(a: &Json) -> Goal {
+        let row = goals::request(a, &Json::Null);
+        let enabled = row.has("action");
+        let ready = a.get("message").get("refs").get("goal_action").text().is_empty();
+        let across = matches!(a.get("config").get("runtime").text(), "codex" | "");
+        Goal { row, ready, enabled, across, between: false, paused: false, controls: true,
+            tries: 0, tried: Vec::new(), pending: None, next: 0 }
+    }
+
+    pub fn request(&self) -> Json { self.row.clone() }
+    pub fn ready(&self) -> bool { self.ready }
+    pub(super) fn enabled(&self) -> bool { self.enabled }
+    pub(super) fn has_pending(&self) -> bool { self.pending.is_some() }
+
+    pub fn declined(&mut self) {
+        // A plain prompt can carry an objective. It cannot confirm the
+        // revision or leave the worker waiting for an autonomous turn.
+        self.row.remove("stamp");
+        self.enabled = false;
+        self.pending = None;
+        self.between = false;
+    }
+
+    pub fn event(&mut self, event: &mut Json, reply: &str) {
+        let record = event.get("record").text().to_string();
+        if event.get("tried").flag() && (record.is_empty() || !self.tried.contains(&record)) {
+            self.tried.push(record);
+            self.tries += 1;
+        }
+        event.remove("tried");
+        event.remove("record");
+        if self.row.has("goal_id") {
+            event.set("goal_id", self.row.get("goal_id").clone());
+            event.set("revision", self.row.get("revision").clone());
+        }
+        if self.row.get("action").text() != "clear" && matches!(event.get("status").text(), "met" | "paused") {
+            let waiting = goals::waiting_on(&[reply, event.get("note").text()]);
+            if !waiting.is_empty() {
+                event.set("status", Json::string("paused"));
+                event.set("note", Json::Text(waiting));
+            }
+        }
+        if self.controls && !self.across && self.tries >= 30 && event.get("status").text() == "active" {
+            event.set("status", Json::string("paused"));
+            event.set("note", Json::string("Goal paused after 30 tries without progress"));
+            self.paused = true;
+        }
+        self.enabled = self.row.has("goal_id") && event.get("status").text() == "active";
+    }
+
+    pub fn continuing(&mut self, result: &Json) -> bool {
+        if !self.controls || !self.enabled || !self.across || result.get("status").text() != "completed" {
+            return false;
+        }
+        self.tries += 1;
+        if self.tries >= 100 {
+            self.paused = true;
+            self.enabled = false;
+            return false;
+        }
+        self.between = true;
+        true
+    }
+}
+
+#[test]
+fn inferred_pause_requires_control() {
+    for controls in [true, false] {
+        let mut goal = Goal::new(&Json::Null);
+        goal.controls = controls;
+        goal.across = false;
+        for i in 1..=30 {
+            let mut row = Json::new();
+            row.set("tried", Json::Flag(true));
+            row.set("status", Json::string("active"));
+            goal.event(&mut row, "");
+            assert_eq!(row.get("status").text() == "paused", controls && i == 30);
+        }
+        let mut native = Goal::new(&Json::Null);
+        native.enabled = true;
+        native.controls = controls;
+        let mut result = Json::new();
+        result.set("status", Json::string("completed"));
+        assert_eq!(native.continuing(&result), controls);
+    }
+}
+
+impl Worker {
+    pub fn prepare_session(&mut self, session: &str) -> Result<(), String> {
+        let a = &mut self.attempt;
+        let prior = continuity::revision(a, &self.directory, session);
+        if session.is_empty() {
+            let saved = crate::turn::sessions::record(a, &self.directory);
+            if saved.get("refused").text() == "resume_failed" {
+                a.set("_replaced", Json::Flag(true));
+                if !saved.get("cursor").text().is_empty() { a.set("after", saved.get("cursor").clone()); }
+            }
+        }
+        if !session.is_empty() {
+            let saved = crate::turn::sessions::record(a, &self.directory);
+            if saved.get("session").text() == session {
+                if saved.get("side_ran").flag() { a.set("_side_ran", Json::Flag(true)); }
+                if !a.has("after") && !saved.get("cursor").text().is_empty() {
+                    a.set("after", saved.get("cursor").clone());
+                }
+            }
+        }
+        self.goal.row = goals::request(a, &prior);
+        self.goal.across = matches!(a.get("config").get("runtime").text(), "codex" | "");
+        self.goal.enabled = self.goal.row.has("action") &&
+            !matches!(self.goal.row.get("action").text(), "pause" | "clear");
+        if a.get("run_session").flag() || a.get("features").get("run_session").flag() {
+            self.completion.set("session", continuity::report(a, &self.directory, session));
+        }
+        let notice = continuity::notice(a, &self.directory, session);
+        if !notice.is_empty() { a.set("session_notice", Json::Text(notice)); }
+        else { a.remove("session_notice"); }
+        Ok(())
+    }
+
+    // A confirmed primary has an independently synced session receipt.
+    // Preserve completed work when only the optional SQLite mirror fails.
+    pub(super) fn primary_mirror_failure(&self, reason: &str) -> bool {
+        reason == "SQLite storage operation failed" && self.started && self.completion.has("thread_id") &&
+            !self.attempt.get("fallback_side").flag() && !self.attempt.has("_source_scope") &&
+            !self.attempt.get("continuing").flag() && self.attempt.get("continue_thread").text().is_empty() &&
+            !crate::turn::sessions::side(&self.attempt)
+    }
+
+    pub fn finish_session(&mut self, now: u64) -> Result<(), String> {
+        self.finish_hold();
+        if self.host.acp_replaced() && self.completion.has("session") {
+            let mut session = self.completion.get("session").clone();
+            session.set("kind", Json::string("new"));
+            session.set("why", Json::string("not_found"));
+            session.set("detail", Json::Null);
+            self.completion.set("session", session);
+        }
+        let cache = &self.recovery.cache;
+        let profile = self.attempt.get("_selected_profile").text();
+        if !profile.is_empty() && self.started && (self.completion.has("thread_id") || self.completion.has("usage")) {
+            self.completion.set("profile_used", Json::Text(profile.chars().take(80).collect()));
+        }
+        if self.attempt.get("run_notes").flag() || self.attempt.get("features").get("run_notes").flag() {
+            let report = if cache.delivered { cache.reported() } else { self.recovery.prior_report.clone() };
+            if let Some(notes) = report { self.completion.set("notes", notes); }
+        }
+        if self.completion.get("outcome").text() == "completed" {
+            crate::turn::quota::settle(&self.attempt, "success", 0);
+        }
+        let stamp = if matches!(self.attempt.get("config").get("runtime").text(),
+            "codex" | "" | "claude" | "claude-code") {
+            self.goal.row.get("stamp").clone()
+        } else { Json::Null };
+        self.attempt.set("_acted", Json::Flag(self.tools_ran || self.capacity.message));
+        if !continuity::finish(&self.attempt, &self.directory, &self.completion, &stamp) {
+            return Err("session metadata unavailable".to_string());
+        }
+        if self.completion.has("thread_id") {
+            if let Some(mut metadata) = cache.metadata.clone() {
+                let valid = cache.delivered && self.completion.get("outcome").text() == "completed" &&
+                    !cache.compacted && self.recovery.claude_thread.is_empty();
+                if valid {
+                    metadata.set("context", Json::uint(cache.tokens));
+                    if !crate::turn::sessions::update(&self.attempt, &self.directory,
+                        self.completion.get("thread_id").text(), &metadata) {
+                        return Err("session fingerprint unavailable".to_string());
+                    }
+                }
+            }
+            if let Err(reason) = crate::state::continuity::save(&self.attempt, &self.directory) {
+                if !self.primary_mirror_failure(&reason) { return Err(reason); }
+                self.recovery.mirror_failed = true;
+            }
+            if self.recovery.mirror_failed {
+                let mut note = Json::new();
+                let outcome = if self.completion.get("outcome").text() == "completed" {
+                    "Completed turn kept"
+                } else { "Turn outcome kept" };
+                note.set("text", Json::Text(format!("{outcome}. A local SQLite session update failed.")));
+                if !self.outbox.append_batch(&[("diagnostic".to_string(), note)], now.saturating_mul(1000)) {
+                    return Err("cannot journal session status".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn same_goal(&mut self, body: &Json, now: u64) -> bool {
+        // A goal status from the running child can finish it during the read.
+        if !self.goal.enabled { return true; }
+        let latest = body.get("goal");
+        if matches!(latest, Json::Object(_)) &&
+            latest.get("id").text() == self.goal.row.get("goal_id").text() &&
+            latest.get("updated_at").text() == self.goal.row.get("revision").text() {
+            return true;
+        }
+        self.goal.enabled = false;
+        if self.started && !self.goal.between { self.interrupt(now); }
+        else { self.completion.set("outcome", Json::string("completed")); }
+        false
+    }
+
+    pub fn poll_goal(&mut self, now: u64, hub: &Hub, permitted: bool) {
+        // Remaining provider frames can still contain a reply. Consume them
+        // without manufacturing a pause or requesting an extra goal turn.
+        self.goal.controls = permitted;
+        if !permitted || self.sealed || self.completion.has("outcome") {
+            self.goal.pending = None;
+            return;
+        }
+        if self.goal.paused {
+            self.interrupt(now);
+            return;
+        }
+        if self.host.is_active() { self.goal.between = false; }
+        if !self.goal.enabled {
+            if self.goal.between { self.completion.set("outcome", Json::string("completed")); }
+            return;
+        }
+        if let Some(call) = &mut self.goal.pending {
+            let Some(reply) = call.poll() else { return };
+            self.goal.pending = None;
+            if !reply.ok() {
+                if !reply.retry() { self.fail("goal revision unavailable"); }
+                return;
+            }
+            if !self.same_goal(&reply.body, now) { return; }
+            self.goal.ready = true;
+        }
+        // Commands that change a goal need this fence before admission.
+        // Once admitted, ordinary revision checks run in the read step.
+        if !self.started && !self.goal.ready && now >= self.goal.next {
+            self.goal.pending = Some(hub.send(&format!("attempts/{}/goal", self.aid), "", ""));
+            self.goal.next = now + 1000;
+        }
+    }
+}

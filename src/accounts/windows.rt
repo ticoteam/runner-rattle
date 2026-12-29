@@ -1,0 +1,161 @@
+//! A window belongs to the login or subscription active when the provider
+//! reported it. A later fallback can run under a different one.
+use super::{Accounts, Json, label, object, report, stamp};
+
+#[derive(Default)]
+pub struct Gates {
+    sources: bool,
+    attempts: bool,
+    models: bool,
+}
+
+pub struct Window {
+    runtime: String,
+    profile: String,
+    section: &'static str,
+    reading: Json,
+    plan: String,
+    generation: Json,
+}
+
+pub fn subscribed(attempt: &Json, kind: &str) -> bool {
+    let spec = attempt.get("synthetic_subscription");
+    if spec.get("runtime").text() == kind && !super::binding(attempt).is_empty() {
+        if attempt.get("_managed_plans").flag() && spec.has("billing") {
+            return spec.get("billing").text() == "subscription";
+        }
+        return !spec.get("kind").text().ends_with("_key");
+    }
+    attempt.get("_billing").get(kind).text() == "subscription"
+}
+
+pub fn window(attempt: &Json, event: &Json) -> Option<Window> {
+    let kind = attempt.get("config").get("runtime").text();
+    if !matches!(kind, "claude" | "codex" | "antigravity") || !subscribed(attempt, kind) { return None; }
+    let source = attempt.get("synthetic_subscription");
+    let subscription = source.get("runtime").text() == kind && !super::binding(attempt).is_empty();
+    let profile = if subscription { "" } else { attempt.get("profile").text() };
+    if !profile.is_empty() && !label(profile) { return None; }
+    let section = match event.get("window_minutes").number() {
+        300 => "five_hour",
+        10080 => "weekly",
+        _ if matches!(event.get("window_minutes"), Json::Null) &&
+            event.get("scope").text() == "model" => "model_weekly",
+        _ => return None,
+    };
+    let percent = event.get("used_percent");
+    match percent {
+        Json::Null => {}
+        Json::Num(raw) if raw.parse::<f64>().is_ok_and(|v| (0.0..=100.0).contains(&v)) => {}
+        _ => return None,
+    }
+    let mut reading = Json::new();
+    reading.set("used_percent", percent.clone());
+    let reset = event.get("resets_at").text();
+    if !reset.is_empty() {
+        let seconds = super::credits::timestamp(reset)?;
+        reading.set("resets_at", Json::Text(stamp(seconds)?));
+    } else { reading.set("resets_at", Json::Null); }
+    let status = event.get("status").text();
+    reading.set("status", if matches!(status, "allowed" | "allowed_warning" | "rejected") {
+        Json::string(status)
+    } else { Json::Null });
+    if subscription {
+        reading.set("origin", Json::string("subscription"));
+        reading.set("subscription_id", source.get("id").clone());
+        let aid = attempt.get("id").text();
+        if crate::engine::safe(aid) { reading.set("attempt_id", Json::string(aid)); }
+    } else if source.get("runtime").text() != kind &&
+        attempt.get("subscriptions").get(kind).text().is_empty() {
+        reading.set("origin", Json::string("login"));
+    }
+    let plan = event.get("plan_type").text().trim();
+    let usable = !subscription && !plan.is_empty() && plan.len() <= 40 && plan.as_bytes()[0].is_ascii_alphanumeric()
+        && plan.bytes().all(|b| b.is_ascii_alphanumeric() || b" _.+-".contains(&b)) && report::ordinary(plan);
+    Some(Window { runtime: kind.to_string(), profile: profile.to_string(), section, reading,
+        generation: if subscription { Json::Null } else { attempt.get("_login_generation").get(kind).clone() },
+        plan: if usable { plan.to_string() } else { String::new() } })
+}
+
+impl Accounts {
+    pub fn gates(&mut self, beat: &Json) {
+        self.computer_login = beat.get("computer_logins_v1").flag();
+        let next = Gates {
+            sources: beat.get("subscription_usage_sources").flag(),
+            attempts: beat.get("subscription_usage_attempts").flag(),
+            models: beat.get("subscription_usage_models").flag(),
+        };
+        self.changed |= self.enabled && (self.gates.sources != next.sources ||
+            self.gates.attempts != next.attempts || self.gates.models != next.models);
+        self.gates = next;
+    }
+
+    pub fn remember(&mut self, window: Window, now: u64) {
+        if !self.enabled { return; }
+        let Some(time) = stamp(self.epoch.saturating_add(now / 1000)) else { return };
+        if window.generation.has("operator") &&
+            window.generation.get("operator").number() != self.generation(&window.runtime, "") { return; }
+        let index = self.ensure(&window.runtime, &window.profile);
+        let owner = &mut self.rows[index];
+        if window.generation.has("profile") && window.generation.get("profile").number() != owner.generation { return; }
+        if owner.removed || (!owner.signed && window.reading.get("origin").text() != "subscription") { return; }
+        let mut value = window.reading;
+        value.set("reported_at", Json::Text(time));
+        let mut usage = object(&owner.usage);
+        usage.set(window.section, value);
+        owner.usage = usage;
+        if !window.plan.is_empty() {
+            let mut account = object(&owner.account);
+            if !account.has("checked_at") { account.set("checked_at", Json::Null); }
+            account.set("plan", Json::Text(window.plan));
+            owner.account = account;
+        }
+        self.changed = true;
+    }
+
+    pub fn limits(&self, attempt: &Json, completion: &mut Json, now: u64) {
+        if !self.enabled || !completion.get("limited").flag() || completion.has("limit_resets_at") {
+            return;
+        }
+        let runtime = attempt.get("config").get("runtime").text();
+        if !subscribed(attempt, runtime) { return; }
+        let plan = attempt.get("synthetic_subscription");
+        let external = runtime == plan.get("runtime").text() && !super::binding(attempt).is_empty();
+        let profile = if external { "" } else { attempt.get("profile").text() };
+        let Some(owner) = self.rows.iter().find(|r| r.runtime == runtime && r.profile == profile && !r.removed)
+            else { return };
+        let clock = self.epoch.saturating_add(now / 1000);
+        let mut last = None;
+        for field in ["weekly", "five_hour"] {
+            let value = owner.usage.get(field);
+            if external {
+                if value.get("subscription_id").text() != plan.get("id").text() { continue; }
+            } else if value.get("origin").text() == "subscription" { continue; }
+            let spent = match value.get("used_percent") {
+                Json::Num(raw) => raw.parse::<f64>().is_ok_and(|v| v >= 100.0),
+                _ => false,
+            };
+            if !spent && value.get("status").text() != "rejected" { continue; }
+            let Some(at) = super::credits::timestamp(value.get("resets_at").text()) else { continue };
+            if at > clock && at - clock <= 691_200 { last = last.max(Some(at)); }
+        }
+        if let Some(reset) = last.and_then(stamp) { completion.set("limit_resets_at", Json::Text(reset)); }
+    }
+}
+
+impl Gates {
+    pub fn attach(&self, report: &mut Json, stored: &Json, signed: bool) {
+        for key in ["weekly", "five_hour", "model_weekly"] {
+            if !stored.has(key) || (key == "model_weekly" && !self.models) { continue; }
+            let mut reading = stored.get(key).clone();
+            let subscription = reading.get("origin").text() == "subscription";
+            if !signed && !(subscription && self.sources) { continue; }
+            if !self.sources {
+                reading.remove("origin");
+                reading.remove("subscription_id");
+            }
+            if !self.sources || !self.attempts { reading.remove("attempt_id"); }
+            report.set(key, reading);
+        }
+    }
+}

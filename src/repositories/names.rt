@@ -1,0 +1,156 @@
+use super::{Json, R};
+
+fn simple(s: &str, punctuation: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
+}
+
+pub(super) fn component(s: &str) -> bool {
+    simple(s, "_.-") && !matches!(s, "." | ".." | ".git") && !s.starts_with('-') && s.len() <= 180
+}
+
+pub(super) fn valid(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else { return false };
+    simple(owner, "-") && simple(repo, "_.-") && !matches!(repo, "." | "..")
+}
+
+// This policy fixture can only project four identity fields. It has no
+// command-launching capability and accepts reserved synthetic mailboxes.
+pub(super) fn identity(input: &Json) -> R<Json> {
+    let mut out = Json::new();
+    for (field, fallback) in [("NAME", "Tico"), ("EMAIL", "runner@bots.tico.invalid")] {
+        let author = format!("GIT_AUTHOR_{field}");
+        let committer = format!("GIT_COMMITTER_{field}");
+        let a = input.get(&author).text();
+        let c = input.get(&committer).text();
+        for text in [a, c] {
+            if text.is_empty() { continue; }
+            let valid = if field == "EMAIL" {
+                text.strip_suffix("@bots.tico.invalid").is_some_and(|name| simple(name, "._-"))
+            } else {
+                simple(text, " ._-") && !text.trim().is_empty()
+            };
+            if !valid || text.len() > 120 { return Err("expected synthetic identity".to_string()); }
+        }
+        let resolved = if !c.is_empty() { c } else if !a.is_empty() { a } else { fallback };
+        out.set(&author, Json::string(if a.is_empty() { resolved } else { a }));
+        out.set(&committer, Json::string(resolved));
+    }
+    Ok(out)
+}
+
+fn address(value: &str) -> Option<String> {
+    if value.is_empty() || value.len() > 200 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if valid(value) { return Some(format!("https://github.com/{value}.git")); }
+    if let Some((scheme, rest)) = value.split_once("://") {
+        if rest.contains('?') || rest.contains('#') { return None; }
+        let (authority, _) = rest.split_once('/')?;
+        if scheme == "file" {
+            if !matches!(authority, "" | "localhost") { return None; }
+        } else {
+            if !matches!(scheme, "https" | "ssh") { return None; }
+            let mut host = authority;
+            if let Some((user, server)) = authority.rsplit_once('@') {
+                if scheme == "https" || user.contains(':') || user.contains('@') { return None; }
+                host = server;
+            }
+            if host.is_empty() || host.starts_with(':') { return None; }
+        }
+    } else {
+        let (prefix, path) = value.split_once(':')?;
+        let mut host = prefix;
+        if let Some((user, h)) = prefix.split_once('@') {
+            if !simple(user, "_.-") { return None; }
+            host = h;
+        }
+        if !simple(host, ".-") || !simple(path, "_./-") { return None; }
+    }
+    Some(value.to_string())
+}
+
+// Standard SHA-256 compression for the public folder naming convention.
+// Only the first 12 hex digits of the address digest are used.
+fn suffix(address: &str) -> String {
+    const ROUND: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut state = [0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut bytes = address.as_bytes().to_vec();
+    let bits = 8 * bytes.len() as u64;
+    bytes.push(128);
+    while bytes.len() % 64 != 56 { bytes.push(0); }
+    bytes.extend_from_slice(&bits.to_be_bytes());
+    for block in bytes.chunks(64) {
+        let mut words = [0u32; 64];
+        for i in 0..16 {
+            let p = i * 4;
+            words[i] = u32::from_be_bytes([block[p], block[p+1], block[p+2], block[p+3]]);
+        }
+        for i in 16..64 {
+            let x = words[i-15];
+            let y = words[i-2];
+            let lo = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let hi = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            words[i] = words[i-16].wrapping_add(lo).wrapping_add(words[i-7]).wrapping_add(hi);
+        }
+        let mut s = state;
+        for i in 0..64 {
+            let [a,b,c,d,e,f,g,h] = s;
+            let wide = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let high = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let left = h.wrapping_add(wide).wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(ROUND[i]).wrapping_add(words[i]);
+            let right = high.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            s = [left.wrapping_add(right), a,b,c,d.wrapping_add(left),e,f,g];
+        }
+        for i in 0..8 { state[i] = state[i].wrapping_add(s[i]); }
+    }
+    format!("{:08x}{:04x}", state[0], state[1] >> 16)
+}
+
+fn folder(url: &str) -> String {
+    let path = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/').unwrap().1
+    } else { url.split_once(':').unwrap().1 };
+    let path = path.trim_matches('/');
+    let parts: Vec<&str> = path.strip_suffix(".git").unwrap_or(path).split('/').collect();
+    let mut name = String::new();
+    for segment in &parts[parts.len().saturating_sub(2)..] {
+        if !name.is_empty() { name.push_str("__"); }
+        for c in segment.chars() {
+            name.push(if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' });
+        }
+    }
+    name.truncate(name.len().min(100));
+    if name.is_empty() { name.push_str("repo"); }
+    format!("{name}-{}", suffix(url))
+}
+
+pub(super) fn describe(req: &Json) -> R<Json> {
+    let name = req.get("value").text();
+    let url = address(name).ok_or("invalid repository address".to_string())?;
+    let mut out = Json::new();
+    let short = valid(name);
+    let dir = if short { name.replace('/', "__") } else { folder(&url) };
+    let base = if short { dir.to_ascii_lowercase() } else { dir.clone() };
+    out.set("address", Json::string(&url));
+    out.set("folder", Json::Text(dir));
+    out.set("base", Json::Text(base));
+    let origin = req.get("origin").text();
+    out.set("matches", Json::Flag(origin.trim_end_matches('/') == url.trim_end_matches('/')));
+    let origin = origin.trim().to_ascii_lowercase();
+    let origin = origin.strip_suffix('/').unwrap_or(&origin);
+    let repo = name.to_ascii_lowercase();
+    let github = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+        .iter().any(|prefix| origin.strip_prefix(*prefix).is_some_and(|p| p == repo || p == format!("{repo}.git")));
+    out.set("github_origin", Json::Flag(short && github));
+    Ok(out)
+}

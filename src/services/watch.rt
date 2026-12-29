@@ -1,0 +1,274 @@
+use crate::json::Json;
+use super::{files, http, signal, spawn, tail};
+
+struct Spec {
+    name: String,
+    args: Vec<Json>,
+    every: u64,
+    timeout: u64,
+}
+
+fn seconds(value: &Json, default: u64) -> Option<u64> {
+    match value {
+        Json::Null => Some(default),
+        Json::Num(n) => Some(n.parse::<f64>().ok()? as u64),
+        Json::Text(text) => {
+            if text.is_empty() { return Some(default); }
+            let raw = text.trim();
+            let factor = match raw.as_bytes().last()? {
+                b'h' => 3600, b'm' => 60, b's' => 1, _ => return None,
+            };
+            let amount = raw[..raw.len() - 1].trim();
+            if amount.len() > 5 || !amount.bytes().all(|c| c.is_ascii_digit()) { return None; }
+            Some(amount.parse::<u64>().ok()? * factor)
+        }
+        _ => None,
+    }
+}
+
+fn words(text: &str) -> Option<Vec<Json>> {
+    if text.chars().count() > 300 { return None; }
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quote = '\0';
+    let mut escaped = false;
+    let mut started = false;
+    for c in text.chars() {
+        if escaped {
+            if quote == '"' && c != '"' && c != '\\' { word.push('\\'); }
+            word.push(c);
+            escaped = false;
+        } else if c == '\\' && quote != '\'' {
+            escaped = true;
+            started = true;
+        } else if quote != '\0' {
+            if c == quote { quote = '\0'; } else { word.push(c); }
+        } else if c == '\'' || c == '"' {
+            quote = c;
+            started = true;
+        } else if c.is_whitespace() {
+            if started {
+                args.push(Json::Text(word));
+                word = String::new();
+                started = false;
+            }
+        } else {
+            word.push(c);
+            started = true;
+        }
+    }
+    if escaped || quote != '\0' { return None; }
+    if started { args.push(Json::Text(word)); }
+    if args.len() > 20 || !files::relative(args.first()?.text()) { return None; }
+    Some(args)
+}
+
+fn declared(items: &Json) -> Option<Vec<Spec>> {
+    if items.list().len() > 10 { return None; }
+    let mut names = Vec::new();
+    let mut specs = Vec::new();
+    for item in items.list() {
+        if item.fields().iter().any(|(k, _)| !matches!(k.as_str(),
+            "name" | "enabled" | "run" | "every" | "timeout")) { return None; }
+        let name = item.get("name").text();
+        if name.is_empty() || name.len() > 40 || name.starts_with('-') || names.contains(&name)
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return None;
+        }
+        names.push(name);
+        let every = seconds(item.get("every"), 0)?;
+        let timeout = seconds(item.get("timeout"), 60)?;
+        if !(60..=86_400).contains(&every) || !(1..=300).contains(&timeout) { return None; }
+        let args = words(item.get("run").text())?;
+        if !matches!(item.get("enabled"), Json::Flag(false)) {
+            specs.push(Spec { name: name.to_string(), args, every, timeout });
+        }
+    }
+    Some(specs)
+}
+
+fn task(line: &str) -> Option<Json> {
+    let raw = Json::parse(line.strip_prefix("tico-event ")?)?;
+    let op = raw.get("op").text();
+    if !matches!(op, "task" | "comment" | "done") || raw.get("key").text().trim().is_empty() {
+        return None;
+    }
+    let mut event = Json::op(op);
+    if raw.get("incident").flag() { event.set("incident", Json::Flag(true)); }
+    for (key, limit) in [("key", 200), ("ref", 100), ("title", 300), ("body", 20_000),
+        ("text", 8_000), ("note", 2_000)] {
+        if let Json::Text(value) = raw.get(key) {
+            event.set(key, Json::Text(value.chars().take(limit).collect()));
+        }
+    }
+    Some(event)
+}
+
+struct Watch {
+    id: String,
+    key: String,
+    bot: String,
+    spec: Spec,
+    before: files::Snapshot,
+    began: u64,
+    code: Option<Json>,
+    timed_out: bool,
+    report_sent: bool,
+    done: bool,
+    bytes: usize,
+    log: String,
+    events: Vec<Json>,
+    masks: Vec<String>,
+}
+
+impl Watch {
+    fn input(&mut self, raw: &str) {
+        if self.bytes >= 262_144 { return; }
+        let mut line = raw.to_string();
+        if line.len() > 262_144 - self.bytes {
+            let mut n = 262_144 - self.bytes;
+            while n > 0 && !line.is_char_boundary(n) { n -= 1; }
+            line.truncate(n);
+        }
+        self.bytes += line.len() + 1;
+        for mask in &self.masks {
+            if !mask.is_empty() { line = line.replace(mask.as_str(), "[redacted]"); }
+        }
+        if self.events.len() < 50 {
+            if let Some(event) = task(&line) {
+                self.events.push(event);
+                return;
+            }
+        }
+        self.log.push_str(&line);
+        self.log.push('\n');
+    }
+
+    fn report(&self, now: u64) -> Json {
+        let mut body = Json::new();
+        body.set("bot", Json::string(&self.bot));
+        body.set("name", Json::string(&self.spec.name));
+        body.set("every", Json::uint(self.spec.every));
+        body.set("started", Json::Text(timestamp(self.began)));
+        body.set("finished", Json::Text(timestamp(now)));
+        body.set("timed_out", Json::Flag(self.timed_out));
+        body.set("exit", self.code.clone().unwrap_or(Json::Num("-1".to_string())));
+        body.set("output", Json::Text(tail(self.log.trim(), 2_000)));
+        body.set("events", Json::List(self.events.clone()));
+        http(&self.id, "watcher", "runners/watchers", "", body)
+    }
+}
+
+// Synthetic epoch 2000-01-01 UTC. Fold complete four-century cycles before
+// counting leap days so the calendar stays bounded for arbitrary clocks.
+fn timestamp(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let mut days = (seconds / 86_400) % 146_097;
+    let mut year = 2000u64;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let count = if leap { 366 } else { 365 };
+        if days < count { break; }
+        days -= count;
+        year += 1;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let feb = if leap { 29 } else { 28 };
+    let mut month = 1u64;
+    for length in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if days < length { break; }
+        days -= length;
+        month += 1;
+    }
+    format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, days + 1,
+        seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
+}
+
+#[derive(Default)]
+pub struct Watchers {
+    live: Vec<Watch>,
+    last: Vec<(String, u64)>,
+    scan: u64,
+    serial: u64,
+}
+
+impl Watchers {
+    pub fn busy(&self) -> bool { !self.live.is_empty() }
+
+    pub fn event(&mut self, event: &Json) {
+        let Some(w) = self.live.iter_mut().find(|w| w.id == event.get("id").text()) else { return };
+        match event.get("op").text() {
+            "in" if w.code.is_none() => w.input(event.get("line").text()),
+            "exit" => w.code = Some(event.get("code").clone()),
+            "answer" if w.report_sent => {
+                if !(200..300).contains(&event.get("status").number()) {
+                    w.before.restore();
+                }
+                w.done = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, assignments: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
+        self.live.retain(|w| !w.done);
+        for w in &mut self.live {
+            if w.code.is_some() {
+                if !w.report_sent {
+                    actions.push(w.report(now));
+                    w.report_sent = true;
+                }
+            } else if !w.timed_out && now.saturating_sub(w.began) >= w.spec.timeout * 1000 {
+                actions.push(signal(&w.id, "KILL"));
+                w.timed_out = true;
+            }
+        }
+        let me = config.get("runner_id").text();
+        if closed || now < self.scan || me.is_empty() { return; }
+        self.scan = now.saturating_add(30_000);
+        for item in assignments.list() {
+            if item.get("state").text() != "active" || item.get("runner_id").text() != me ||
+                matches!(item.get("onboarding_state").text(), "needs_setup" | "needs_onboarding") { continue; }
+            let bot = item.get("bot").text();
+            let folder = files::repo(config, bot);
+            if files::instructions(&folder).is_none() { continue; }
+            let Some(doc) = files::document(&folder) else { continue };
+            let Some(specs) = declared(doc.get("watchers")) else { continue };
+            for spec in specs {
+                if self.live.len() >= 3 { return; }
+                let key = format!("{}:{}", bot, spec.name);
+                if self.live.iter().any(|w| w.key == key) { continue; }
+                if self.last.iter().any(|(k, at)| k == &key && now.saturating_sub(*at) < spec.every * 1000) {
+                    continue;
+                }
+                if !files::file(&format!("{}/{}", folder, spec.args[0].text())) { continue; }
+                let Some(before) = files::Snapshot::read(&folder, &spec.name) else { continue };
+                self.last.retain(|(k, _)| k != &key);
+                self.last.push((key.clone(), now));
+                self.serial += 1;
+                let id = format!("svc-watch-{}", self.serial);
+                let mut masks: Vec<String> = config.get("watcher_redactions").list().iter()
+                    .map(|v| v.text().to_string()).collect();
+                masks.sort_by(|a, b| b.len().cmp(&a.len()));
+                let mut request = spawn(&id, "watcher", &folder, spec.args.clone());
+                let mut env = Json::new();
+                env.set("TICO_WATCHER", Json::string(&spec.name));
+                env.set("TICO_WATCHER_STATE", Json::Text(format!(".state/{}", spec.name)));
+                env.set("HUB_BOT", Json::string(bot));
+                request.set("env", env);
+                actions.push(request);
+                self.live.push(Watch {
+                    id, key, bot: bot.to_string(), spec, before, began: now, code: None,
+                    timed_out: false, report_sent: false, done: false, bytes: 0,
+                    log: String::new(), events: Vec::new(), masks,
+                });
+            }
+        }
+    }
+
+    pub fn shutdown(&self, actions: &mut Vec<Json>) {
+        for w in &self.live {
+            if w.code.is_none() { actions.push(signal(&w.id, "KILL")); }
+        }
+    }
+}

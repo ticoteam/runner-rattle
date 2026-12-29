@@ -1,0 +1,100 @@
+//! Project a synthetic refusal for the line protocol. An error envelope
+//! can contain additional workflow data, such as an outstanding wait.
+use super::{Json, retry};
+
+pub(crate) fn detail(status: u64, body: &Json) -> String {
+    if status == 0 { return "Request unconfirmed. Retry with the same operation ID".to_string(); }
+    match body.get("error").get("detail") {
+        Json::Null | Json::Flag(false) => {}
+        Json::Text(value) if value.is_empty() => {}
+        Json::Text(value) => return value.clone(),
+        value => return value.stringify(),
+    }
+    let title = match body.get("title") {
+        Json::Null => String::new(),
+        Json::Text(value) => value.clone(),
+        value => value.stringify(),
+    };
+    let mut message = format!("HTTP {status}");
+    if !title.is_empty() {
+        message.push_str(": ");
+        message.push_str(&title.chars().take(200).collect::<String>());
+    }
+    message
+}
+
+pub(super) fn refusal(status: u64, body: &Json, key: &str) -> Json {
+    let error = body.get("error");
+    let mut out = Json::new();
+    let code = if status == 0 { "unavailable" }
+        else if let Json::Text(name) = error.get("code") { name.as_str() }
+        else { "http_error" };
+    out.set("status", Json::uint(status));
+    out.set("code", Json::string(code));
+    out.set("detail", Json::Text(detail(status, body)));
+    out.set("retryable", Json::Flag(retry(status)));
+    if !key.is_empty() { out.set("operation_id", Json::string(key)); }
+    let mut extra = Json::new();
+    if status != 0 {
+        for (name, value) in error.fields() {
+            if !matches!(name.as_str(), "code" | "detail" | "retryable") {
+                extra.set(name, value.clone());
+            }
+        }
+    }
+    out.set("extra", extra);
+    out
+}
+
+#[test]
+fn refusal_preserves_wait_and_uses_transport_retry_policy() {
+    let input = Json::parse(r#"{"status":409,"operation_id":"queue","answer":{"error":{"code":"worktree_limit","detail":"No room","retryable":true,"wait":{"id":"w"}}}}"#).unwrap();
+    let row = super::check(&input);
+    assert_eq!(row.get("extra").stringify(), r#"{"wait":{"id":"w"}}"#);
+    assert_eq!(row.get("operation_id").text(), "queue");
+    assert_eq!(row.get("code").text(), "worktree_limit");
+    assert_eq!(row.get("detail").text(), "No room");
+    assert!(!row.get("retryable").flag());
+    let conflict = Json::parse(r#"{"error":{"detail":{"limit":1},"retryable":false}}"#).unwrap();
+    let row = refusal(429, &conflict, "");
+    assert_eq!(row.get("detail").text(), r#"{"limit":1}"#);
+    assert!(row.get("retryable").flag() && row.get("extra").fields().is_empty());
+}
+
+#[test]
+fn failure_title_is_bounded_and_only_used_without_detail() {
+    let mut body = Json::parse(r#"{"title":"Error 1033","error":{"detail":false}}"#).unwrap();
+    let row = refusal(530, &body, "");
+    assert_eq!(row.get("detail").text(), "HTTP 530: Error 1033");
+    assert_eq!(row.get("code").text(), "http_error");
+    assert!(row.get("retryable").flag());
+    body.set("title", Json::Text("é".repeat(210)));
+    let row = refusal(530, &body, "");
+    assert_eq!(row.get("detail").text().chars().count(), 210);
+    let row = refusal(500, &Json::Null, "");
+    assert_eq!(row.get("detail").text(), "HTTP 500");
+    assert!(row.get("extra").fields().is_empty());
+}
+
+#[test]
+fn disconnected_fixture_retains_the_operation_id() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hub = crate::hub::Hub::new(&url).unwrap();
+    let mut call = hub.send("fixture", "same", "{}");
+    let (socket, _) = listener.accept().unwrap();
+    drop(socket);
+    let reply = loop {
+        if let Some(decoded) = call.poll() { break decoded; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut input = Json::new();
+    input.set("status", Json::uint(reply.status));
+    input.set("operation_id", Json::string("same"));
+    input.set("answer", reply.body);
+    let error = super::check(&input);
+    assert_eq!(error.get("code").text(), "unavailable");
+    assert_eq!(error.get("operation_id").text(), "same");
+    assert_eq!(error.get("status").number(), 0);
+    assert!(error.get("retryable").flag());
+}

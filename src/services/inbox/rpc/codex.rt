@@ -1,0 +1,115 @@
+use super::{Json, Session, Step, append, object, packet};
+
+fn guard(result: &Json, model: &str) -> bool {
+    let sandbox = result.get("sandbox");
+    result.get("model").text() == model && result.get("modelProvider").text() == "openai" &&
+        result.get("approvalPolicy").text() == "untrusted" &&
+        (!result.has("approvalsReviewer") || result.get("approvalsReviewer").text() == "user") &&
+        sandbox.get("type").text() == "readOnly" && (!sandbox.has("networkAccess") ||
+            matches!(sandbox.get("networkAccess"), Json::Flag(false)))
+}
+
+fn restrictions() -> Json {
+    let mut config = object(vec![("web_search", Json::string("disabled")), ("mcp_servers", Json::new())]);
+    for key in ["memories", "shell_tool", "unified_exec", "apps", "plugins", "remote_plugin",
+        "hooks", "multi_agent", "multi_agent_v2", "computer_use", "browser_use", "in_app_browser",
+        "view_image", "image_generation", "sleep_tool", "goals"] {
+        config.set(&format!("features.{key}"), Json::Flag(false));
+    }
+    config
+}
+
+impl Session {
+    fn defaults(&self) -> Json {
+        object(vec![("model", self.job.get("model").clone()), ("cwd", Json::string(&self.cwd)),
+            ("approvalPolicy", Json::string("untrusted")), ("approvalsReviewer", Json::string("user"))])
+    }
+
+    pub(super) fn codex_reply(&mut self, data: &Json) -> Result<(), ()> {
+        match self.step {
+            Step::Init => {
+                let version = data.get("userAgent").text().replace('/', " ");
+                if crate::services::blocked_release(&version, &self.broken) { return Err(()); }
+                self.pending.push(packet("initialized", Json::new()));
+                self.request(Step::Login, "account/login/start", object(vec![
+                    ("type", Json::string("fixture")), ("synthetic", Json::Flag(true))]));
+            }
+            Step::Login => {
+                if data.get("type").text() != "fixture" { return Err(()); }
+                let mut args = self.defaults();
+                args.set("ephemeral", Json::Flag(true));
+                args.set("modelProvider", Json::string("openai"));
+                args.set("sandbox", Json::string("read-only"));
+                args.set("config", restrictions());
+                args.set("developerInstructions", self.job.get("system").clone());
+                self.request(Step::Start, "thread/start", args);
+            }
+            Step::Start => {
+                let thread = data.get("thread").get("id").text();
+                if thread.is_empty() || thread.len() > 256 || (!self.session.is_empty() && self.session != thread)
+                    || !guard(data, self.job.get("model").text()) { return Err(()); }
+                self.session = thread.to_string();
+                let mut args = self.defaults();
+                args.set("threadId", Json::string(thread));
+                args.set("effort", Json::string("low"));
+                args.set("summary", Json::string("none"));
+                args.set("sandboxPolicy", object(vec![("type", Json::string("readOnly")),
+                    ("networkAccess", Json::Flag(false))]));
+                args.set("input", Json::List(vec![object(vec![
+                    ("type", Json::string("text")), ("text", self.job.get("source").clone())])]));
+                self.request(Step::Prompt, "turn/start", args);
+            }
+            Step::Prompt => {
+                let turn = data.get("turn").get("id").text();
+                if turn.is_empty() || turn.len() > 256 || (!self.turn.is_empty() && self.turn != turn) {
+                    return Err(());
+                }
+                self.turn = turn.to_string();
+                self.step = Step::Wait;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn notify(&mut self, method: &str, params: &Json) -> Result<(), ()> {
+        if method == "thread/started" {
+            let t = params.get("thread");
+            let name = t.get("id").text();
+            if !matches!(t.get("parentThreadId"), Json::Null) ||
+                !matches!(t.get("source").get("subAgent"), Json::Null) || name.is_empty() || name.len() > 256 ||
+                (!self.session.is_empty() && self.session != name) { return Err(()); }
+            self.session = name.to_string();
+        }
+        if method == "error" && !params.get("willRetry").flag() { return Err(()); }
+        if !matches!(method, "item/started" | "item/completed" | "item/agentMessage/delta" | "turn/completed") {
+            return Ok(());
+        }
+        if self.completed || !matches!(self.step, Step::Prompt | Step::Wait) ||
+            (params.has("threadId") && params.get("threadId").text() != self.session) { return Err(()); }
+        match method {
+            "turn/completed" => {
+                let row = params.get("turn");
+                let id = row.get("id").text();
+                if row.get("status").text() != "completed" || !matches!(row.get("error"), Json::Null) ||
+                    id.is_empty() || id.len() > 256 || (!self.turn.is_empty() && self.turn != id) { return Err(()); }
+                self.turn = id.to_string();
+                self.completed = true;
+            }
+            "item/agentMessage/delta" => append(&mut self.alternate, params.get("delta").text())?,
+            _ => {
+                let item = params.get("item");
+                match item.get("type").text() {
+                    "userMessage" | "reasoning" => {}
+                    "agentMessage" => {
+                        if method == "item/completed" && item.get("phase").text() != "commentary" {
+                            self.text = item.get("text").text().to_string();
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+        Ok(())
+    }
+}

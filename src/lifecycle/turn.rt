@@ -1,0 +1,92 @@
+// One claimed turn. specs/Lifecycle.antt has the state machine that these
+// functions step, and proofs/Lifecycle.antt what holds of it after any events.
+#![dialect(Rattle)]
+
+// The two invariants are checked wherever a Turn is made. So no caller can
+// hold a Turn whose session was kept for reuse while its provider still runs.
+#[derive(Clone, Copy)]
+pub struct Turn {
+    pub started: bool,
+    // The provider has begun work that has not ended.
+    pub busy: bool,
+    pub lost: bool,
+    pub stopped: bool,
+    // Handed back to the server for another runner.
+    pub returned: bool,
+    // The session went to the keeper.
+    pub parked: bool,
+    ghost busy_started: { specs.implies busy started ≡ true },
+    ghost parked_idle: { specs.implies parked (started && not busy) ≡ true },
+}
+
+#[total]
+pub fn fresh() -> Turn
+    ensures waiting { result.started ≡ false × result.busy ≡ false × result.parked ≡ false }
+    ensures held { result.lost ≡ false × result.stopped ≡ false × result.returned ≡ false }
+{
+    Turn { started: false, busy: false, lost: false, stopped: false, returned: false, parked: false }
+}
+
+// known is that the server has confirmed this start.
+#[total]
+pub fn start(turn: Turn, known: bool, in_time: bool) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) (specs.start known in_time)) }
+{
+    if turn.started { return turn; }
+    if turn.lost { return turn; }
+    if turn.stopped { return turn; }
+    if !known {
+        if turn.returned { return turn; }
+        if !in_time { return turn; }
+    }
+    Turn { started: true, busy: true, lost: false, stopped: false, returned: false, parked: turn.parked }
+}
+
+#[total]
+pub fn finish(turn: Turn) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) specs.finish) }
+{
+    Turn { started: turn.started, busy: false, lost: turn.lost, stopped: turn.stopped, returned: turn.returned, parked: turn.parked }
+}
+
+#[total]
+pub fn lose(turn: Turn) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) specs.lose) }
+{
+    Turn { started: turn.started, busy: turn.busy, lost: true, stopped: turn.stopped, returned: turn.returned, parked: turn.parked }
+}
+
+#[total]
+pub fn stop(turn: Turn) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) specs.stop) }
+{
+    Turn { started: turn.started, busy: turn.busy, lost: turn.lost, stopped: true, returned: turn.returned, parked: turn.parked }
+}
+
+#[total]
+pub fn hand_back(turn: Turn) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) specs.hand_back) }
+{
+    Turn { started: turn.started, busy: turn.busy, lost: turn.lost, stopped: turn.stopped, returned: true, parked: turn.parked }
+}
+
+// Keep the session for a later turn, if this one has ended with its lease.
+#[total]
+pub fn park(turn: Turn, reusable: bool) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) (specs.park reusable)) }
+{
+    if !turn.started { return turn; }
+    if turn.busy { return turn; }
+    if turn.lost { return turn; }
+    if !reusable { return turn; }
+    Turn { started: true, busy: false, lost: false, stopped: turn.stopped, returned: turn.returned, parked: true }
+}
+
+// A lease that was lost while the session was being parked takes it back.
+#[total]
+pub fn settle(turn: Turn) -> Turn
+    ensures exact { specs.Same (specs.turn_of result.started result.busy result.lost result.stopped result.returned result.parked) (specs.step (specs.turn_of turn.started turn.busy turn.lost turn.stopped turn.returned turn.parked) specs.settle) }
+{
+    if !turn.lost { return turn; }
+    Turn { started: turn.started, busy: turn.busy, lost: true, stopped: turn.stopped, returned: turn.returned, parked: false }
+}

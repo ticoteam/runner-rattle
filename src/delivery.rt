@@ -1,0 +1,550 @@
+// One owner per attempt. A transport can keep the request while its owner accepts
+// more rows. All deadlines are monotonic microseconds in the current process.
+mod bounds;
+mod checks;
+mod cursor;
+mod drain;
+mod journal;
+mod workload;
+
+use crate::json::Json;
+use std::collections::VecDeque;
+use std::fs::File;
+pub use journal::pending;
+pub(crate) use journal::checked_pending;
+pub use workload::command;
+
+const SECOND: u64 = 1_000_000;
+const BODY_LIMIT: usize = 1_800_000;
+const MAX_ROWS: usize = 100;
+
+// Read the optional delay after a failed upload, in whole milliseconds. A
+// present but unusable value is an error, never a silent default.
+pub fn retry_ms(config: &Json) -> Result<Option<u64>, String> {
+    if !config.has("upload_retry_ms") { return Ok(None); }
+    let value = match config.get("upload_retry_ms") {
+        Json::Num(text) => text.parse::<u64>().ok(),
+        _ => None,
+    };
+    match value {
+        Some(ms) if bounds::valid_delay(ms) => Ok(Some(ms)),
+        _ => Err("upload_retry_ms must be a whole number from 50 to 60000".to_string()),
+    }
+}
+
+pub struct Load {
+    pub turns: u64,
+    latency_us: u64,
+    retry_us: u64,
+}
+
+impl Load {
+    pub fn new() -> Load {
+        Load { turns: 0, latency_us: 0, retry_us: SECOND }
+    }
+
+    // Only the wait after a failed upload changes. The pacing window, age
+    // limit and idle interval keep their own constants.
+    pub fn configured(retry_ms: Option<u64>) -> Load {
+        let mut load = Load::new();
+        if let Some(ms) = retry_ms { load.retry_us = ms.saturating_mul(1000); }
+        load
+    }
+
+    fn observe(&mut self, micros: u64) {
+        // Split the sample before multiplication. Even a clock jump cannot wrap.
+        let old = self.latency_us;
+        self.latency_us = if old == 0 {
+            micros
+        } else {
+            3 * (old / 4) + micros / 4 + (3 * (old % 4) + micros % 4) / 4
+        };
+    }
+
+    pub fn window(&self) -> u64 {
+        let streams = self.turns.saturating_mul(50_000);
+        bounds::window(streams.max(self.latency_us.saturating_mul(4)))
+    }
+}
+
+pub struct Request {
+    pub path: String,
+    pub key: String,
+    pub body: String,
+}
+
+struct Row {
+    at: u64,
+    visible: bool,
+    urgent: bool,
+    bytes: usize,
+    wire: String,
+}
+
+fn public_kind(kind: &str) -> bool {
+    matches!(kind, "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal")
+}
+
+// Only existing journals and SQLite imports can contain these old frames.
+// Never delete a sequence number or rewrite the durable source. Preserve a
+// recognized failure, but withhold unknown private fields from the network.
+fn legacy_event(row: &Json) -> Json {
+    let kind = row.get("kind").text();
+    let old = row.get("payload");
+    let mut payload = Json::new();
+    let category = if public_kind(kind) || kind == "turn_failed" {
+        match old {
+            Json::Object(_) => payload = old.clone(),
+            Json::Text(_) => payload.set("text", old.clone()),
+            _ => payload.set("value", old.clone()),
+        }
+        if kind == "turn_failed" {
+            payload.set("kind", Json::string(kind));
+            "error"
+        } else { kind }
+    } else {
+        if kind == "turn_completed" && old.get("status").text() == "interrupted" {
+            payload.set("interruption_complete", Json::Flag(true));
+        } else {
+            payload.set("text", Json::string("An earlier runner recorded an internal event."));
+        }
+        "diagnostic"
+    };
+    let mut event = Json::new();
+    event.set("seq", row.get("seq").clone());
+    event.set("kind", Json::string(category));
+    event.set("payload", payload);
+    event
+}
+
+impl Row {
+    fn new(event: &Json, at: u64) -> Row {
+        let fields = event.fields();
+        let standard = fields.len() == 3
+            && fields[0].0.as_str() == "seq"
+            && fields[1].0.as_str() == "kind"
+            && fields[2].0.as_str() == "payload"
+            && public_kind(fields[1].1.text())
+            && matches!(fields[2].1, Json::Object(_));
+        if standard {
+            let kind = fields[1].1.text();
+            let mut wire = String::from("{\"seq\":");
+            fields[0].1.encode_into(&mut wire);
+            wire.push_str(",\"kind\":");
+            fields[1].1.encode_into(&mut wire);
+            wire.push_str(",\"payload\":");
+            let start = wire.len();
+            fields[2].1.encode_into(&mut wire);
+            let bytes = wire.len() - start;
+            wire.push('}');
+            return Row {
+                at,
+                visible: kind == "delta" || kind == "message",
+                urgent: kind != "delta" && kind != "tokens",
+                bytes,
+                wire,
+            };
+        }
+        // Imported public rows may use a different key order. Their wire bytes
+        // remain stable across a restart, even when they miss the fast path.
+        let legacy = if fields.len() == 3 && event.has("seq") &&
+            public_kind(event.get("kind").text()) && matches!(event.get("payload"), Json::Object(_)) {
+            None
+        } else { Some(legacy_event(event)) };
+        let projected = legacy.as_ref().unwrap_or(event);
+        let kind = projected.get("kind").text();
+        Row {
+            at,
+            visible: kind == "delta" || kind == "message",
+            urgent: kind != "delta" && kind != "tokens",
+            bytes: projected.get("payload").stringify().len(),
+            wire: projected.stringify(),
+        }
+    }
+
+    // A pre-drain server rejects the new optional field. Keep the original on
+    // disk and in the queue. Only the retried request uses this alternate wire.
+    fn compatible(&self) -> Option<String> {
+        let mut row = Json::parse(&self.wire)?;
+        let mut payload = Json::new();
+        let mut changed = false;
+        if let Json::Object(fields) = row.get("payload") {
+            for (name, value) in fields {
+                if name.as_str() == "planned_drain" {
+                    changed = true;
+                } else {
+                    payload.set(name, value.clone());
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        row.set("payload", payload);
+        Some(row.stringify())
+    }
+}
+
+// Zero count means a completion, never an empty events upload.
+struct Flight {
+    began: u64,
+    count: usize,
+}
+
+pub struct Outbox {
+    aid: String,
+    directory: String,
+    file: Option<File>,
+    sqlite: bool,
+    unreported_burst: bool,
+    broken: bool,
+    rows: VecDeque<Row>,
+    collecting: Option<drain::Drain>,
+    emitted: bool,
+    ack: u64,
+    persisted: u64,
+    completion: Option<String>,
+    deferred_delivery: bool,
+    synced: bool,
+    historical: bool,
+    flight: Option<Flight>,
+    // Last sequence of an upload that might already be held by the hub.
+    // A later append, terminal event or restart must not widen its key.
+    reserved_end: u64,
+    through: u64,
+    cap: usize,
+    legacy: bool,
+    last_post: Option<u64>,
+    retry_at: u64,
+    shown: bool,
+    pub voice: bool,
+}
+
+#[test]
+fn replacement_waits_for_first_delivery() {
+    for mask in 0..8 {
+        assert_eq!(bounds::hold_update(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0), mask == 1);
+    }
+}
+
+impl Outbox {
+    fn fresh(aid: &str) -> Outbox {
+        Outbox {
+            aid: aid.to_string(),
+            directory: String::new(),
+            file: None,
+            sqlite: false,
+            unreported_burst: false,
+            broken: false,
+            rows: VecDeque::new(),
+            collecting: None,
+            emitted: false,
+            ack: 0,
+            persisted: 0,
+            completion: None,
+            deferred_delivery: false,
+            synced: false,
+            historical: false,
+            flight: None,
+            reserved_end: 0,
+            through: 0,
+            cap: MAX_ROWS,
+            legacy: false,
+            last_post: None,
+            retry_at: 0,
+            shown: false,
+            voice: false,
+        }
+    }
+
+    pub fn shown(&self) -> bool { self.shown }
+    pub fn events_drained(&self) -> bool { self.rows.is_empty() }
+
+    pub fn last_seq(&self) -> u64 {
+        self.ack + self.rows.len() as u64
+    }
+
+    pub fn closed(&self) -> bool {
+        self.synced || self.historical
+    }
+
+    pub fn hold_update(&self) -> bool {
+        bounds::hold_update(self.completion.is_some(), self.closed(), self.deferred_delivery)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.broken
+    }
+
+    pub fn idle(&self) -> bool {
+        self.closed() || (self.rows.is_empty() && self.completion.is_none())
+    }
+
+    pub(crate) fn has_urgent_or_first(&self) -> bool {
+        if self.closed() || self.broken || self.flight.is_some() {
+            return false;
+        }
+        if self.completion.is_some() || self.through > self.ack {
+            return true;
+        }
+        self.rows.iter().any(|r| r.urgent || (r.visible && (self.voice || !self.shown)))
+    }
+
+    pub fn active(&self, now: u64) -> bool {
+        if self.closed() {
+            return false;
+        }
+        if !self.rows.is_empty() {
+            return true;
+        }
+        match self.last_post {
+            Some(at) => now.saturating_sub(at) < SECOND,
+            None => false,
+        }
+    }
+
+    pub fn append(&mut self, kind: &str, payload: &Json, now: u64) -> bool {
+        self.append_batch(&[(kind.to_string(), payload.clone())], now)
+    }
+
+    // One terminated journal record commits a whole batch. Assigning a number
+    // before a write fails never consumes a sequence in the next session.
+    pub fn append_batch(&mut self, batch: &[(String, Json)], now: u64) -> bool {
+        if batch.iter().any(|(kind, payload)| !public_kind(kind) || !matches!(payload, Json::Object(_))) {
+            return false;
+        }
+        if !self.end_drain() { return false; }
+        self.store_batch(batch, now)
+    }
+
+    // Startup only, before attaching the SQLite mirror. Appending an old row
+    // with its original kind and body keeps every future prefix comparison exact.
+    pub(crate) fn import_rows(&mut self, batch: &[(String, Json)]) -> bool {
+        !self.sqlite && self.file.is_some() && self.store_batch(batch, 0)
+    }
+
+    fn store_batch(&mut self, batch: &[(String, Json)], now: u64) -> bool {
+        if self.closed() || self.completion.is_some() || self.broken {
+            return false;
+        }
+        if batch.is_empty() {
+            return true;
+        }
+        let mut events = Vec::new();
+        let mut ready_rows = Vec::new();
+        let mut seq = self.last_seq();
+        for (kind, payload) in batch {
+            if kind.is_empty() || seq == u64::MAX {
+                return false;
+            }
+            seq += 1;
+            let mut row = Json::new();
+            row.set("seq", Json::uint(seq));
+            row.set("kind", Json::string(kind));
+            row.set("payload", payload.clone());
+            ready_rows.push(Row::new(&row, now));
+            events.push(row);
+        }
+        let entries = Json::List(events);
+        if !self.save("events", entries) {
+            return false;
+        }
+        for ready in ready_rows {
+            self.emitted |= ready.visible;
+            self.rows.push_back(ready);
+        }
+        true
+    }
+
+    pub fn finish(&mut self, completion: &Json) -> bool {
+        if !self.end_drain() { return false; }
+        if self.closed() || self.completion.is_some() || !matches!(completion, Json::Object(_)) {
+            return false;
+        }
+        let mut saved = completion.clone();
+        saved.set("last_seq", Json::uint(self.last_seq()));
+        if !self.save("completion", saved.clone()) {
+            return false;
+        }
+        self.completion = Some(saved.stringify());
+        true
+    }
+
+    pub fn recover(&mut self, burst_unpublished: bool) -> bool {
+        if self.closed() || self.broken {
+            return false;
+        }
+        if self.completion.is_some() {
+            return true;
+        }
+        let mut result = Json::new();
+        result.set("outcome", Json::string("interrupted"));
+        result.set("text", Json::string("Runner restarted during execution"));
+        if burst_unpublished || self.unreported_burst {
+            result.set("burst_checkout", Json::string("unpublished"));
+        }
+        self.finish(&result)
+    }
+
+    fn paced(&self, now: u64, load: &Load) -> u64 {
+        let Some(last) = self.last_post else { return now };
+        if self.rows.len() >= MAX_ROWS {
+            return now;
+        }
+        let mut bytes = 0;
+        for row in &self.rows {
+            bytes += row.bytes;
+            if row.urgent || (row.visible && (self.voice || !self.shown)) || bytes >= 65536 {
+                return now;
+            }
+        }
+        match self.rows.front() {
+            Some(first) => last.saturating_add(load.window()).min(first.at.saturating_add(SECOND)),
+            None => now,
+        }
+    }
+
+    pub fn due(&self, now: u64, load: &Load, force: bool) -> Option<u64> {
+        if self.idle() || self.broken || self.flight.is_some() {
+            return None;
+        }
+        let paced = if force || self.through > self.ack || self.completion.is_some() {
+            now
+        } else {
+            self.paced(now, load)
+        };
+        Some(bounds::retry_floor(now, self.retry_at, paced))
+    }
+
+    pub fn next(&mut self, now: u64, load: &Load, force: bool) -> Option<Request> {
+        if self.due(now, load, force)? > now {
+            return None;
+        }
+        if self.rows.is_empty() {
+            // Keep local continuity and diagnostic fields in durable state.
+            // Only fields in the completion contract cross the HTTP boundary.
+            let mut completion = Json::parse(self.completion.as_ref()?)?;
+            completion.remove("thread_id");
+            completion.remove("error");
+            if matches!(completion.get("limited"), Json::Null) { completion.remove("limited"); }
+            let body = completion.stringify();
+            self.flight = Some(Flight { began: now, count: 0 });
+            return Some(Request {
+                path: format!("attempts/{}/complete", self.aid),
+                key: format!("complete:{}", self.aid),
+                body,
+            });
+        }
+        if self.through <= self.ack {
+            self.through = self.last_seq();
+            self.cap = MAX_ROWS;
+        }
+        let replay = self.reserved_end > self.ack;
+        let until = if replay { self.reserved_end } else { self.through };
+        let mut count = 0usize;
+        let mut body = String::from("{\"events\":[");
+        for row in &self.rows {
+            if count >= self.cap || self.ack + count as u64 == until {
+                break;
+            }
+            let alt = if self.legacy { row.compatible() } else { None };
+            let wire = match &alt {
+                Some(value) => value.as_str(),
+                None => row.wire.as_str(),
+            };
+            // A single oversize row must still get a definitive hub answer.
+            if count > 0 {
+                if !replay && body.len() + 1 + wire.len() + 2 > BODY_LIMIT {
+                    break;
+                }
+                body.push(',');
+            }
+            body.push_str(wire);
+            count += 1;
+        }
+        body.push_str("]}");
+        // The loop above stopped at this same row. A replay is never shortened
+        // by the body or row limits, which its first attempt already met.
+        let last = cursor::reserve(self.ack, self.reserved_end, self.last_seq(), count as u64);
+        if !replay {
+            let mut prefix = Json::new();
+            prefix.set("last", Json::uint(last));
+            prefix.set("through", Json::uint(self.through));
+            prefix.set("cap", Json::uint(self.cap as u64));
+            prefix.set("legacy", Json::Flag(self.legacy));
+            if !self.save("sending", prefix) {
+                return None;
+            }
+            self.reserved_end = last;
+        }
+        self.flight = Some(Flight { began: now, count });
+        Some(Request {
+            path: format!("attempts/{}/events", self.aid),
+            key: format!("events:{}:{}:{}", self.aid, self.ack + 1, last),
+            body,
+        })
+    }
+
+    fn acknowledge(&mut self, upto: u64) {
+        if upto > self.ack {
+            self.reserved_end = 0;
+            self.legacy = false;
+        }
+        while self.ack < upto {
+            let row = self.rows.pop_front().unwrap();
+            self.shown |= row.visible;
+            self.ack += 1;
+        }
+    }
+
+    // Report a disconnected transport as status zero. No failed attempt is
+    // allowed to consume any rows or move the visible-text flag.
+    pub fn reply(&mut self, now: u64, load: &mut Load, status: u64, answer: &Json) -> bool {
+        let Some(sent) = self.flight.take() else { return false };
+        if sent.count > 0 {
+            load.observe(now.saturating_sub(sent.began));
+        }
+        if status == 413 && sent.count > 1 {
+            self.reserved_end = 0;
+            self.cap = cursor::shrink(sent.count as u64) as usize;
+            return true;
+        }
+        if status == 422 && !self.legacy && (answer.get("detail").text().contains("planned_drain")
+            || answer.get("error").get("detail").stringify().contains("planned_drain")) {
+            for row in self.rows.iter().take(sent.count) {
+                if row.compatible().is_some() {
+                    self.reserved_end = 0;
+                    self.legacy = true;
+                    self.cap = sent.count;
+                    return true;
+                }
+            }
+        }
+        if status >= 200 && status < 300 {
+            if sent.count == 0 {
+                self.synced = self.save("synced", Json::Flag(true));
+                if self.synced && self.file.is_some() {
+                    journal::prune(&self.directory);
+                }
+                return self.synced;
+            }
+            let upto = answer.get("ack_seq").number();
+            if bounds::accepts(self.ack, self.reserved_end, upto) {
+                self.acknowledge(upto);
+                self.retry_at = 0;
+                if self.ack == self.through {
+                    self.last_post = Some(now);
+                }
+                // If more work has arrived, let it leave immediately. The next
+                // journal write will checkpoint the highest accepted sequence.
+                return !self.rows.is_empty() || self.checkpoint();
+            }
+        } else if bounds::retire_failure(self.completion.is_some(), status) {
+            self.historical = self.save("historical", Json::Flag(true));
+            return false;
+        }
+        if self.completion.is_some() { self.deferred_delivery = true; }
+        self.retry_at = now.saturating_add(load.retry_us);
+        false
+    }
+}

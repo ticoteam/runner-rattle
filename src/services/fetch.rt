@@ -1,0 +1,572 @@
+// A fixture may supply an explicit local source per bot. Never use a
+// repository URL or command supplied by an assignment.
+use crate::{json::Json, process};
+use super::files;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+mod download;
+mod divergence;
+mod heal;
+mod publication;
+
+struct Failure {
+    bot: String,
+    source: String,
+    dest: String,
+    until: u64,
+}
+
+#[derive(Default)]
+struct Placement {
+    bot: String,
+    folder: String,
+    source: String,
+    generation: String,
+    turns: Vec<(String, u64)>,
+    synced: Option<u64>,
+    staged: String,
+    requested: bool,
+}
+
+impl Placement {
+    fn invalidate(&mut self) {
+        self.synced = None;
+        self.staged.clear();
+        self.requested = false;
+    }
+
+    fn reuse(&mut self, aid: &str, now: u64) -> bool {
+        self.turns.retain(|(_, began)| now.saturating_sub(*began) < 15_000);
+        !aid.is_empty() && self.turns.iter().any(|(id, _)| id == aid)
+    }
+
+    fn fresh(&self, now: u64, chat: bool) -> bool {
+        chat && self.synced.is_some_and(|at| now.saturating_sub(at) < 300_000)
+    }
+
+    fn note(&mut self, aid: &str, began: u64) {
+        if !aid.is_empty() { self.turns.push((aid.to_string(), began)); }
+        self.synced = Some(self.synced.unwrap_or(0).max(began));
+    }
+}
+
+#[derive(Default)]
+pub struct Fetches {
+    failed: Vec<Failure>,
+    serial: u64,
+    pending: Vec<(String, u64)>,
+    placements: Vec<Placement>,
+    downloads: Vec<download::Download>,
+    changed: bool,
+}
+
+fn path_ok(path: &str) -> bool {
+    files::relative(path) && path.len() <= 1024 &&
+        path.split('/').all(|part| !part.starts_with('.') && part.bytes().all(|b|
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+#[test]
+fn turn_and_chat_fetch_windows() {
+    let mut place = Placement::default();
+    assert!(!place.reuse("a", 1));
+    place.note("a", 1);
+    assert!(place.reuse("a", 15_000));
+    assert!(!place.reuse("b", 15_000));
+    assert!(!place.reuse("a", 15_001));
+    assert!(!place.fresh(15_001, false));
+    assert!(place.fresh(300_000, true));
+    assert!(!place.fresh(300_001, true));
+    place.note("b", 310_000);
+    place.invalidate();
+    assert!(!place.fresh(310_001, true));
+    place.note("", 320_000);
+    assert!(!place.reuse("", 320_001));
+    assert!(place.fresh(320_001, true));
+}
+
+#[test]
+fn repeated_push_invalidates_each_fetch() {
+    let mut fetches = Fetches::default();
+    let mut place = Placement { bot: "demo".to_string(), ..Placement::default() };
+    place.note("turn", 30);
+    place.staged = "pending".to_string();
+    fetches.placements.push(place);
+    fetches.pushed(vec!["demo".to_string(), "demo".to_string()]);
+    assert_eq!(fetches.pending.len(), 1);
+    assert!(!fetches.placements[0].fresh(40, true));
+    assert!(fetches.placements[0].staged.is_empty());
+    // A notice buffered during a synchronous local fetch is consumed
+    // after the fetch. One further refresh is then mandatory.
+    fetches.pending.remove(0);
+    fetches.placements[0].note("", 41);
+    fetches.pushed(vec!["demo".to_string()]);
+    assert!(!fetches.placements[0].fresh(42, true));
+    assert_eq!(fetches.pending.len(), 1);
+}
+
+fn stamp(folder: &str, source: &str, revision: &str) -> bool {
+    let marker = format!("{}/.git/rattle-managed", folder);
+    let tmp = format!("{}.tmp", marker);
+    let Ok(mut f) = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(tmp.as_str())
+        else { return false; };
+    f.write_all(format!("{}\n{}\n", source, revision).as_bytes()).is_ok()
+        && f.sync_all().is_ok() && fs::rename(tmp.as_str(), marker.as_str()).is_ok()
+}
+
+fn clean(folder: &str) -> bool {
+    git(folder, &["status", "--porcelain=v1", "--untracked-files=all", "--ignored"])
+        .is_some_and(|output| output.is_empty())
+}
+
+// Only bounded ordinary text edits in the repository root are eligible.
+// Keep the contents private. Compare them again before and after advancing.
+fn edits(folder: &str, allowed: bool) -> Option<Vec<(String, String)>> {
+    if !allowed { return clean(folder).then(Vec::new); }
+    if git(folder, &["ls-files", "-v", "-z"])?.split_terminator('\0').any(|s| !s.starts_with("H ")) {
+        return None;
+    }
+    let status = git(folder, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored"])?;
+    if !status.is_empty() && !status.ends_with('\0') { return None; }
+    let mut files = Vec::new();
+    for change in status.split_terminator('\0') {
+        let parts: Vec<&str> = change.splitn(9, ' ').collect();
+        if parts.len() != 9 || parts[0] != "1" || parts[1] != ".M" || parts[2] != "N..." ||
+            !matches!(parts[3], "100644" | "100755") || parts[3] != parts[4] || parts[4] != parts[5] ||
+            files.len() >= 8 { return None; }
+        let name = parts[8];
+        if name.is_empty() || name.len() > 120 || name.starts_with('.') || name.starts_with('-') ||
+            !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) ||
+            matches!(name.to_ascii_uppercase().as_str(), "AGENT.MD" | "AGENTS.MD" | "CLAUDE.MD") {
+            return None;
+        }
+        let text = crate::bot_files::regular::text(&format!("{folder}/{name}"), 65_536).ok()?;
+        files.push((name.to_string(), text));
+    }
+    Some(files)
+}
+
+// The revision this runner last knew to be in both source and checkout.
+fn marked(source: &str, folder: &str) -> Option<String> {
+    let marker = format!("{}/.git/rattle-managed", folder);
+    if !files::file(&marker) { return None; }
+    let text = crate::bot_files::regular::text(&marker, 1200).ok()?;
+    let revision = text.strip_prefix(source)?.strip_prefix('\n')?.strip_suffix('\n')?;
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    Some(revision.to_string())
+}
+
+fn descends(folder: &str, prior: &str) -> bool {
+    git(folder, &["rev-list", "--count", &format!("HEAD..{prior}")]).is_some_and(|count| count.trim() == "0")
+}
+
+fn update(source: &str, folder: &str, stage: bool, expected: &str, keep_edits: bool) -> Option<String> {
+    if !path_ok(folder) || !publication::available(source, folder) { return None; }
+    let _base_gate = crate::repositories::guard(folder).ok()?;
+    let _source_gate = crate::repositories::guard(source).ok()?;
+    let old = git(folder, &["rev-parse", "--verify", "HEAD"])?;
+    let base = old.trim();
+    let prior = marked(source, folder)?;
+    // An exit after publishing can leave an older mark. Accept it only if
+    // the receiver turns out to hold this checkout's HEAD, checked below.
+    if (prior != base && !(publication::receiver(source, folder) && descends(folder, &prior))) ||
+        !matches!(git(folder, &["symbolic-ref", "-q", "--short", "HEAD"])?.trim(), "main" | "master") {
+        return None;
+    }
+    let before = edits(folder, keep_edits)?;
+    if expected.is_empty() {
+        let relative = format!("{}{}", "../".repeat(folder.split('/').count()), source);
+        git(folder, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", &relative,
+            "HEAD:refs/rattle/fetched"])?;
+    }
+    let fetched = git(folder, &["rev-parse", "--verify", "refs/rattle/fetched"])?;
+    let head = fetched.trim();
+    if !expected.is_empty() && head != expected { return None; }
+    if head == base {
+        if prior != base && !stamp(folder, source, base) { return None; }
+        return Some(head.to_string());
+    }
+    if git(folder, &["rev-list", "--count", "refs/rattle/fetched..HEAD"])?.trim() != "0" ||
+        git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() != base {
+        return None;
+    }
+    if git(folder, &["rev-parse", "--verify", "refs/rattle/fetched:AGENTS.md"]).is_none() &&
+        git(folder, &["rev-parse", "--verify", "refs/rattle/fetched:AGENT.md"]).is_none() {
+        return None;
+    }
+    if stage { return clean(folder).then(|| head.to_string()); }
+    if !before.is_empty() {
+        let range = format!("{base}..{head}");
+        let mut args = vec!["rev-list", "--count", range.as_str(), "--", ".gitattributes"];
+        for (name, _) in &before { args.push(name.as_str()); }
+        if git(folder, &args)?.trim() != "0" { return None; }
+    }
+    if edits(folder, keep_edits)? != before { return None; }
+    git(folder, &["merge", "--ff-only", "--no-edit", "refs/rattle/fetched"])?;
+    if keep_edits && edits(folder, true)? != before { return None; }
+    if git(folder, &["rev-parse", "--verify", "HEAD"])?.trim() == head && stamp(folder, source, head) {
+        return Some(head.to_string());
+    }
+    None
+}
+
+fn git(cwd: &str, args: &[&str]) -> Option<String> {
+    process::git(cwd, args.iter().map(|s| s.to_string()).collect()).ok()
+}
+
+// A clone may finish after the temporary directory has moved. Keep an
+// open handle so a new directory cannot inherit the same inode meanwhile.
+struct Stage {
+    dir: String,
+    handle: fs::File,
+    checkout: fs::File,
+}
+
+fn same_directory(path: &str, handle: &fs::File) -> bool {
+    if !files::safe(path, false) { return false; }
+    let Ok(here) = fs::symlink_metadata(path) else { return false; };
+    let Ok(held) = handle.metadata() else { return false; };
+    here.is_dir() && held.dev() == here.dev() && held.ino() == here.ino()
+}
+
+impl Stage {
+    fn owns(&self) -> bool {
+        same_directory(&self.dir, &self.handle) &&
+            same_directory(&format!("{}/repo", self.dir), &self.checkout)
+    }
+
+    fn start(&self, source: &str, background: Option<&str>) -> bool {
+        if !self.owns() { return false; }
+        let Ok(parent) = self.handle.metadata() else { return false; };
+        let Ok(child) = self.checkout.metadata() else { return false; };
+        let target = format!("{}{}/repo", "../".repeat(source.split('/').count()), self.dir);
+        let mut request = Json::op(if background.is_some() { "clone" } else { "git" });
+        if let Some(id) = background { request.set("id", Json::string(id)); }
+        request.set("cwd", Json::string(source));
+        request.set("clone_identity", Json::List(vec![Json::uint(parent.dev()), Json::uint(parent.ino()),
+            Json::uint(child.dev()), Json::uint(child.ino())]));
+        request.set("args", Json::List(["clone", "-q", "--no-local", "--", ".", target.as_str()]
+            .iter().map(|arg| Json::string(arg)).collect()));
+        process::exchange(&request).is_ok()
+    }
+
+    fn pristine(&self, repo: &str, source: &str) -> bool {
+        if !self.owns() || !files::safe(&format!("{repo}/.git"), false) { return false; }
+        // Even a clean status can hide a new local commit. A genuinely
+        // empty clone has no tip and no reachable history to preserve.
+        let head = ["rev-parse", "--verify", "HEAD"];
+        let known = match git(repo, &head) {
+            Some(tip) => git(source, &head).is_some_and(|original| original == tip),
+            None => git(repo, &["rev-list", "--max-count=1", "--all"]).is_some_and(|s| s.is_empty()),
+        };
+        known && clean(repo) && self.owns()
+    }
+
+    fn cleanup(self, unused_source: Option<&str>) {
+        if !same_directory(&self.dir, &self.handle) { return; }
+        let repo = format!("{}/repo", self.dir);
+        if self.owns() {
+            // A failed command can leave arbitrary partial state. Only a
+            // successful, still clean checkout permits recursive cleanup.
+            if unused_source.is_some_and(|source| self.pristine(&repo, source)) {
+                let _ = fs::remove_dir_all(&repo);
+            } else if self.owns() {
+                let _ = fs::remove_dir(&repo);
+            }
+        }
+        // Preserve any other files that have appeared next to the clone.
+        if same_directory(&self.dir, &self.handle) { let _ = fs::remove_dir(self.dir); }
+    }
+}
+
+fn prepared(source: &str, owner: &Stage, sync: bool) -> Option<String> {
+    let repo = format!("{}/repo", owner.dir);
+    let stage = repo.as_str();
+    if !owner.pristine(stage, source) { return None; }
+    git(stage, &["remote", "remove", "origin"])?;
+    let head = git(stage, &["rev-parse", "--verify", "HEAD"])?;
+    let revision = head.trim();
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|c| c.is_ascii_hexdigit()) ||
+        !files::safe(&format!("{}/.git", stage), false) ||
+        files::instructions(stage).is_none() {
+        return None;
+    }
+    if sync && (!path_ok(source) || !stamp(stage, source, revision)) { return None; }
+    owner.pristine(stage, source).then(|| revision.to_string())
+}
+
+fn place(source: &str, owner: &Stage, dest: &str, sync: bool) -> Option<String> {
+    if fs::symlink_metadata(dest).is_ok() { return None; }
+    let revision = prepared(source, owner, sync)?;
+    if !owner.owns() || !heal::absent(dest) { return None; }
+    fs::rename(format!("{}/repo", owner.dir), dest).ok()?;
+    Some(revision)
+}
+
+impl Fetches {
+    fn placement(&mut self, bot: &str, folder: &str, source: &str, generation: &str) -> &mut Placement {
+        let index = match self.placements.iter().position(|p| p.bot == bot) {
+            Some(i) => i,
+            None => {
+                self.placements.push(Placement::default());
+                self.placements.len() - 1
+            }
+        };
+        let place = &mut self.placements[index];
+        if place.generation != generation || place.folder != folder || place.source != source {
+            *place = Placement { bot: bot.to_string(), folder: folder.to_string(), source: source.to_string(),
+                generation: generation.to_string(), ..Placement::default() };
+        }
+        place
+    }
+
+    fn acquire(&mut self, source: &str, dest: &str, sync: bool) -> Option<String> {
+        let stage = self.reserve(source, dest)?;
+        let completed = stage.start(source, None);
+        let revision = if completed { place(source, &stage, dest, sync) } else { None };
+        stage.cleanup((completed && revision.is_none()).then_some(source));
+        revision
+    }
+
+    fn reserve(&mut self, source: &str, dest: &str) -> Option<Stage> {
+        if !files::relative(source) || source.split('/').any(|part| part == ".")
+            || !files::safe(&format!("{}/.git", source), false) || !files::relative(dest)
+            || dest.starts_with(".rattle-") || dest.split('/').any(|p| p == ".git")
+            || !files::safe(".rattle-fetch", true) {
+            return None;
+        }
+        if let Some((parent, _)) = dest.rsplit_once('/') {
+            if !files::safe(parent, true) { return None; }
+        }
+        for _ in 0..64 {
+            self.serial += 1;
+            let dir = format!(".rattle-fetch/stage-{}", self.serial);
+            if fs::create_dir(dir.as_str()).is_ok() {
+                let handle = fs::File::open(&dir).ok()?;
+                let repo = format!("{dir}/repo");
+                fs::create_dir(&repo).ok()?;
+                let checkout = fs::File::open(&repo).ok()?;
+                let stage = Stage { dir, handle, checkout };
+                return stage.owns().then_some(stage);
+            }
+        }
+        None
+    }
+
+    pub fn pushed(&mut self, bots: Vec<String>) {
+        for bot in bots {
+            for placement in &mut self.placements {
+                if placement.bot == bot { placement.invalidate(); }
+            }
+            if self.pending.len() < 256 && !self.pending.iter().any(|(name, _)| name == &bot) {
+                self.pending.push((bot, 0));
+            }
+        }
+    }
+
+    pub fn before_turn(&mut self, config: &mut Json, assignments: &Json, attempt: &mut Json, now: u64)
+        -> Option<(bool, &'static str)> {
+        if !config.get("sync_bots").flag() || !config.get("synthetic_turn_fetch").flag() ||
+            attempt.get("make_page").has("task") ||
+            !attempt.get("config").get("shared_from").text().is_empty() { return None; }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
+            row.get("state").text() != "archived" &&
+            row.get("runner_id").text() == config.get("runner_id").text() &&
+            row.get("config").get("shared_from").text().is_empty()) { return None; }
+        let source = config.get("bot_sources").get(bot).text().to_string();
+        let root = files::repo(config, bot);
+        let folder = root.strip_prefix("./").unwrap_or(&root);
+        if !(path_ok(&source) || publication::receiver(&source, folder)) || !path_ok(folder) ||
+            !files::file(&format!("{folder}/.git/rattle-managed")) || super::pending_under(config, folder) {
+            return None;
+        }
+        let aid = attempt.get("id").text();
+        let generation = attempt.get("generation").stringify();
+        let chat = attempt.get("task").get("id").text().is_empty() &&
+            attempt.get("message").get("from_actor").text().starts_with("human:") &&
+            !attempt.get("disposable").flag() && !attempt.get("config").get("memory_pass").flag();
+        let place = self.placement(bot, folder, &source, &generation);
+        if place.reuse(aid, now) { return Some((false, "fetch_skipped")); }
+        // Another writer can change a shared checkout between adjacent
+        // messages. Always inspect it before a new turn, even within a chat.
+        let shared = attempt.get("config").get("shared").flag();
+        let recent = !shared && place.fresh(now, chat);
+        if recent && place.staged.is_empty() {
+            place.requested = true;
+            return Some((false, "fetch_skipped"));
+        }
+        let mut result = None;
+        if recent { result = update(&source, folder, false, &place.staged, false); }
+        let fetched = result.is_none();
+        if result.is_none() {
+            place.invalidate();
+            result = update(&source, folder, false, "", false);
+            if result.is_some() { place.note(aid, now); }
+        } else {
+            place.staged.clear();
+            place.requested = true;
+        }
+        let mut warnings = config.get("sync_problems").clone();
+        if !matches!(warnings, Json::Object(_)) { warnings = Json::new(); }
+        if let Some(head) = result {
+            self.pending.retain(|(name, _)| name != bot);
+            let mut revisions = config.get("revisions").clone();
+            if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+            revisions.set(bot, Json::Text(head));
+            config.set("revisions", revisions);
+            warnings.remove(bot);
+        } else {
+            warnings.set(bot, Json::string("Local checkout kept. Could not safely fast-forward to its source."));
+            if let Some(problem) = divergence::notice(attempt, folder, &source) {
+                attempt.set(if shared { "branch_sync_problem" } else { "repo_sync_problem" }, Json::Text(problem));
+            }
+        }
+        config.set("sync_problems", warnings);
+        Some((true, if fetched { "fetched_first" } else { "fetch_skipped" }))
+    }
+
+    pub fn refresh(&mut self, config: &mut Json, assignments: &Json, now: u64) -> bool {
+        if !config.get("sync_bots").flag() {
+            self.pending.clear();
+            return false;
+        }
+        let Some(index) = self.pending.iter().position(|(_, due)| now >= *due) else {
+            // A chat start used a recent revision. Stage the next one in
+            // a private ref at idle without changing HEAD or FETCH_HEAD.
+            if let Some(p) = self.placements.iter_mut().find(|p| p.requested) {
+                p.requested = false;
+                if !assignments.list().iter().any(|r| r.get("bot").text() == p.bot &&
+                    r.get("runner_id").text() == config.get("runner_id").text() &&
+                    r.get("state").text() != "archived" && r.get("config").get("shared_from").text().is_empty()) ||
+                    super::pending_under(config, &p.folder) {
+                    p.invalidate();
+                } else if let Some(head) = update(&p.source, &p.folder, true, "", false) {
+                    p.staged = head;
+                    p.note("", now);
+                } else { p.invalidate(); }
+            }
+            return false;
+        };
+        let (bot, _) = self.pending.remove(index);
+        if !assignments.list().iter().any(|row| row.get("bot").text() == bot &&
+            row.get("state").text() != "archived" &&
+            row.get("runner_id").text() == config.get("runner_id").text() &&
+            row.get("config").get("shared_from").text().is_empty()) { return false; }
+        let folder = files::repo(config, &bot);
+        let folder = folder.strip_prefix("./").unwrap_or(&folder);
+        if files::relative(folder) && super::pending_under(config, folder) {
+            self.pending.push((bot, now.saturating_add(5_000)));
+            return false;
+        }
+        let source = config.get("bot_sources").get(&bot).text();
+        let mut errors = match config.get("sync_problems") {
+            Json::Object(_) => config.get("sync_problems").clone(),
+            _ => Json::new(),
+        };
+        let healing = heal::needed(&bot, source, folder);
+        let stage = !healing && config.get("synthetic_turn_fetch").flag();
+        let keep_edits = !stage && config.get("synthetic_dirty_fetch").flag();
+        let result = if healing {
+            self.repair(&bot, source, folder, now)
+        } else {
+            update(source, folder, stage, "", keep_edits).ok_or("Local checkout could not fast-forward safely")
+        };
+        if let Ok(head) = result {
+            for p in &mut self.placements {
+                if p.bot == bot && p.source == source && p.folder == folder {
+                    if healing { p.invalidate(); p.turns.clear(); }
+                    if stage { p.staged = head.clone(); }
+                    p.note("", now);
+                }
+            }
+            if !stage {
+                let mut revisions = config.get("revisions").clone();
+                if !matches!(revisions, Json::Object(_)) { revisions = Json::new(); }
+                revisions.set(&bot, Json::Text(head));
+                config.set("revisions", revisions);
+            }
+            errors.remove(&bot);
+        } else if let Err(why) = result {
+            if source.is_empty() { return false; }
+            // A failed or skipped refresh never stands for a later chat.
+            for p in &mut self.placements {
+                if p.bot == bot { p.invalidate(); }
+            }
+            errors.set(&bot, Json::string(why));
+            let retry = if why == heal::BUSY { 2_000 } else { 120_000 };
+            self.pending.push((bot, now.saturating_add(retry)));
+        }
+        config.set("sync_problems", errors);
+        true
+    }
+
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json, now: u64) {
+        let sources = config.get("bot_sources");
+        if sources.fields().is_empty() { return; }
+        self.failed.retain(|f| now < f.until);
+        let mut notes = Json::new();
+        let mut revisions = match config.get("revisions") {
+            Json::Object(_) => config.get("revisions").clone(),
+            _ => Json::new(),
+        };
+        // Queue missing instructions for the idle refresh gate. Never move
+        // or repair an existing checkout from a heartbeat during a turn.
+        let background = config.get("synthetic_background_fetch").flag();
+        let mut done = self.ended();
+        let mut budget = 3usize.saturating_sub(self.downloads.len());
+        for row in assignments.list() {
+            let bot = row.get("bot").text();
+            if bot.is_empty() || bot == "relationship-worker" || row.get("state").text() == "archived" ||
+                row.get("runner_id").text() != config.get("runner_id").text() ||
+                !row.get("config").get("shared_from").text().is_empty() || !sources.has(bot) {
+                continue;
+            }
+            let source = sources.get(bot).text();
+            let dest = files::repo(config, bot);
+            if fs::symlink_metadata(dest.as_str()).is_ok() {
+                if config.get("sync_bots").flag() && heal::needed(bot, source, &dest) {
+                    self.pushed(vec![bot.to_string()]);
+                }
+                continue;
+            }
+            if let Some(index) = done.iter().position(|d| d.serves(bot, source, &dest)) {
+                if let Some(head) = done.remove(index).finish() {
+                    revisions.set(bot, Json::Text(head));
+                    continue;
+                }
+                self.failed.push(Failure { bot: bot.to_string(), source: source.to_string(),
+                    dest: dest.clone(), until: now.saturating_add(120_000) });
+            }
+            if self.downloads.iter().any(|d| d.serves(bot, source, &dest)) {
+                notes.set(bot, Json::string("Repository is being downloaded to this computer"));
+                continue;
+            }
+            if !self.failed.iter().any(|f| f.bot == bot && f.source == source && f.dest == dest) {
+                if budget == 0 {
+                    notes.set(bot, Json::string("Repository is waiting to be downloaded"));
+                    continue;
+                }
+                budget -= 1;
+                if background {
+                    if self.begin(bot, source, &dest, config.get("sync_bots").flag()) {
+                        notes.set(bot, Json::string("Repository is being downloaded to this computer"));
+                        continue;
+                    }
+                } else if let Some(head) = self.acquire(source, &dest, config.get("sync_bots").flag()) {
+                    revisions.set(bot, Json::Text(head));
+                    continue;
+                }
+                self.failed.push(Failure { bot: bot.to_string(), source: source.to_string(),
+                    dest, until: now.saturating_add(120_000) });
+            }
+            notes.set(bot, Json::string("Could not fetch a complete local bot checkout"));
+        }
+        // The assignment or its folder changed while these were running.
+        for stale in done { stale.discard(); }
+        config.set("fetch_problems", notes);
+        config.set("revisions", revisions);
+    }
+}

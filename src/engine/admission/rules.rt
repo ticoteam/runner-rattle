@@ -1,0 +1,71 @@
+#![dialect(Rattle)]
+
+// This tests a new reservation. An owner already holding a slot need
+// not reacquire it when it moves from one preparation step to another.
+#[total]
+pub fn room(occupied: u64, maximum: u64, routine: u64, human: bool) -> bool
+    ensures exact { result ≡ specs.admits occupied maximum routine human }
+    ensures hard_bound { result ≡ true → occupied < maximum }
+    ensures held_back { human ≡ false → result ≡ true → occupied < routine }
+    ensures person { human ≡ true → occupied < maximum → result ≡ true }
+    ensures available { occupied < maximum → occupied < routine → result ≡ true }
+{
+    if occupied >= maximum { return false; }
+    if human { return true; }
+    occupied < routine
+}
+
+// The count of occupied places after one more worker has its place, and after
+// one gave it back. Neither wraps, so an uneven report cannot free a machine.
+#[total]
+pub fn enter(occupied: u64) -> u64
+    ensures counted { occupied < 18446744073709551615 → result ≡ occupied + 1 }
+    ensures full { occupied ≡ 18446744073709551615 → result ≡ occupied }
+{
+    if occupied == 18446744073709551615 { return occupied; }
+    occupied + 1
+}
+
+#[total]
+pub fn leave(occupied: u64) -> u64
+    ensures exact { result ≡ occupied - 1 }
+{
+    if occupied == 0 { return 0; }
+    occupied - 1
+}
+
+#[total]
+pub fn fresh_allocation(started: bool, allocated: bool, prepared: bool, resolving: bool) -> bool
+    ensures before_start { result ≡ true → started ≡ false }
+    ensures cold { result ≡ true → allocated ≡ false }
+    ensures no_keeper { result ≡ true → prepared ≡ false }
+    ensures no_replay { result ≡ true → resolving ≡ false }
+    ensures necessary { started ≡ false → allocated ≡ false → prepared ≡ false → resolving ≡ false → result ≡ true }
+{
+    if started { return false; }
+    if allocated { return false; }
+    if prepared { return false; }
+    !resolving
+}
+
+#[total]
+pub fn serial(expired: bool, plan: bool, allocated: bool) -> bool
+    ensures needs_renewal { result ≡ true → expired ≡ true }
+    ensures local_only { result ≡ true → plan ≡ false }
+    ensures before_spawn { result ≡ true → allocated ≡ false }
+    ensures required { expired ≡ true → plan ≡ false → allocated ≡ false → result ≡ true }
+{
+    if plan { return false; }
+    if allocated { return false; }
+    expired
+}
+
+#[total]
+pub fn fresh(age: u64, reservation: u64) -> bool
+    ensures local { result ≡ true → age < 30000 }
+    ensures remote { result ≡ true → age < reservation }
+    ensures sufficient { age < 30000 → age < reservation → result ≡ true }
+{
+    if age >= 30000 { return false; }
+    age < reservation
+}

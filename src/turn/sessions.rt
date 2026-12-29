@@ -1,0 +1,258 @@
+//! Store one mapping per bot, account, runtime and logical conversation.
+//! The caller supplies a private development directory, never a live home.
+use super::*;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+fn relationship(a: &Json) -> bool { text(a, "lane").starts_with("entity:") }
+fn page(a: &Json) -> bool { matches!(a.get("make_page").get("task"), Json::Object(_)) }
+
+pub fn key(a: &Json) -> String {
+    if !text(a, "_source_scope").is_empty() { return text(a, "_source_scope").to_string(); }
+    if relationship(a) { return format!("relationship-run:{}", text(a, "id")); }
+    if page(a) { return format!("make-page:{}", text(a, "id")); }
+    let task = a.get("task");
+    let tid = present(text(task, "session_task_id"), text(task, "id"));
+    let c = a.get("conversation");
+    let root = text(c, "root_id");
+    let private = text(c, "audience_class") == "private";
+    let cfg = a.get("config");
+    let mode = text(cfg, "session");
+    let shared = mode == "bot" && !yes(cfg.get("stateless"));
+    if !tid.is_empty() {
+        if shared && !yes(task.get("private")) && !(private && !root.is_empty()) { return "bot".to_string(); }
+        return format!("task:{}", tid);
+    }
+    if !root.is_empty() {
+        if shared && !private { return "public".to_string(); }
+        let class = if private { "private" } else { "public" };
+        return format!("root:{}:{}", root, class);
+    }
+    let by_task = mode == "task" || (mode.is_empty() && text(a, "bot") == "botops");
+    if by_task && !text(c, "id").is_empty() { return format!("conversation:{}", text(c, "id")); }
+    "bot".to_string()
+}
+
+pub fn side(a: &Json) -> bool {
+    let cfg = a.get("config");
+    yes(cfg.get("task_model_fallback")) && !text(cfg, "model").is_empty() &&
+        key(a).starts_with("task:")
+}
+
+pub fn compact_first(a: &Json) -> bool {
+    yes(a.get("compact_first")) || yes(a.get("config").get("compact_first"))
+}
+
+pub fn stateless_chat(a: &Json) -> bool {
+    yes(a.get("config").get("stateless")) && text(a.get("task"), "id").is_empty()
+}
+
+#[test]
+fn task_scoped_stateless_turns_are_reusable() {
+    for mode in ["bot", "task"] {
+        let mut a = Json::parse(r#"{"config":{"stateless":true},"conversation":{"id":"chat"}}"#).unwrap();
+        let mut config = a.get("config").clone();
+        config.set("session", Json::string(mode));
+        a.set("config", config);
+        assert!(stateless_chat(&a));
+        assert!(!reusable(&a));
+        if mode == "bot" { assert_eq!(key(&a), "bot"); }
+        a.set("task", Json::parse(r#"{"id":"work"}"#).unwrap());
+        assert!(!stateless_chat(&a));
+        assert_eq!(key(&a), "task:work");
+        assert!(reusable(&a));
+    }
+}
+
+pub fn release(a: &Json) -> bool {
+    (yes(a.get("fresh_session")) || !text(a, "fork_thread").is_empty()) &&
+        text(a, "continue_thread").is_empty() && !side(a) && !yes(a.get("fallback_side")) &&
+        !stateless_chat(a)
+}
+
+pub fn reusable(a: &Json) -> bool {
+    if personal(a) && owner(a).is_empty() { return false; }
+    !relationship(a) && !page(a) && (!release(a) || a.get("_save_release").flag()) &&
+        (!yes(a.get("fallback_side")) || side(a)) &&
+        !stateless_chat(a)
+}
+
+fn personal(a: &Json) -> bool {
+    a.get("personal").flag() || text(a.get("conversation"), "scope") == "personal"
+}
+
+fn owner(a: &Json) -> &str {
+    let room = a.get("conversation");
+    present(text(room, "owner_actor"), present(text(a, "principal"), text(room, "id")))
+}
+
+// A synthetic subscription has a separate transcript namespace from
+// the computer login. The account module decides which plans can share
+// that namespace. A fallback to another runtime never inherits the plan.
+pub fn binding(a: &Json) -> String {
+    let runtime = present(text(a.get("config"), "runtime"), present(text(a, "provider"), "codex"));
+    let provider = match runtime {
+        "claude-code" | "claude_code" => "claude",
+        "agy" => "antigravity",
+        other => other,
+    };
+    if text(a.get("synthetic_subscription"), "runtime") != provider { return String::new(); }
+    crate::accounts::binding(a)
+}
+
+// Length-independent tuple encoding prevents a colon in an id from
+// overlapping the following key. No claim string ever enters the filename.
+pub fn scope(a: &Json, logical: &str) -> String {
+    let cfg = a.get("config");
+    let room = if personal(a) { owner(a) } else { "" };
+    let side = if logical.starts_with("task:") && yes(cfg.get("task_model_fallback")) {
+        text(cfg, "model")
+    } else { "" };
+    let runtime = present(text(cfg, "runtime"), text(a, "provider"));
+    let name = Json::string(text(a, "profile"));
+    let digest = text(a, "_profile_binding");
+    // A legacy string cannot alias a registered pair, even when it
+    // contains JSON punctuation. Apply this to source continuations too.
+    let profile = if digest.is_empty() { name } else {
+        Json::List(vec![name, Json::string(digest)])
+    };
+    let mut parts = vec![Json::string(text(a, "bot")), Json::string(runtime), profile,
+        Json::string(room), Json::string(logical), Json::string(side)];
+    if !logical.starts_with("source:") {
+        let binding = binding(a);
+        if !binding.is_empty() { parts.push(Json::Text(binding)); }
+    }
+    Json::List(parts).stringify()
+}
+
+pub fn epoch(a: &Json, logical: &str) -> u64 {
+    if logical.starts_with("source:") {
+        return a.get("_source_epoch").list().get(1).map_or(0, |n| n.number());
+    }
+    if matches!(logical, "bot" | "public") && a.has("bot_session_epoch") {
+        a.get("bot_session_epoch").number()
+    } else { a.get("session_epoch").number() }
+}
+
+struct Store {
+    records: Json,
+    file: File,
+    length: u64,
+}
+
+fn open(dir: &str, create: bool) -> Option<Store> {
+    if dir.is_empty() { return None; }
+    if create { fs::create_dir_all(dir).ok()?; }
+    let file_name = format!("{}/sessions.ndjson", dir);
+    let mut file = OpenOptions::new().read(true).append(true).create(create)
+        .mode(0o600).custom_flags(0x20000).open(file_name.as_str()).ok()?;
+    file.try_lock().ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    while !bytes.is_empty() && bytes.last() != Some(&b'\n') { bytes.pop(); }
+    let length = bytes.len() as u64;
+    let rows = String::from_utf8(bytes).ok()?;
+    let mut records = Json::new();
+    for line in rows.lines() {
+        let record = Json::parse(line)?;
+        let name = text(&record, "scope").to_string();
+        if name.is_empty() { return None; }
+        records.set(&name, record);
+    }
+    Some(Store { records, file, length })
+}
+
+fn compatible(record: &Json, a: &Json, logical: &str) -> bool {
+    record.get("epoch").number() == epoch(a, logical) &&
+        record.get("fence").number() == a.get("session_fence").number()
+}
+
+// A call lives across claims for the same job, never across ordinary chat
+// turns. Keep account, profile, epoch and fence checks in the shared store.
+fn logical_key(a: &Json) -> String {
+    let call = crate::events::voice_call(a);
+    if call.is_empty() { return key(a); }
+    let parts = Json::List(vec![Json::string(call), a.get("job_id").clone(), Json::Text(key(a))]);
+    format!("call-voice:{}", parts.stringify())
+}
+
+pub fn record(a: &Json, dir: &str) -> Json {
+    if !reusable(a) { return Json::Null; }
+    let Some(store) = open(dir, false) else { return Json::Null };
+    let logical = logical_key(a);
+    let mut record = store.records.get(&scope(a, &logical));
+    if matches!(record, Json::Null) && logical.starts_with("root:") && a.get("session_fence").number() == 0 {
+        let old = format!("conversation:{}", text(a.get("conversation"), "root_id"));
+        record = store.records.get(&scope(a, &old));
+    }
+    if compatible(record, a, &logical) { record.clone() }
+    else { Json::Null }
+}
+
+pub fn can_import(a: &Json, dir: &str) -> Result<bool, String> {
+    if !crate::events::voice_call(a).is_empty() { return Ok(false); }
+    if !reusable(a) || dir.is_empty() { return Ok(false); }
+    let Some(store) = open(dir, true) else { return Err("cannot read local session ledger".to_string()) };
+    let name = key(a);
+    if store.records.has(&scope(a, &name)) { return Ok(false); }
+    if name.starts_with("root:") {
+        let old = format!("conversation:{}", text(a.get("conversation"), "root_id"));
+        if store.records.has(&scope(a, &old)) { return Ok(false); }
+    }
+    Ok(true)
+}
+
+pub fn session(a: &Json, dir: &str) -> String {
+    if release(a) { return String::new(); }
+    if side(a) && compact_first(a) && text(a, "continue_thread").is_empty() { return String::new(); }
+    let saved = record(a, dir);
+    if !text(&saved, "refused").is_empty() { return String::new(); }
+    text(&saved, "session").to_string()
+}
+
+pub fn remember(a: &Json, dir: &str, id: &str) -> bool {
+    update(a, dir, id, &Json::Null)
+}
+
+pub fn update(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
+    persist(a, dir, id, changes, false)
+}
+
+pub fn import(a: &Json, dir: &str, id: &str, changes: &Json) -> bool {
+    persist(a, dir, id, changes, true)
+}
+
+fn persist(a: &Json, dir: &str, id: &str, changes: &Json, importing: bool) -> bool {
+    if !reusable(a) { return true; }
+    if id.is_empty() || id.len() > 1024 { return false; }
+    let Some(mut store) = open(dir, true) else { return false };
+    let logical = logical_key(a);
+    let name = scope(a, &logical);
+    let prior = store.records.get(&name);
+    if importing && store.records.has(&name) { return false; }
+    let clear = epoch(a, &logical);
+    let fence = a.get("session_fence").number();
+    if prior.get("epoch").number() > clear || prior.get("fence").number() > fence { return false; }
+    let same = compatible(prior, a, &logical) && text(prior, "session") == id;
+    if same && null_changes(changes) && text(prior, "refused").is_empty() { return true; }
+    if !same && !null_changes(changes) && !importing { return false; }
+    let mut row = Json::new();
+    row.set("scope", Json::string(&name));
+    row.set("epoch", Json::uint(clear));
+    row.set("fence", Json::uint(fence));
+    row.set("session", Json::string(id));
+    if same && prior.has("revision") && !changes.has("revision") {
+        row.set("revision", prior.get("revision").clone());
+    }
+    if same && prior.has("cursor") && !changes.has("cursor") {
+        row.set("cursor", prior.get("cursor").clone());
+    }
+    for (key, value) in changes.fields() { row.set(key, value.clone()); }
+    let encoded = format!("{}\n", row.stringify());
+    if store.file.set_len(store.length).is_err() || store.file.write_all(encoded.as_bytes()).is_err()
+        || store.file.sync_all().is_err() { return false; }
+    match File::open(dir) { Ok(d) => d.sync_all().is_ok(), Err(_) => false }
+}
+
+fn null_changes(changes: &Json) -> bool { matches!(changes, Json::Null) }

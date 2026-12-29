@@ -1,0 +1,463 @@
+// One serialized owner per runner. Split operations expose the boundaries
+// where external calls can complete out of order.
+mod attempt;
+mod drain;
+mod follow;
+mod guards;
+mod turn;
+pub use guards::{can_control, can_receipt, drain_resume, expired_before_start, new_claim, claim_wait};
+pub use guards::{keep_sweep, stop_window};
+pub use guards::{free_lane, force_stop, negotiated};
+
+#[test]
+fn quota_reader_blocks_restart_without_consuming_a_turn() {
+    let mut lifecycle = Lifecycle::new(&Json::new());
+    let mut check = Json::op("check");
+    check.set("processes", Json::uint(1));
+    assert!(lifecycle.apply(&check).get("blocked").flag());
+    check.set("usage_reader", Json::Flag(true));
+    assert!(!lifecycle.apply(&check).get("blocked").flag());
+    assert!(lifecycle.busy());
+    check.set("processes", Json::uint(2));
+    assert!(lifecycle.apply(&check).get("blocked").flag());
+    check.set("processes", Json::uint(0));
+    check.remove("usage_reader");
+    assert!(!lifecycle.apply(&check).get("blocked").flag());
+    assert!(!lifecycle.busy());
+}
+
+// Every order of up to five events. The proofs have no such limit. This also
+// covers the diagnostic build, which does not check them.
+#[test]
+fn turn_event_orders() {
+    fn walk(old: turn::Turn, depth: u32) {
+        assert!(!old.busy || old.started);
+        assert!(!old.parked || (old.started && !old.busy));
+        if depth == 0 { return; }
+        for event in 0..11u32 {
+            let new = match event {
+                0..=3 => turn::start(old, event & 1 != 0, event & 2 != 0),
+                4 => turn::finish(old),
+                5 => turn::lose(old),
+                6 => turn::stop(old),
+                7 => turn::hand_back(old),
+                8 => turn::settle(old),
+                _ => turn::park(old, event == 10),
+            };
+            assert!(!old.started || new.started);
+            if !old.started && new.started {
+                let known = event & 1 != 0;
+                assert!(!old.lost && !old.stopped && (known || (!old.returned && event & 2 != 0)));
+            }
+            if !old.parked && new.parked { assert!(!old.busy && !old.lost && event == 10); }
+            walk(new, depth - 1);
+        }
+    }
+    walk(turn::fresh(), 5);
+}
+
+#[test]
+fn stop_lane_and_reporting_policies() {
+    for mask in 0..8 {
+        let a = mask & 1 != 0;
+        let b = mask & 2 != 0;
+        let c = mask & 4 != 0;
+        assert_eq!(free_lane(a, b, c), mask == 3);
+        assert_eq!(force_stop(a, b, c), matches!(mask, 1 | 2 | 3 | 5 | 7));
+        assert_eq!(negotiated(a, b, c), matches!(mask, 3 | 4 | 6 | 7));
+    }
+}
+
+#[test]
+fn codex_retirement_window_is_strict() {
+    for now in [0, 1, 2, u64::MAX] {
+        for lease in [0, 1, 2, u64::MAX] {
+            for cutoff in [0, 1, 2, u64::MAX] {
+                for flags in 0..4 {
+                    assert_eq!(stop_window(now, lease, cutoff, flags & 1 != 0, flags & 2 != 0),
+                        flags == 1 && now < lease && now < cutoff);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn local_sweep_requires_a_settled_answer() {
+    for mask in 0..16 {
+        assert_eq!(keep_sweep(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+    }
+}
+
+#[test]
+fn post_action_drain_decisions() {
+    for mask in 0..32 {
+        let actual = drain_resume(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0,
+            mask & 8 != 0, mask & 16 != 0);
+        assert_eq!(actual, matches!(mask, 0 | 16 | 24));
+    }
+}
+
+#[test]
+fn claim_backoff_and_admission() {
+    let mut delay = 250;
+    for expected in [500, 1000, 2000, 2000, 2000] {
+        delay = claim_wait(delay, false);
+        assert_eq!(delay, expected);
+    }
+    assert_eq!(claim_wait(delay, true), 250);
+    assert_eq!(claim_wait(u64::MAX, false), 2000);
+    for flags in 0..8 {
+        assert_eq!(new_claim(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0), flags == 0);
+    }
+}
+
+#[test]
+fn lease_lifetime_and_expiration() {
+    for active in [false, true] {
+        for pending in [false, true] {
+            assert_eq!(guards::retain_lease(active, pending), active || pending);
+            for deadline in [0, 1, 44_999, 45_000, u64::MAX] {
+                for now in [0, 1, 44_999, 45_000, u64::MAX] {
+                    assert_eq!(expired_before_start(now, deadline, active, pending),
+                        !active && !pending && now >= deadline);
+                    for lost in [false, true] {
+                        assert_eq!(guards::renewal_due(guards::retain_lease(active, pending), lost, now, deadline),
+                            (active || pending) && !lost && now >= deadline);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn control_truth_table() {
+    for mask in 0..16 {
+        assert_eq!(can_control(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 0);
+        assert_eq!(can_receipt(mask & 1 != 0, mask & 2 != 0), mask & 3 == 0);
+    }
+}
+mod keeper;
+mod preparation;
+pub use preparation::Preparation;
+mod renew;
+mod version;
+
+use crate::json::Json;
+use attempt::Attempt;
+use drain::Drain;
+use follow::{Follower, Remote};
+use crate::hub::Hub;
+use keeper::Keeper;
+
+fn number_or(obj: &Json, key: &str, fallback: u64) -> u64 {
+    match obj.get(key) {
+        Json::Num(_) => obj.get(key).number(),
+        _ => fallback,
+    }
+}
+
+pub struct AttemptView {
+    pub lost: bool,
+    pub stopped: bool,
+    pub stop_reason: String,
+    pub return_reason: &'static str,
+    pub deadline_ms: u64,
+    pub prepared_handle: u64,
+    pub handle: u64,
+    pub draining: bool,
+}
+
+pub struct Lifecycle {
+    now: u64,
+    capacity: u64,
+    start_places: bool,
+    attempts: Vec<Attempt>,
+    keeper: Keeper,
+    drain: Drain,
+    follower: Follower,
+    remote: Remote,
+    renewer: renew::Renewer,
+    preparing: Option<preparation::Timer>,
+    processes: u64,
+    usage_reader: bool,
+    pending: bool,
+    job_hold: bool,
+}
+
+impl Lifecycle {
+    pub(crate) fn returning_before_start(&self) -> bool {
+        self.drain.active(self.now)
+    }
+
+    pub(crate) fn stop_deadline(&self, now: u64) -> bool {
+        self.drain.stop_deadline(now)
+    }
+
+    pub(crate) fn preparing(&self, handle: u64) -> bool {
+        self.attempts.iter().any(|a| a.active && a.prepared(&self.keeper) == Some(handle))
+    }
+
+    pub fn new(config: &Json) -> Self {
+        Self {
+            now: 0, capacity: number_or(config, "capacity", 1),
+            start_places: config.get("start_places").flag(), attempts: Vec::new(),
+            keeper: Keeper::new(number_or(config, "keep_limit", 8),
+                number_or(config, "synthetic_keeper_idle_ms", 120_000)),
+            drain: Drain::default(), follower: Follower::new(config), remote: Remote::new(config),
+            renewer: renew::Renewer::default(),
+            preparing: None,
+            processes: 0, usage_reader: false, pending: false, job_hold: false,
+        }
+    }
+
+    pub fn dedicated(&mut self, config: &Json) {
+        self.renewer.configure(config);
+        self.keeper.record_history(false);
+    }
+
+    pub fn desired_features(&self) -> Option<&Json> { self.remote.features() }
+
+    pub fn poll_update(&mut self, hub: &Hub, now_ms: u64) -> bool {
+        !self.drain.stopping() && self.remote.poll(&mut self.follower, hub, now_ms)
+    }
+
+    pub fn update_fields(&self, body: &mut Json) {
+        self.remote.report(&self.follower, body);
+        if self.drain.active(self.now) && body.has("update") {
+            let mut status = body.get("update").clone();
+            let running = self.attempts.iter().filter(|a| a.active && a.turn.started && a.returning.is_empty()).count();
+            status.set("running", Json::uint((running as u64).min(256)));
+            status.set("handed_back", Json::uint(self.drain.handed_back.min(100_000)));
+            body.set("update", status);
+        }
+    }
+
+    pub fn can_recover(&self, aid: &str) -> bool {
+        !self.attempts.iter().any(|a| a.registered() && a.id == aid)
+    }
+
+    fn active(&self) -> u64 {
+        self.attempts.iter().filter(|a| a.active).count() as u64
+    }
+
+    fn busy(&self) -> bool {
+        self.processes > 0 || self.pending || self.active() > 0
+    }
+
+    fn full(&self) -> bool {
+        let active = self.active();
+        if self.start_places {
+            return active >= self.capacity.saturating_mul(2);
+        }
+        // The reader counts for restart and shutdown but owns no turn slot.
+        // This flag and process count come from the same supervisor poll.
+        self.processes.saturating_sub(self.usage_reader as u64).max(active) >= self.capacity
+    }
+
+    fn tick(&mut self) {
+        self.drain.update(!self.job_hold && self.follower.modern && self.follower.draining(), self.now);
+        for attempt in &mut self.attempts {
+            attempt.tick(self.now, &mut self.drain, self.follower.timeout);
+        }
+        self.keeper.prune(self.now, self.drain.stopping());
+    }
+
+    fn dispatch(&mut self, op: &str, event: &Json) -> bool {
+        let aid = event.get("aid").text();
+        match op {
+            "observe" | "tick" | "recover" => return true,
+            "heartbeat" => {
+                self.capacity = number_or(event, "capacity", self.capacity);
+                if event.has("start_places") { self.start_places = event.get("start_places").flag(); }
+                self.drain.confirm(event, self.now);
+                for field in ["end_kept", "end_ran"] {
+                    for id in event.get(field).list() {
+                        self.keeper.by_owner(id.text(), true, false);
+                    }
+                }
+                return self.follower.event(op, event, self.now);
+            }
+            "rollback_places" => self.start_places = false,
+            "burst" => self.drain.confirm(event, self.now),
+            "shutdown" => self.drain.stop(self.now, event.get("immediate").flag()),
+            "claim" => {
+                if aid.is_empty() || !self.can_recover(aid) {
+                    return false;
+                }
+                self.pending = false;
+                self.drain.confirm(event, self.now);
+                self.attempts.push(Attempt::new(event, self.now));
+                self.renewer.add(aid, self.now, self.preparing.take());
+            }
+            "end_ran" | "background" => {
+                self.keeper.by_owner(aid, op == "end_ran", event.get("busy").flag());
+            }
+            "poll_begin" | "poll_end" | "endpoint" | "defer_begin" | "defer_end" => {
+                return self.follower.event(op, event, self.now);
+            }
+            _ => {
+                let i = match self.attempts.iter().position(|a| a.id == aid) {
+                    Some(value) => value,
+                    None => return false,
+                };
+                if op == "start" || op == "acknowledged" {
+                    let thread = &self.attempts[i].thread;
+                    if !thread.is_empty() && self.attempts.iter().any(|a|
+                        a.id != aid && a.thread == *thread && a.lane_busy()
+                    ) {
+                        return false;
+                    }
+                }
+                let ok = self.attempts[i].event(op, event, self.now, &mut self.keeper, &mut self.drain);
+                if !self.attempts[i].registered() { self.renewer.remove(aid); }
+                return ok;
+            }
+        }
+        true
+    }
+
+    fn observe(&self, out: &mut Json, aid: &str) {
+        let mut due = Vec::new();
+        let mut returns = Vec::new();
+        let mut running = 0u64;
+        for a in &self.attempts {
+            if a.id == aid {
+                a.observe(out, self.now);
+                if let Some(handle) = a.prepared(&self.keeper) {
+                    out.set("prepared_handle", Json::uint(handle));
+                }
+            }
+            if a.due(self.now) && !self.renewer.registered(&a.id) {
+                due.push(Json::string(&a.id));
+            }
+            if a.active && !a.returning.is_empty() {
+                returns.push(Json::string(&a.id));
+            } else if a.active && a.turn.started {
+                running += 1;
+            }
+        }
+        let restarting = self.follower.restart.is_some() || self.drain.stopping();
+        out.set("active", Json::uint(self.active()));
+        out.set("capacity", Json::uint(self.capacity));
+        out.set("routine_limit", Json::uint(crate::cli::sizing::routine_limit(self.capacity)));
+        out.set("renew_due", Json::List(due));
+        out.set("return_due", Json::List(returns));
+        out.set("turns_running", Json::uint(running));
+        out.set("handed_back", Json::uint(self.drain.handed_back));
+        out.set("stop_deadline", Json::Flag(self.stop_deadline(self.now)));
+        // A legacy restart still admits work in the first twenty minutes.
+        // Only the modern protocol can return pre-start claims immediately.
+        let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);
+        out.set("draining", Json::Flag(self.drain.active(self.now) || update));
+        let free = self.drain.stopping() || !self.follower.main_busy();
+        out.set("restart_ready", Json::Flag(restarting && free && !self.busy() && !self.job_hold));
+        self.follower.observe(out);
+        self.keeper.observe(out);
+    }
+
+    pub(crate) fn observe_attempt(&mut self, aid: &str, now: u64) -> AttemptView {
+        if now >= self.now {
+            let moved = now > self.now;
+            self.now = now;
+            let mut received = false;
+            while let Some(reply) = self.renewer.receive() {
+                self.dispatch("renew", &reply);
+                received = true;
+            }
+            if moved || received {
+                self.tick();
+                self.attempts.retain(|a| a.registered());
+            }
+        }
+        let update = self.follower.draining() && (self.follower.restart.is_none() || self.follower.modern);
+        let draining = self.drain.active(self.now) || update;
+        for a in &self.attempts {
+            if a.id == aid {
+                return a.view(&self.keeper, draining);
+            }
+        }
+        AttemptView {
+            lost: false,
+            stopped: false,
+            stop_reason: String::new(),
+            return_reason: "",
+            deadline_ms: 0,
+            prepared_handle: 0,
+            handle: 0,
+            draining,
+        }
+    }
+
+    pub fn register(&mut self, claim: &Json, managed: bool) -> Result<Option<Preparation>, String> {
+        let mut watch = None;
+        if managed {
+            let (local, timer) = preparation::pair();
+            self.preparing = Some(timer);
+            watch = Some(local);
+        }
+        let applied = self.apply(claim);
+        self.preparing = None;
+        if !applied.get("ok").flag() { return Err("lease refused".to_string()); }
+        Ok(watch)
+    }
+
+    pub fn apply(&mut self, event: &Json) -> Json {
+        let op = event.get("op").text();
+        let now = number_or(event, "at_ms", self.now);
+        let mut out = Json::new();
+        let mut update_block = false;
+        let mut ok = now >= self.now;
+        if ok {
+            self.now = now;
+            while let Some(reply) = self.renewer.receive() {
+                self.dispatch("renew", &reply);
+            }
+            if let Json::Flag(hold) = event.get("job_hold") { self.job_hold = *hold; }
+            self.tick();
+            if op == "check" {
+                self.processes = event.get("processes").number();
+                self.usage_reader = event.get("usage_reader").flag();
+                self.pending = event.get("pending_claim").flag();
+                if !self.drain.stopping() && !self.job_hold {
+                    let busy = self.busy() || event.get("first_delivery").flag();
+                    update_block = self.follower.check(now, busy);
+                }
+            } else {
+                ok = self.dispatch(op, event);
+            }
+            self.tick();
+        }
+        let blocked = self.remote.waiting() || update_block || self.follower.running() || (!self.job_hold && self.follower.blocks(self.now)) ||
+            self.drain.active(self.now) || self.pending || self.full();
+        if ok && op == "check" && !blocked {
+            self.follower.record_claim();
+        }
+        if ok && op == "recover" {
+            let mut ids = Vec::new();
+            for aid in event.get("attempts").list() {
+                if !aid.text().is_empty() && self.can_recover(aid.text()) {
+                    ids.push(aid.clone());
+                }
+            }
+            out.set("recoverable", Json::List(ids));
+        }
+        out.set("ok", Json::Flag(ok));
+        out.set("blocked", Json::Flag(blocked));
+        self.observe(&mut out, event.get("aid").text());
+        self.attempts.retain(|a| a.registered());
+        out
+    }
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut machine = Lifecycle::new(input);
+    let mut states = Vec::new();
+    for event in input.get("events").list() {
+        states.push(machine.apply(event));
+    }
+    let mut result = Json::new();
+    result.set("states", Json::List(states));
+    result
+}

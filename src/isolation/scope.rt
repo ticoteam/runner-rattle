@@ -1,0 +1,344 @@
+//! Generated Linux resource fixtures only. No cgroup creation or access to
+//! the host's process table. A warm worker carries its original launch ID.
+use crate::json::Json;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+const GIB: u64 = 1 << 30;
+const WORK: &str = "tico-work.slice";
+const PROBE: &str = "tico-turn-probe-1.scope";
+/// A label in generated arguments. The runner never executes it.
+const MANAGER: &str = "fixture-busctl";
+
+/// The synthetic service that owns each turn, and where its scopes belong.
+struct Binding {
+    runner: String,
+    bus: String,
+    directory: String,
+    shared: bool,
+}
+
+#[derive(Default)]
+pub struct Scope {
+    memory: u64,
+    quota: Option<u64>,
+    unit: String,
+    pid: u64,
+    binding: Option<Binding>,
+}
+
+fn bytes(label: &str, ram: u64) -> Option<u64> {
+    let raw = label.trim();
+    let end = raw.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(raw.len());
+    let size = raw[..end].parse::<f64>().ok()?;
+    if !size.is_finite() || size <= 0.0 { return None; }
+    let suffix = raw[end..].trim().to_ascii_uppercase();
+    let value = if suffix == "%" && size <= 100.0 { ram as f64 * size / 100.0 }
+        else {
+            let shift = match suffix.strip_suffix('B').unwrap_or(&suffix) {
+                "" => 0, "K" => 10, "M" => 20, "G" => 30, "T" => 40, _ => return None,
+            };
+            size * ((1u64 << shift) as f64)
+        };
+    if value < (256 << 20) as f64 || value >= u64::MAX as f64 { return None; }
+    Some(value as u64)
+}
+
+fn key(aid: &str) -> String {
+    let name: String = aid.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    format!("tico-turn-{name}")
+}
+
+fn killed(events: &str) -> bool {
+    events.lines().find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0) > 0
+}
+
+/// The directory holding `unit`, from cgroup v2 membership text. Compare whole
+/// path components, so a similarly named unit does not match.
+fn directory<'a>(cgroup: &'a str, unit: &str) -> Option<&'a str> {
+    let line = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let path = Path::new(line.trim().trim_start_matches('/'));
+    if !path.ends_with(unit) { return None; }
+    path.parent()?.to_str()
+}
+
+/// Memory and process counts must be finite and swap must be off.
+fn ceiling(slice: &Json) -> Option<u64> {
+    let finite = |name: &str| slice.get(name).text().trim().parse::<u64>().ok();
+    if finite("memory.swap.max")? != 0 { return None; }
+    finite("pids.max")?;
+    finite("memory.max").filter(|bytes| *bytes > 0)
+}
+
+/// The work slice directly above `unit`, if its own readings form a ceiling.
+fn contained<'a>(cgroup: &'a str, unit: &str, slices: &Json, most: u64) -> Option<&'a str> {
+    let parent = directory(cgroup, unit)?;
+    if !Path::new(parent).ends_with(WORK) || ceiling(slices.get(parent))? > most { return None; }
+    Some(parent)
+}
+
+fn receipt(path: &str) -> Option<String> {
+    let file = OpenOptions::new().read(true).custom_flags(0x20800).open(path).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 4096 { return None; }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    if text.len() > 4096 { None } else { Some(text) }
+}
+
+impl Binding {
+    fn parse(row: &Json, ram: u64) -> Option<Self> {
+        let runner = row.get("runner_unit").text();
+        let bus = row.get("bus_address").text();
+        // Keep the encoded arguments below the supervisor's environment limit.
+        if !runner.ends_with(".service") || runner.contains('/') || runner.len() > 255 || bus.len() > 512
+            || !runner.bytes().chain(bus.bytes()).all(|b| b.is_ascii_graphic()) { return None; }
+        let own = directory(row.get("runner_cgroup").text(), runner)?;
+        let most = ram / 10 * 9;
+        let work = if most < GIB { None }
+            else { contained(row.get("probe_cgroup").text(), PROBE, row.get("slices"), most) };
+        // An unusable work slice leaves turns beside the runner, still limited.
+        Some(Self { runner: runner.to_string(), bus: bus.to_string(),
+            directory: work.unwrap_or(own).to_string(), shared: work.is_some() })
+    }
+}
+
+impl Scope {
+    pub fn parse(row: &Json) -> Result<Self, &'static str> {
+        if matches!(row, Json::Null) { return Ok(Self::default()); }
+        let ram = row.get("ram_bytes").number();
+        let cores = row.get("cores").number().max(1);
+        if ram < 256 << 20 || cores > u64::MAX / 750_000 { return Err("Invalid synthetic machine size"); }
+        let binding = if row.has("runner_unit") {
+            // Without its service there is nothing to bind to. Turns run unlimited.
+            let Some(binding) = Binding::parse(row, ram) else { return Ok(Self::default()) };
+            Some(binding)
+        } else { None };
+        let mut memory = (ram / 10 * 6).max(4 * GIB).min(ram / 10 * 9);
+        let mut quota = Some(cores * 750_000);
+        let limit = row.get("TICO_TURN_MEMORY_MAX").text().trim();
+        if !limit.is_empty() {
+            memory = bytes(limit, ram).ok_or("TICO_TURN_MEMORY_MAX must be a size of at least 256M")?;
+        }
+        let cpu = row.get("TICO_TURN_CPU_QUOTA").text().trim();
+        if cpu == "0" || cpu.eq_ignore_ascii_case("off") { quota = None; }
+        else if !cpu.is_empty() {
+            let usec = cpu.strip_suffix('%').and_then(|s| s.trim().parse::<f64>().ok())
+                .map(|v| v * 10000.0).filter(|v| *v >= 1.0 && *v < u64::MAX as f64)
+                .ok_or("TICO_TURN_CPU_QUOTA must be a percentage or off")?;
+            quota = Some(usec as u64);
+        }
+        Ok(Self { memory, quota, unit: String::new(), pid: 0, binding })
+    }
+
+    pub fn active(&self) -> bool { self.memory > 0 }
+
+    /// What precedes the harness command. Zero stands for no CPU quota.
+    fn wrapper(&self, binding: &Binding) -> Vec<String> {
+        let mut args = vec!["--turn-scope".to_string(), MANAGER.to_string(), self.memory.to_string(),
+            self.quota.unwrap_or(0).to_string(), binding.runner.clone(), binding.bus.clone()];
+        if binding.shared { args.push(WORK.to_string()); }
+        args.push("--".to_string());
+        args
+    }
+
+    /// The transient unit request expected for the launched PID. The property
+    /// count precedes the properties and an empty auxiliary list ends it.
+    fn start(&self, binding: &Binding) -> Vec<String> {
+        let (pid, memory) = (self.pid.to_string(), self.memory.to_string());
+        let quota = self.quota.map(|value| value.to_string());
+        let mut properties = vec![
+            vec!["PIDs", "au", "1", pid.as_str()],
+            vec!["MemoryMax", "t", memory.as_str()],
+            vec!["OOMPolicy", "s", "stop"],
+            vec!["BindsTo", "as", "1", binding.runner.as_str()],
+            vec!["Description", "s", "Tico turn"],
+        ];
+        if let Some(value) = &quota { properties.push(vec!["CPUQuotaPerSecUSec", "t", value.as_str()]); }
+        if binding.shared { properties.push(vec!["Slice", "s", WORK]); }
+        let mut args = vec![format!("--address={}", binding.bus)];
+        for word in ["--timeout=5", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+            self.unit.as_str(), "fail"] {
+            args.push(word.to_string());
+        }
+        args.push(properties.len().to_string());
+        for word in properties.iter().flatten() { args.push(word.to_string()); }
+        args.push("0".to_string());
+        args
+    }
+
+    /// A kill counts only in the scope this runner requested, in its directory.
+    fn started(&self, binding: &Binding, stem: &str) -> bool {
+        let Some(saved) = receipt(&format!("{stem}.start")).and_then(|text| Json::parse(&text)) else { return false };
+        let expected = self.start(binding);
+        if saved.list().len() != expected.len()
+            || saved.list().iter().zip(&expected).any(|(a, b)| a.text() != b.as_str()) { return false; }
+        receipt(&format!("{stem}.cgroup")).is_some_and(|text|
+            directory(&text, &self.unit) == Some(binding.directory.as_str()))
+    }
+
+    pub fn project(&self, aid: &str, env: &mut Json) {
+        for name in ["TICO_FIXTURE_SCOPE", "TICO_FIXTURE_MEMORY_MAX", "TICO_FIXTURE_CPU_USEC",
+            "TICO_FIXTURE_LAUNCH"] {
+            env.remove(name);
+        }
+        if !self.active() { return; }
+        env.set("TICO_FIXTURE_SCOPE", Json::Text(key(aid)));
+        env.set("TICO_FIXTURE_MEMORY_MAX", Json::Text(self.memory.to_string()));
+        if let Some(value) = self.quota { env.set("TICO_FIXTURE_CPU_USEC", Json::Text(value.to_string())); }
+        if let Some(binding) = &self.binding {
+            let args = self.wrapper(binding).into_iter().map(Json::Text).collect();
+            env.set("TICO_FIXTURE_LAUNCH", Json::Text(Json::List(args).stringify()));
+        }
+    }
+
+    pub fn launched(&mut self, aid: &str, pid: u64) {
+        self.unit.clear();
+        self.pid = pid;
+        if self.active() && pid > 0 && pid <= u32::MAX as u64 {
+            self.unit = format!("{}-{pid}.scope", key(aid));
+        }
+    }
+
+    pub fn failure(&self, directory: &str) -> Option<String> {
+        if self.unit.is_empty() { return None; }
+        let stem = format!("{directory}/{}", self.unit);
+        if !killed(&receipt(&format!("{stem}.events"))?) { return None; }
+        if let Some(binding) = &self.binding {
+            if !self.started(binding, &stem) { return None; }
+        }
+        Some(format!("This turn used more than {:.1} GB of memory and was stopped: that is the most one turn may use on this computer. Run fewer or smaller processes at once (for example, fewer test workers).", self.memory as f64 / GIB as f64))
+    }
+}
+
+#[test]
+fn linux_turn_budget_and_unit_identity() {
+    let mut row = Json::new();
+    assert!(!Scope::parse(&Json::Null).unwrap().active());
+    for (gib, cores, max, cpu) in [(16, 8, 16 * GIB / 10 * 6, 6_000_000),
+        (6, 2, 4 * GIB, 1_500_000), (4, 0, 4 * GIB / 10 * 9, 750_000)] {
+        row.set("ram_bytes", Json::uint(gib * GIB));
+        row.set("cores", Json::uint(cores));
+        let caps = Scope::parse(&row).unwrap();
+        assert_eq!(caps.memory, max);
+        assert_eq!(caps.quota, Some(cpu));
+    }
+    row.set("ram_bytes", Json::uint(16 * GIB));
+    for (size, expected) in [("12G", 12), ("6144M", 6), ("50%", 8), ("0.5T", 512)] {
+        row.set("TICO_TURN_MEMORY_MAX", Json::string(size));
+        assert_eq!(Scope::parse(&row).unwrap().memory, expected * GIB);
+    }
+    for size in ["lots", "1M", "0", "101%", "NaN"] {
+        row.set("TICO_TURN_MEMORY_MAX", Json::string(size));
+        assert!(Scope::parse(&row).is_err());
+    }
+    row.remove("TICO_TURN_MEMORY_MAX");
+    for quota in ["6", "NaN%", "-1%", "0%"] {
+        row.set("TICO_TURN_CPU_QUOTA", Json::string(quota));
+        assert!(Scope::parse(&row).is_err());
+    }
+    for (quota, expected) in [("400%", Some(4_000_000)), ("off", None), ("0", None)] {
+        row.set("TICO_TURN_CPU_QUOTA", Json::string(quota));
+        let mut caps = Scope::parse(&row).unwrap();
+        assert_eq!(caps.quota, expected);
+        caps.launched("a1b2-c3/../x y", 42);
+        assert_eq!(caps.unit, "tico-turn-a1b2c3xy-42.scope");
+    }
+    assert!(!killed("oom 1\noom_group_kill 1\n"));
+    assert!(killed("high 0\noom 1\noom_kill 2\n"));
+}
+
+#[cfg(test)]
+const HOME: &str = "user.slice/user-1000.slice/user@1000.service";
+
+#[cfg(test)]
+fn bound() -> Json {
+    let mut slice = Json::new();
+    for (name, value) in [("memory.max", "8589934592\n"), ("memory.swap.max", "0\n"), ("pids.max", "16384\n")] {
+        slice.set(name, Json::string(value));
+    }
+    let mut slices = Json::new();
+    slices.set(&format!("{HOME}/tico.slice/{WORK}"), slice);
+    let mut row = Json::new();
+    row.set("ram_bytes", Json::uint(16 * GIB));
+    row.set("cores", Json::uint(8));
+    row.set("runner_unit", Json::string("tico-bot.service"));
+    row.set("bus_address", Json::string("unix:path=/fixture/bus"));
+    row.set("runner_cgroup", Json::Text(format!("0::/{HOME}/app.slice/tico-bot.service\n")));
+    row.set("probe_cgroup", Json::Text(format!("0::/{HOME}/tico.slice/{WORK}/{PROBE}\n")));
+    row.set("slices", slices);
+    row
+}
+
+#[test]
+fn scope_request_binds_limits_to_runner() {
+    let mut row = bound();
+    row.set("TICO_TURN_MEMORY_MAX", Json::string("10G"));
+    row.remove("slices");
+    let mut caps = Scope::parse(&row).unwrap();
+    caps.launched("a", 9);
+    let line = caps.start(caps.binding.as_ref().unwrap()).join(" ");
+    assert_eq!(line, "--address=unix:path=/fixture/bus --timeout=5 call org.freedesktop.systemd1 \
+/org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit ssa(sv)a(sa(sv)) \
+tico-turn-a-9.scope fail 6 PIDs au 1 9 MemoryMax t 10737418240 OOMPolicy s stop \
+BindsTo as 1 tico-bot.service Description s Tico turn CPUQuotaPerSecUSec t 6000000 0");
+    row.set("TICO_TURN_CPU_QUOTA", Json::string("off"));
+    let mut caps = Scope::parse(&row).unwrap();
+    caps.launched("a", 9);
+    let line = caps.start(caps.binding.as_ref().unwrap()).join(" ");
+    assert!(line.contains(" fail 5 PIDs ") && !line.contains("CPUQuota"));
+    // No service, or a process outside it, has nothing to bind a scope to.
+    for (name, value) in [("runner_unit", "tico-bot"), ("runner_unit", "x/tico-bot.service"),
+        ("runner_unit", ""), ("runner_cgroup", "0::/user.slice/x/tico-bot.service.d\n"),
+        ("runner_cgroup", "1:memory:/tico-bot.service\n")] {
+        let mut wrong = row.clone();
+        wrong.set(name, Json::string(value));
+        assert!(!Scope::parse(&wrong).unwrap().active(), "{name} {value}");
+    }
+}
+
+#[test]
+fn wrapper_arguments_precede_the_harness() {
+    let mut row = bound();
+    let caps = Scope::parse(&row).unwrap();
+    assert_eq!(caps.wrapper(caps.binding.as_ref().unwrap()), ["--turn-scope", MANAGER, "10307921508",
+        "6000000", "tico-bot.service", "unix:path=/fixture/bus", WORK, "--"]);
+    row.remove("slices");
+    row.set("TICO_TURN_CPU_QUOTA", Json::string("0"));
+    let caps = Scope::parse(&row).unwrap();
+    assert_eq!(caps.wrapper(caps.binding.as_ref().unwrap()), ["--turn-scope", MANAGER, "10307921508",
+        "0", "tico-bot.service", "unix:path=/fixture/bus", "--"]);
+}
+
+#[test]
+fn parent_slice_needs_every_limit() {
+    let row = bound();
+    let parent = format!("{HOME}/tico.slice/{WORK}");
+    let slices = row.get("slices");
+    let unit = "tico-job-a1-7.scope";
+    let there = format!("0::/{parent}/{unit}\n");
+    assert_eq!(ceiling(slices.get(&parent)), Some(8 * GIB));
+    assert_eq!(contained(&there, unit, slices, 8 * GIB), Some(parent.as_str()));
+    assert_eq!(contained(&there, unit, slices, 8 * GIB - 1), None);
+    for elsewhere in [format!("0::/{HOME}/app.slice/tico-bot.service\n"),
+        format!("0::/{parent}/tico-job-a1-8.scope\n"), format!("0::/{parent}/nested/{unit}\n"),
+        format!("0::/user.slice/x/{WORK}.d/{unit}\n"), format!("0::/other/{WORK}/{unit}\n"),
+        "1:memory:/x\n".to_string(), String::new()] {
+        assert_eq!(contained(&elsewhere, unit, slices, 8 * GIB), None, "{elsewhere}");
+    }
+    for (name, values) in [("memory.max", ["max\n", "", "0\n"]),
+        ("memory.swap.max", ["max\n", "", "4096\n"]), ("pids.max", ["max\n", "", "-1\n"])] {
+        for value in values {
+            let mut slice = slices.get(&parent).clone();
+            slice.set(name, Json::string(value));
+            assert_eq!(ceiling(&slice), None, "{name} {value}");
+        }
+        let mut slice = slices.get(&parent).clone();
+        slice.remove(name);
+        assert_eq!(ceiling(&slice), None, "missing {name}");
+    }
+}

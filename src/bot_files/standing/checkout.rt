@@ -1,0 +1,174 @@
+//! Migrate tracked text in a single, explicitly marked synthetic main checkout.
+use super::{pointer, refresh};
+use crate::bot_files::{regular, remove, write};
+use crate::json::Json;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+const PATHS: [&str; 5] = ["AGENTS.md", "AGENT.md", "CLAUDE.md", "state.md", "memory/archive/state.md"];
+const MESSAGE: &str = "Instructions: AGENTS.md with Tico's standing section";
+const REFUSE: &str = "Cannot confirm a clean private instructions checkout";
+
+fn git(root: &str, args: &[&str], names: &[&str]) -> Result<String, String> {
+    let mut argv = Vec::new();
+    for arg in args.iter().chain(names.iter()) { argv.push((*arg).to_string()); }
+    crate::process::git(root, argv).map_err(|_| REFUSE.to_string())
+}
+
+fn read(root: &str, name: &str) -> Result<Option<String>, String> {
+    let path = format!("{root}/{name}");
+    let mut part = root.to_string();
+    for piece in name.split('/') {
+        part.push('/');
+        part.push_str(piece);
+        match fs::symlink_metadata(&part) {
+            Ok(meta) if part == path && meta.is_file() => return regular::text(&path, regular::CONTENT).map(Some),
+            Ok(meta) if meta.is_dir() && part != path => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            _ => return Err(REFUSE.to_string()),
+        }
+    }
+    Err(REFUSE.to_string())
+}
+
+fn linked(path: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            let target = fs::read_link(path).map_err(|_| REFUSE.to_string())?;
+            if target != Path::new(PATHS[1]) { return Err(REFUSE.to_string()); }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+// The employee template tracked AGENTS.md and CLAUDE.md as links to AGENT.md.
+// Return only those. A missing one counts too: an earlier refresh may have
+// stopped between removing the link and committing.
+fn aliases(root: &str) -> Result<Vec<&'static str>, String> {
+    let mut found = Vec::new();
+    let former = format!("{root}/{}", PATHS[1]);
+    if !fs::symlink_metadata(&former).is_ok_and(|meta| meta.is_file()) { return Ok(found); }
+    let mut candidates = Vec::new();
+    for name in [PATHS[0], PATHS[2]] {
+        let path = format!("{root}/{name}");
+        let present = linked(&path)?;
+        let missing = matches!(fs::symlink_metadata(&path), Err(err) if err.kind() == ErrorKind::NotFound);
+        if present || missing { candidates.push((name, present)); }
+    }
+    if candidates.is_empty() { return Ok(found); }
+    let index = git(root, &["ls-files", "--stage", "--"], &[PATHS[0], PATHS[2]])?;
+    for (name, present) in candidates {
+        let tracked = index.lines().any(|line| line.split_once('\t').is_some_and(|(fields, file)|
+            file == name && fields.starts_with("120000 ") && fields.ends_with(" 0")));
+        if tracked { found.push(name); }
+        else if present { return Err(REFUSE.to_string()); }
+    }
+    Ok(found)
+}
+
+// Nothing else has changed yet. An occupied name is never replaced.
+fn restore(root: &str, removed: &[&str]) {
+    for name in removed { let _ = symlink(PATHS[1], format!("{root}/{name}")); }
+    if !removed.is_empty() { let _ = regular::sync(root); }
+}
+
+type Files = Vec<Option<String>>;
+
+fn prepare(root: &str, stateless: bool, links: &[&'static str], removed: &mut Vec<&'static str>)
+    -> Result<(Files, Files), String> {
+    // The supervisor refuses standing Git commands while a link is present.
+    for name in links {
+        let path = format!("{root}/{name}");
+        if linked(&path)? {
+            remove(&path)?;
+            removed.push(*name);
+        }
+    }
+    // The supervisor validates the owner, main branch, admin inode, hooks,
+    // configuration and exact scope even for the first read.
+    let tracked = git(root, &["ls-tree", "--name-only", "HEAD", "--"], &PATHS)?;
+    git(root, &["diff", "--cached", "--quiet", "HEAD", "--"], &PATHS)?;
+    let mut original = Vec::new();
+    for name in PATHS {
+        let value = read(root, name)?;
+        let alias = links.contains(&name);
+        if tracked.lines().any(|line| line == name) {
+            let blob = git(root, &["cat-file", "-p", &format!("HEAD:{name}")], &[])?;
+            let expected = if alias { None } else { Some(blob.as_str()) };
+            if value.as_deref() != expected || (alias && blob != PATHS[1]) {
+                return Err(REFUSE.to_string());
+            }
+        } else if alias || value.is_some() { return Err(REFUSE.to_string()); }
+        original.push(value);
+    }
+    let mut next = original.clone();
+    let own = original[0].as_deref().unwrap_or("");
+    let mut body = own.to_string();
+    if let Some(former) = &original[1] {
+        body = if own.is_empty() || pointer(own) { former.clone() }
+            else { format!("{}\n\n{}", former.trim_end(), own.trim_start()) };
+        next[1] = None;
+        if original[2].as_deref().is_some_and(pointer) { next[2] = None; }
+    }
+    next[0] = Some(refresh(&body, "Tico", stateless));
+    if let Some(note) = &original[3] {
+        next[4] = Some(match &original[4] {
+            Some(prior) if !prior.trim().is_empty() => format!("{prior}\n\n{note}"),
+            _ => note.clone(),
+        });
+        next[3] = None;
+    }
+    if next != original {
+        for (i, name) in PATHS.iter().enumerate() {
+            if next[i].as_ref().is_some_and(|s| s.len() as u64 > regular::CONTENT) ||
+                read(root, name)? != original[i] { return Err(REFUSE.to_string()); }
+        }
+    }
+    Ok((original, next))
+}
+
+pub(crate) fn ensure(config: &Json, attempt: &Json, root: &str) -> Result<(), String> {
+    let bot = attempt.get("bot").text();
+    let spec = attempt.get("config");
+    if !config.get("synthetic_standing").flag() || !config.get("synthetic_session_checkouts").flag() ||
+        config.get("projects_dir").text() != "projects" || !crate::engine::safe(bot) ||
+        root != format!("projects/bot-{bot}") || config.get("repos").get(bot).text() != root ||
+        !spec.get("shared_from").text().is_empty() || attempt.get("personal").flag() ||
+        !attempt.get("worktrees").list().is_empty() || spec.get("memory_pass").flag() ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" { return Ok(()); }
+    let _held = crate::repositories::guard(root)?;
+    let links = aliases(root)?;
+    let mut removed = Vec::new();
+    let (original, next) = match prepare(root, spec.get("stateless").flag(), &links, &mut removed) {
+        Ok(files) => files,
+        Err(error) => {
+            restore(root, &removed);
+            return Err(error);
+        }
+    };
+    if next == original { return Ok(()); }
+    let mut scope = vec![PATHS[0]];
+    for (i, name) in PATHS.iter().enumerate() {
+        if i > 0 && (original[i] != next[i] || links.contains(name)) { scope.push(*name); }
+    }
+    // Write and sync the merged destinations before retiring any source.
+    for i in [0usize, 4] {
+        if next[i] != original[i] {
+            let value = next[i].as_deref().ok_or(REFUSE)?;
+            write(&format!("{root}/{}", PATHS[i]), value)?;
+            if read(root, PATHS[i])? != next[i] { return Err(REFUSE.to_string()); }
+        }
+    }
+    for i in [1usize, 2, 3] {
+        if original[i] != next[i] {
+            if read(root, PATHS[i])? != original[i] { return Err(REFUSE.to_string()); }
+            remove(&format!("{root}/{}", PATHS[i]))?;
+        }
+    }
+    git(root, &["add", "--"], &scope)?;
+    git(root, &["commit", "-q", "--only", "-m", MESSAGE, "--"], &scope)?;
+    Ok(())
+}

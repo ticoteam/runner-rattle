@@ -1,0 +1,55 @@
+//! Prove a single task patch has already landed on the approved local main.
+//! The existing open-task release then moves the whole registered worktree.
+use super::{Answer, Json, git};
+
+fn read(path: &str, args: &[&str]) -> Answer<String> {
+    let mut argv = Vec::new();
+    for arg in args { argv.push((*arg).to_string()); }
+    crate::process::git(path, argv)
+}
+
+fn entries(path: &str) -> Answer<Vec<String>> {
+    let mut files = Vec::new();
+    let listing = read(path, &["ls-files", "--stage", "-z"])?;
+    for item in listing.split('\0') {
+        if item.is_empty() { continue; }
+        if files.len() >= 64 || item.len() > 1200 ||
+            !(item.starts_with("100644 ") || item.starts_with("100755 ")) ||
+            !item.contains(" 0\t") {
+            return Err(super::KEEP.to_string());
+        }
+        files.push(item.to_string());
+    }
+    Ok(files)
+}
+
+pub(super) fn reviewed(base: &str, path: &str, row: &Json, details: &Json) -> Answer<bool> {
+    let permit = row.get("release_equivalent");
+    let task = details.get("head").text();
+    if details.get("unpushed").number() != 1 || permit.get("task").text() != task ||
+        permit.get("main").text().is_empty() || git::named(base)? != "main" {
+        return Ok(false);
+    }
+    let main = git::head(base, "HEAD")?;
+    if permit.get("main").text() != main || main == task { return Ok(false); }
+    let parent = row.get("expected_head").text();
+    let history = read(path, &["rev-list", "--parents", "--max-count=1", task])?;
+    if history.trim() != format!("{task} {parent}") || !git::includes(base, &main, parent)? {
+        return Ok(false);
+    }
+    let range = format!("{main}...{task}");
+    if read(path, &["rev-list", "--right-only", "--cherry-pick", "--count", &range])?.trim() != "0" {
+        return Ok(false);
+    }
+    // Patch IDs ignore whitespace. Also require the exact committed task
+    // blobs, paths and modes on main. Extra files on main are permissible.
+    if !read(base, &["status", "--porcelain=v1", "-z", "--untracked-files=no"])?.is_empty() {
+        return Ok(false);
+    }
+    let task_files = entries(path)?;
+    let main_files = entries(base)?;
+    if task_files.is_empty() || !task_files.iter().all(|item| main_files.contains(item)) {
+        return Ok(false);
+    }
+    Ok(git::head(base, "HEAD")? == main && git::head(path, "HEAD")? == task)
+}

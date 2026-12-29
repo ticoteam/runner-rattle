@@ -1,0 +1,145 @@
+//! Decide from a synthetic table only. There is no process lookup or signal
+//! primitive here. The fixture driver owns every handle it can act on.
+use super::Json;
+
+fn member(set: &Json, pid: u64) -> bool {
+    set.list().iter().any(|entry| entry.number() == pid)
+}
+
+fn identity(entry: &Json, process: &Json) -> bool {
+    entry.get("pid").number() == process.get("pid").number() &&
+        entry.get("start").number() == process.get("start").number()
+}
+
+fn spared(turn: &Json, table: &[Json], mut pid: u64) -> bool {
+    if member(turn.get("keep"), pid) { return true; }
+    for _ in 0..table.len() {
+        if member(turn.get("keep_trees"), pid) { return true; }
+        let Some(entry) = table.iter().find(|p| p.get("pid").number() == pid) else { break };
+        let parent = entry.get("parent").number();
+        if parent <= 1 || parent == pid { break; }
+        pid = parent;
+    }
+    false
+}
+
+fn selected(turn: &Json, table: &[Json], row: &Json) -> bool {
+    let pid = row.get("pid").number();
+    if pid <= 1 || row.get("start").number() == 0 || pid == turn.get("self").number() ||
+        row.get("zombie").flag() || spared(turn, table, pid) { return false; }
+    if let Some(mark) = turn.get("marks").list().iter().find(|mark| identity(mark, row)) {
+        return mark.get("ours").flag();
+    }
+    if row.get("in_scope").flag() ||
+        turn.get("tracked").list().iter().any(|entry| identity(entry, row)) { return true; }
+    for value in turn.get("groups").list() {
+        let group = value.number();
+        if group <= 1 || (row.get("group").number() != group && row.get("session").number() != group) {
+            continue;
+        }
+        if member(turn.get("keep"), group) ||
+            !table.iter().any(|entry| entry.get("pid").number() == group) { return true; }
+    }
+    false
+}
+
+// Only test data is allowed in these diagnostics. Remove keyed placeholders
+// and literal synthetic grants before clipping the displayed command.
+fn redact(raw: &str, grants: &[String]) -> String {
+    let clean = crate::flight::Masks::new(grants).credentials(raw);
+    let mut pieces = Vec::new();
+    let mut consume = false;
+    for part in clean.split_whitespace() {
+        if consume {
+            pieces.push("••••".to_string());
+            consume = false;
+            continue;
+        }
+        let lower = part.to_lowercase();
+        let key = lower.trim_start_matches('-').split('=').next().unwrap_or("");
+        if matches!(key, "token" | "access_token" | "secret" | "password" | "api-key" | "api_key") {
+            if let Some((key, _)) = part.split_once('=') {
+                pieces.push(format!("{key}=••••"));
+                continue;
+            }
+            consume = true;
+        }
+        pieces.push(part.to_string());
+    }
+    let text = pieces.join(" ");
+    if text.chars().count() <= 80 { return text; }
+    let mut clipped: String = text.chars().take(79).collect();
+    clipped.push('…');
+    clipped
+}
+
+pub(crate) fn diagnostic(commands: &[String], failed: bool) -> Json {
+    let mut counts: Vec<(String, u64)> = Vec::new();
+    let mut names = Vec::new();
+    for command in commands {
+        if let Some(entry) = counts.iter_mut().find(|pair| pair.0 == *command) { entry.1 += 1; }
+        else { counts.push((command.clone(), 1)); }
+        let first = command.split_whitespace().next().unwrap_or("?");
+        let program = first.rsplit('/').next().unwrap_or("?");
+        if !names.contains(&program) { names.push(program); }
+    }
+    let mut result = Json::new();
+    let mut summary = Vec::new();
+    let mut top = Vec::new();
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    for (name, n) in counts.into_iter().take(5) {
+        let mut item = Json::new();
+        item.set("command", Json::string(&name));
+        item.set("count", Json::uint(n));
+        top.push(item);
+        let shown = if name.is_empty() { "?" } else { &name };
+        summary.push(format!("{shown} ({n})"));
+    }
+    let n = commands.len();
+    let mut text = String::new();
+    if n > 0 {
+        let mut body = Json::new();
+        body.set("count", Json::uint(n as u64));
+        body.set("top", Json::List(top));
+        result.set("leftover_processes", body);
+        result.set("programs", Json::Text(names.join(", ")));
+        let plural = if n == 1 { "" } else { "es" };
+        text = format!("Turn ended: stopped {n} process{plural} it left running: {}.", summary.join("; "));
+    }
+    if failed {
+        if !text.is_empty() { text.push(' '); }
+        text.push_str("Process cleanup incomplete. Mark scan timed out.");
+    }
+    if !text.is_empty() { result.set("text", Json::Text(text)); }
+    result
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut result = Json::new();
+    let table = input.get("processes").list();
+    if table.len() > 256 { return Json::op("table_limit"); }
+    let deadline = if input.has("reader_limit_ms") {
+        input.get("reader_limit_ms").number().clamp(20, 2000)
+    } else { 2000 };
+    let timeout = super::limits::elapsed(deadline, input.get("reader_elapsed_ms").number());
+    result.set("stop_reader", Json::Flag(timeout));
+    let grants: Vec<String> = input.get("grants").list().iter().map(|s| s.text().to_string()).collect();
+    let mut targets = Vec::new();
+    for (i, row) in table.iter().enumerate() {
+        let pid = row.get("pid").number();
+        if table[..i].iter().any(|p| p.get("pid").number() == pid) { return Json::op("duplicate_pid"); }
+        if selected(input, table, row) { targets.push(pid); }
+    }
+    targets.sort();
+    let mut stopped = Vec::new();
+    for pid in &targets {
+        if let Some(row) = table.iter().find(|p| p.get("pid").number() == *pid) {
+            if input.get("stopped").list().iter().any(|entry| identity(entry, row)) {
+                stopped.push(redact(row.get("command").text(), &grants));
+            }
+        }
+    }
+    result.set("targets", Json::List(targets.into_iter().map(Json::uint).collect()));
+    result.set("report", diagnostic(&stopped, timeout || input.get("mark_timeout").flag()));
+    result
+}

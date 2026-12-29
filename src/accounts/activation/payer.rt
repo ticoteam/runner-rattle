@@ -1,0 +1,133 @@
+//! Strict matching of claim metadata from the prepaid fixture. There is no
+//! value field, provider material or external sign-in in this protocol.
+use super::{Json, plans};
+
+fn declared(entry: &Json) -> bool {
+    plans::valid(entry) && entry.get("source").text() == "agent" &&
+        (!entry.has("revision") || matches!(entry.get("revision"), Json::Num(n)
+            if n.parse::<i64>().is_ok_and(|value| value > 0))) &&
+        entry.fields().iter().all(|(k, _)| matches!(k.as_str(),
+            "synthetic" | "id" | "kind" | "runtime" | "source" | "revision"))
+}
+
+fn matching(expected: &Json, supplied: &Json, runtime: &str) -> Option<Json> {
+    let acp = runtime == "antigravity";
+    if !declared(expected) || !plans::valid(supplied) ||
+        supplied.get("runtime").text() != runtime ||
+        (acp && !matches!(supplied.get("encoding").text(), "legacy" | "unified")) ||
+        (!acp && supplied.has("encoding")) ||
+        ["id", "kind", "runtime", "revision"].iter().any(|k|
+            expected.get(k).stringify() != supplied.get(k).stringify()) ||
+        (supplied.has("billing") && !matches!(supplied.get("billing").text(), "api" | "subscription")) ||
+        supplied.fields().iter().any(|(k, _)| !matches!(k.as_str(),
+            "synthetic" | "id" | "kind" | "runtime" | "revision" | "billing" | "encoding")) {
+        return None;
+    }
+    let mut row = supplied.clone();
+    row.set("source", Json::string("attempt"));
+    Some(row)
+}
+
+fn enabled(config: &Json, a: &Json) -> bool {
+    config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
+        config.get("synthetic_attempt_plans").flag() &&
+        matches!(a.get("synthetic_subscription"), Json::Null)
+}
+
+// A command label is optional and independent of the turn's own payer.
+// Remove its declaration before the operator or plan binding is resolved.
+fn shell(config: &Json, a: &mut Json, bundle: &mut Json) -> Option<()> {
+    let issued = bundle.has("shell");
+    let runtime = a.get("config").get("runtime").text();
+    if runtime == "codex" || runtime.is_empty() { return (!issued).then_some(()); }
+    let mut rows = a.get("subscriptions").list().to_vec();
+    let Some(i) = rows.iter().position(|r| r.get("runtime").text() == "codex" &&
+        r.get("source").text() == "agent" && r.get("synthetic").flag()) else {
+        return (!issued).then_some(());
+    };
+    let entry = rows.remove(i);
+    if !enabled(config, a) || !declared(&entry) || entry.get("kind").text() != "codex_login" ||
+        rows.len() > 1 || rows.iter().any(|row| row.get("id").text() == entry.get("id").text() ||
+            row.get("runtime").text() == "codex") { return None; }
+    if issued {
+        matching(&entry, bundle.get("shell"), "codex")?;
+        bundle.remove("shell");
+        if bundle.fields().is_empty() { *bundle = Json::Null; }
+        a.set("_attempt_shell", Json::Flag(true));
+        a.set("_managed_plans", Json::Flag(true));
+    }
+    a.set("subscriptions", Json::List(rows));
+    Some(())
+}
+
+fn select(config: &Json, a: &Json, bundle: &Json) -> Option<Json> {
+    let rows = a.get("subscriptions").list();
+    if !enabled(config, a) || rows.len() != 1 { return None; }
+    matching(&rows[0], bundle, a.get("config").get("runtime").text())
+}
+
+pub(super) fn prepare(config: &Json, a: &mut Json) -> Option<bool> {
+    a.remove("_paid_labels");
+    a.remove("_payer_unavailable");
+    a.remove("_model_route");
+    a.remove("_model_http");
+    a.remove("_attempt_shell");
+    let required = a.get("attempt_credential_required").flag();
+    let mut supplied = a.get("attempt_credential").clone();
+    a.remove("attempt_credential");
+    if shell(config, a, &mut supplied).is_none() ||
+        (!required && a.get("_attempt_shell").flag() && !matches!(supplied, Json::Null)) {
+        a.remove("subscriptions");
+        a.set("_payer_unavailable", Json::Flag(true));
+        return Some(false);
+    }
+    let had = !matches!(supplied, Json::Null);
+    let declarations = a.get("subscriptions").list();
+    if let Some(exit) = declarations.iter().find(|r| r.get("delivery").text() == "model_exit") {
+        let runtime = a.get("config").get("runtime").text();
+        let route = crate::services::model_exits::route(config, exit, runtime);
+        let valid = !required && !had && declarations.len() == 1 && plans::valid(exit) &&
+            matches!(a.get("synthetic_subscription"), Json::Null);
+        let mut label = exit.clone();
+        a.set("paid_by", Json::Flag(true));
+        if let Some(requests) = route.filter(|_| valid) {
+            label.remove("delivery");
+            label.remove("exit_generation");
+            label.set("source", Json::string("model_exit"));
+            a.set("_paid_labels", Json::List(vec![label]));
+            a.set("_managed_plans", Json::Flag(true));
+            a.set("_model_route", requests);
+            if config.get("synthetic_model_http").flag() {
+                a.set("_model_http", Json::Flag(true));
+            }
+            return Some(true);
+        }
+        a.remove("subscriptions");
+        a.set("_payer_unavailable", Json::Flag(true));
+        return Some(false);
+    }
+    if !required {
+        if had && config.get("synthetic_plans").flag() &&
+            !a.get("subscriptions").list().is_empty() { return Some(false); }
+        return None;
+    }
+    a.set("paid_by", Json::Flag(true));
+    let Some(row) = select(config, a, &supplied) else {
+        a.remove("subscriptions");
+        a.set("_payer_unavailable", Json::Flag(true));
+        return Some(false);
+    };
+    a.set("_paid_labels", Json::List(vec![row]));
+    a.set("_managed_plans", Json::Flag(true));
+    Some(true)
+}
+
+#[test]
+fn ordinary_null_payer_is_absent_but_required_null_yields() {
+    let mut plain = Json::parse(r#"{"attempt_credential_required":null,"attempt_credential":null}"#).unwrap();
+    assert_eq!(prepare(&Json::Null, &mut plain), None);
+    assert!(!plain.has("paid_by") && !plain.has("attempt_credential"));
+    let mut needed = Json::parse(r#"{"attempt_credential_required":true,"attempt_credential":null}"#).unwrap();
+    assert_eq!(prepare(&Json::Null, &mut needed), Some(false));
+    assert!(needed.get("paid_by").flag() && needed.get("_payer_unavailable").flag());
+}

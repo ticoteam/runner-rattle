@@ -1,0 +1,226 @@
+//! A bounded simulation of turn-scoped plan routing. Each fake request
+//! contains only an operation label, size and ordering metadata. No
+//! arbitrary request body, provider destination or credential is accepted.
+use super::{Call, Hub, Json};
+mod local;
+mod response;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CAP: u64 = 32 << 20;
+const ROOM: u64 = 256 << 20;
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+struct Reservation(u64);
+
+impl Reservation {
+    fn obtain(size: u64) -> Option<Self> {
+        if size > CAP { return None; }
+        let bytes = ((size + 1023) / 1024).max(1) * 1024;
+        let before = RESERVED.fetch_add(bytes, Ordering::SeqCst);
+        if before <= ROOM - bytes { return Some(Self(bytes)); }
+        RESERVED.fetch_sub(bytes, Ordering::SeqCst);
+        None
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) { RESERVED.fetch_sub(self.0, Ordering::SeqCst); }
+}
+
+fn target(runtime: &str, operation: &str) -> Option<&'static str> {
+    match (runtime, operation) {
+        ("claude", "messages") => Some("/v1/messages"),
+        ("claude", "messages_beta") => Some("/v1/messages?beta=true"),
+        ("claude", "count_tokens") => Some("/v1/messages/count_tokens"),
+        ("claude", "count_tokens_beta") => Some("/v1/messages/count_tokens?beta=true"),
+        ("codex", "responses") => Some("/backend-api/codex/responses"),
+        ("codex", "compact") => Some("/backend-api/codex/responses/compact"),
+        _ => None,
+    }
+}
+
+fn inference(operation: &str) -> bool {
+    matches!(operation, "messages" | "messages_beta" | "responses" | "compact")
+}
+
+pub(crate) fn route(config: &Json, entry: &Json, runtime: &str) -> Option<Json> {
+    if !config.get("synthetic_accounts").flag() || !config.get("synthetic_plans").flag() ||
+        entry.get("runtime").text() != runtime || !entry.get("synthetic").flag() ||
+        !matches!((runtime, entry.get("kind").text()),
+            ("claude", "claude_token" | "claude_login") | ("codex", "codex_login")) ||
+        !crate::engine::safe(entry.get("id").text()) ||
+        !matches!(entry.get("exit_generation"), Json::Num(n) if n.parse::<u64>().is_ok_and(|v| v > 0)) ||
+        entry.fields().iter().any(|(k, _)| !matches!(k.as_str(),
+            "synthetic" | "id" | "kind" | "runtime" | "delivery" | "exit_generation")) {
+        return None;
+    }
+    let ops = config.get("synthetic_model_exits").get(runtime).list();
+    let mut any = false;
+    let mut requests = Vec::new();
+    if ops.is_empty() || ops.len() > 8 { return None; }
+    for (index, op) in ops.iter().enumerate() {
+        let name = op.get("request").text();
+        if target(runtime, name).is_none() || op.fields().len() != 2 ||
+            !matches!(op.get("bytes"), Json::Num(n) if n.parse::<u64>().is_ok_and(|v| v <= CAP)) {
+            return None;
+        }
+        any |= inference(name);
+        let mut request = Json::new();
+        request.set("kind", Json::string("model_exit"));
+        request.set("runtime", Json::string(runtime));
+        request.set("operation", Json::string(name));
+        request.set("generation", entry.get("exit_generation").clone());
+        request.set("sequence", Json::uint(index as u64 + 1));
+        request.set("bytes", op.get("bytes").clone());
+        requests.push(request);
+    }
+    if any { Some(Json::List(requests)) } else { None }
+}
+
+struct Pending {
+    call: Call,
+    sequence: u64,
+    generation: u64,
+    inference: bool,
+    _reservation: Reservation,
+}
+
+#[derive(Default)]
+struct ResultOrder {
+    sequence: u64,
+    label: &'static str,
+}
+
+impl ResultOrder {
+    fn settle(&mut self, sequence: u64, inference: bool, label: &str) {
+        if !inference || self.sequence >= sequence { return; }
+        self.sequence = sequence;
+        self.label = match label {
+            "complete" => "complete",
+            "refused" => "refused",
+            _ => "interrupted",
+        };
+    }
+}
+
+pub(crate) struct Probe {
+    routes: Vec<Json>,
+    listener: Option<local::Listener>,
+    queue: Vec<Json>,
+    pending: Vec<Pending>,
+    result: ResultOrder,
+    started: u64,
+    deadline: u64,
+}
+
+impl Probe {
+    pub fn new(a: &Json) -> Self {
+        let mut queue = a.get("_model_route").list().to_vec();
+        let routes = if a.get("_model_http").flag() { std::mem::take(&mut queue) } else { Vec::new() };
+        Self { routes, listener: None, queue, pending: Vec::new(),
+            result: ResultOrder::default(), started: 0, deadline: 0 }
+    }
+
+    pub fn ready(&self) -> bool { self.queue.is_empty() && self.pending.is_empty() }
+
+    pub fn poll(&mut self, hub: &Hub, now: u64) {
+        if self.ready() { return; }
+        if self.deadline == 0 {
+            self.started = now;
+            self.deadline = now.saturating_add(25_000);
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            let reply = self.pending[i].call.poll();
+            if reply.is_none() && now < self.deadline { i += 1; continue; }
+            let sent = self.pending.remove(i);
+            let label = match &reply {
+                Some(r) if r.ok() && response::matches_route(&r.body, sent.generation, sent.sequence) =>
+                    r.body.get("result").text(),
+                _ => "interrupted",
+            };
+            self.result.settle(sent.sequence, sent.inference, label);
+        }
+        while !self.queue.is_empty() {
+            let row = &self.queue[0];
+            let sequence = row.get("sequence").number();
+            let generation = row.get("generation").number();
+            let inference = inference(row.get("operation").text());
+            let Some(room) = Reservation::obtain(row.get("bytes").number()) else {
+                if now.saturating_sub(self.started) < 250 { return; }
+                self.result.settle(sequence, inference, "busy");
+                self.queue.remove(0);
+                continue;
+            };
+            if now >= self.deadline {
+                self.result.settle(sequence, inference, "timeout");
+            } else {
+                let call = hub.send("fixture-relay", "", &row.stringify());
+                self.pending.push(Pending { call, generation, sequence, inference, _reservation: room });
+            }
+            self.queue.remove(0);
+        }
+    }
+
+    pub fn serve(&mut self, hub: &Hub, permitted: bool) {
+        if !permitted { self.listener = None; return; }
+        if let Some(listener) = &mut self.listener { listener.poll(hub, &self.routes, &mut self.result); }
+    }
+
+    pub fn project(&mut self, env: &mut Json, open: &mut Json) -> Result<(), String> {
+        env.remove("TICO_FIXTURE_MODEL_EXIT");
+        env.remove("TICO_FIXTURE_EXIT_PORT");
+        env.remove("TICO_FIXTURE_EXIT_LABEL");
+        if !self.routes.is_empty() {
+            self.listener = Some(local::Listener::start(env, open)?);
+        }
+        if !self.result.label.is_empty() {
+            env.set("TICO_FIXTURE_MODEL_EXIT", Json::string(self.result.label));
+        }
+        Ok(())
+    }
+
+    pub fn interrupted(&self) -> bool { self.result.label == "interrupted" }
+}
+
+#[test]
+fn inference_ignores_auxiliary_and_late_outcomes() {
+    let mut order = ResultOrder::default();
+    order.settle(1, true, "refused");
+    order.settle(2, false, "offline");
+    assert_eq!(order.label, "refused");
+    order.settle(4, true, "truncated");
+    order.settle(3, true, "complete");
+    order.settle(5, false, "complete");
+    assert_eq!(order.label, "interrupted");
+    order.settle(6, true, "complete");
+    assert_eq!(order.label, "complete");
+}
+
+#[test]
+fn metadata_reservations_are_bounded_and_released() {
+    assert!(Reservation::obtain(CAP + 1).is_none());
+    let mut holders = Vec::new();
+    for _ in 0..8 { holders.push(Reservation::obtain(CAP).unwrap()); }
+    assert!(Reservation::obtain(1).is_none());
+    holders.pop();
+    assert!(Reservation::obtain(CAP).is_some());
+    drop(holders);
+    assert_eq!(RESERVED.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn exact_claude_beta_query() {
+    let host = "127.0.0.1:12345";
+    for (op, path) in [("messages", "/v1/messages"), ("count_tokens", "/v1/messages/count_tokens")] {
+        for query in ["", "?beta=true", "?beta=false", "?beta=true&extra=1", "?beta=%74rue", "?"] {
+            let frame = format!("POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer a\r\nContent-Length: 2\r\n\r\n{{}}");
+            let accepted = [op.to_string(), format!("{op}_beta")].iter().any(|name| {
+                let path = target("claude", name).unwrap();
+                crate::hub::fixture::request(frame.as_bytes(), "a", false, path, Some(host)) == Some(200)
+            });
+            assert_eq!(accepted, query.is_empty() || query == "?beta=true");
+        }
+    }
+    assert!(target("codex", "responses_beta").is_none());
+}

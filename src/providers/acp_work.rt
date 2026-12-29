@@ -1,0 +1,201 @@
+//! Work started by the active ACP prompt can outlast its result.
+//! The held result is released once, after the follow-up reply settles.
+use super::{Host, Json, acp_store};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+
+#[derive(Default)]
+pub(super) struct Work {
+    tasks: Vec<(String, bool)>,
+    left: Vec<String>,
+    launches: Vec<String>,
+    children: bool,
+    pub holding: bool,
+    replying: bool,
+    heard: u64,
+    poll: u64,
+}
+
+fn launch(update: &Json) -> bool {
+    if !matches!(update.get("kind").text(), "" | "other") || update.get("_meta").get("is_mcp_tool_call").flag() {
+        return false;
+    }
+    let swarm = update.get("_meta").get("antigravity").get("swarm");
+    let title = update.get("title").text().trim();
+    let label = title.strip_prefix("Running ").or_else(|| title.strip_prefix("Run "));
+    let name = match label {
+        Some(value) => value.strip_suffix('?').unwrap_or(value),
+        None => "",
+    };
+    let tool = match swarm.get("tool").text() {
+        name @ ("swarm" | "post_message" | "read_board" | "swarm_wait") => name,
+        _ => name,
+    };
+    match tool {
+        "swarm" => {
+            let action = swarm.get("action").text().trim();
+            let action = if action.is_empty() { update.get("rawInput").get("action").text().trim() } else { action };
+            action.eq_ignore_ascii_case("add")
+        }
+        "start_subagent" | "invoke_subagent" => matches!(title, "Running start_subagent" | "Run start_subagent?" |
+            "Run invoke_subagent" | "Running invoke_subagent" | "Run invoke_subagent?"),
+        _ => false,
+    }
+}
+
+// A single mode-private snapshot replaces a full provider data tree in
+// this experiment. Never walk the directory tree supplied by a child.
+fn snapshot(h: &Host) -> Option<Json> {
+    let home = h.config.get("home").text();
+    if !h.config.get("supervised").flag() || !h.config.get("synthetic_acp_children").flag() || !home.starts_with("state-") ||
+        !crate::engine::safe(home) || !acp_store::conversation(&h.session) { return None; }
+    let dir = OpenOptions::new().read(true).custom_flags(0x30000).open(home).ok()?;
+    let name = format!("/proc/self/fd/{}/fixture-agy-{}.json", dir.as_raw_fd(), h.session);
+    let file = OpenOptions::new().read(true).custom_flags(0x20800).open(name.as_str()).ok()?;
+    let meta = file.metadata().ok()?;
+    let limit = 1024 * 1024;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > limit { return None; }
+    let mut body = String::new();
+    if file.take(limit + 1).read_to_string(&mut body).ok()? as u64 != meta.len() { return None; }
+    Json::parse(&body)
+}
+
+fn worker_active(member: &Json) -> bool {
+    !member.get("killed").flag() &&
+        !matches!(member.get("desired_state").text(), "KILLED" | "STOPPED") &&
+        !matches!(member.get("phase").text(), "KILLED" | "STOPPED") &&
+        !matches!(member.get("wake_mode").text(), "mentions" | "anything")
+}
+
+fn children(h: &Host, all: bool) -> bool {
+    let launched = &h.acp_history.work.launches;
+    if !all && launched.is_empty() { return false; }
+    let Some(view) = snapshot(h) else { return false };
+    let kids = view.get("children").fields();
+    if kids.len() > 64 { return false; }
+    let inbox = view.get("messages");
+    let roster = view.get("members").fields();
+    for (id, child) in kids {
+        if !acp_store::conversation(id) || child.get("state").text() == "SUBAGENT_STATE_KILLED" ||
+            (child.has("conversationId") && child.get("conversationId").text() != id.as_str()) { continue; }
+        let active = if let Some((_, member)) = roster.iter().find(|(_, m)| m.get("conversation_id").text() == id.as_str()) {
+            worker_active(member)
+        } else {
+            matches!(inbox, Json::List(_)) && inbox.list().len() <= 256 && !inbox.list().iter().any(|message| {
+                let sender = message.get("sender").text();
+                if sender == "system" { message.get("sourceMetadata").get("conversationId").text() == id.as_str() }
+                else { sender == id.as_str() }
+            })
+        };
+        if !active { continue; }
+        if all || launched.contains(&format!("swarm:{id}")) { return true; }
+        let messages = child.get("messages").list();
+        if messages.len() <= 256 && messages.iter().any(|msg| {
+            let call = msg.get("sourceMetadata").get("tool").get("toolCall");
+            msg.get("sender").text() == h.session.as_str() &&
+                matches!(call.get("name").text(), "invoke_subagent" | "swarm") &&
+                launched.iter().any(|key| key.as_str() == call.get("id").text())
+        }) { return true; }
+    }
+    false
+}
+
+impl Work {
+    pub fn launched(&self) -> bool { !self.launches.is_empty() }
+    fn pending(&self) -> bool { self.children || !self.tasks.is_empty() }
+
+    pub fn next_turn(&mut self) {
+        let mut left = std::mem::take(&mut self.left);
+        for (id, _) in std::mem::take(&mut self.tasks) {
+            if !left.contains(&id) { left.push(id); }
+        }
+        *self = Work::default();
+        self.left = left;
+    }
+
+    pub fn parked(&mut self, update: &Json) {
+        if matches!(update.get("sessionUpdate").text(), "tool_call" | "tool_call_update") {
+            self.tool(update);
+        }
+    }
+
+    fn tool(&mut self, update: &Json) -> bool {
+        let id = update.get("toolCallId").text();
+        if id.is_empty() { return false; }
+        let status = update.get("status").text();
+        if matches!(status, "failed" | "cancelled") {
+            self.launches.retain(|key| key.as_str() != id);
+        } else if launch(update) && !self.launches.iter().any(|key| key.as_str() == id) {
+            self.launches.push(id.to_string());
+        }
+        if matches!(status, "completed" | "failed" | "cancelled") {
+            let count = self.tasks.len();
+            self.left.retain(|key| key.as_str() != id);
+            self.tasks.retain(|(key, _)| key.as_str() != id);
+            return count != self.tasks.len();
+        }
+        let schedule = matches!(update.get("title").text(), "Run schedule" | "Running schedule");
+        if schedule || (update.get("kind").text() == "execute" && !update.get("rawInput").get("IsDaemon").flag()) {
+            self.tasks.retain(|(key, _)| key.as_str() != id);
+            self.tasks.push((id.to_string(), schedule));
+        }
+        false
+    }
+
+    pub fn hear(&mut self, now: u64) { self.heard = now; }
+
+    pub fn update(&mut self, now: u64, update: &Json) -> bool {
+        let kind = update.get("sessionUpdate").text();
+        let ended = matches!(kind, "tool_call" | "tool_call_update") && self.tool(update);
+        if !self.holding { return false; }
+        self.hear(now);
+        if kind == "usage_update" {
+            let done = self.replying && !self.pending();
+            self.replying = false;
+            return done;
+        }
+        if !ended && matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" |
+            "tool_call_update" | "plan") { self.replying = true; }
+        false
+    }
+}
+
+pub fn hold(h: &mut Host) -> bool {
+    let active = children(h, false);
+    let work = &mut h.acp_history.work;
+    work.children = active;
+    work.holding = work.pending();
+    work.hear(h.elapsed_ms);
+    work.poll = h.elapsed_ms.saturating_add(5000);
+    work.holding
+}
+
+pub fn expired(h: &mut Host) -> bool {
+    let now = h.elapsed_ms;
+    if h.acp_history.work.children && now >= h.acp_history.work.poll {
+        let active = children(h, false);
+        let work = &mut h.acp_history.work;
+        work.children = active;
+        work.poll = now.saturating_add(5000);
+    }
+    let work = &h.acp_history.work;
+    if work.children || work.tasks.iter().any(|(_, scheduled)| *scheduled) { return false; }
+    let deadline = if !work.tasks.is_empty() { 1800000 } else if work.replying { 120000 } else { 10000 };
+    now.saturating_sub(work.heard) >= deadline
+}
+
+impl Host {
+    pub fn background(&mut self, now: u64) -> bool {
+        if self.provider == "codex" { return self.parked() && self.commands.busy(); }
+        if self.provider != "antigravity" || !self.parked() { return false; }
+        if now >= self.acp_history.work.poll && self.config.get("synthetic_acp_children").flag() {
+            let active = children(self, true);
+            self.acp_history.work.children = active;
+            self.acp_history.work.poll = now.saturating_add(5000);
+        }
+        let work = &self.acp_history.work;
+        self.acp_history.late.busy(now) || work.pending() || !work.left.is_empty()
+    }
+}

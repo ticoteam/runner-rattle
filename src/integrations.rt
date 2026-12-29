@@ -1,0 +1,168 @@
+//! Optional facilities for development runs. Only fake endpoints explicitly
+//! configured on loopback can enter turn settings.
+use crate::json::Json;
+
+mod browser;
+mod display;
+pub(crate) mod machine;
+pub(crate) use display::occupied;
+pub(crate) use browser::Browser;
+mod searches;
+mod relays;
+
+fn s(t: &str) -> Json { Json::string(t) }
+fn text<'a>(v: &'a Json, k: &str) -> &'a str { v.get(k).text() }
+fn status(ok: bool, key: &str, value: Json) -> Json {
+    let mut result = Json::new();
+    result.set("ok", Json::Flag(ok));
+    result.set(key, value);
+    result
+}
+fn error(code: &str) -> Json { status(false, "code", s(code)) }
+
+pub fn local_url(url: &str) -> bool {
+    let Some(address) = url.strip_prefix("http://127.0.0.1:") else { return false };
+    let (port, path) = address.split_once('/').unwrap_or((address, ""));
+    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) < 1024 {
+        return false;
+    }
+    !path.contains("..") && !path.starts_with('/') && path.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+}
+
+fn valid_id(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('-') &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn on(value: &Json) -> bool {
+    value.flag() || value.number() == 1 ||
+        matches!(value.text().trim().to_lowercase().as_str(), "1" | "true" | "on" | "yes")
+}
+
+pub(crate) fn screen(config: &Json, session: &Json) -> Json {
+    let env = config.get("screen_override");
+    let (enabled, source) = if !env.text().trim().is_empty() { (on(env), "TICO_SCREEN") }
+        else if config.has("screen") { (on(config.get("screen")), "runner config") }
+        else if machine::detected(config) { (true, "cloud machine") }
+        else { (false, "runner config") };
+    let mut reply = status(true, "screen", Json::Flag(enabled));
+    reply.set("source", s(source));
+    let ready = enabled && config.get("fake_vnc").flag();
+    reply.set("available", Json::Flag(ready));
+    if !ready {
+        if enabled { reply.set("reason", s("VNC is not running")); }
+        return reply;
+    }
+    let display = text(session, "display");
+    let id = if display.is_empty() {
+        match display::main_screen(config) {
+            Ok(n) => n,
+            Err(reason) => {
+                reply.set("available", Json::Flag(false));
+                reply.set("reason", Json::Text(reason));
+                return reply;
+            }
+        }
+    } else {
+        let n = display.strip_prefix(':').unwrap_or("").parse::<u64>().unwrap_or(0);
+        if n < 99 || n > 199 { return error("invalid_display"); }
+        n
+    };
+    reply.set("width", Json::uint(1440));
+    reply.set("height", Json::uint(900));
+    reply.set("display", s(&format!(":{}", id)));
+    let control = session.get("control").flag() && session.get("authorized").flag();
+    reply.set("endpoint", s(if control { "control" } else { "view" }));
+    reply
+}
+
+pub fn prepare(config: &Json, attempt: &Json) -> Json {
+    let mut env = Json::new();
+    let mut servers = Vec::new();
+    let mut problems = Vec::new();
+    let fake = config.get("synthetic_integrations");
+    let requested = attempt.get("integrations");
+    if requested.get("screen").flag() {
+        let info = screen(config, requested.get("session"));
+        if info.get("available").flag() { env.set("DISPLAY", info.get("display").clone()); }
+        else { problems.push(s("screen_unavailable")); }
+    }
+    for key in ["browser", "search"] {
+        if !requested.get(key).flag() { continue; }
+        let url = text(fake, key);
+        if !local_url(url) {
+            problems.push(s(&format!("{}_unavailable", key)));
+            continue;
+        }
+        let mut row = Json::new();
+        row.set("name", s(&format!("fixture_{}", key)));
+        row.set("transport", s("http"));
+        row.set("url", s(url));
+        servers.push(row);
+    }
+    if requested.get("gateway").flag() {
+        let url = text(fake, "gateway");
+        if local_url(url) && (fake.get("isolated").flag() || machine::detected(config)) {
+            env.set("TICOAI_GATEWAY_URL", s(url));
+            env.set("TICOAI_GATEWAY_KEY", s("synthetic-turn-only"));
+        } else { problems.push(s("gateway_unavailable")); }
+    }
+    if requested.get("browser_exit").flag() {
+        let url = text(fake, "browser_exit");
+        if local_url(url) { env.set("TICO_BROWSER_PROXY", s(url)); }
+        else { problems.push(s("browser_exit_unavailable")); }
+    }
+    let mut answer = Json::new();
+    answer.set("env", env);
+    answer.set("mcp_servers", Json::List(servers));
+    answer.set("problems", Json::List(problems));
+    answer
+}
+
+pub fn command(config: &Json, args: &[String]) -> Result<Json, String> {
+    let name = args.first().map(|x| x.as_str()).unwrap_or("");
+    match name {
+        "screen" => {
+            let mut result = screen(config, &Json::Null);
+            let enabled = result.get("screen").flag();
+            let source = match text(&result, "source") {
+                "TICO_SCREEN" => "TICO_SCREEN",
+                "cloud machine" => "cloud machine",
+                _ if config.has("screen") => "runner.json",
+                _ => "default",
+            };
+            result.remove("source");
+            result.set("screen", s(if enabled { "on" } else { "off" }));
+            result.set("set_by", s(source));
+            Ok(result)
+        }
+        "browser" | "search" => {
+            let fake = config.get("synthetic_integrations");
+            let mut result = status(true, "available", Json::Flag(local_url(text(fake, name))));
+            result.set("synthetic", Json::Flag(true));
+            Ok(result)
+        }
+        _ => Err("unknown optional integration".to_string()),
+    }
+}
+
+pub fn request(req: &Json) -> Json {
+    match text(req, "op") {
+        "prepare" => prepare(req.get("config"), req.get("attempt")),
+        "screen" => screen(req.get("config"), req.get("session")),
+        "browser" => browser::run(req),
+        "search" => searches::run(req),
+        "relay" => relays::run(req),
+        _ => error("unsupported"),
+    }
+}
+
+#[test]
+fn only_fixture_targets() {
+    assert!(local_url("http://127.0.0.1:8123/mcp"));
+    for rejected in ["http://example.invalid:8123", "http://127.0.0.1:20/mcp",
+                     "http://127.0.0.1:8123/a/../b", "http://127.0.0.1:8123/a?x=y"] {
+        assert!(!local_url(rejected));
+    }
+}

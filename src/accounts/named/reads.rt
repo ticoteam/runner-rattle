@@ -1,0 +1,183 @@
+//! A typed account read beside a successful named Codex status. No
+//! client is run. Only the generated login.py child can answer.
+use super::{child, kill, report, update, Entry, Json, Profile};
+
+const EVERY: u64 = 600_000;
+
+#[derive(Default)]
+struct Attempts {
+    rows: Vec<(usize, u64, u64)>,
+}
+
+impl Attempts {
+    fn claim(&mut self, index: usize, generation: u64, now: u64) -> bool {
+        self.rows.retain(|&(i, g, end)| now < end && (i != index || g == generation));
+        if self.rows.iter().any(|&(i, _, _)| i == index) { return false; }
+        self.rows.push((index, generation, now.saturating_add(EVERY)));
+        true
+    }
+
+    fn success(&mut self, index: usize, generation: u64, now: u64) {
+        self.rows.retain(|&(i, _, _)| i != index);
+        self.rows.push((index, generation, now.saturating_add(EVERY)));
+    }
+}
+
+struct Reader {
+    index: usize,
+    generation: u64,
+    home: Profile,
+    id: String,
+    step: u64,
+    write: bool,
+    deadline: u64,
+    retired: bool,
+    killed: bool,
+    exit: bool,
+    value: Option<(bool, Json)>,
+    limits: Json,
+}
+
+impl Reader {
+    fn flush(&mut self, actions: &mut Vec<Json>) {
+        if !self.write || self.killed || self.exit { return; }
+        self.write = false;
+        let mut action = Json::op(if self.step > 3 { "close" } else { "out" });
+        action.set("id", Json::string(&self.id));
+        let mut params = Json::new();
+        let method = match self.step {
+            1 => "initialize",
+            2 => {
+                params.set("refreshToken", Json::Flag(false));
+                "account/read"
+            }
+            3 => "account/rateLimits/read",
+            _ => { actions.push(action); return; }
+        };
+        let mut frame = Json::new();
+        frame.set("id", Json::uint(self.step));
+        frame.set("method", Json::string(method));
+        frame.set("params", params);
+        action.set("frame", frame);
+        actions.push(action);
+    }
+
+    fn accept(&mut self, frame: &Json, now: u64) {
+        let mut result = frame.get("result").clone();
+        let valid = !self.write && now < self.deadline && frame.get("synthetic").flag() &&
+            !frame.has("method") && matches!(frame.get("id"), Json::Num(_)) &&
+            frame.get("id").number() == self.step && matches!(frame.get("error"), Json::Null) &&
+            matches!(result, Json::Object(_));
+        if valid { result.set("synthetic", Json::Flag(true)); }
+        self.step = match self.step {
+            1 if valid => 2,
+            2 if valid => {
+                let account = report::account("codex", &result);
+                let plan = account.get("kind").text() == "subscription";
+                if !matches!(account, Json::Null) { self.value = Some((true, account)); }
+                else if result.get("requiresOpenaiAuth").flag() && result.has("account") &&
+                    matches!(result.get("account"), Json::Null) {
+                    self.value = Some((false, Json::Null));
+                }
+                if plan { 3 } else { 4 }
+            }
+            3 if valid => { self.limits = result; 4 }
+            _ => 4,
+        };
+        if self.step == 4 { self.deadline = self.deadline.min(now.saturating_add(5000)); }
+        self.write = true;
+    }
+
+    fn stop(&mut self, out: &mut Vec<Json>) {
+        if !self.exit && !self.killed {
+            self.killed = true;
+            out.push(kill(&self.id));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Reads {
+    active: Vec<Reader>,
+    serial: u64,
+    tried: Attempts,
+}
+
+impl Reads {
+    pub(super) fn launch(&mut self, config: &Json, row: &Entry, index: usize, now: u64, out: &mut Vec<Json>) {
+        if self.active.len() >= 4 || self.active.iter().any(|p| p.index == index) ||
+            !self.tried.claim(index, row.generation, now) { return; }
+        let Some(home) = Profile::open(config, &row.profile, "codex") else { return };
+        if !home.current(config) { return; }
+        self.serial += 1;
+        let id = format!("svc-auth-profile-read-{}", self.serial);
+        let mut action = child(&id, "read", "codex", &row.profile);
+        action.set("cwd", Json::string(&home.directory));
+        out.push(action);
+        let mut job = Reader {
+            index, generation: row.generation, home, id, step: 1, write: true,
+            deadline: now.saturating_add(20_000), retired: false, killed: false,
+            exit: false, value: None, limits: Json::Null,
+        };
+        job.flush(out);
+        self.active.push(job);
+    }
+
+    pub(super) fn event(&mut self, e: &Json, now: u64) {
+        let Some(r) = self.active.iter_mut().find(|r| r.id == e.get("id").text()) else { return };
+        if e.get("op").text() == "exit" { r.exit = true; }
+        else if e.get("op").text() == "in" && !r.killed && r.step <= 3 {
+            let line = e.get("line").text();
+            let frame = if line.len() <= 65536 { Json::parse(line).unwrap_or(Json::Null) } else { Json::Null };
+            r.accept(&frame, now);
+        }
+    }
+
+    pub(super) fn shutdown(&mut self, out: &mut Vec<Json>) {
+        for r in &mut self.active { r.retired = true; r.stop(out); }
+    }
+
+    pub(super) fn tick(&mut self, config: &Json, rows: &mut [Entry], epoch: u64,
+        now: u64, out: &mut Vec<Json>) -> bool {
+        let mut changed = false;
+        for r in &mut self.active {
+            let row = &mut rows[r.index];
+            r.retired |= row.removed || row.generation != r.generation || now < row.rejected_until;
+            if now >= r.deadline || r.retired { r.stop(out); }
+            r.flush(out);
+            if !r.exit || r.retired || !r.home.current(config) { continue; }
+            let Some(value) = r.value.take() else { continue };
+            let seconds = epoch.saturating_add(now / 1000);
+            changed |= update(row, Some(value), seconds);
+            if row.signed {
+                let limits = report::windows(&r.limits, seconds);
+                for key in ["weekly", "five_hour"] {
+                    if limits.has(key) {
+                        let mut window = limits.get(key).clone();
+                        window.set("origin", Json::string("login"));
+                        if matches!(row.usage, Json::Null) { row.usage = Json::new(); }
+                        row.usage.set(key, window);
+                        changed = true;
+                    }
+                }
+            }
+            self.tried.success(r.index, row.generation, now);
+        }
+        self.active.retain(|r| !r.exit);
+        changed
+    }
+}
+
+#[test]
+fn failed_account_read_waits_for_the_interval_or_a_new_login() {
+    let mut state = Attempts::default();
+    assert!(state.claim(0, 1, 0));
+    assert!(!state.claim(0, 1, 0));
+    assert!(state.claim(1, 1, 0));
+    assert!(!state.claim(0, 1, EVERY - 1));
+    assert!(state.claim(0, 1, EVERY));
+    assert!(state.claim(0, 2, EVERY + 1));
+    state.success(0, 2, EVERY + 5);
+    assert!(!state.claim(0, 2, EVERY * 2 + 4));
+    assert!(state.claim(0, 2, EVERY * 2 + 5));
+}

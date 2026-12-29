@@ -1,0 +1,863 @@
+use crate::{process, providers, turn};
+use crate::delivery::{Load, Outbox};
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+use super::{event, id};
+
+fn starts_tool(event: &Json) -> bool {
+    if !event.get("parent_id").text().is_empty() { return false; }
+    if let Json::Text(phase) = event.get("phase") { return phase == "tool_execution_start"; }
+    if let Json::Text(status) = event.get("status") { return status == "started"; }
+    true
+}
+
+#[test]
+fn tool_start_belongs_to_this_turn() {
+    let mut event = Json::new();
+    assert!(starts_tool(&event));
+    event.set("status", Json::string("completed"));
+    assert!(!starts_tool(&event));
+    event.set("phase", Json::string("tool_execution_start"));
+    assert!(starts_tool(&event));
+    event.set("parent_id", Json::string("child"));
+    assert!(!starts_tool(&event));
+    event.remove("parent_id");
+    event.set("status", Json::string("started"));
+    event.set("phase", Json::string("tool_execution_end"));
+    assert!(!starts_tool(&event));
+}
+
+pub struct Parked {
+    pub thread: String,
+    pub scope: crate::isolation::scope::Scope,
+    pub child: String,
+    pub handle: u64,
+    pub owner: String,
+    pub busy: bool,
+    pub host: providers::Host,
+}
+
+impl Parked {
+    pub fn parked_frame(&mut self, op: &str, frame: Option<Json>, now: u64,
+                        watches: &mut crate::afterwatch::Watches) -> Result<(), String> {
+        if !self.host.parked() { return Ok(()); }
+        let mut request = Json::op(op);
+        request.set("elapsed_ms", Json::uint(now));
+        if let Some(value) = frame { request.set("frame", value); }
+        for mut action in providers::dispatch(&mut self.host, &request) {
+            if action.get("op").text() == "late" { watches.wake(&self.owner, &action); }
+            if matches!(action.get("op").text(), "out" | "signal" | "close") {
+                action.set("id", Json::string(&self.child));
+                process::exchange(&action)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let mut action = Json::op("signal");
+        action.set("id", Json::string(&self.child));
+        action.set("signal", Json::string("KILL"));
+        let _ = process::exchange(&action);
+    }
+}
+
+pub struct Worker {
+    flight: std::rc::Rc<crate::flight::Flight>,
+    pub scope: crate::isolation::scope::Scope,
+    pub aid: String,
+    pub claimed: u64,
+    timings: super::timings::Timings,
+    pub bot: String,
+    pub lane: String,
+    pub attempt: Json,
+    pub host: providers::Host,
+    pub child: String,
+    pub cwd: String,
+    pub(super) checkout: super::checkouts::Checkout,
+    pub started: bool,
+    pub exited: bool,
+    pub sealed: bool,
+    pub stopping: u64,
+    pub next_start: u64,
+    pub prepared_handle: Option<u64>,
+    pub admission: super::admission::Admission,
+    pub threads: super::thread::Threads,
+    pub(super) reads: super::goals::Reads,
+    pub outbox: Outbox,
+    pub upload: Option<Call>,
+    pub completion: Json,
+    pub directory: String,
+    pub interrupted: bool,
+    pub inputs: super::inputs::Inputs,
+    pub goal: super::goals::Goal,
+    pub voice: super::voice::Voice,
+    pub material: super::material::Material,
+    pub diagnostic: super::diagnostics::Capture,
+    pub stream: super::capture::Stream,
+    pub recovery: super::resume::Recovery,
+    pub capacity: super::capacity::Capacity,
+    pub fallback: Option<Json>,
+    pub auth_refused: bool,
+    pub windows: Vec<crate::accounts::Window>,
+    pub tools_ran: bool,
+    pub keep: bool,
+    pub keeper_thread: String,
+    pub tool: bool,
+    pub watch: bool,
+    pub sweep_deadline: u64,
+    pub(super) cleanup: super::cleanup::Cleanup,
+    pub(super) pushes: crate::worktrees::pushes::Pushes,
+    pub watch_note: String,
+}
+
+impl Worker {
+    pub fn new(flight: std::rc::Rc<crate::flight::Flight>, attempt: Json, directory: &str, cwd: String, recovering: bool) -> Result<Worker, String> {
+        let aid = attempt.get("id").text().to_string();
+        let mut outbox = Outbox::open(directory, &aid).ok_or("cannot acquire journal".to_string())?;
+        outbox.attach_state()?;
+        if outbox.closed() || (recovering && !outbox.recover(false)) {
+            return Err("attempt already closed or unavailable".to_string());
+        }
+        let bot = attempt.get("bot").text().trim_start_matches("bot:").to_string();
+        let lane = crate::worktrees::lane(&attempt);
+        let child = format!("turn-{aid}");
+        let inputs = super::inputs::Inputs::open(directory, &aid)?;
+        let goal = super::goals::Goal::new(&attempt);
+        let voice = super::voice::Voice::new(&attempt);
+        let material = super::material::Material::new(&attempt);
+        let diagnostic = super::diagnostics::Capture::new();
+        Ok(Worker {
+            flight,
+            scope: crate::isolation::scope::Scope::default(),
+            stream: super::capture::Stream::new(&attempt, directory, recovering),
+            timings: super::timings::Timings::new(),
+            aid, claimed: 0, bot, lane, attempt, host: providers::Host::new(), child, cwd,
+            checkout: super::checkouts::Checkout::default(),
+            started: false, exited: true, sealed: recovering, stopping: 0,
+            prepared_handle: None,
+            admission: super::admission::Admission::default(),
+            threads: super::thread::Threads::default(),
+            next_start: 0, reads: super::goals::Reads::default(), outbox, upload: None, completion: Json::new(),
+            directory: directory.to_string(), interrupted: false, inputs, goal, voice, material, diagnostic,
+            recovery: super::resume::Recovery::default(),
+            capacity: super::capacity::Capacity::default(),
+            windows: Vec::new(),
+            keeper_thread: String::new(),
+            tool: false, sweep_deadline: 0,
+            cleanup: super::cleanup::Cleanup::default(),
+            pushes: crate::worktrees::pushes::Pushes::default(),
+            fallback: None, auth_refused: false, tools_ran: false, keep: false, watch: false, watch_note: String::new(),
+        })
+    }
+
+    pub fn mark(&mut self, phase: &str, now: u64) {
+        if self.attempt.get("run_timings").flag() {
+            self.timings.mark(phase, now.saturating_sub(self.claimed));
+        }
+        if phase == "complete" {
+            crate::flight::describe(&self.flight, &self.directory, &self.aid, &self.bot,
+                self.attempt.get("config").get("runtime").text(), self.completion.get("outcome").text(),
+                &self.timings.facts);
+        }
+        crate::flight::record(&self.flight, &self.directory, &self.aid, phase, now.saturating_sub(self.claimed));
+    }
+
+    pub fn upload(&mut self, hub: &Hub, load: &mut Load, now: u64) {
+        let tracing = self.stream.pending();
+        if let Some(call) = &mut self.upload {
+            let Some(reply) = call.poll() else { return };
+            let shown = self.outbox.shown();
+            self.outbox.reply(now, load, reply.status, &reply.body);
+            self.upload = None;
+            if !shown && self.outbox.shown() { self.mark("first_delta_posted", now / 1000); }
+        }
+        if tracing && self.outbox.events_drained() { return; }
+        if let Some(req) = self.outbox.next(now, load, self.sealed) {
+            self.upload = Some(hub.send(&req.path, &req.key, &req.body));
+        }
+    }
+
+    pub fn start(&mut self, now: u64) -> Result<(), String> {
+        if !self.started {
+            crate::state::running(&self.directory, &self.aid)?;
+            self.mark("started", now);
+            self.started = true;
+        }
+        if self.voice.enabled() { self.voice_started(); return Ok(()); }
+        if self.admission.lost_continuation {
+            return self.require_thread("", now);
+        }
+        if !self.host.prestart() { self.open_host(now)?; }
+        if self.stage_source(now)? { return Ok(()); }
+        self.compact_or_begin(now)
+    }
+
+    pub(super) fn open_host(&mut self, now: u64) -> Result<(), String> {
+        self.checkout.verify(&self.cwd)?;
+        self.check_gateway(now)?;
+        self.timings.harness(false);
+        let mut open = self.attempt.get("config").clone();
+        if !matches!(open, Json::Object(_)) { open = Json::new(); }
+        let runtime = open.get("runtime").text().to_string();
+        let provider = match runtime.as_str() {
+            "claude-code" | "claude_code" => "claude", "agy" => "antigravity",
+            "" => "codex", other => other,
+        };
+        if !turn::source::bind(&mut self.attempt, &self.cwd) {
+            self.admission.lost_continuation = true;
+            return Ok(());
+        }
+        if self.attempt.has("_source_scope") {
+            self.completion.set("fallback", Json::string(provider));
+        }
+        self.prepare_thread(provider, &mut open)?;
+        let session = if self.recovery.replacement.is_empty() { turn::session(&self.attempt, &self.directory) }
+            else {
+                self.attempt.remove("_side_ran");
+                self.attempt.remove("resumed");
+                self.attempt.remove("compact_first");
+                self.attempt.set("_replaced", Json::Flag(true));
+                String::new()
+            };
+        if !self.started && !self.attempt.get("continue_thread").text().is_empty()
+            && self.attempt.get("continue_thread").text() != session {
+            self.admission.lost_continuation = true;
+            return Ok(());
+        }
+        self.require_thread(&session, now)?;
+        self.prepare_session(&session)?;
+        self.replacement_notice(now)?;
+        open.set("goal", self.goal.request());
+        if !session.is_empty() { self.attempt.set("resumed", Json::Flag(true)); }
+        open.set("op", Json::string("open"));
+        open.set("supervised", Json::Flag(true));
+        open.set("keep", Json::Flag(self.keep));
+        open.set("compact_first", Json::Flag(self.compact_first()));
+        open.set("provider", Json::string(provider));
+        open.remove("_acp_plan_encoding");
+        if provider == "antigravity" && !turn::sessions::binding(&self.attempt).is_empty() {
+            open.set("synthetic_acp_plan", Json::Flag(true));
+            if self.attempt.get("_managed_plans").flag() {
+                open.set("_acp_plan_encoding", self.attempt.get("synthetic_subscription").get("encoding").clone());
+            }
+        }
+        open.set("session_id", Json::string(&session));
+        open.set("require_existing", Json::Flag(!self.attempt.get("continue_thread").text().is_empty()));
+        let supplied = self.attempt.get("thread_id").text();
+        let thread = if !self.recovery.claude_thread.is_empty() {
+            self.recovery.claude_thread.clone()
+        } else if !self.recovery.replacement.is_empty() || self.completion.has("fallback") {
+            id()?
+        } else if !self.admission.thread.is_empty() { self.admission.thread.clone() }
+        else if !supplied.trim().is_empty() { supplied.to_string() }
+        else { id()? };
+        open.set("thread_id", Json::Text(thread));
+        open.set("home", Json::string(&self.directory));
+        open.remove("_pi_sessions");
+        if provider == "pi" && self.checkout.has_copy() {
+            open.set("_pi_sessions", Json::Text(crate::worktrees::pi_sessions(&self.cwd, &self.bot)?));
+        }
+        open.set("cwd", Json::string(&self.cwd));
+        open.set("effort", open.get("reasoning_effort").clone());
+        for key in ["redact_values", "synthetic_login_masks", "synthetic_code_masks"] {
+            if !self.attempt.get(key).list().is_empty() {
+                let mut entries = open.get(key).list().to_vec();
+                entries.extend_from_slice(self.attempt.get(key).list());
+                open.set(key, Json::List(entries));
+            }
+        }
+        self.prepare_material(&mut open)?;
+        self.stream.attached(provider);
+        self.handle(&open, now)?;
+        self.host.setup_tool(self.tool)?;
+        self.host.restore_prompts(std::mem::take(&mut self.recovery.claude_steers));
+        Ok(())
+    }
+
+    pub(super) fn resume(&mut self, parked: Parked, retiring: &mut super::retiring::Retiring, now: u64) -> Result<(), String> {
+        if !parked.host.plan_intact() {
+            retiring.retire(parked);
+            self.interrupted = true;
+            self.exited = true;
+            return Err("Plan home changed during start. Held for review".to_string());
+        }
+        if !parked.host.transcript_current() {
+            retiring.retire(parked);
+            self.interrupted = true;
+            self.exited = true;
+            return Err("Saved transcript changed during start. Held for review".to_string());
+        }
+        self.stream.attached(self.attempt.get("config").get("runtime").text());
+        if let Err(reason) = crate::state::running(&self.directory, &self.aid) {
+            retiring.retire(parked);
+            return Err(reason);
+        }
+        self.mark("started", now);
+        self.timings.harness(true);
+        self.host = parked.host;
+        self.pushes.allocated();
+        self.host.masks.include(self.attempt.get("config"));
+        self.host.masks.include(&self.attempt);
+        self.child = parked.child;
+        self.scope = parked.scope;
+        self.started = true;
+        self.exited = false;
+        self.attempt.set("resumed", Json::Flag(true));
+        self.renew_material()?;
+        let session = self.host.session_id().to_string();
+        self.prepare_session(&session)?;
+        if self.host.parked() && !self.host.take_parked() { return Ok(()); }
+        self.compact_or_begin(now)
+    }
+
+    pub(super) fn begin(&mut self, now: u64) -> Result<(), String> {
+        self.checkout.verify(&self.cwd)?;
+        self.check_gateway(now)?;
+        let mut begin = Json::op("turn");
+        begin.set("goal", self.goal.request());
+        let command = turn::command(&self.attempt);
+        begin.set("command", Json::Flag(command));
+        begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
+        let mut prompt = self.recovery.cache.prepare(&self.attempt, &self.directory, self.host.session_id(), &self.cwd);
+        if matches!(self.attempt.get("config").get("runtime").text(), "antigravity" | "agy") &&
+            self.attempt.get("resumed").flag() {
+            let strict = self.attempt.get("continuing").flag() || !self.attempt.get("continue_thread").text().is_empty();
+            begin.set("require_existing", Json::Flag(strict));
+            if !strict && !command {
+                let mut replacement = self.attempt.clone();
+                replacement.set("_replaced", Json::Flag(true));
+                for key in ["_side_ran", "resumed", "seen_notes"] { replacement.remove(key); }
+                replacement.set("session_notice", Json::string(
+                    "New session: your previous session here was not on this computer. Review the recent conversation above."));
+                let text = turn::prompt(&replacement);
+                if self.host.acp_refresh() { prompt = text.clone(); }
+                begin.set("acp_replacement", Json::Text(text));
+            }
+        }
+        if !self.host.session_id().is_empty() && self.recovery.cache.metadata.is_some() {
+            let prior = turn::sessions::record(&self.attempt, &self.directory);
+            if prior.get("context").number() > 0 {
+                let mut clear = Json::new();
+                clear.set("context", Json::uint(0));
+                if !turn::sessions::update(&self.attempt, &self.directory, self.host.session_id(), &clear) {
+                    return Err("cannot invalidate previous prompt receipt".to_string());
+                }
+                crate::state::continuity::save(&self.attempt, &self.directory)?;
+            }
+        }
+        begin.set("prompt", Json::Text(prompt));
+        if self.watch_note.is_empty() && !self.recovery.cache.instructions.is_empty() {
+            begin.set("instructions", Json::string(&self.recovery.cache.instructions));
+            begin.set("turn_text", Json::string(&self.recovery.cache.turn_text));
+        }
+        if !self.watch_note.is_empty() && !command {
+            let prompt = turn::before_header(&self.attempt, begin.get("prompt").text().to_string(), &self.watch_note);
+            begin.set("prompt", Json::Text(prompt));
+        }
+        self.recovery.cache.sending(&self.attempt, begin.get("prompt").text());
+        begin.set("uuid", Json::string(&id()?));
+        self.handle(&begin, now)
+    }
+
+    pub fn transferred(&mut self, now: u64) -> Result<(), String> {
+        self.sweep_deadline = now.saturating_add(2000);
+        self.child.clear();
+        self.keep = false;
+        self.exited = true;
+        let actions = providers::transferred(&mut self.host);
+        self.actions(actions, false, now)
+    }
+
+    pub fn tick(&mut self, now: u64) -> Result<(), String> {
+        if !self.interrupted { self.check_gateway(now)?; }
+        self.compact_timeout(now);
+        if self.recovery.restarting { return Ok(()); }
+        let actions = providers::tick(&mut self.host, now);
+        if actions.is_empty() { return Ok(()); }
+        self.actions(actions, false, now)
+    }
+
+    pub fn handle(&mut self, req: &Json, now: u64) -> Result<(), String> {
+        if req.get("op").text() == "exit" {
+            self.exited = true;
+            self.host.codex_home = None;
+        }
+        if matches!(req.get("op").text(), "in" | "exit") { self.capture(req); }
+        if self.sealed || self.recovery.restarting || self.cleanup.begun(&self.child) { return Ok(()); }
+        let actions = providers::dispatch(&mut self.host, req);
+        self.codex_diagnostics(req, &actions);
+        self.actions(actions, req.get("op").text() == "exit", now)?;
+        if req.get("op").text() == "in" { self.refresh_after_compaction(req.get("frame"), now)?; }
+        Ok(())
+    }
+
+    fn actions(&mut self, actions: Vec<Json>, exit: bool, now: u64) -> Result<(), String> {
+        if self.started && !self.recovery.compacting && !self.recovery.ready && self.host.took_prompt() {
+            self.recovery.cache.delivered = true;
+        }
+        if self.host.task_declined() { self.goal.declined(); }
+        if let Some(phase) = self.host.take_claude_phase() { self.mark(phase, now); }
+        let mut rows = Vec::new();
+        for mut action in actions {
+            match action.get("op").text() {
+                "event" => {
+                    let mut payload = action.take("frame");
+                    let kind = payload.get("kind").text().to_string();
+                    payload.remove("kind");
+                    if kind == "status" && payload.get("state").text() == "active" {
+                        if let Some(bytes) = self.host.claude_transcript_bytes() {
+                            self.timings.facts.transcript = Some(bytes);
+                        }
+                    }
+                    if kind == "turn_failed" && self.host.child_turn(payload.get("thread_id").text()) {
+                        rows.push((kind, payload));
+                        continue;
+                    }
+                    if kind == "turn_failed" || (kind == "error" && payload.get("host_restart").flag()) {
+                        if let Some(message) = self.scope.failure(&self.directory) {
+                            let mut info = Json::new();
+                            info.set("category", Json::string("turn_memory_limit"));
+                            info.set("end_reason", Json::string(&message));
+                            rows.push(("diagnostic".to_string(), info));
+                            payload.set("error", Json::Text(message));
+                            payload.set("limit", Json::Flag(false));
+                            payload.set("class", if self.attempt.get("turn_memory_limit").flag() {
+                                Json::string("turn_memory_limit")
+                            } else { Json::Null });
+                            for key in ["code", "retryable", "auth_rejected", "auth_retry", "verify_url"] {
+                                payload.set(key, Json::Null);
+                            }
+                        }
+                    }
+                    if self.voice.enabled() {
+                        if kind == "tokens" {
+                            if let Some(report) = self.recovery.meter.add(payload.get("usage"), &self.attempt) {
+                                self.completion.set("usage", report);
+                            }
+                        }
+                        self.voice.event(&kind, &payload, now, &mut self.completion, &mut rows);
+                        continue;
+                    }
+                    if self.recovery.compacting && !self.interrupted {
+                        if kind == "turn_completed" && payload.get("status").text() == "completed" {
+                            self.recovery.compacting = false;
+                            self.recovery.ready = true;
+                            continue;
+                        }
+                        if !matches!(kind.as_str(), "turn_failed" | "turn_completed" | "tool" | "tokens") {
+                            continue;
+                        }
+                    }
+                    if matches!(kind.as_str(), "message" | "delta" | "tool") {
+                        self.recovery.progressed = true;
+                    }
+                    if !self.timings.text_seen && matches!(kind.as_str(), "message" | "delta") {
+                        if !self.timings.output_seen {
+                            self.timings.output_seen = true;
+                            self.mark("first_output", now);
+                        }
+                        if super::timings::words(&kind, &payload) {
+                            self.timings.text_seen = true;
+                            self.mark("first_text", now);
+                        }
+                    }
+                    match kind.as_str() {
+                        "rate_limits" => {
+                            if let Some(value) = crate::accounts::window(&self.attempt, &payload) {
+                                self.windows.push(value);
+                            }
+                        }
+                        "tool" => {
+                            self.tools_ran = true;
+                            if starts_tool(&payload) { self.completion.remove("text"); }
+                        }
+                        "turn_completed" => {
+                            let status = if self.interrupted || payload.get("status").text() == "interrupted" {
+                                "interrupted"
+                            } else { "completed" };
+                            if self.interrupted || !self.goal.continuing(&payload) {
+                                self.completion.set("outcome", Json::string(status));
+                            }
+                        }
+                        "turn_failed" => {
+                            if !self.recovery.compacting && !self.host.resume_rpc() &&
+                                self.retry_busy(&payload, now) {
+                                if self.waiting_capacity() {
+                                    rows.push(("retry_notice".to_string(), self.busy_note()));
+                                    continue;
+                                }
+                                providers::failure::capture(&payload, &mut self.completion);
+                                rows.push((kind, payload));
+                                continue;
+                            }
+                            if self.repair(&payload) { continue; }
+                            self.recovery.failed_ms = Some(now);
+                            self.recovery.refused_login = payload.get("code").text() == "api_error_401";
+                            // A structured failure alone cannot park a login.
+                            // A fixture flag stands in for a verification step.
+                            let refused = self.attempt.get("config").get("runtime").text() == "codex" &&
+                                (self.recovery.refused_login || providers::failure::dead_refresh(payload.get("error").text()));
+                            self.auth_refused = matches!(payload.get("verify_url"), Json::Text(_)) ||
+                                (self.attempt.get("synthetic_verification").flag() &&
+                                    (payload.get("auth_rejected").flag() || refused));
+                            if !self.interrupted && !self.capacity.message &&
+                                !self.recovery.mirror_failed {
+                                self.fallback = turn::fallback_after(&self.attempt, &payload, self.tools_ran);
+                            }
+                            self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
+                            self.completion.set("error", payload.get("error").clone());
+                            self.completion.set("limited", payload.get("limit").clone());
+                            providers::failure::capture(&payload, &mut self.completion);
+                            if self.refused_transcript(&payload) {
+                                rows.push((kind, payload));
+                                let mut note = Json::new();
+                                note.set("text", Json::string("The provider refused this session's transcript. The next turn will start a new session with the recent conversation."));
+                                rows.push(("diagnostic".to_string(), note));
+                                continue;
+                            }
+                        }
+                        "message" => {
+                            self.capacity.message = true;
+                            if !payload.get("progress").flag() {
+                                self.completion.set("text", payload.get("text").clone());
+                            }
+                        }
+                        "tokens" => {
+                            self.timings.tokens(&payload);
+                            if !self.recovery.compacting {
+                                self.recovery.cache.observe_tokens(&self.attempt, &payload);
+                            }
+                            self.completion.set("tokens_in", payload.get("input").clone());
+                            self.completion.set("tokens_out", payload.get("output").clone());
+                            if let Some(report) = self.recovery.meter.add(payload.get("usage"), &self.attempt) {
+                                self.completion.set("usage", report);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if kind == "goal" { self.goal.event(&mut payload, self.completion.get("text").text()); }
+                    rows.push((kind, payload));
+                }
+                "error" => return Err(action.get("error").text().to_string()),
+                _ => {
+                    if action.get("op").text() == "out" {
+                        let line = self.host.line(action.get("frame"));
+                        if self.stream.enabled() {
+                            self.stream.frame("out", &line, &self.host.masks);
+                        }
+                        action.remove("frame");
+                        action.set("encoded", Json::Text(line));
+                    }
+                    action.set("id", Json::string(&self.child));
+                    // A child can read its synthetic fixture file immediately
+                    // on stdin EOF. Empty it before handing off that close.
+                    if action.get("op").text() == "close" && self.attempt.get("synthetic_lease").flag() {
+                        self.revoke_material()?;
+                    }
+                    if action.get("op").text() == "spawn" { self.checkout.verify(&self.cwd)?; }
+                    action.set("cwd", Json::string(&self.cwd));
+                    if self.watch && action.get("op").text() == "spawn" && action.get("provider").text() == "claude" {
+                        action.set("watch_directory", Json::string(&self.directory));
+                    }
+                    let spawn = action.get("op").text() == "spawn";
+                    if spawn && self.scope.active() { action.set("scope_pid", Json::Flag(true)); }
+                    let response = match process::exchange(&action) {
+                        Ok(row) => row,
+                        Err(reason) => {
+                            if spawn && action.get("provider").text() == "pi" && self.exited &&
+                                reason == "Pi fixture refused before allocation" {
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                            }
+                            if spawn && action.get("provider").text() == "claude" && self.watch &&
+                                self.started && self.exited && reason == "fixture process record unavailable" {
+                                // Failed before the reaper could start. Nothing
+                                // is running to send us an exit or release a hold.
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                                let message = "tico-runner --reap: could not open status file for this process";
+                                self.fail(message);
+                                let mut row = Json::new();
+                                row.set("error", Json::string(message));
+                                row.set("process_exit", Json::Flag(true));
+                                if !self.outbox.append("error", &row, now.saturating_mul(1000)) {
+                                    return Err("Cannot record process setup failure".to_string());
+                                }
+                                return Ok(());
+                            }
+                            if action.get("op").text() == "spawn" && action.get("provider").text() == "claude" &&
+                                reason == "provider file absent before allocation" && self.started && self.exited &&
+                                !self.interrupted && !self.voice.enabled() && !self.recovery.progressed &&
+                                !self.recovery.compacting && !self.recovery.restarting &&
+                                !self.attempt.get("fallback_side").flag() {
+                                // The supervisor rejected the spawn before creating a
+                                // child. No other transport error proves this fact.
+                                self.recovery.cache.delivered = false;
+                                self.host = providers::Host::new();
+                                self.keep = false;
+                                self.fail("Claude unavailable before startup");
+                                let mut diagnostic = Json::new();
+                                diagnostic.set("error_type", Json::string("runtime"));
+                                diagnostic.set("runner_error", Json::string("Claude unavailable before startup"));
+                                if !self.outbox.append("diagnostic", &diagnostic, now.saturating_mul(1000)) {
+                                    return Err("Cannot record unallocated provider".to_string());
+                                }
+                                self.fallback = turn::unallocated(&self.attempt, self.tools_ran);
+                                return Ok(());
+                            }
+                            return Err(reason);
+                        }
+                    };
+                    if spawn {
+                        self.exited = false;
+                        self.pushes.allocated();
+                        if self.keep && action.get("provider").text() == "codex" &&
+                            self.attempt.get("_managed_plans").flag() {
+                            // Keep the original private marker through parking
+                            // and retirement, independent of outbox delivery.
+                            self.host.codex_home = self.material.plans.take_codex_home();
+                            if self.host.codex_home.is_none() || !self.host.plan_intact() {
+                                self.keep = false;
+                                self.kill();
+                                return Err("Managed Codex home unavailable".to_string());
+                            }
+                        }
+                        self.scope.launched(&self.aid, response.get("pid").number());
+                        self.mark("harness_spawned", now);
+                        if action.get("provider").text() == "claude" { self.mark("claude_spawned", now); }
+                    }
+                }
+            }
+        }
+        let mut events = Vec::new();
+        for (kind, mut payload) in rows {
+            if kind == "retry_notice" {
+                events.push(("error".to_string(), payload));
+                continue;
+            }
+            if kind == "turn_completed" {
+                if payload.get("status").text() == "interrupted" {
+                    let mut note = Json::new();
+                    note.set("interruption_complete", Json::Flag(true));
+                    events.push(("diagnostic".to_string(), note));
+                }
+                continue;
+            }
+            if matches!(kind.as_str(), "delta" | "message" | "status" | "tokens" | "tool" |
+                "goal" | "diagnostic" | "error" | "turn_failed") {
+                if kind != "goal" && !self.voice.enabled() { payload.set("kind", Json::string(&kind)); }
+                let category = if kind == "turn_failed" { "error".to_string() } else { kind };
+                events.push((category, payload));
+            }
+        }
+        if !self.outbox.stage(events, now * 1000) { return Err("journal append failed".to_string()); }
+        if self.voice.enabled() {
+            if exit { self.voice.exited(now, &mut self.completion); }
+            return self.save_voice();
+        }
+        if self.recovery.restarting { return Ok(()); }
+        let session = self.host.session_id();
+        if self.started && !session.is_empty() && self.completion.get("thread_id").text() != session {
+            if !turn::remember(&self.attempt, &self.directory, session) {
+                return Err("session state unavailable".to_string());
+            }
+            self.completion.set("thread_id", Json::string(session));
+            if let Err(reason) = crate::state::continuity::save(&self.attempt, &self.directory) {
+                if !self.primary_mirror_failure(&reason) { return Err(reason); }
+                self.recovery.mirror_failed = true;
+            }
+            self.threads.confirmed(session, &self.admission.thread);
+        }
+        if self.exited && exit && !self.completion.has("outcome") {
+            self.fail("child ended without a terminal event");
+        }
+        Ok(())
+    }
+
+    pub fn fail(&mut self, reason: &str) {
+        self.fallback = None;
+        self.completion.set("outcome", Json::string(if self.interrupted { "interrupted" } else { "failed" }));
+        self.completion.set("error", Json::string(reason));
+    }
+
+    pub fn can_continue(&self) -> bool {
+        let a = &self.attempt;
+        let beside_saved = turn::sessions::release(a) && !a.get("_save_release").flag();
+        crate::lifecycle::drain_resume(self.completion.has("fallback") || a.get("fallback_side").flag(),
+            turn::sessions::side(a), beside_saved || a.get("one_off").flag(),
+            turn::sessions::stateless_chat(a), self.voice.enabled())
+    }
+
+    pub fn hand_back(&mut self, now: u64, waiting: bool) -> Result<(), String> {
+        if self.admission.returned || self.admission.yielding || self.completion.has("outcome") { return Ok(()); }
+        let mut row = Json::new();
+        if !waiting && !self.can_continue() {
+            // Public diagnostic from the pinned runner's drain::HELD.
+            row.set("text", Json::string("Stopped at the computer's drain time limit; this turn cannot be resumed (its harness cannot resume an interrupted turn, it ran on a fallback whose thread is not kept, or its chat keeps no session), so the run is held for review instead of queued to continue"));
+            if !self.outbox.append("diagnostic", &row, now.saturating_mul(1000)) {
+                return Err("cannot record a held drain".to_string());
+            }
+            self.admission.held_for_review = true;
+            return Ok(());
+        }
+        let detail = if waiting {
+            row.set("planned_drain", Json::Flag(true));
+            "Handed back before starting because the computer is draining; queued to continue"
+        } else {
+            "Paused at the computer's drain time limit; work and session saved, queued to continue"
+        };
+        row.set("yielded", Json::string(detail));
+        if !self.outbox.append("status", &row, now.saturating_mul(1000)) {
+            return Err("cannot record planned hand-back".to_string());
+        }
+        self.admission.yielding = true;
+        Ok(())
+    }
+
+    pub fn interrupt(&mut self, now: u64) {
+        if self.interrupted || self.sealed { return; }
+        self.interrupted = true;
+        if self.voice.enabled() { self.voice.stopping(); }
+        self.fallback = None;
+        self.stopping = now + 5000;
+        if self.recovery.restarting {
+            self.recovery.restarting = false;
+            self.fail("interruption requested");
+            return;
+        }
+        if !self.started || self.handle(&Json::op("interrupt"), now).is_err() {
+            self.fail("interruption requested");
+        }
+    }
+
+    pub fn switch_provider(&mut self, now: u64) -> Result<(), String> {
+        self.revoke_material()?;
+        if !self.exited {
+            if self.stopping == 0 {
+                self.close()?;
+                self.stopping = now + 2000;
+            } else if now >= self.stopping { self.kill(); }
+            return Ok(());
+        }
+        let Some(next) = self.fallback.take() else { return Ok(()) };
+        let usage = self.completion.get("usage");
+        if !self.recovery.restarting && usage.get("segments").list().len() >= 2 {
+            return Ok(());
+        }
+        if !self.recovery.restarting && !self.attempt.get("fallback_side").flag() &&
+            turn::sessions::side(&next) && !turn::sessions::side(&self.attempt) {
+            let prior = turn::session(&self.attempt, &self.directory);
+            if !prior.is_empty() {
+                let mut change = Json::new();
+                change.set("side_ran", Json::Flag(true));
+                if !turn::sessions::update(&self.attempt, &self.directory, &prior, &change) {
+                    return Err("primary thread unavailable".to_string());
+                }
+                crate::state::continuity::save(&self.attempt, &self.directory)?;
+            }
+        }
+        self.attempt = next;
+        self.capacity = super::capacity::Capacity::default();
+        self.host = providers::Host::new();
+        self.stopping = 0;
+        self.keep = false;
+        let mut completion = Json::new();
+        if self.completion.has("usage") { completion.set("usage", usage.clone()); }
+        let primary_limited = self.completion.get("primary_limited").flag() ||
+            (!self.completion.has("fallback") && self.completion.get("limited").flag());
+        if self.recovery.restarting {
+            self.recovery.restarting = false;
+            if self.completion.has("fallback") {
+                completion.set("fallback", self.completion.get("fallback").clone());
+            }
+        } else {
+            let prior = self.recovery.cache.reported();
+            let previous = if !self.started && self.recovery.refused_login {
+                Some(self.completion.clone())
+            } else { None };
+            self.recovery = super::resume::Recovery::default();
+            self.recovery.prior_report = prior;
+            self.recovery.before_fallback = previous;
+            self.recovery.meter.carry(usage);
+            completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+        }
+        if primary_limited && completion.has("fallback") {
+            completion.set("primary_limited", Json::Flag(true));
+        }
+        self.auth_refused = false;
+        self.completion = completion;
+        if !self.started {
+            self.admission.restart();
+            self.next_start = now;
+            return Ok(());
+        }
+        self.start(now)
+    }
+
+    pub fn finish(&mut self, now: u64, park: bool, lifecycle: &mut crate::lifecycle::Lifecycle) -> Result<Json, String> {
+        if park {
+            let mut request = Json::op("park");
+            request.set("elapsed_ms", Json::uint(now));
+            self.handle(&request, now)?;
+        }
+        self.revoke_material()?;
+        if self.admission.returned {
+            if self.started || !self.outbox.returned() { return Err("cannot seal returned attempt".to_string()); }
+            self.sealed = true;
+            self.stopping = now + 2000;
+            self.close()?;
+            return Ok(event("exit", &self.aid, now));
+        }
+        if self.admission.held_for_review {
+            self.completion.set("outcome", Json::string("interrupted"));
+            for field in ["yielded", "limited", "retryable", "auth_rejected", "subscription_unavailable"] {
+                self.completion.remove(field);
+            }
+        } else if self.admission.yielding {
+            self.completion.set("outcome", Json::string("interrupted"));
+            self.completion.set("yielded", Json::Flag(true));
+            self.completion.remove("text");
+        }
+        if self.voice.enabled() { self.save_voice()?; }
+        else { self.finish_session(now)?; }
+        self.finish_source();
+        self.mark("completed", now);
+        let parent = turn::parent(&self.attempt);
+        if !parent.is_empty() { self.completion.set("parent_message_id", Json::Text(parent)); }
+        let clean = turn::scrub_reply(self.completion.get("text").text());
+        self.completion.set("text", Json::Text(clean));
+        self.timings.project(&self.attempt, &mut self.completion);
+        // The quiet check and session writes can overlap a stop response.
+        // Take one last observation before freezing the completion bytes.
+        if park && self.completion.get("outcome").text() == "completed" &&
+            lifecycle.observe_attempt(&self.aid, now).stopped {
+            self.interrupted = true;
+            self.completion.set("outcome", Json::string("interrupted"));
+        }
+        providers::failure::negotiate(&self.attempt, lifecycle.desired_features(), &mut self.completion);
+        if !self.outbox.finish(&self.completion) { return Err("journal seal failed".to_string()); }
+        self.sealed = true;
+        self.stopping = now + 2000;
+        if !park && !self.cleanup.begun(&self.child) && !(self.watch && self.exited) { self.close()?; }
+        Ok(event(if park { "finish" } else { "exit" }, &self.aid, now))
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        // Checkout and voice cleanup can precede finish. A child receiving
+        // EOF or TERM must already have lost the disposable label.
+        self.revoke_material()?;
+        for mut action in providers::dispatch(&mut self.host, &Json::op("close")) {
+            action.set("id", Json::string(&self.child));
+            let _ = process::exchange(&action);
+        }
+        Ok(())
+    }
+
+    pub fn kill(&self) {
+        let mut action = Json::op("signal");
+        action.set("id", Json::string(&self.child));
+        action.set("signal", Json::string("KILL"));
+        let _ = process::exchange(&action);
+    }
+}

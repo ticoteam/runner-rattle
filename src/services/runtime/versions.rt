@@ -1,0 +1,113 @@
+//! Choose the version a synthetic `--version` answer reports.
+//! One printed line keeps its raw text. A launcher may print lines of its
+//! own around the CLI's, so longer output reports only the CLI's own line.
+//! The Claude form follows own_version in runner-rs/src/hosts/claude.rs
+//! (c4cf6bd1, Apache-2.0). The Codex and Antigravity forms are local rules.
+
+const LIMIT: usize = 100;
+
+fn suffix(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+// Three numbers with an optional prerelease and build label.
+fn release(word: &str) -> bool {
+    let mut base = word;
+    if let Some((head, build)) = base.split_once('+') {
+        if !suffix(build) { return false; }
+        base = head;
+    }
+    if let Some((head, preview)) = base.split_once('-') {
+        if !suffix(preview) { return false; }
+        base = head;
+    }
+    let mut count = 0;
+    for part in base.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<u64>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3
+}
+
+fn claude(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let (before, _) = lower.split_once("(claude code)")?;
+    if !before.ends_with(' ') && !before.ends_with('\t') { return None; }
+    // Lowercasing ASCII keeps every byte offset.
+    let word = line[..before.len()].split_whitespace().last()?;
+    if release(word) { Some(format!("{word} (Claude Code)")) } else { None }
+}
+
+fn codex(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "codex-cli" { return None; }
+    let word = words.next()?;
+    if words.next().is_none() && release(word) { Some(format!("codex-cli {word}")) } else { None }
+}
+
+// Antigravity prints a bare number that names no product. Two different
+// bare numbers cannot be told apart, so neither is reported.
+fn bare(text: &str) -> Option<String> {
+    let mut found = "";
+    for line in text.lines() {
+        let word = line.trim();
+        if !release(word) || word == found { continue; }
+        if !found.is_empty() { return None; }
+        found = word;
+    }
+    if found.is_empty() { None } else { Some(found.to_string()) }
+}
+
+pub fn reported(runtime: &str, output: &str) -> String {
+    let text = output.trim();
+    let version = if !text.contains('\n') { text.to_string() } else {
+        let own = match runtime {
+            "claude" => text.lines().find_map(claude),
+            "codex" => text.lines().find_map(codex),
+            _ => bare(text),
+        };
+        own.unwrap_or_default()
+    };
+    let valid = version.len() <= LIMIT && version.bytes().all(|b| b.is_ascii_alphanumeric() ||
+        b".-_+ ()".contains(&b));
+    if valid { version } else { String::new() }
+}
+
+#[test]
+fn one_line_stays_raw() {
+    for runtime in ["claude", "codex", "antigravity", "pi"] {
+        for text in ["2.1.354 (Claude Code)", "wrapper 3.0.1 2.1.94-rc.1 (Claude Code)",
+            "v2.1.354 (Claude Code)", "wrapper 2.1.999", "codex-cli 0.163.0", "1.5.16", "updating", ""] {
+            assert_eq!(reported(runtime, text), text);
+            assert_eq!(reported(runtime, &format!("\n {text}\r\n")), text);
+        }
+        assert_eq!(reported(runtime, "1.2.3 <unexpected>"), "");
+        assert_eq!(reported(runtime, &"1".repeat(LIMIT)).len(), LIMIT);
+        assert_eq!(reported(runtime, &"1".repeat(LIMIT + 1)), "");
+    }
+}
+
+#[test]
+fn longer_output_reports_only_the_own_line() {
+    for (runtime, text, expected) in [
+        ("claude", "op 2.30.0\n2.1.300 (Claude Code)", "2.1.300 (Claude Code)"),
+        ("claude", "2.1.38 (claude code)\r\nwrapper 9.9.9", "2.1.38 (Claude Code)"),
+        ("claude", "note\nwrapper 3.0.1 2.1.40-beta.1+test\t(Claude Code)", "2.1.40-beta.1+test (Claude Code)"),
+        ("claude", "npx 10.9.2\nv2.1.326 (Claude Code)", ""),
+        ("claude", "npx 10.9.2\n2.1.326(Claude Code)", ""),
+        ("claude", "npx 10.9.2\n2.1.326", ""),
+        ("codex", "npx 10.9.2\ncodex-cli 0.163.0", "codex-cli 0.163.0"),
+        ("codex", "needs codex-cli 0.140.0 or newer\ncodex-cli  0.164.0-alpha.2", "codex-cli 0.164.0-alpha.2"),
+        ("codex", "npx 10.9.2\n0.163.0", ""),
+        ("antigravity", "wrapper 3.0.1\r\n1.5.16\r\n", "1.5.16"),
+        ("antigravity", "1.5.16\nupdate 1.5.17 is available\n1.5.16", "1.5.16"),
+        ("antigravity", "10.9.2\n1.5.16", ""),
+        ("antigravity", "wrapper 3.0.1\nv1.5.16", ""),
+    ] {
+        assert_eq!(reported(runtime, text), expected);
+    }
+    let long = format!("wrapper 1.0.0\n2.1.300-{} (Claude Code)", "a".repeat(LIMIT));
+    assert_eq!(reported("claude", &long), "");
+}

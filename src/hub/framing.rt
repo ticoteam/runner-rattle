@@ -1,0 +1,121 @@
+//! Bounded HTTP/1 response framing. Accept only the codings we advertise.
+use super::{Json, Reply};
+
+const BODY: usize = 8 * 1024 * 1024;
+const HEADER: usize = 64 * 1024;
+
+enum Body {
+    Fixed(usize),
+    Chunked,
+    Closed,
+}
+
+struct Start {
+    offset: usize,
+    status: u64,
+    body: Body,
+}
+
+fn start(bytes: &[u8]) -> Option<Start> {
+    let limit = bytes.len().min(HEADER);
+    let n = bytes[..limit].windows(4).position(|v| v == b"\r\n\r\n")?;
+    let mut lines = std::str::from_utf8(&bytes[..n]).ok()?.split("\r\n");
+    let mut first = lines.next()?.split_ascii_whitespace();
+    if !matches!(first.next()?, "HTTP/1.0" | "HTTP/1.1") { return None; }
+    let code = first.next()?;
+    let status = code.parse::<u64>().ok()?;
+    if code.len() != 3 || !(200..600).contains(&status) { return None; }
+    let mut kind = Body::Closed;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty() || name.trim() != name { return None; }
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if !matches!(kind, Body::Closed) || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let size = value.parse::<usize>().ok()?;
+            if size > BODY { return None; }
+            kind = Body::Fixed(size);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !matches!(kind, Body::Closed) || !value.trim().eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            kind = Body::Chunked;
+        }
+    }
+    if status == 204 || status == 304 {
+        if !matches!(kind, Body::Closed | Body::Fixed(0)) { return None; }
+        kind = Body::Fixed(0);
+    }
+    Some(Start { offset: n + 4, status, body: kind })
+}
+
+fn chunks(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let pos = raw.windows(2).position(|v| v == b"\r\n")?;
+        if pos > 1024 { return None; }
+        let count = std::str::from_utf8(&raw[..pos]).ok()?.split(';').next()?;
+        if !count.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let n = usize::from_str_radix(count, 16).ok()?;
+        raw = &raw[pos+2..];
+        if n == 0 {
+            // Discard trailers, including their field names, after checking
+            // the framing. They cannot change status or content length.
+            if raw != b"\r\n" {
+                if raw.len() > HEADER || !raw.ends_with(b"\r\n\r\n") { return None; }
+                let fields = std::str::from_utf8(&raw[..raw.len()-4]).ok()?;
+                if !fields.split("\r\n").all(|s| s.contains(':')) { return None; }
+            }
+            return Some(body);
+        }
+        if n > BODY - body.len() || raw.len() < n + 2 || &raw[n..n+2] != b"\r\n" { return None; }
+        body.extend_from_slice(&raw[..n]);
+        raw = &raw[n+2..];
+    }
+}
+
+pub(super) fn parse(bytes: &[u8], eof: bool) -> Option<Reply> {
+    let h = start(bytes)?;
+    let raw = &bytes[h.offset..];
+    let data;
+    let body = match h.body {
+        Body::Closed if eof => raw,
+        Body::Fixed(size) if size == raw.len() => raw,
+        Body::Chunked if raw.ends_with(b"\r\n\r\n") => {
+            data = chunks(raw)?;
+            data.as_slice()
+        }
+        _ => return None,
+    };
+    if body.len() > BODY { return None; }
+    let status = h.status;
+    let payload = match std::str::from_utf8(body).ok().and_then(Json::parse) {
+        Some(value) => value,
+        None if status >= 400 || status == 204 => Json::Null,
+        None => return None,
+    };
+    Some(Reply { status, body: payload })
+}
+
+#[test]
+fn message_boundaries() {
+    let frame = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2;x=1\r\n\"\xc3\r\n2\r\n\xa9\"\r\n0\r\nX-Final: yes\r\n\r\n";
+    for i in 0..frame.len() {
+        assert!(parse(&frame[..i], false).is_none());
+        assert!(parse(&frame[..i], true).is_none());
+    }
+    assert_eq!(parse(frame, false).unwrap().body.text(), "é");
+    assert!(parse(b"HTTP/1.1 204 No Content\r\n\r\n", false).unwrap().ok());
+    let close = b"HTTP/1.0 200 OK\r\n\r\n[]";
+    assert!(parse(close, false).is_none());
+    assert!(parse(close, true).unwrap().ok());
+    for headers in ["Content-Length: 0\r\nContent-Length: 2", "Transfer-Encoding: gzip",
+                    "Content-Length: 2\r\nTransfer-Encoding: chunked", "Content-Length: +2"] {
+        let malformed = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n{{}}");
+        assert!(parse(malformed.as_bytes(), true).is_none());
+    }
+    assert!(chunks(b"FFFFFFFFFFFFFFFF\r\n").is_none());
+    assert!(chunks(b"2\r\n{}\r\n0\r\n\r\nmore").is_none());
+}

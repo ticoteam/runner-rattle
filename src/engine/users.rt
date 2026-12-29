@@ -1,0 +1,104 @@
+//! Generated labels exercise the scheduler only. The supervisor never
+//! switches users. One label follows a child through retries and parking.
+use super::{Hub, Json, Parked, Pending, Worker, schedule};
+
+const FIRST: u64 = 10100;
+const UNAVAILABLE: &str = "Tico models need the current Docker runner image (not_isolated)";
+
+pub(super) struct Pool {
+    enabled: bool,
+    owners: Vec<String>,
+    retiring: String,
+}
+
+impl Pool {
+    pub fn new(config: &Json) -> Pool {
+        let count = config.get("synthetic_turn_users").number();
+        let mut owners = Vec::new();
+        if count != 0 && crate::isolation::valid_pool(FIRST, FIRST.saturating_add(count - 1)) {
+            for _ in 0..count { owners.push(String::new()); }
+        }
+        Pool { enabled: config.has("synthetic_turn_users"), owners, retiring: String::new() }
+    }
+
+    fn take(&mut self, id: &str) -> Option<u64> {
+        if id.is_empty() || id == self.retiring { return None; }
+        let index = self.owners.iter().position(|owner| owner == id)
+            .or_else(|| self.owners.iter().position(String::is_empty))?;
+        self.owners[index] = id.to_string();
+        Some(FIRST + index as u64)
+    }
+
+    pub fn release(&mut self, id: &str) {
+        if id.is_empty() { return; }
+        if let Some(owner) = self.owners.iter_mut().find(|s| s.as_str() == id) { owner.clear(); }
+        if self.retiring == id { self.retiring.clear(); }
+    }
+
+    pub fn retiring(&self, id: &str) -> bool { !id.is_empty() && self.retiring == id }
+
+    pub fn full(&self) -> bool {
+        !self.owners.is_empty() && self.retiring.is_empty() && !self.owners.iter().any(String::is_empty)
+    }
+
+    pub fn admit(&mut self, w: &mut Worker, parked: Option<&Parked>, idle: Option<&Parked>,
+                 hub: &Hub, queue: &mut Vec<Pending>, now: u64) -> Result<bool, String> {
+        if !self.enabled { return Ok(true); }
+        if self.owners.is_empty() {
+            let mut row = Json::new();
+            row.set("error", Json::string(UNAVAILABLE));
+            if !w.outbox.append("error", &row, now.saturating_mul(1000)) {
+                return Err("Cannot journal missing turn user".to_string());
+            }
+            w.fail(UNAVAILABLE);
+            w.completion.set("text", Json::string(UNAVAILABLE));
+            w.completion.set("retryable", Json::Flag(false));
+            return Ok(false);
+        }
+        let key = parked.map_or(w.child.as_str(), |p| p.child.as_str());
+        if let Some(label) = self.take(key) {
+            w.admission.user = Some(label);
+            w.prepared_handle = parked.map(|p| p.handle);
+            return Ok(true);
+        }
+        if !self.retiring.is_empty() { return Ok(false); }
+        if let Some(old) = idle {
+            self.retiring = old.child.clone();
+            // Removal and stop take place in this poll. Only an exit
+            // confirmation from the supervisor makes the label available.
+            return Ok(false);
+        }
+        w.admission.release();
+        w.next_start = now.saturating_add(1000);
+        if w.attempt.has("start_reservation_seconds") {
+            let call = hub.send(&format!("attempts/{}/start-place", w.aid), "",
+                r#"{"waiting":"Docker turn user"}"#);
+            schedule(queue, "waiting", &w.aid, call, now);
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn user_reuse_needs_an_exit_and_preserves_the_resumed_label() {
+    for size in [0, 1, 2, 64, 65, u64::MAX] {
+        let mut config = Json::new();
+        config.set("synthetic_turn_users", Json::uint(size));
+        let mut pool = Pool::new(&config);
+        if size == 0 || size > 64 {
+            assert_eq!(pool.take("a"), None);
+            continue;
+        }
+        for idx in 0..size {
+            assert_eq!(pool.take(&format!("turn-{idx}")), Some(FIRST + idx));
+        }
+        assert!(pool.full());
+        assert_eq!(pool.take("turn-0"), Some(FIRST));
+        pool.retiring = "turn-0".to_string();
+        pool.release("unrelated");
+        assert_eq!(pool.take("other"), None);
+        assert_eq!(pool.take("turn-0"), None);
+        pool.release("turn-0");
+        assert_eq!(pool.take("other"), Some(FIRST));
+    }
+}

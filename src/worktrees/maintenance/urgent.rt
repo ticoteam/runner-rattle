@@ -1,0 +1,48 @@
+//! A pressure pass may retry an existing server cleanup request once.
+//! Preserve earlier actions and wait for a fresh listing when needed.
+use super::Json;
+
+pub(super) struct Retry {
+    request: String,
+    wait: bool,
+    queued: Vec<String>,
+}
+
+impl Retry {
+    pub(super) fn new(request: String, wait: bool) -> Retry {
+        Retry { request, wait, queued: Vec::new() }
+    }
+
+    pub(super) fn snapshot(&self) -> &str { &self.request }
+
+    pub(super) fn ready(&mut self, actions: &[Json], idle: bool) -> bool {
+        let current = idle && !self.wait;
+        self.wait = false;
+        if !current {
+            for action in actions {
+                if self.queued.len() >= 256 { self.request.clear(); break; }
+                self.queued.push(action.get("link_id").text().to_string());
+            }
+        }
+        current
+    }
+
+    pub(super) fn allows(&self, config: &Json, row: &Json, rows: &[Json], actions: &[Json]) -> bool {
+        let id = row.get("id").text();
+        let spec = config.get("synthetic_worktree_links").get(id);
+        let task = row.get("task_id").text();
+        if id.is_empty() || rows.len() > 256 || self.request.is_empty() ||
+            !matches!(row.get("task_status").text(), "done" | "declined") ||
+            row.get("state").text() != "present" || !config.get("closed_tasks").get(task).flag() ||
+            row.get("repo").text() != spec.get("repo").text() || spec.get("repo").text().is_empty() ||
+            self.queued.iter().any(|s| s == id) || actions.iter().any(|a| a.get("link_id").text() == id) ||
+            rows.iter().filter(|r| r.get("id").text() == id).count() != 1 { return false; }
+        if !row.has("detail_json") && !row.has("detail") { return false; }
+        let Some(details) = crate::worktrees::cleanup_detail(row) else { return false };
+        if !details.get("cleanup_requested").flag() ||
+            (details.has("cleanup_gave_up") && !matches!(details.get("cleanup_gave_up"), Json::Flag(false))) {
+            return false;
+        }
+        crate::disk::same_request(&self.request)
+    }
+}

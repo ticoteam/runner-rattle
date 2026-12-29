@@ -1,0 +1,68 @@
+use super::{limits, Json};
+
+pub(super) fn groups(values: &Json, primary: u64) -> Json {
+    let mut ids = Vec::new();
+    for row in values.list() {
+        let id = row.number();
+        if (20000..=59999).contains(&id) && !ids.contains(&id) { ids.push(id); }
+    }
+    ids.sort();
+    if !ids.is_empty() { ids.insert(0, primary); }
+    Json::List(ids.into_iter().map(Json::uint).collect())
+}
+
+pub(super) fn plan(input: &Json) -> Json {
+    let Some((from, to)) = input.get("range").text().split_once('-') else {
+        return Json::op("invalid_range");
+    };
+    let (Ok(first), Ok(last)) = (from.parse::<u64>(), to.parse::<u64>()) else {
+        return Json::op("invalid_range");
+    };
+    if !limits::pool(first, last) { return Json::op("invalid_range"); }
+    let mut held = Json::new();
+    let mut unavailable = Vec::new();
+    let mut actions = Vec::new();
+    let primary = input.get("gid").number();
+    for uid in first..=last {
+        if input.get("quarantined").list().iter().any(|x| x.number() == uid)
+            || uid == input.get("supervisor").number() || uid == input.get("bot").number() {
+            unavailable.push(uid);
+        }
+    }
+    for action in input.get("actions").list() {
+        let mut result = Json::new();
+        let uid = action.get("uid").number();
+        let key = uid.to_string();
+        match action.get("op").text() {
+            "take" => {
+                let slot = (first..=last).find(|id| !unavailable.contains(id) && !held.has(&id.to_string()));
+                if let Some(id) = slot {
+                    if action.get("prepare_failed").flag() {
+                        unavailable.push(id);
+                        result.set("error", Json::string("preparation failed"));
+                    } else {
+                        let extra = groups(action.get("groups"), primary);
+                        held.set(&id.to_string(), extra.clone());
+                        result.set("uid", Json::uint(id));
+                        result.set("groups", extra);
+                    }
+                } else { result.set("error", Json::string("All Docker turn users are busy")); }
+            }
+            "release" if held.has(&key) => {
+                held.remove(&key);
+                if !action.get("permit_reuse").flag() || action.get("cleanup_failed").flag() {
+                    unavailable.push(uid);
+                }
+                result.set("revoked", Json::uint(uid));
+            }
+            _ => result.set("error", Json::string("no active lease")),
+        }
+        actions.push(result);
+    }
+    unavailable.sort();
+    let mut out = Json::new();
+    out.set("held", held);
+    out.set("actions", Json::List(actions));
+    out.set("quarantined", Json::List(unavailable.into_iter().map(Json::uint).collect()));
+    out
+}

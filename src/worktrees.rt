@@ -1,0 +1,563 @@
+// Local development equivalent of the hub task-link protocol. A registration
+// contains relative paths and immutable checkout identity. Every reuse rechecks
+// the Git association independently of the saved state.
+mod storage;
+mod capacity;
+mod movement;
+mod kept;
+mod recovery;
+mod merge_copy;
+mod release;
+mod preserve;
+mod git;
+mod initialization;
+mod rooms;
+pub mod memory;
+pub mod notes;
+pub(crate) mod pushes;
+pub mod relationship;
+mod maintenance;
+mod remote;
+pub use remote::cli_command;
+mod departures;
+mod fallback;
+pub(crate) use fallback::plain_stamp;
+mod review;
+mod turns;
+mod rules;
+pub use rules::attach_rules;
+pub use turns::{for_attempt, for_turn, lane, personal_for_turn};
+pub use maintenance::Maintenance;
+pub use rooms::{personal, page, clear_personal, sweep_personal};
+pub(crate) use rooms::{Receipt, pi_sessions};
+pub(crate) use git::rebuildable;
+pub(crate) use git::verify_tracked;
+pub(crate) use git::head as checkout_head;
+pub(crate) use git::initial_history;
+pub(crate) use storage::exists as checkout_exists;
+pub(crate) use storage::lock as workspace_guard;
+
+use crate::json::Json;
+
+// This adapter accepts generated legacy detail objects as well as the hub's
+// serialized detail_json. Conflicting or unreadable evidence cannot authorize
+// an automatic cleanup.
+pub(crate) fn cleanup_detail(row: &Json) -> Option<Json> {
+    if row.has("detail") && row.has("detail_json") { return None; }
+    if row.has("left_behind") && (row.has("detail") || row.has("detail_json")) { return None; }
+    let value = if row.has("detail_json") {
+        match row.get("detail_json") {
+            Json::Text(raw) if raw.len() <= 4096 => Json::parse(raw)?,
+            Json::Object(_) => row.get("detail_json").clone(),
+            _ => return None,
+        }
+    } else if row.has("detail") {
+        row.get("detail").clone()
+    } else {
+        row.clone()
+    };
+    if matches!(value, Json::Object(_)) { Some(value) } else { None }
+}
+
+// The hub records the destination runner ID, not merely a boolean. A
+// destination equal to this machine cannot authorize closing an open task.
+pub(crate) fn moved_to<'a>(detail: &'a Json, here: &str) -> Option<&'a str> {
+    let target = detail.get("left_behind").text();
+    if storage::component(here) && storage::component(target) && target != here {
+        Some(target)
+    } else { None }
+}
+
+type Answer<T> = Result<T, String>;
+
+pub fn room(attempt: &Json) -> &str {
+    if matches!(attempt.get("make_page").get("task"), Json::Object(_)) {
+        return attempt.get("_page_room").text();
+    }
+    let conversation = attempt.get("conversation");
+    let root = conversation.get("root_id").text();
+    if !root.is_empty() {
+        return root;
+    }
+    let id = conversation.get("id").text();
+    if !id.is_empty() { id } else { attempt.get("id").text() }
+}
+
+fn repo(config: &Json, selector: &str) -> Answer<(String, String)> {
+    let entries = config.get("repos");
+    let mut matched = None;
+    for (key, value) in entries.fields() {
+        let path = value.text();
+        if key.as_str() == selector {
+            storage::relative(path)?;
+            return Ok((key.clone(), path.to_string()));
+        }
+        if path.split('/').last() == Some(selector) {
+            if matched.is_some() {
+                return Err("Ambiguous repository name".to_string());
+            }
+            storage::relative(path)?;
+            matched = Some((key.clone(), path.to_string()));
+        }
+    }
+    matched.ok_or_else(|| "Unknown local repository".to_string())
+}
+
+fn attach_base(config: &Json, root: &str, rel: &str) -> Answer<(String, String)> {
+    for (key, value) in config.get("repos").fields() {
+        let base = value.text();
+        storage::relative(base)?;
+        let path = storage::place(root, base, rel)?;
+        storage::identity(base)?;
+        if git::registered(base, &path)? {
+            git::metadata(base, &path)?;
+            return Ok((key.clone(), base.to_string()));
+        }
+    }
+    Err("Attach needs a linked worktree of a configured repository".to_string())
+}
+
+fn verify(row: &Json, task: &str, key: &str, base: &str) -> Answer<()> {
+    if row.get("task_id").text() != task || row.get("repo").text() != key
+        || row.get("expected_base").text() != storage::identity(base)?.as_str()
+        || row.get("expected_head").text().is_empty() {
+        return Err("Worktree initialization marker does not match its registration".to_string());
+    }
+    git::branch(base, row.get("branch").text())
+}
+
+fn state(row: &mut Json, name: &str) {
+    let ready = name == "ready";
+    let removed = name == "removed";
+    let label = if ready { "present" } else if removed { "removed" } else { "pending" };
+    row.set("checkout_state", Json::string(name));
+    row.set("state", Json::string(label));
+    row.set("setup_pending", Json::Flag(!ready && !removed));
+}
+
+// Resolve an attempt's working directory without trusting a stale marker.
+// The host owns the longer-lived busy-task lease after this lookup.
+pub fn assigned(config: &Json, bot: &str, task: &str) -> Answer<String> {
+    let root = storage::workspace(config)?;
+    if !config.get("repos").has(bot) {
+        return Ok(root);
+    }
+    let (key, base) = repo(config, bot)?;
+    storage::identity(&base)?;
+    let _gate = crate::repositories::guard(&base)?;
+    if task.is_empty() {
+        return Ok(base);
+    }
+    let _held = storage::lock(&root)?;
+    let marker = storage::marker(&root, task, &key)?;
+    let Some(row) = storage::read(&marker)? else { return Ok(base) };
+    verify(&row, task, &key, &base)?;
+    if row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() {
+        return Err("Task checkout is not ready".to_string());
+    }
+    let path = storage::place(&root, &base, row.get("path").text())?;
+    let admin = git::metadata(&base, &path)?;
+    if git::named(&path)? != row.get("branch").text() {
+        return Err("Task checkout changed branch".to_string());
+    }
+    initialization::complete(config, &base, &path, &marker, &row, &admin)?;
+    Ok(path)
+}
+
+fn initialize(config: &Json, task: &str, key: &str, base: &str, attached: bool, value: &str) -> Answer<Json> {
+    let spec = config.get("worktrees").get(key);
+    let leaf = base.split('/').last().unwrap_or("");
+    let mut rel = spec.get("path").text().to_string();
+    if attached {
+        rel = value.to_string();
+    } else if rel.is_empty() {
+        rel = format!("work/{}/{}", task, leaf);
+    }
+    let root = storage::workspace(config)?;
+    let path = storage::place(&root, base, &rel)?;
+    if !attached && storage::exists(&path)? {
+        return Err("Worktree path already exists without an initialization record".to_string());
+    }
+    let mut branch = spec.get("branch").text().to_string();
+    if attached {
+        let current = git::named(&path)?;
+        if !branch.is_empty() && branch != current {
+            return Err("Attached branch differs from the task".to_string());
+        }
+        branch = current;
+    } else if branch.is_empty() {
+        branch = format!("task/{}/{}", task, leaf);
+    }
+    git::branch(base, &branch)?;
+    let mut target = git::head(base, "HEAD")?;
+    let mut row = Json::new();
+    if attached {
+        target = git::head(&path, "HEAD")?;
+    } else if let Ok(previous) = git::head(base, &format!("refs/heads/{}", branch)) {
+        target = previous;
+        row.set("existing_branch", Json::Flag(true));
+    }
+    let link = spec.get("link_id").text();
+    if !link.is_empty() && !storage::component(link) { return Err("Invalid task link".to_string()); }
+    row.set("link_id", if link.is_empty() { Json::Text(format!("{}-{}", task, key)) } else { Json::string(link) });
+    row.set("repo", Json::string(key));
+    row.set("task_id", Json::string(task));
+    row.set("path", Json::Text(rel));
+    row.set("branch", Json::Text(branch));
+    row.set("expected_base", Json::Text(storage::identity(base)?));
+    row.set("expected_head", Json::string(&target));
+    row.set("checkout_target", Json::Text(target));
+    state(&mut row, "initializing");
+    Ok(row)
+}
+
+fn removing(config: &Json, task: &str) -> bool {
+    let expected = config.get("task").text();
+    (expected == task || config.get("closed_tasks").get(task).flag())
+        && (config.get("task_closed").flag() || config.get("closed_tasks").get(task).flag())
+        && !config.get("task_busy").flag()
+}
+
+fn removal_allowed(config: &Json, current: &Json, row: &Json) -> bool {
+    let task = row.get("task_id").text();
+    let target = config.get("_move_target").text();
+    if target.is_empty() { return removing(current, task); }
+    let id = row.get("link_id").text();
+    let link = current.get("synthetic_worktree_links").get(id);
+    let here = current.get("runner_id").text();
+    let Some(approval) = cleanup_detail(link) else { return false };
+    !current.get("task_busy").flag() && here == config.get("runner_id").text() &&
+        moved_to(&approval, here) == Some(target) && link.get("bot").text() == config.get("bot").text() &&
+        link.get("task_id").text() == task && link.get("repo").text() == row.get("repo").text() &&
+        link.get("path").text() == row.get("path").text() &&
+        link.get("branch").text() == row.get("branch").text() &&
+        link.stringify() == config.get("synthetic_worktree_links").get(id).stringify()
+}
+
+const OPEN_OPERATION: &str = "Kept worktree with a Git operation in progress";
+const SAVED_DRAFT: &str = "Kept open merge and copied one unrelated edit to local WIP";
+
+fn remove(config: &Json, base: &str, path: &str, marker: &str, row: &Json) -> Answer<()> {
+    let task = row.get("task_id").text();
+    if !removal_allowed(config, config, row) {
+        return Err("Task reopened or bot is running".to_string());
+    }
+    if !storage::exists(path)? {
+        if !config.get("_pressure_retry").text().is_empty() {
+            return Err("Pressure cleanup requires a present worktree".to_string());
+        }
+        return Ok(());
+    }
+    let branch = row.get("branch").text();
+    let details = git::inspect(base, path, branch)?;
+    if details.get("operation_in_progress").flag() {
+        if merge_copy::save(config, base, path, marker, row).is_some() {
+            return Err(SAVED_DRAFT.to_string());
+        }
+        return Err(OPEN_OPERATION.to_string());
+    }
+    if details.get("dirty").flag() {
+        return Err("Kept worktree with local changes".to_string());
+    }
+    if details.get("kept_ignored").flag() {
+        return Err("Kept worktree with ignored files".to_string());
+    }
+    if details.get("unpushed").number() > 0 || git::named(base)? == branch {
+        return Err("Kept worktree with separate history or a default branch".to_string());
+    }
+    // Recheck the local task state immediately before the Git operation. Never
+    // use a forced removal, reset, clean, arbitrary shell or remote command.
+    let fresh = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
+        .map_err(|_| "Missing task state".to_string())?;
+    let current = Json::parse(&fresh).ok_or_else(|| "Invalid task state".to_string())?;
+    if !removal_allowed(config, &current, row) || current.get("repos").get(row.get("repo").text()).text() != base
+        || current.get("projects_dir").text() != config.get("projects_dir").text() {
+        return Err("Task changed during cleanup".to_string());
+    }
+    if crate::services::pending_under(&current, path) {
+        return Err("Kept worktree pending file publication".to_string());
+    }
+    let pressure = config.get("_pressure_retry").text();
+    if !pressure.is_empty() {
+        let link = row.get("link_id").text();
+        if !current.get("synthetic_disk").flag() || !current.get("synthetic_urgent_cleanup").flag() ||
+            !current.get("closed_tasks").get(task).flag() ||
+            current.get("synthetic_worktree_links").get(link).stringify() !=
+                config.get("synthetic_worktree_links").get(link).stringify() ||
+            row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+            !crate::disk::same_request(pressure) {
+            return Err("Pressure cleanup approval changed".to_string());
+        }
+        git::no_ignored(path)?;
+    }
+    initialization::complete(&current, base, path, marker, row, &git::metadata(base, path)?)?;
+    // Setup verification can take several Git calls. Git's unforced removal
+    // alone would still discard personal files that match an ignore rule.
+    let last = git::inspect(base, path, branch)?;
+    if last.get("head").text() != details.get("head").text() ||
+        !matches!(last.get("operation_in_progress"), Json::Flag(false)) ||
+        !matches!(last.get("dirty"), Json::Flag(false)) ||
+        !matches!(last.get("kept_ignored"), Json::Flag(false)) ||
+        !matches!(last.get("unpushed"), Json::Num(n) if n == "0") ||
+        git::named(base)? == branch {
+        return Err("Worktree changed during cleanup".to_string());
+    }
+    if !pressure.is_empty() { git::no_ignored(path)?; }
+    git::remove(base, path, marker)
+}
+
+fn report(mut row: Json, full: &str, details: &Json) -> Json {
+    row.set("workspace_path", Json::string(full));
+    for (key, value) in details.fields() {
+        row.set(key, value.clone());
+    }
+    row
+}
+
+pub fn command(config: &Json, args: &[String]) -> Answer<Json> {
+    command_mode(config, args, false)
+}
+
+fn command_mode(config: &Json, args: &[String], releasing: bool) -> Answer<Json> {
+    recorded(config, args, releasing, None)
+}
+
+fn recorded(config: &Json, args: &[String], releasing: bool, mut progress: Option<&mut remote::Progress>) -> Answer<Json> {
+    if args.len() < 2 {
+        return Err("Expected worktree operation and repository or path".to_string());
+    }
+    let op = args[0].as_str();
+    let value = args[1].as_str();
+    if (op == "personal" || op == "discard") && args.len() == 3 {
+        let bot = config.get("bot").text();
+        let mut result = Json::new();
+        if op == "personal" {
+            result.set("workspace_path", Json::Text(personal(config, bot, value, &args[2])?));
+        } else {
+            clear_personal(config, bot, value, &args[2])?;
+            result.set("state", Json::string("removed"));
+        }
+        return Ok(result);
+    }
+    let task = if args.len() == 4 && args[2].as_str() == "--task" {
+        args[3].as_str()
+    } else if args.len() == 2 {
+        config.get("task").text()
+    } else {
+        return Err("Use --task followed by an identifier".to_string());
+    };
+    if !storage::component(task) || config.get("bot").text().is_empty() {
+        return Err("Task worktrees need a bot and task".to_string());
+    }
+    if !matches!(op, "add" | "attach" | "setup" | "inspect" | "remove" | "restore" | "backup") {
+        return Err("Unknown task worktree operation".to_string());
+    }
+    let root = storage::workspace(config)?;
+    let _held = storage::lock(&root)?;
+    let (key, base) = if op == "attach" {
+        attach_base(config, &root, value)?
+    } else {
+        repo(config, value)?
+    };
+    storage::identity(&base)?;
+    let _gate = crate::repositories::guard(&base)?;
+    let marker = storage::marker(&root, task, &key)?;
+    let spec = config.get("worktrees").get(&key);
+    let mut row = match storage::read(&marker)? {
+        Some(previous) => previous,
+        None => {
+            if op != "add" && op != "attach" && !(op == "restore" && spec.has("recovery")) {
+                return Err("No registered task worktree".to_string());
+            }
+            let mut initial = initialize(config, task, &key, &base, op == "attach", value)?;
+            if spec.has("recovery") {
+                if op == "attach" || !matches!(spec.get("recovery"), Json::Object(_)) {
+                    return Err("Invalid recovery policy".to_string());
+                }
+                initial.set("synthetic_recovery", spec.get("recovery").clone());
+            }
+            initial
+        }
+    };
+    verify(&row, task, &key, &base)?;
+    if spec.has("link_id") && (spec.get("link_id").text() != row.get("link_id").text()
+        || spec.get("path").text() != row.get("path").text()
+        || spec.get("branch").text() != row.get("branch").text()) {
+        return Err("Saved worktree differs from the authorized link".to_string());
+    }
+    let rel = row.get("path").text().to_string();
+    if rel.split('/').any(|part| part.eq_ignore_ascii_case(".left-behind")) {
+        return Err("Reserved worktree recovery directory".to_string());
+    }
+    let branch = row.get("branch").text().to_string();
+    let path = storage::place(&root, &base, &rel)?;
+    storage::exclusive(&root, &marker, &rel)?;
+    let present = storage::exists(&path)?;
+    if op == "attach" && value != rel.as_str() {
+        return Err("Task already linked to a different worktree".to_string());
+    }
+    if op == "backup" {
+        if !config.get("synthetic_backup").flag() || row.get("checkout_state").text() != "ready" {
+            return Err("Local backup unavailable".to_string());
+        }
+        let info = git::inspect(&base, &path, &branch)?;
+        if info.get("operation_in_progress").flag() { return Err("Git operation in progress".to_string()); }
+        if info.get("unpushed").number() > 0 {
+            let revision = info.get("head").text();
+            let prior = review::copies::prior(&base, task, revision, row.get("backup_head").text())?;
+            git::backup(&base, task, revision, &prior)?;
+            row.set("backup_head", Json::string(revision));
+            storage::store(&root, &marker, &row)?;
+        }
+        return Ok(report(row, &path, &info));
+    }
+    if op == "inspect" {
+        if !present {
+            if row.get("checkout_state").text() == "ready" {
+                row.set("state", Json::string("missing"));
+            }
+            return Ok(report(row, &path, &Json::new()));
+        }
+        return Ok(report(row, &path, &git::inspect(&base, &path, &branch)?));
+    }
+    if op == "remove" {
+        if releasing {
+            release::park(config, &root, &base, &path, &marker, &mut row)?;
+        } else {
+            remove(config, &base, &path, &marker, &row)?;
+        }
+        state(&mut row, "removed");
+        storage::store(&root, &marker, &row)?;
+        return Ok(report(row, &path, &Json::new()));
+    }
+    if row.has("release_slot") {
+        if op != "restore" { return Err("Released worktree requires restore".to_string()); }
+        release::resume(config, &root, &base, &path, &marker, &mut row)?;
+        state(&mut row, "ready");
+        storage::store(&root, &marker, &row)?;
+        return Ok(report(row, &path, &git::inspect(&base, &path, &branch)?));
+    }
+    if row.has("idle_target") {
+        let target = row.get("idle_target").text();
+        if present || op != "add" || row.get("checkout_state").text() != "initializing" ||
+            target != row.get("expected_head").text() || target != row.get("checkout_target").text() ||
+            git::head(&base, &format!("refs/heads/{branch}"))? != target || git::head(&base, "HEAD")? != target {
+            return Err("Idle checkout needs review before reopening".to_string());
+        }
+    }
+    let preserve = op == "restore" && row.get("checkout_state").text() == "removed" &&
+        ((present && spec.get("keep_obstruction").flag()) || row.has("retention_slot"));
+    if !present || preserve {
+        if op == "setup" || op == "attach" {
+            return Err("Task worktree does not exist".to_string());
+        }
+        if config.get("synthetic_session_checkouts").flag() && rel == format!("sessions/bot-{key}/{task}") {
+            capacity::require(&root, &key, task)?;
+        }
+        if config.has("free_bytes") && config.get("free_bytes").number() < 5_368_709_120 {
+            return Err("Insufficient disk for worktree".to_string());
+        }
+        if row.has("synthetic_recovery") {
+            if preserve || (op != "restore" && row.get("checkout_state").text() != "initializing") {
+                return Err("Recovery needs an empty approved path".to_string());
+            }
+            let sha = recovery::select(config, &base, &mut row)?;
+            row.set("expected_head", Json::string(&sha));
+            row.set("checkout_target", Json::Text(sha));
+            state(&mut row, "initializing");
+        } else if spec.has("recovery") {
+            return Err("Cannot replace a registered task with a recovery link".to_string());
+        } else if op == "restore" {
+            let sha = match git::head(&base, &format!("refs/heads/{}", branch)) {
+                Ok(id) => id,
+                Err(err) => {
+                    if !config.get("synthetic_backup").flag() || !row.has("backup_head") { return Err(err); }
+                    let id = git::head(&base, &git::backup_ref(task)?)?;
+                    if id != row.get("backup_head").text() { return Err("Backup revision changed".to_string()); }
+                    id
+                }
+            };
+            if preserve {
+                kept::preserve(config, &root, &base, &marker, &path, &mut row, present)?;
+            }
+            row.set("expected_head", Json::string(&sha));
+            row.set("checkout_target", Json::Text(sha));
+            state(&mut row, "initializing");
+        }
+        if row.get("checkout_state").text() != "initializing" {
+            return Err("Missing worktree is not resumable. Use restore".to_string());
+        }
+        if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
+        storage::store(&root, &marker, &row)?;
+        let branch_exists = git::head(&base, &format!("refs/heads/{}", branch)).is_ok();
+        if op == "add" && row.get("existing_branch").flag() && !branch_exists {
+            return Err("Existing worktree branch disappeared".to_string());
+        }
+        git::add(&base, &path, &branch, row.get("checkout_target").text(), branch_exists)?;
+    }
+    let info = git::inspect(&base, &path, &branch)?;
+    let phase = row.get("checkout_state").text();
+    if phase == "initializing" || phase == "checkout_ready" {
+        if row.get("expected_head").text() != info.get("head").text() {
+            return Err("Worktree moved before setup completed".to_string());
+        }
+    } else if phase != "ready" {
+        return Err("Worktree initialization is unverified".to_string());
+    }
+    if phase != "ready" || op == "setup" {
+        state(&mut row, "checkout_ready");
+        storage::store(&root, &marker, &row)?;
+        if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
+        let mode = if op == "attach" { "" } else { config.get("worktrees").get(&key).get("setup_command").text() };
+        git::setup(&path, mode)?;
+        row.remove("idle_target");
+        state(&mut row, "ready");
+        storage::store(&root, &marker, &row)?;
+    }
+    if let Some(reporter) = progress.as_mut() { reporter.record(&row)?; }
+    Ok(report(row, &path, &info))
+}
+
+// Offline Git helper fixture. The only recognized destination is a reserved
+// test domain. There is no fallback to sockets, configuration secrets or Git.
+pub fn fixture_credential(config: &Json, args: &[String], query: &str) -> String {
+    if !config.get("fixture_git").flag() || query.len() > 4096 {
+        return String::new();
+    }
+    let mut verb = false;
+    let mut cursor = 0;
+    while cursor < args.len() {
+        match args[cursor].as_str() {
+            "--bot" if cursor + 1 < args.len() => {
+                if args[cursor + 1].as_str() != config.get("bot").text() {
+                    return String::new();
+                }
+                cursor += 2;
+            }
+            "--socket" if cursor + 1 < args.len() && args[cursor + 1].as_str() == "fixture" => {
+                cursor += 2;
+            }
+            "get" if !verb => {
+                verb = true;
+                cursor += 1;
+            }
+            _ => return String::new(),
+        }
+    }
+    let mut fields = Json::new();
+    for line in query.lines() {
+        if line.is_empty() {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else { return String::new() };
+        if !matches!(key, "host" | "protocol" | "path") || fields.has(key) {
+            return String::new();
+        }
+        fields.set(key, Json::string(value));
+    }
+    if fields.get("host").text() == "git.runner.invalid" && fields.get("protocol").text() == "https"
+        && fields.get("path").text() == "fixtures/demo.git" {
+        return "username=fixture\npassword=synthetic-only\n\n".to_string();
+    }
+    String::new()
+}

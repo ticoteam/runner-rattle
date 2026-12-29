@@ -1,0 +1,138 @@
+// Optional heartbeat maintenance for sealed disposable disk fixtures only.
+// Timestamps are from the synthetic machine. The scheduler uses monotonic ms.
+use super::{Json, handle, sweep, compact, volumes};
+
+#[derive(Clone, Default)]
+pub struct SessionBudget {
+    request: String,
+    readings: Vec<u64>,
+}
+
+impl SessionBudget {
+    // A synthetic machine supplies one free-space measurement per successful
+    // release. Never infer physical headroom from logical file lengths.
+    fn from_request(req: &Json, report: &Json) -> SessionBudget {
+        let mut budget = SessionBudget::default();
+        let readings = req.get("idle_free_samples").list();
+        let target = report.get("target").number();
+        if req.get("op").text() != "apply" || report.get("mode").text() != "low" ||
+            report.get("free_after_bytes").number() >= target || readings.is_empty() ||
+            readings.len() > 10 || report.get("classes").list().len() >= 10 { return budget; }
+        for reading in readings {
+            let Some(free) = volumes::bytes(reading) else { return SessionBudget::default() };
+            if free > req.get("total_bytes").number() { return SessionBudget::default(); }
+            budget.readings.push(free);
+            if free >= target { break; }
+        }
+        budget.request = req.stringify();
+        budget
+    }
+
+    pub fn limit(&self) -> usize { self.readings.len() }
+
+    pub fn current(&self) -> bool {
+        super::same_request(&self.request)
+    }
+}
+
+pub struct Maintenance {
+    next: u64,
+    low: u64,
+    daily: u64,
+    last: Json,
+    budget: SessionBudget,
+    urgent: Option<String>,
+}
+
+impl Maintenance {
+    pub fn new() -> Maintenance {
+        Maintenance { next: 0, low: 0, daily: 0, last: Json::Null, budget: SessionBudget::default(), urgent: None }
+    }
+
+    pub fn urgent(&mut self, config: &Json) -> Option<String> {
+        if !config.get("synthetic_urgent_cleanup").flag() { return None; }
+        self.urgent.take()
+    }
+
+    pub fn session_budget(&self, config: &Json) -> Option<&SessionBudget> {
+        if !config.get("synthetic_session_review").get("disk_budget").flag() { return None; }
+        Some(&self.budget)
+    }
+
+    pub fn sessions(&mut self, count: usize, bytes: u64) -> bool {
+        if count == 0 || count > self.budget.limit() { return false; }
+        let after = self.budget.readings[count - 1];
+        self.budget = SessionBudget::default();
+        let before = self.last.get("free_after_bytes").number();
+        let low = self.last.get("low_bytes").number();
+        let freed = self.last.get("freed_bytes").number().saturating_add(bytes);
+        let mut row = Json::new();
+        row.set("kind", Json::string("idle_session_worktree"));
+        row.set("count", Json::uint(count as u64));
+        row.set("bytes", Json::uint(bytes));
+        row.set("reclaimed_bytes", Json::uint(after.saturating_sub(before)));
+        let mut classes = self.last.get("classes").list().to_vec();
+        classes.push(row);
+        self.last.set("classes", Json::List(classes));
+        self.last.set("freed_bytes", Json::uint(freed));
+        self.last.set("free_after_bytes", Json::uint(after));
+        self.last.set("still_low", Json::Flag(after < low));
+        let mut samples = self.last.get("volumes").list().to_vec();
+        for sample in &mut samples {
+            if sample.get("name").text() == "workspace" {
+                sample.set("free_after_bytes", Json::uint(after));
+            }
+        }
+        if !samples.is_empty() { self.last.set("volumes", Json::List(samples)); }
+        true
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64) -> bool {
+        if !config.get("synthetic_disk").flag() || now < self.next { return false; }
+        self.next = now.saturating_add(10_000);
+        let Some(mut input) = sweep::fixture_request() else { return false };
+        if !matches!(input.get("op").text(), "apply" | "plan") { return false; }
+        let original = input.clone();
+        if self.low > input.get("last_low").number() { input.set("last_low", Json::uint(self.low)); }
+        if self.daily > input.get("last_daily").number() { input.set("last_daily", Json::uint(self.daily)); }
+        let mut report = handle(&input, true, config);
+        let stamp = input.get("now").number();
+        match report.get("mode").text() {
+            "low" => self.low = stamp,
+            "daily" => self.daily = stamp,
+            _ => return false,
+        }
+        let Some(at) = crate::accounts::stamp(stamp) else { return false };
+        report.set("at", Json::Text(at));
+        let changed = report.stringify() != self.last.stringify();
+        self.budget = SessionBudget::from_request(&original, &report);
+        self.urgent = if config.get("synthetic_urgent_cleanup").flag() && original.get("op").text() == "apply" &&
+            report.get("mode").text() == "low" && !config.get("synthetic_worktree_links").fields().is_empty() {
+            Some(original.stringify())
+        } else { None };
+        self.last = report;
+        changed
+    }
+
+    pub fn report(&self, config: &Json, readiness: &mut Json) {
+        if matches!(self.last, Json::Object(_)) {
+            let report = if config.get("compact_disk").flag() { compact(&self.last) } else { self.last.clone() };
+            // Planning and scan diagnostics are local. The hub accepts only
+            // the measured outcome and bounded counters.
+            let mut summary = Json::new();
+            for field in ["at", "free_before_bytes", "free_after_bytes", "low_bytes", "freed_bytes", "still_low"] {
+                if !report.has(field) { return; }
+                summary.set(field, report.get(field).clone());
+            }
+            for field in ["classes", "blocked"] {
+                if let Json::List(entries) = report.get(field) {
+                    summary.set(field, Json::List(entries.iter().take(10).cloned().collect()));
+                }
+            }
+            if let Json::List(entries) = report.get("volumes") {
+                summary.set("volumes", Json::List(entries.iter().take(4).cloned().collect()));
+            }
+            readiness.set("disk_cleanup", summary);
+        }
+    }
+}

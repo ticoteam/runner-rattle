@@ -1,0 +1,126 @@
+//! Location-only fault records. Rattle aborts on panic. A subsequent
+//! process owning this registration delivers any surviving records.
+use super::Json;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn site(path: &str, line: u64) -> (String, u64) {
+    let path = path.strip_prefix("diagnostic/").unwrap_or(path);
+    if path.len() <= 160 && path.starts_with("src/") &&
+        (path.ends_with(".rt") || path.ends_with(".rs")) &&
+        path.split('/').all(|p| super::safe(p) && !p.contains("..")) && line <= u32::MAX as u64 {
+        return (path.to_string(), line);
+    }
+    (String::new(), 0)
+}
+
+fn save(folder: &str, path: &str, line: u64) {
+    let (name, line) = site(path, line);
+    if !crate::services::files::safe(folder, false) { return; }
+    for n in 0..5 {
+        match OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .custom_flags(0x20000).open(format!("{folder}/fault-{n}")) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{line} {name}");
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return,
+        }
+    }
+}
+
+pub fn install(folder: &str) {
+    let folder = folder.to_string();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(location) = info.location() {
+            save(&folder, location.file(), location.line() as u64);
+        } else { save(&folder, "", 0); }
+        previous(info);
+    }));
+}
+
+#[derive(Default)]
+pub struct HealthLog {
+    seen: Vec<(String, u64, u64)>,
+    recent: Vec<Json>,
+}
+
+impl HealthLog {
+    // Keep operation names static. In particular, no response body, account,
+    // request key, URL, error string or provider material enters this list.
+    pub fn failed(&mut self, operation: &'static str, status: u64) {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let Some(stamp) = crate::accounts::stamp(time) else { return };
+        let state = if status == 0 { "unavailable".to_string() } else { format!("failed ({status})") };
+        if self.recent.len() == 50 { self.recent.remove(0); }
+        self.recent.push(Json::Text(format!("{}Z {operation} {state}", stamp.trim_end_matches("+00:00"))));
+    }
+
+    pub fn report(&self, readiness: &mut Json) {
+        if !self.recent.is_empty() { readiness.set("recent_errors", Json::List(self.recent.clone())); }
+    }
+
+    fn note(&mut self, pending: &mut Vec<Json>, name: &str, line: u64, now: u64) {
+        let (file, line) = site(name, line);
+        self.seen.retain(|(_, _, at)| now.saturating_sub(*at) < 3_600_000);
+        if pending.len() >= 5 || self.seen.iter().any(|(f, l, _)| *f == file && *l == line) { return; }
+        self.seen.push((file.clone(), line, now));
+        let mut row = Json::new();
+        row.set("file", Json::Text(file));
+        row.set("line", Json::uint(line));
+        pending.push(row);
+    }
+
+    pub fn drain(&mut self, folder: &str, now: u64) -> Option<String> {
+        let mut rows = Vec::new();
+        for n in 0..5 {
+            let name = format!("{folder}/fault-{n}");
+            if !crate::services::files::file(&name) { continue; }
+            let Ok(file) = OpenOptions::new().read(true).custom_flags(0x20800).open(&name) else { continue };
+            if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= 200) { continue; }
+            let mut data = String::new();
+            if file.take(201).read_to_string(&mut data).is_err() || data.len() > 200 { continue; }
+            let Some(record) = data.strip_suffix('\n') else { continue };
+            let Some((line, path)) = record.split_once(' ') else { continue };
+            let Ok(line) = line.parse::<u64>() else { continue };
+            self.note(&mut rows, path, line, now);
+            let _ = fs::remove_file(name);
+        }
+        if rows.is_empty() { return None; }
+        let mut payload = Json::new();
+        payload.set("version", Json::string("dev"));
+        payload.set("panics", Json::List(rows));
+        Some(payload.stringify())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_and_repeat_interval() {
+        let mut log = HealthLog::default();
+        let mut rows = Vec::new();
+        log.note(&mut rows, "src/engine.rt", 12, 1);
+        log.note(&mut rows, "src/engine.rt", 12, 2);
+        log.note(&mut rows, "src/../outside.rt", 3, 3);
+        log.note(&mut rows, "/private/dependency.rs", 18, 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get("line").number(), 0);
+        for line in 1..15 { log.note(&mut rows, "src/json.rt", line, 5); }
+        assert_eq!(rows.len(), 5);
+        rows.clear();
+        log.note(&mut rows, "src/engine.rt", 12, 3_600_000);
+        assert!(rows.is_empty());
+        log.note(&mut rows, "src/engine.rt", 12, 3_600_001);
+        assert_eq!(rows.len(), 1);
+        for status in 200..260 { log.failed("claim", status); }
+        assert_eq!(log.recent.len(), 50);
+        assert!(log.recent[0].text().ends_with("claim failed (210)"));
+    }
+}

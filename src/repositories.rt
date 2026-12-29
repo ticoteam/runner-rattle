@@ -1,0 +1,100 @@
+// Local repository fixtures. A repository address is display data only.
+// The only Git inputs for mutation are owned relative fixture paths.
+mod names;
+mod markers;
+pub mod burst;
+mod backlog;
+mod catalog;
+mod groups;
+mod instructions;
+mod safety;
+mod sync;
+mod manager;
+pub use manager::Manager;
+use crate::json::Json;
+use crate::process;
+use std::fs;
+pub use safety::{guard, Gate};
+pub(crate) use safety::turn_stamp;
+
+type R<T> = Result<T, String>;
+
+fn git(root: &str, args: &[&str]) -> R<String> {
+    process::git(root, args.iter().map(|s| s.to_string()).collect())
+}
+
+fn result(value: R<Json>) -> Json {
+    match value {
+        Ok(row) => row,
+        Err(error) => {
+            let mut row = Json::new();
+            row.set("error", Json::Text(error));
+            row
+        }
+    }
+}
+
+pub fn request(req: &Json) -> Json {
+    result(match req.get("op").text() {
+        "name" => names::describe(req),
+        "identity" => names::identity(req.get("fields")),
+        "marker" => {
+            let mut row = Json::new();
+            row.set("text", Json::Text(markers::compact(req.get("value"))));
+            Ok(row)
+        }
+        "groups" => groups::scan(req),
+        _ => Err("unknown repository policy".to_string()),
+    })
+}
+
+pub fn fixture() -> Json {
+    result(run_fixture())
+}
+
+pub(crate) fn doctor(config: &Json, listing: &Json) -> Json {
+    // A listing alone cannot authorize inspection of the local fixture.
+    let local = !config.get("synthetic_repository_sources").fields().is_empty()
+        && matches!(safety::exists("repository-fixture"), Ok(true));
+    let mut request = Json::op("inspect");
+    request.set("empty_index", Json::Flag(!local));
+    let rows = if matches!(listing, Json::List(_)) { listing } else { listing.get("repositories") };
+    if rows.list().len() > 256 { return Json::List(Vec::new()); }
+    request.set("repositories", rows.clone());
+    match sync::run(&request) {
+        Ok(reply) => reply.get("rows").clone(),
+        Err(_) => Json::List(Vec::new()),
+    }
+}
+
+fn run_fixture() -> R<Json> {
+    let root = fs::canonicalize(".").map_err(|_| "missing test root".to_string())?;
+    if root.parent() != Some(std::path::Path::new("/tmp"))
+        || !root.file_name().and_then(|name| name.to_str()).unwrap_or("").starts_with("runner-rattle-") {
+        return Err("expected disposable runner root".to_string());
+    }
+    let text = safety::read("repository-fixture.json")?;
+    let input = Json::parse(&text).ok_or("invalid repository fixture".to_string())?;
+    if !safety::exists("repository-fixture")? {
+        return Err("missing repository fixture".to_string());
+    }
+    match input.get("op").text() {
+        "files" => crate::bot_files::fixture(&input),
+        "shims" => safety::shims(),
+        "sync" | "inspect" => sync::run(&input),
+        "probe" | "release" => {
+            let relative = input.get("candidate").text();
+            if !relative.split('/').all(names::component) {
+                return Err("invalid candidate path".to_string());
+            }
+            let root = format!("repository-fixture/{relative}");
+            safety::outside(&root, "repository-fixture/protected")?;
+            if input.get("op").text() == "release" { safety::release_fixture(&root)?; }
+            let _held = guard(&root)?;
+            let mut row = Json::new();
+            row.set("safe", Json::Flag(true));
+            Ok(row)
+        }
+        _ => Err("unknown local repository operation".to_string()),
+    }
+}

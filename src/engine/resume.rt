@@ -1,0 +1,213 @@
+//! Pre-prompt repair runs inside the original attempt. A continuation is
+//! tied to its original thread and never enters the replacement branch.
+use super::{Worker, Json};
+use crate::turn::continuity;
+
+// Model replacement only for the supervisor's fixed disposable fixture.
+// A missing file or any alternate path disables reuse. The tuple remains
+// process-local and never enters the provider event stream.
+pub(super) fn program(config: &Json, attempt: &Json) -> Option<Json> {
+    let runtime = attempt.get("config").get("runtime").text();
+    if !config.get("keep_warm").flag() || !matches!(runtime, "claude" | "claude-code" | "claude_code") {
+        return Some(Json::Null);
+    }
+    claude_program()
+}
+
+pub(crate) fn claude_program() -> Option<Json> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = std::fs::symlink_metadata("fake").ok()?;
+    if !parent.is_dir() { return None; }
+    let file = std::fs::symlink_metadata("fake/claude.py").ok()?;
+    if !file.is_file() || file.nlink() != 1 { return None; }
+    Some(Json::Text(format!("{}:{}:{}:{}:{}:{}", parent.dev(), parent.ino(), file.dev(), file.ino(),
+        file.ctime(), file.ctime_nsec())))
+}
+
+#[derive(Default)]
+pub struct Recovery {
+    pub probed: bool,
+    pub meter: crate::providers::meter::Meter,
+    pub cache: crate::turn::cache::Cache,
+    pub prior_report: Option<Json>,
+    pub refused_login: bool,
+    pub failed_ms: Option<u64>,
+    pub before_fallback: Option<Json>,
+    pub mirror_failed: bool,
+    pub compacting: bool,
+    pub ready: bool,
+    pub restarting: bool,
+    pub progressed: bool,
+    pub retried: bool,
+    pub replacement: String,
+    pub claude_thread: String,
+    pub claude_steers: Vec<Json>,
+    detail: String,
+    deadline: u64,
+}
+
+impl Worker {
+    pub fn compact_first(&self) -> bool {
+        crate::turn::sessions::compact_first(&self.attempt) && self.attempt.get("resumed").flag() &&
+            !crate::turn::command(&self.attempt) &&
+            !self.attempt.get("continuing").flag() && self.attempt.get("continue_thread").text().is_empty() &&
+            !self.attempt.get("fallback_side").flag() && !self.interrupted &&
+            matches!(self.attempt.get("config").get("runtime").text(),
+                "" | "codex" | "claude" | "claude-code" | "claude_code" | "pi")
+    }
+
+    pub fn compact_or_begin(&mut self, now: u64) -> Result<(), String> {
+        if !self.compact_first() { return self.begin(now); }
+        self.check_gateway(now)?;
+        self.recovery.compacting = true;
+        self.recovery.deadline = now + 540000;
+        let mut req = Json::op("turn");
+        req.set("prompt", Json::string("/compact"));
+        req.set("goal", Json::Null);
+        self.handle(&req, now)
+    }
+
+    pub fn compact_timeout(&mut self, now: u64) {
+        if self.recovery.compacting && !self.interrupted && now >= self.recovery.deadline {
+            self.replace("compact_failed", "compaction timed out");
+        }
+    }
+
+    pub fn resume_prompt(&mut self, now: u64) -> Result<(), String> {
+        self.recovery.ready = false;
+        if self.exited || self.interrupted || self.completion.has("outcome") { return Ok(()); }
+        if self.completion.has("session") {
+            let mut report = self.completion.get("session").clone();
+            report.set("why", Json::string("compacted"));
+            self.completion.set("session", report);
+        }
+        self.begin(now)
+    }
+
+    pub fn refresh_after_compaction(&mut self, frame: &Json, now: u64) -> Result<(), String> {
+        if self.interrupted || self.voice.enabled() || self.recovery.compacting ||
+            self.completion.has("outcome") || !self.host.is_active() { return Ok(()); }
+        let runtime = self.attempt.get("config").get("runtime").text();
+        if runtime == "pi" && frame.get("type").text() == "compaction_end" &&
+            crate::turn::yes(frame.get("result")) {
+            self.recovery.cache.compacted = true;
+        }
+        if !matches!(runtime, "claude" | "claude-code" | "claude_code") ||
+            frame.get("type").text() != "system" || frame.get("subtype").text() != "compact_boundary" ||
+            (!frame.get("session_id").text().is_empty() && frame.get("session_id").text() != self.host.session_id()) {
+            return Ok(());
+        }
+        self.recovery.cache.compacted = true;
+        if !self.recovery.cache.restore.is_empty() && self.host.supports_steer() {
+            let mut request = Json::op("steer");
+            request.set("prompt", Json::string(&self.recovery.cache.restore));
+            request.set("uuid", Json::Text(super::id()?));
+            self.handle(&request, now)?;
+            self.recovery.cache.restored = true;
+        }
+        Ok(())
+    }
+
+    fn replace(&mut self, reason: &str, detail: &str) {
+        self.recovery.replacement = reason.to_string();
+        self.recovery.detail = continuity::report_detail(detail);
+        self.restart();
+    }
+
+    fn restart(&mut self) {
+        self.recovery.restarting = true;
+        self.recovery.compacting = false;
+        self.recovery.ready = false;
+        self.fallback = Some(self.attempt.clone());
+        // Keep lease and exit processing live until the child has been reaped.
+        self.completion.set("outcome", Json::string("failed"));
+        self.completion.set("error", Json::string("session recovery did not finish"));
+    }
+
+    pub fn replacement_notice(&mut self, now: u64) -> Result<(), String> {
+        if self.recovery.replacement.is_empty() { return Ok(()); }
+        // A missing side thread starts with the full fallback handoff.
+        // Its replacement never changes the task's primary session.
+        if self.attempt.get("fallback_side").flag() && self.recovery.replacement == "not_found" {
+            return Ok(());
+        }
+        let why = &self.recovery.replacement;
+        let detail = &self.recovery.detail;
+        if self.completion.has("session") {
+            let mut report = self.completion.get("session").clone();
+            report.set("why", Json::string(why));
+            if !detail.is_empty() { report.set("detail", Json::string(detail)); }
+            self.completion.set("session", report);
+        }
+        let why_text = if why == "compact_failed" { "compacted" } else { "resumed" };
+        let mut message = format!("The previous session could not be {why_text}");
+        if !detail.is_empty() { message.push_str(" ("); message.push_str(detail); message.push(')'); }
+        message.push_str(". Starting a new session.");
+        let notice = continuity::replacement_prompt(&self.attempt, why);
+        self.attempt.set("session_notice", Json::Text(notice));
+        let mut diagnostic = Json::new();
+        diagnostic.set("text", Json::Text(message));
+        if !self.outbox.append_batch(&[("diagnostic".to_string(), diagnostic)], now * 1000) {
+            return Err("session diagnostic unavailable".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn repair(&mut self, failure: &Json) -> bool {
+        if self.interrupted || self.tools_ran || self.recovery.progressed ||
+            self.recovery.restarting || !self.attempt.get("resumed").flag() { return false; }
+        let msg = failure.get("error").text();
+        let resume = self.host.resume_rpc() && !failure.get("process_exit").flag();
+        let lower = msg.to_lowercase();
+        let reason = if resume && lower.contains("does not exist") { "not_found" }
+            else { continuity::refusal(msg) };
+        if !reason.is_empty() || resume {
+            if self.attempt.get("continuing").flag() || !self.attempt.get("continue_thread").text().is_empty() {
+                self.completion.set("outcome", Json::string("interrupted"));
+                self.completion.set("error", Json::string("required continuation could not be resumed"));
+                return true;
+            }
+        }
+        if failure.get("mismatch").flag() || failure.get("limit").flag() || failure.get("auth_rejected").flag() ||
+            failure.get("class").text() == "permission_error" || lower.contains("managed requirement") ||
+            lower.contains("unauthorized") || lower.contains("authentication") { return false; }
+        // The ACP host can replace an unavailable conversation before
+        // session/prompt. A later error must never run that prompt twice.
+        if matches!(self.attempt.get("config").get("runtime").text(), "antigravity" | "agy") &&
+            !self.host.prestart() { return false; }
+        // A provider rejecting the transcript after the prompt ends this
+        // attempt. Its successor will receive the handoff and a new thread.
+        if !resume && reason == "resume_failed" { return false; }
+        if !resume && reason == "not_found" && !matches!(self.attempt.get("config").get("runtime").text(),
+            "claude" | "claude-code" | "claude_code" | "antigravity") { return false; }
+        if reason == "not_found" {
+            if matches!(self.attempt.get("config").get("runtime").text(), "claude" | "claude-code" | "claude_code") {
+                if !failure.get("missing_session").flag() || self.host.session_id().is_empty() { return false; }
+                self.recovery.claude_thread = self.host.session_id().to_string();
+                self.recovery.claude_steers = self.host.missing_prompts();
+            }
+            self.replace("not_found", "");
+        } else if resume || !reason.is_empty() {
+            // Report only fixed labels. Raw provider errors can contain private data.
+            if !self.recovery.retried && resume {
+                self.recovery.retried = true;
+                self.restart();
+            } else {
+                let detail = if lower.contains("app server busy") { "app server busy" }
+                    else { "the provider refused its transcript" };
+                self.replace("resume_failed", detail);
+            }
+        } else if self.recovery.compacting {
+            self.replace("compact_failed", if lower.contains("context too large") {
+                "context too large"
+            } else { "the provider could not compact the session" });
+        } else { return false; }
+        true
+    }
+
+    pub fn refused_transcript(&self, event: &Json) -> bool {
+        self.attempt.get("resumed").flag() && !self.interrupted && !self.tools_ran &&
+            !self.capacity.message && !self.host.resume_rpc() &&
+            continuity::refusal(event.get("error").text()) == "resume_failed"
+    }
+}

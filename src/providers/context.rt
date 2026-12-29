@@ -1,0 +1,36 @@
+//! Only app servers that retain additionalContext across compaction get a
+//! split prompt. Each entry fits the 1,000-token UTF-8 byte approximation.
+use super::*;
+
+pub fn retained(agent: &str) -> bool {
+    let Some((_, raw)) = agent.split_once('/') else { return false };
+    let mut fields = raw.split_whitespace().next().unwrap_or("").split(['.', '-']);
+    let Some(major) = fields.next().and_then(|v| v.parse::<u64>().ok()) else { return false };
+    let Some(minor) = fields.next().and_then(|v| v.parse::<u64>().ok()) else { return false };
+    major > 0 || minor >= 171
+}
+
+pub fn entries(instructions: &str) -> Json {
+    let mut sections = Vec::new();
+    let mut pending = instructions;
+    while !pending.is_empty() {
+        let mut size = pending.len().min(4000);
+        if size < pending.len() {
+            while !pending.is_char_boundary(size) { size -= 1; }
+            let sample = &pending[..size];
+            if let Some(i) = sample.rfind("\n\n") { size = i + 2; }
+            else if let Some(i) = sample.rfind('\n') { size = i + 1; }
+        }
+        sections.push(&pending[..size]);
+        pending = &pending[size..];
+    }
+    let digits = sections.len().to_string().len().max(2);
+    let mut result = Json::new();
+    for (index, body) in sections.iter().enumerate() {
+        let serial = (index + 1).to_string();
+        let zeros = "0".repeat(digits.saturating_sub(serial.len()));
+        result.set(&format!("tico_instructions_{zeros}{serial}"),
+            obj(vec![("kind", s("application")), ("value", s(body))]));
+    }
+    result
+}

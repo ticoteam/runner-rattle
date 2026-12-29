@@ -1,0 +1,624 @@
+//! Claude stream-json. One provider session can span several processes.
+//! Non-kept processes settle on EOF so late task notifications are included.
+use super::*;
+mod wait;
+pub(super) use wait::{Wait, transfer_ready};
+
+fn send_user(out: &mut Vec<Json>, uuid: &str, text: &str, steer: bool) {
+    let content = obj(vec![("role", s("user")), ("content", input(text))]);
+    let mut frame = obj(vec![("type", s("user")), ("uuid", s(uuid)), ("message", content)]);
+    if steer { frame.set("priority", s("next")); }
+    send(out, frame);
+}
+
+fn id(h: &mut Host, req: &Json) -> String {
+    let uuid = req.get("uuid").text();
+    if !uuid.is_empty() { return uuid.to_string(); }
+    // A resumed session can see prompts from an earlier host whose counter
+    // started at the same value. Prefer a fresh id across process restarts.
+    if let Ok(fresh) = crate::engine::id() { return fresh; }
+    h.next_control += 1;
+    format!("00000000-0000-4000-8000-{:012x}", h.next_control & 0xffffffffffff)
+}
+
+fn args(h: &Host) -> Vec<Json> {
+    let mut args = vec![s("-p"), s("--input-format"), s("stream-json"), s("--replay-user-messages"),
+        s("--output-format"), s("stream-json"), s("--verbose"), s("--include-partial-messages"),
+        s("--setting-sources"), s("project,local")];
+    let managed = h.config.get("synthetic_managed_mcp").flag();
+    if !managed { args.push(s("--strict-mcp-config")); }
+    args.push(s("--permission-mode")); args.push(s(version::permission(&h.config)));
+    args.push(s("--disallowedTools")); args.push(s("AskUserQuestion"));
+    let servers = mcp::settings(h);
+    if !h.config.get("skills_dir").text().is_empty() {
+        args.push(s("--add-dir"));
+        args.push(h.config.get("skills_dir").clone());
+    }
+    if !managed && !servers.fields().is_empty() {
+        args.push(s("--mcp-config"));
+        args.push(s(&obj(vec![("mcpServers", servers)]).stringify()));
+    }
+    version::options(h, &mut args);
+    if !h.session.is_empty() {
+        if let Some(at) = transcript::resume(h) {
+            args.push(s("--resume-session-at")); args.push(Json::Text(at));
+        }
+        args.push(s("--resume")); args.push(s(&h.session));
+    } else {
+        let fork = h.config.get("fork_from").text();
+        if !fork.is_empty() {
+            args.push(s("--resume")); args.push(s(fork)); args.push(s("--fork-session"));
+        }
+        if !h.thread.is_empty() { args.push(s("--session-id")); args.push(s(&h.thread)); }
+    }
+    args
+}
+
+// These synthetic labels are already restricted to simple file names.
+// Just inspect the projected name, never read a file or the machine's env.
+pub(super) fn scoped(h: &Host) -> Option<&'static str> {
+    let env = h.config.get("fixture_env");
+    if env.has("TICO_FIXTURE_EXIT_PORT") && env.has("TICO_FIXTURE_EXIT_LABEL") {
+        return Some("model_exit");
+    }
+    if env.fields().iter().any(|(key, value)| key.starts_with("TICO_FIXTURE_") &&
+        value.text().starts_with("tico-credential-")) {
+        return Some("credential_file");
+    }
+    None
+}
+
+fn warm_miss(h: &Host) -> &'static str {
+    if !h.config.get("supervised").flag() { return "not_reused"; }
+    if !h.config.get("keep").flag() { return "no_keeper"; }
+    if h.session.is_empty() { return "new_session"; }
+    scoped(h).unwrap_or("none_kept")
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    goal_log::begin(h);
+    h.claude_held = None;
+    h.claude_limit_at = None;
+    h.children = Json::new();
+    wait::reset(h);
+    let warm = h.running;
+    if !warm {
+        h.emitted.clear();
+        // A new process may have restored a different transcript balance.
+        // An earlier process's last result is not a saved cost-state receipt.
+        if h.turns > 1 { h.cost_state = Json::Null; }
+        transcript::restore_cost(h);
+        version::environment(h);
+        let argv = args(h);
+        h.start(out, argv);
+    }
+    let uuid = id(h, req);
+    h.echo.begin(&uuid);
+    // Spawn and prompt actions reach the supervisor after this snapshot.
+    h.echo.transcript_bytes = transcript::bytes(h);
+    match h.goal.get("action").text() {
+        "" | "continue" => send_user(out, &uuid, &h.prompt, false),
+        "pause" | "clear" => send_user(out, &uuid, "/goal clear", false),
+        action => {
+            let line = format!("/goal {}", h.goal.get("objective").text());
+            send_user(out, &uuid, &line, false);
+            if action == "task" {
+                let second = id(h, &Json::Null);
+                h.echo.sent(&second);
+                send_user(out, &second, &h.prompt, false);
+            }
+        }
+    }
+    let pending = h.config.get("_restore_prompts").clone();
+    h.config.remove("_restore_prompts");
+    for request in pending.list() {
+        h.echo.sent(request.get("uuid").text());
+        send_user(out, request.get("uuid").text(), request.get("prompt").text(), true);
+    }
+    let mut active = status("active");
+    active.set("tool_events", Json::Flag(true));
+    active.set("warm", Json::Flag(warm));
+    if !warm { active.set("warm_miss", s(warm_miss(h))); }
+    emit(out, active);
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    let uuid = id(h, req);
+    if req.get("op").text() == "steer" {
+        let mut foreground = Vec::new();
+        for (key, tool) in h.tools.fields() {
+            if matches!(tool.get("tool").text(), "Agent" | "Task") &&
+                null(tool.get("parent_id")) && !tool.get("background").flag() {
+                foreground.push(key.clone());
+            }
+        }
+        foreground.sort();
+        for key in foreground {
+            let request = obj(vec![("subtype", s("background_tasks")), ("tool_use_id", s(&key))]);
+            let request_id = id(h, &Json::Null);
+            send(out, obj(vec![("type", s("control_request")), ("request_id", s(&request_id)), ("request", request)]));
+        }
+        h.echo.sent(&uuid);
+        wait::resumed(h);
+        send_user(out, &uuid, req.get("prompt").text(), true);
+        if !h.session.is_empty() && h.config.get("supervised").flag() {
+            h.steer_ids.set(&uuid, obj(vec![("uuid", s(&uuid)), ("prompt", req.get("prompt").clone())]));
+        }
+        return;
+    }
+    let request = if h.interrupted {
+        h.echo.stop_id = uuid.clone();
+        h.claude_limit_at = None;
+        obj(vec![("subtype", s("interrupt")), ("cancel_queued", Json::Flag(true))])
+    } else {
+        obj(vec![("subtype", s("background_tasks")), ("tool_use_id", req.get("tool_use_id").clone())])
+    };
+    send(out, obj(vec![("type", s("control_request")), ("request_id", s(&uuid)), ("request", request)]));
+}
+
+fn stream(h: &mut Host, out: &mut Vec<Json>, parent: &str, event: &Json) {
+    if parent.is_empty() {
+        working(h);
+        h.progress.stream(out, event, h.elapsed_ms);
+    }
+    match event.get("type").text() {
+        "message_start" => usage::record(h, parent, event.get("message")),
+        "message_delta" => usage::record(h, parent, event),
+        "content_block_start" if progress::early(event.get("content_block")) =>
+            tool_started(h, out, parent, event.get("content_block"), true),
+        "content_block_stop" if parent.is_empty() && h.config.get("voice").flag() => emit(out, item("voice_boundary")),
+        "content_block_delta" if parent.is_empty() => {
+            let change = event.get("delta");
+            if change.get("type").text() == "text_delta" { delta(out, "text", change.get("text").text()); }
+        }
+        _ => {}
+    }
+}
+
+fn tool_started(h: &mut Host, out: &mut Vec<Json>, parent: &str, block: &Json, early: bool) {
+    let id = block.get("id").text();
+    let name = block.get("name").text();
+    let prior = h.tools.get(id);
+    if id.is_empty() || (h.tools.has(id) && (early || !prior.get("_partial").flag())) { return; }
+    let input = block.get("input");
+    let mut event = obj(vec![("kind", s("tool")), ("status", s("started")), ("tool", s(name)),
+        ("item_id", s(id)), ("parent_id", nullable(parent))]);
+    if input.get("run_in_background").flag() || name == "Monitor" || prior.get("background").flag() {
+        event.set("background", Json::Flag(true));
+    }
+    let summary = if early { String::new() } else { progress::summary(name, input) };
+    if name == "Bash" {
+        let command = input.get("command").text();
+        shell_labels(&mut event, command);
+    } else if name == "Agent" || name == "Task" {
+        event.set("subagent", obj(vec![("id", s(id)), ("parent_id", nullable(parent)),
+            ("type", input.get("subagent_type").clone()), ("model", input.get("model").clone()), ("status", s("started"))]));
+    } else if name == "Skill" && crate::turn::skills::name_ok(input.get("skill").text()) {
+        event.set("skill", input.get("skill").clone());
+    }
+    event.set("summary", s(&summary));
+    if !prior.get("_partial").flag() || !summary.is_empty() || input.get("run_in_background").flag() {
+        emit(out, event.clone());
+    }
+    if early { event.set("_partial", Json::Flag(true)); }
+    if matches!(name, "Bash" | "Monitor") {
+        let target = wait::ci_watch(input.get("command").text());
+        if !null(&target) { event.set("_ci_watch", target); }
+    }
+    event.remove("summary");
+    event.remove("skill");
+    event.remove("outside_actions");
+    event.remove("reads_only");
+    h.tools.set(id, event);
+}
+
+fn tool_finished(h: &mut Host, out: &mut Vec<Json>, id: &str, state: &str, counts: &Json) {
+    let mut event = h.tools.get(id).clone();
+    if null(&event) || !h.first(format!("finished:{}", id)) { return; }
+    event.remove("_partial");
+    event.remove("_ci_watch");
+    event.set("status", s(state));
+    if !null(event.get("subagent")) {
+        let mut agent = event.get("subagent").clone();
+        agent.set("status", s(state));
+        for key in ["tool_uses", "duration_ms"] {
+            if !null(counts.get(key)) { agent.set(key, counts.get(key).clone()); }
+        }
+        event.set("subagent", agent);
+    }
+    h.tools.set(id, Json::Null);
+    emit(out, event);
+}
+
+fn moved(h: &mut Host, out: &mut Vec<Json>, id: &str) {
+    let mut event = h.tools.get(id).clone();
+    if null(&event) || event.get("background").flag() { return; }
+    event.set("background", Json::Flag(true));
+    h.tools.set(id, event.clone());
+    event.remove("_partial");
+    event.remove("_ci_watch");
+    event.remove("subagent");
+    event.set("status", s("backgrounded"));
+    emit(out, event);
+}
+
+fn system(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let id = f.get("tool_use_id").text();
+    let task = f.get("task_id").text();
+    match f.get("subtype").text() {
+        "init" => {
+            h.echo.flight_phase = Some("claude_init");
+            let session = f.get("session_id").text();
+            // Each init is observable, even a repeat. A later id cannot
+            // replace the first confirmed one on the same process.
+            if session.trim().is_empty() || (h.confirmed && session != h.session.as_str()) { return; }
+            h.session = session.to_string();
+            h.confirmed = true;
+            h.accepted_turn = true;
+            emit(out, obj(vec![("kind", s("thread_confirmed")), ("session_id", s(&h.session))]));
+        }
+        "task_started" => {
+            if !task.is_empty() && !id.is_empty() { h.children.set(task, s(id)); }
+            wait::started(h, task, id);
+            if f.get("is_backgrounded").flag() { moved(h, out, id); }
+        }
+        "task_updated" if f.get("patch").get("is_backgrounded").flag() => {
+            let key = h.children.get(task).text().to_string();
+            moved(h, out, &key);
+        }
+        "background_tasks_changed" => {
+            h.claude_held = Some(f.get("tasks").list().iter().any(|item|
+                !item.get("ambient").flag() && !item.get("awaited").flag()));
+            wait::listed(h, f.get("tasks").list());
+            release(h, out);
+        }
+        "task_notification" => {
+            let state = match f.get("status").text() {
+                "completed" => "completed",
+                "failed" | "error" => "failed",
+                _ => "interrupted",
+            };
+            let key = if id.is_empty() { h.children.get(task).text().to_string() } else { id.to_string() };
+            tool_finished(h, out, &key, state, f.get("usage"));
+            release(h, out);
+        }
+        _ => {}
+    }
+}
+
+fn assistant(h: &mut Host, out: &mut Vec<Json>, parent: &str, frame: &Json) {
+    let msg = frame.get("message");
+    let error = frame.get("error").text();
+    if parent.is_empty() { h.progress.assistant(out, msg); }
+    if parent.is_empty() { h.accepted_turn = true; }
+    if parent.is_empty() && error == "authentication_failed" { h.first("sign_in_failed".to_string()); }
+    if parent.is_empty() && h.config.get("voice").flag() && !msg.get("model").text().is_empty() {
+        emit(out, obj(vec![("kind", s("voice_model")), ("model", msg.get("model").clone())]));
+    }
+    usage::record(h, parent, msg);
+    let id = msg.get("id").text();
+    for block in msg.get("content").list() {
+        if block.get("type").text() == "tool_use" { tool_started(h, out, parent, block, false); }
+    }
+    if !parent.is_empty() { return; }
+    let blocks = msg.get("content").list();
+    let call = blocks.iter().rposition(|b| b.get("type").text() == "tool_use");
+    let trailing = &blocks[call.map(|i| i + 1).unwrap_or(0)..];
+    let progress = call.is_some() && !trailing.iter().any(|b| b.get("type").text() == "text");
+    let mut text = String::new();
+    for block in if progress { blocks } else { trailing } {
+        if block.get("type").text() == "text" { text.push_str(block.get("text").text()); }
+    }
+    if error == "rate_limit" || frame.get("api_error").text() == "usage_limit_reached" {
+        rate(h, out, frame.get("api_error_params").get("rate_limit_info"));
+    }
+    if matches!(error, "rate_limit" | "billing_error") ||
+        ((!error.is_empty() || msg.get("model").text() == "<synthetic>") && limit(&text)) {
+        block_turn(h, text.trim());
+    } else {
+        working(h);
+        if !error.is_empty() { h.error = text.clone(); }
+    }
+    if !text.is_empty() && h.first(format!("message:{}:{}", id, text)) {
+        let mut event = message(&text, false);
+        event.set("item_id", nullable(id));
+        if progress { event.set("progress", Json::Flag(true)); }
+        emit(out, event);
+    }
+}
+
+// A refusal may be followed by extra paid work or by the provider's own
+// error result. Give it the full settling interval before stopping stdin.
+fn block_turn(h: &mut Host, text: &str) {
+    h.first("quota_refused".to_string());
+    if h.claude_limit_at.is_none() || !text.is_empty() {
+        h.claude_limit_at = Some(h.elapsed_ms);
+    }
+    if !text.is_empty() { h.error = text.to_string(); }
+    else if h.error.is_empty() { h.error = "Claude usage limit reached".to_string(); }
+}
+
+fn working(h: &mut Host) {
+    if h.claude_limit_at.take().is_some() {
+        h.error.clear();
+        h.seen.retain(|v| v.as_str() != "quota_refused");
+    }
+}
+
+// EOF on the output pipe and process exit are distinct. Only exit ends
+// this turn. Keep waiting for final status so a missing session can be
+// recovered and an already successful response survives the stop.
+#[derive(Clone, Copy)]
+pub(super) enum Closed {
+    Waiting(u64),
+    Terminating(u64),
+    Killed,
+}
+
+pub(super) fn eof(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.running || h.claude_eof.is_some() { return; }
+    h.stop(out, false);
+    h.claude_eof = Some(Closed::Waiting(h.elapsed_ms.saturating_add(5000)));
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if let Some(state) = h.claude_eof {
+        let signal = match state {
+            Closed::Waiting(at) if h.elapsed_ms >= at => {
+                h.claude_eof = Some(Closed::Terminating(h.elapsed_ms.saturating_add(10000)));
+                "TERM"
+            }
+            Closed::Terminating(at) if h.elapsed_ms >= at => {
+                h.claude_eof = Some(Closed::Killed);
+                "KILL"
+            }
+            _ => return,
+        };
+        out.push(obj(vec![("op", s("signal")), ("signal", s(signal))]));
+        return;
+    }
+    echo::tick(h, out);
+    if !h.active || h.interrupted || h.closing { return; }
+    if let Some(started) = h.claude_limit_at {
+        if started == 0 {
+            h.claude_limit_at = Some(h.elapsed_ms);
+        } else if h.elapsed_ms.saturating_sub(started) >= 20000 {
+            h.stop(out, true);
+            exited(h, out, None);
+            return;
+        }
+    }
+    wait::tick(h, out);
+}
+
+#[test]
+fn closed_output_waits_for_exit_and_escalates_once() {
+    let mut h = Host::new();
+    h.provider = "claude".to_string();
+    h.running = true;
+    h.active = true;
+    let mut eof = Json::op("eof");
+    eof.set("elapsed_ms", n(100));
+    assert_eq!(dispatch(&mut h, &eof)[0].get("op").text(), "close");
+    assert!(!h.supports_steer());
+    assert!(super::tick(&mut h, 5099).is_empty());
+    assert!(dispatch(&mut h, &eof).is_empty());
+    assert_eq!(super::tick(&mut h, 5100)[0].get("signal").text(), "TERM");
+    assert!(super::tick(&mut h, 15099).is_empty());
+    assert_eq!(super::tick(&mut h, 15100)[0].get("signal").text(), "KILL");
+    assert!(super::tick(&mut h, 30000).is_empty());
+    let mut exit = Json::op("exit");
+    exit.set("code", Json::Num("-9".to_string()));
+    assert!(dispatch(&mut h, &exit).iter().any(|row| row.get("frame").get("process_exit").flag()));
+    assert!(h.claude_eof.is_none());
+}
+
+fn rate(h: &mut Host, out: &mut Vec<Json>, info: &Json) {
+    if !matches!(info, Json::Object(_)) { return; }
+    let overage = info.get("isUsingOverage").flag() || info.get("overageInUse").flag() ||
+        matches!(info.get("overageStatus").text(), "allowed" | "allowed_warning");
+    if info.get("status").text() == "rejected" && !overage { block_turn(h, ""); }
+    for event in rate_windows(info) {
+        if h.first(event.stringify()) { emit(out, event); }
+    }
+}
+
+pub(super) fn rate_windows(info: &Json) -> Vec<Json> {
+    let mut events = Vec::new();
+    let main = info.get("rateLimitType").text();
+    let windows = info.get("unifiedWindows");
+    let mut covered = false;
+    for (name, window) in windows.fields() {
+        if !matches!(window, Json::Object(_)) { continue; }
+        let minutes = match name.as_str() { "five_hour" => 300, "seven_day" => 10080, _ => continue };
+        let own = name == main;
+        covered |= own;
+        let mut percent = usage::percent(window.get("utilization"));
+        if own && null(&percent) { percent = usage::percent(info.get("utilization")); }
+        let reset = if own && null(window.get("resetsAt")) { info } else { window };
+        let state = if matches!(window.get("status"), Json::Text(_)) { window.get("status").clone() }
+            else if own { info.get("status").clone() } else { Json::Null };
+        let event = obj(vec![("kind", s("rate_limits")), ("window_minutes", n(minutes)),
+            ("used_percent", percent), ("resets_at", usage::date(reset.get("resetsAt"))), ("status", state)]);
+        events.push(event);
+    }
+    if !covered {
+        let minutes = match main { "five_hour" => n(300), "seven_day" => n(10080), _ => Json::Null };
+        let model = main == "seven_day_overage_included";
+        let percent = if model || !null(&minutes) { usage::percent(info.get("utilization")) } else { Json::Null };
+        let mut event = obj(vec![("kind", s("rate_limits")), ("window_minutes", minutes),
+            ("used_percent", percent), ("resets_at", usage::date(info.get("resetsAt"))),
+            ("status", info.get("status").clone())]);
+        if model { event.set("scope", s("model")); }
+        events.push(event);
+    }
+    events
+}
+
+fn background_running(h: &Host) -> bool {
+    if let Some(held) = h.claude_held { return held; }
+    h.tools.fields().iter().any(|(_, tool)| tool.get("background").flag())
+}
+
+fn result(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    h.echo.flight_phase = Some("claude_result");
+    h.echo.result(h.elapsed_ms, f.get("is_error").flag());
+    if !f.get("is_error").flag() { working(h); }
+    h.claude_limit_at = None;
+    if f.get("is_error").flag() {
+        h.error = f.get("result").text().to_string();
+        if h.error.trim().is_empty() {
+            if let Some(detail) = f.get("errors").list().first() { h.error = detail.text().to_string(); }
+        }
+        if h.error.trim().is_empty() { h.error = f.get("subtype").text().to_string(); }
+        if h.error.trim().is_empty() { h.error = "Claude stopped without a result".to_string(); }
+    } else { h.answer = f.get("result").text().to_string(); }
+    if !h.error.starts_with("No conversation found with session ID") { h.accepted_turn = true; }
+    let mut marker = f.clone();
+    marker.set("meter_boundary", n(h.requests.len() as u64));
+    h.pending.push(marker);
+    release(h, out);
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(last) = h.pending.last() else { return };
+    if h.interrupted || last.get("is_error").flag() { h.stop(out, false); return; }
+    if !h.echo.answered() || background_running(h) || last.get("queued_turn_count").number() > 0 || h.closing { return; }
+    if ((h.config.get("keep").flag() && scoped(h).is_none()) ||
+        (h.prompt == "/compact" && h.config.get("compact_first").flag())) &&
+        !h.interrupted && h.error.is_empty() {
+        exited(h, out, None);
+    } else { h.stop(out, false); }
+}
+
+// Match the two startup conditions in runner-rs/src/hosts/claude.rs
+// and runner-rs/src/reap.rs (c4cf6bd113). Never quote a path or stderr.
+pub(super) fn startup_failure(code: &Json, stderr: &str) -> Option<&'static str> {
+    if stderr.contains("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons") {
+        return Some("Claude Code cannot run a bypass permission turn as root. Run the Tico runner as a user other than root.");
+    }
+    if code.number() == 2 {
+        for line in stderr.lines() {
+            if line.starts_with("tico-runner --reap: could not open status file ") {
+                if line.contains("Disk quota exceeded") {
+                    return Some("Could not open the process status file. Disk quota exceeded.");
+                }
+                return Some("Could not open the process status file.");
+            }
+        }
+    }
+    None
+}
+
+pub fn exited(h: &mut Host, out: &mut Vec<Json>, failed_exit: Option<&Json>) {
+    h.goal_log.poll(h.elapsed_ms, true, out);
+    usage::settle(h, out);
+    if h.interrupted { complete(h, out); return; }
+    if let (Some(code), Some(last)) = (failed_exit, h.pending.last()) {
+        // A non-kept turn also needs a clean exit. Prefer the provider's
+        // description to any startup warning that was printed on stderr.
+        let details: Vec<&str> = last.get("errors").list().iter().map(|e| e.text())
+            .filter(|e| !e.is_empty()).collect();
+        if !details.is_empty() { h.error = details.join("; "); }
+        if h.error.is_empty() { h.error = last.get("result").text().to_string(); }
+        if h.error.is_empty() { h.error = last.get("subtype").text().to_string(); }
+        if h.error.is_empty() { h.error = crate::flight::diagnostics::reason(code); }
+    } else if failed_exit.is_none() && h.error.is_empty() && !h.pending.is_empty() && h.echo.unread() {
+        h.error = "Claude exited before reading a follow-up message. It was not applied".to_string();
+    }
+    if !h.error.is_empty() {
+        let mut event = failure(&h.error);
+        event.set("auth_retry", Json::Flag(false));
+        failure::claude(h, &mut event);
+        if failed_exit.is_some() && !h.pending.is_empty() && h.error.starts_with("No conversation found with session ID") {
+            event.set("missing_session", Json::Flag(true));
+        }
+        if let Some(code) = failed_exit {
+            if matches!(code, Json::Num(value) if value.starts_with('-')) {
+                event.set("exit_code", code.clone());
+                event.set("process_exit", Json::Flag(true));
+            }
+        }
+        finish(h, out, event);
+    } else if let Some(last) = h.pending.last() {
+        h.steer_ids = Json::new();
+        if !h.answer.is_empty() { emit(out, message(&h.answer, true)); }
+        let event = obj(vec![("kind", s("turn_completed")), ("status", s("completed")),
+            ("stop_reason", last.get("stop_reason").clone())]);
+        finish(h, out, event);
+    }
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    if let Some(event) = crate::turn::goals::claude(f) {
+        emit(out, event);
+        return;
+    }
+    let parent = f.get("parent_tool_use_id").text();
+    let msg = f.get("message");
+    match f.get("type").text() {
+        "system" => system(h, out, f),
+        "stream_event" => stream(h, out, parent, f.get("event")),
+        "assistant" => assistant(h, out, parent, f),
+        "user" => {
+            let launched = f.get("tool_use_result").get("status").text() == "async_launched" &&
+                msg.get("content").list().iter().filter(|item| item.get("type").text() == "tool_result").count() == 1;
+            for block in msg.get("content").list() {
+                let id = block.get("tool_use_id").text();
+                if block.get("type").text() != "tool_result" { continue; }
+                if launched && !block.get("is_error").flag() { moved(h, out, id); }
+                else if !h.tools.get(id).get("background").flag() || block.get("is_error").flag() {
+                    let state = if block.get("is_error").flag() { "failed" } else { "completed" };
+                    tool_finished(h, out, id, state, &Json::Null);
+                }
+            }
+        }
+        "rate_limit_event" => rate(h, out, f.get("rate_limit_info")),
+        "control_response" if h.interrupted && !h.echo.stop_id.is_empty() &&
+            f.get("response").get("request_id").text() == h.echo.stop_id.as_str() => h.stop(out, false),
+        "result" => result(h, out, f),
+        _ => {}
+    }
+    wait::observe(h, f);
+}
+
+#[test]
+fn cold_uses_the_first_applicable_keeper_reason() {
+    let mut h = Host::new();
+    h.config = Json::new();
+    assert_eq!(warm_miss(&h), "not_reused");
+    h.config.set("supervised", Json::Flag(true));
+    assert_eq!(warm_miss(&h), "no_keeper");
+    h.config.set("keep", Json::Flag(true));
+    assert_eq!(warm_miss(&h), "new_session");
+    h.session = "saved".to_string();
+    assert_eq!(warm_miss(&h), "none_kept");
+    let mut env = tag("TICO_FIXTURE_EXAMPLE_FILE", "other-tico-credential-fixture");
+    h.config.set("fixture_env", env.clone());
+    assert_eq!(warm_miss(&h), "none_kept");
+    env.set("TICO_FIXTURE_ANY", s("tico-credential-sample"));
+    h.config.set("fixture_env", env.clone());
+    assert_eq!(warm_miss(&h), "credential_file");
+    env.set("TICO_FIXTURE_EXIT_PORT", s("1234"));
+    env.set("TICO_FIXTURE_EXIT_LABEL", s("sample"));
+    h.config.set("fixture_env", env);
+    assert_eq!(warm_miss(&h), "model_exit");
+}
+
+#[test]
+fn quota_suspends_new_steers_until_work_resumes() {
+    let mut h = Host::new();
+    h.provider = "claude".to_string();
+    h.active = true;
+    h.running = true;
+    h.config = Json::new();
+    let mut out = Vec::new();
+    assert!(h.supports_steer());
+    rate(&mut h, &mut out, &tag("status", "rejected"));
+    assert!(!h.supports_steer());
+    stream(&mut h, &mut out, "agent", &tag("type", "message_start"));
+    assert!(!h.supports_steer());
+    stream(&mut h, &mut out, "", &tag("type", "message_start"));
+    assert!(h.supports_steer());
+    assert!(h.error.is_empty());
+}

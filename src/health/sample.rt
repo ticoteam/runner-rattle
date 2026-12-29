@@ -1,0 +1,211 @@
+//! Linux USER_HZ=100 and 4096-byte pages for the x86-64 synthetic workload.
+use super::{Json, decimal, finite, label};
+mod mac;
+
+struct Process {
+    pid: u64, born: u64, cpu: u64, rss: u64, name: String,
+}
+
+fn parse_stat(line: &str) -> Option<Process> {
+    let (pid, tail) = line.split_once('(')?;
+    let (comm, data) = tail.rsplit_once(')')?;
+    let fields: Vec<&str> = data.split_whitespace().collect();
+    let n = |i: usize| fields.get(i)?.parse::<u64>().ok();
+    n(1)?;
+    Some(Process {
+        pid: pid.trim().parse::<u64>().ok()?, born: n(19)?,
+        cpu: n(11)?.checked_add(n(12)?)?.checked_mul(10)?,
+        rss: n(21)?.checked_mul(4096)?, name: label(comm, true),
+    })
+}
+
+fn aggregate(line: &str) -> Option<(u64, u64)> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "cpu" { return None; }
+    let mut total = 0u64;
+    let mut active = 0u64;
+    let mut len = 0;
+    for (field, word) in words.take(8).enumerate() {
+        let value = word.parse::<u64>().ok()?;
+        total = total.checked_add(value)?;
+        if field != 3 && field != 4 { active = active.checked_add(value)?; }
+        len += 1;
+    }
+    if len < 4 { None } else { Some((active, total)) }
+}
+
+fn memory(raw: &str, name: &str) -> Option<u64> {
+    for row in raw.lines() {
+        let Some((key, rest)) = row.split_once(':') else { continue };
+        if key == name { return rest.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024); }
+    }
+    None
+}
+
+struct Group {
+    name: String, percent: f64, bytes: u64, count: u64,
+}
+
+fn process_rates(current: &[Process], last: &[Process], elapsed: f64, cores: f64) -> (Json, f64) {
+    let mut names: Vec<Group> = Vec::new();
+    let mut total = 0.0;
+    for p in current {
+        let before = last.iter().find(|v| v.pid == p.pid && v.born == p.born).map(|v| v.cpu).unwrap_or(0);
+        let pct = (p.cpu.saturating_sub(before) as f64 * 100.0 / elapsed).min(cores * 100.0);
+        total += pct;
+        if p.name.is_empty() { continue; }
+        if let Some(row) = names.iter_mut().find(|g| g.name == p.name) {
+            row.percent += pct;
+            row.bytes = row.bytes.saturating_add(p.rss);
+            row.count += 1;
+        } else {
+            names.push(Group { name: p.name.clone(), percent: pct, bytes: p.rss, count: 1 });
+        }
+    }
+    let mut ranked: Vec<&Group> = names.iter().collect();
+    ranked.sort_by(|a,b| b.percent.total_cmp(&a.percent).then(a.name.cmp(&b.name)));
+    let mut chosen: Vec<&Group> = ranked.iter().copied().take(8).filter(|p| p.percent >= 1.0).collect();
+    ranked.sort_by(|a,b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+    for p in ranked.into_iter().take(4) {
+        if !chosen.iter().any(|other| other.name == p.name) { chosen.push(p); }
+    }
+    let mut rows = Vec::new();
+    for p in chosen {
+        let mut data = Json::new();
+        data.set("name", Json::string(&p.name));
+        data.set("cpu", decimal(p.percent));
+        data.set("mem", Json::uint(p.bytes));
+        data.set("count", Json::uint(p.count));
+        rows.push(data);
+    }
+    (Json::List(rows), total / cores)
+}
+
+pub(super) fn pressure(value: &Json, io: bool) -> Option<f64> {
+    let kind = if io { "full " } else { "some " };
+    let window = if io { "avg300=" } else { "avg10=" };
+    let line = value.text().lines().find(|s| s.starts_with(kind))?;
+    let val = line.split_whitespace().find_map(|s| s.strip_prefix(window))?;
+    finite(val).filter(|v| (0.0..=100.0).contains(v))
+}
+
+fn swap(row: &mut Json, input: &Json) {
+    let (size, used) = match mac::memory(input) {
+        Some(m) => (m.swap_total, m.swap_used),
+        None => {
+            let values = input.get("meminfo").text();
+            let size = memory(values, "SwapTotal").unwrap_or(0);
+            (size, size.saturating_sub(memory(values, "SwapFree").unwrap_or(size)))
+        }
+    };
+    if size == 0 { return; }
+    row.set("load_swap_total", Json::uint(size));
+    row.set("load_swap_used", Json::uint(used));
+    if input.get("platform").text() != "macos" {
+        row.set("swap_total", Json::uint(size));
+        row.set("swap_used", Json::uint(used));
+    }
+}
+
+#[derive(Default)]
+pub struct Sampler {
+    time: Option<u64>,
+    processes: Vec<Process>,
+    aggregate: Option<(u64, u64)>,
+    usage: Option<u64>,
+}
+
+pub(super) fn ram(input: &Json) -> (u64, u64, bool) {
+    if let Some(m) = mac::memory(input) { return (m.total, m.used, false); }
+    let raw = input.get("meminfo").text();
+    let total = memory(raw, "MemTotal").unwrap_or(0);
+    let available = memory(raw, "MemAvailable").or_else(|| memory(raw, "MemFree")).unwrap_or(0);
+    let group = input.get("cgroup");
+    let limit = group.get("memory_max").number();
+    if limit > 0 && group.has("memory_current") && (total == 0 || limit < total) {
+        (limit, limit.min(group.get("memory_current").number()), true)
+    } else { (total, total.saturating_sub(available), false) }
+}
+
+fn loads(input: &Json) -> Vec<f64> {
+    input.get("loadavg").text().split_whitespace().take(3).filter_map(finite).collect()
+}
+
+pub fn snapshot(sample: &Json, active: u64, epoch: u64) -> Json {
+    let mut row = Json::new();
+    let (size, used, _) = ram(sample);
+    row.set("mem_pct", if size == 0 { Json::Null } else { decimal(100.0 * used as f64 / size as f64) });
+    let cores = sample.get("cores").number().max(1);
+    let load = loads(sample);
+    row.set("cpu_pct", if load.len() == 3 { decimal(load[0] * 100.0 / cores as f64) } else { Json::Null });
+    row.set("running_turns", Json::uint(active));
+    row.set("at", Json::uint(epoch));
+    row
+}
+
+impl Sampler {
+    pub fn measure(&mut self, input: &Json, now: u64, active: u64, epoch: u64) -> Option<Json> {
+        let elapsed = now.saturating_sub(self.time.replace(now).unwrap_or(now));
+        let group = input.get("cgroup");
+        let ticks = if group.has("usage_usec") { Some(group.get("usage_usec").number()) } else { None };
+        let system = aggregate(input.get("stat").text());
+        let tasks: Vec<Process> = match mac::tasks(input) {
+            Some(rows) => rows.into_iter().map(|t| Process {
+                pid: t.pid, born: 0, cpu: t.cpu, rss: t.rss, name: label(&t.name, true),
+            }).collect(),
+            None => input.get("processes").list().iter().filter_map(|v| parse_stat(v.text())).collect(),
+        };
+        let before = std::mem::replace(&mut self.processes, tasks);
+        let baseline = std::mem::replace(&mut self.aggregate, system);
+        let used = std::mem::replace(&mut self.usage, ticks);
+        if elapsed == 0 { return None; }
+        let cores = input.get("cores").number().max(1);
+        let (procs, mut cpu) = process_rates(&self.processes, &before, elapsed as f64, cores as f64);
+        if let (Some((b,t)), Some((busy,total))) = (baseline, system) {
+            if total > t { cpu = busy.saturating_sub(b) as f64 * 100.0 / (total-t) as f64; }
+        }
+        let (mem, occupied, confined) = ram(input);
+        let mut container = confined;
+        if let (Some(previous), Some(usage)) = (used, ticks) {
+            let limit = finite(&group.get("cpu_limit").stringify()).filter(|v| *v > 0.0).unwrap_or(cores as f64);
+            cpu = usage.saturating_sub(previous) as f64 / (elapsed as f64 * 10.0 * limit);
+            container = true;
+        }
+        let mut row = Json::new();
+        row.set("at", Json::uint(epoch));
+        row.set("interval_s", Json::uint(60));
+        row.set("active", Json::uint(active));
+        row.set("scope", Json::string(if container { "container" } else { "host" }));
+        if container { row.set("memory_scope", Json::string(if confined { "container" } else { "host" })); }
+        row.set("cpu", decimal(cpu.clamp(0.0, 100.0)));
+        row.set("cores", Json::uint(cores));
+        let load = loads(input);
+        if load.len() == 3 { row.set("load", Json::List(load.into_iter().map(decimal).collect())); }
+        if mem > 0 {
+            row.set("mem_total", Json::uint(mem));
+            row.set("mem_used", Json::uint(occupied));
+        }
+        for key in ["mem_psi", "io_psi"] {
+            if let Some(value) = pressure(input.get(key), key == "io_psi") { row.set(key, decimal(value)); }
+        }
+        swap(&mut row, input);
+        let mut disks: Vec<Json> = Vec::new();
+        for item in input.get("disks").list() {
+            let volume = item.get("volume").text();
+            let total = item.get("total_bytes").number();
+            let free = item.get("free_bytes").number();
+            if !matches!(volume, "state" | "projects") || total == 0 || free > total ||
+                disks.iter().any(|d| d.get("total_bytes").number() == total && d.get("free_bytes").number() == free) {
+                continue;
+            }
+            let mut d = Json::new();
+            d.set("volume", Json::string(volume));
+            d.set("total_bytes", Json::uint(total));
+            d.set("free_bytes", Json::uint(free));
+            disks.push(d);
+        }
+        row.set("disk", Json::List(disks));
+        row.set("procs", procs);
+        Some(row)
+    }
+}

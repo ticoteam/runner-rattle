@@ -1,0 +1,119 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.runner.crate.needs as needs
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- The state machines in specs, over event lists of any length. The functions
+-- that step them ensure the same specs, and default_tactic proves that.
+pub mod Admission
+pub mod Delivery
+pub mod Lifecycle
+pub mod Preserve
+
+-- Each named proof must construct the complete record of generated goals
+-- for its function. No foreign process, socket or database axioms are added.
+pub delivery-bounds-window {𝓁} : needs.delivery-bounds-window-needs {𝓁}
+delivery-bounds-window = grind_qf
+
+pub delivery-bounds-valid_delay {𝓁} : needs.delivery-bounds-valid_delay-needs {𝓁}
+delivery-bounds-valid_delay = grind_qf
+
+pub delivery-bounds-retire_failure {𝓁} : needs.delivery-bounds-retire_failure-needs {𝓁}
+delivery-bounds-retire_failure = grind_qf
+
+pub delivery-bounds-hold_update {𝓁} : needs.delivery-bounds-hold_update-needs {𝓁}
+delivery-bounds-hold_update = grind_qf
+
+pub delivery-bounds-retry_floor {𝓁} : needs.delivery-bounds-retry_floor-needs {𝓁}
+delivery-bounds-retry_floor = grind_qf
+
+pub delivery-bounds-accepts {𝓁} : needs.delivery-bounds-accepts-needs {𝓁}
+delivery-bounds-accepts = grind_qf
+
+pub lifecycle-guards-current {𝓁} : needs.lifecycle-guards-current-needs {𝓁}
+lifecycle-guards-current = grind_qf
+
+pub lifecycle-guards-free_lane {𝓁} : needs.lifecycle-guards-free_lane-needs {𝓁}
+lifecycle-guards-free_lane = grind_qf
+
+pub lifecycle-guards-force_stop {𝓁} : needs.lifecycle-guards-force_stop-needs {𝓁}
+lifecycle-guards-force_stop = grind_qf
+
+pub lifecycle-guards-negotiated {𝓁} : needs.lifecycle-guards-negotiated-needs {𝓁}
+lifecycle-guards-negotiated = grind_qf
+
+pub lifecycle-guards-keep_sweep {𝓁} : needs.lifecycle-guards-keep_sweep-needs {𝓁}
+lifecycle-guards-keep_sweep = grind_qf
+
+pub lifecycle-guards-stop_window {𝓁} : needs.lifecycle-guards-stop_window-needs {𝓁}
+lifecycle-guards-stop_window = grind_qf
+
+pub lifecycle-guards-extend {𝓁} : needs.lifecycle-guards-extend-needs {𝓁}
+lifecycle-guards-extend = grind_qf
+
+pub lifecycle-guards-can_control {𝓁} : needs.lifecycle-guards-can_control-needs {𝓁}
+lifecycle-guards-can_control = grind_qf
+
+pub lifecycle-guards-can_receipt {𝓁} : needs.lifecycle-guards-can_receipt-needs {𝓁}
+lifecycle-guards-can_receipt = grind_qf
+
+pub turn-guards-may_repeat {𝓁} : needs.turn-guards-may_repeat-needs {𝓁}
+turn-guards-may_repeat = grind_qf
+
+pub turn-guards-report_pushes {𝓁} : needs.turn-guards-report_pushes-needs {𝓁}
+turn-guards-report_pushes = grind_qf
+
+pub lifecycle-guards-retain_lease {𝓁} : needs.lifecycle-guards-retain_lease-needs {𝓁}
+lifecycle-guards-retain_lease = grind_qf
+
+pub lifecycle-guards-drain_resume {𝓁} : needs.lifecycle-guards-drain_resume-needs {𝓁}
+lifecycle-guards-drain_resume = grind_qf
+
+pub lifecycle-guards-new_claim {𝓁} : needs.lifecycle-guards-new_claim-needs {𝓁}
+lifecycle-guards-new_claim = grind_qf
+
+pub lifecycle-guards-stop_deadline {𝓁} : needs.lifecycle-guards-stop_deadline-needs {𝓁}
+lifecycle-guards-stop_deadline = grind_qf
+
+pub lifecycle-guards-renewal_due {𝓁} : needs.lifecycle-guards-renewal_due-needs {𝓁}
+lifecycle-guards-renewal_due = grind_qf
+
+pub lifecycle-guards-claim_wait {𝓁} : needs.lifecycle-guards-claim_wait-needs {𝓁}
+lifecycle-guards-claim_wait = grind_qf
+
+pub lifecycle-guards-expired_before_start {𝓁} : needs.lifecycle-guards-expired_before_start-needs {𝓁}
+lifecycle-guards-expired_before_start = grind_qf
+
+pub providers-guards-selectable {𝓁} : needs.providers-guards-selectable-needs {𝓁}
+providers-guards-selectable = grind_qf
+
+pub providers-guards-can_stop {𝓁} : needs.providers-guards-can_stop-needs {𝓁}
+providers-guards-can_stop = grind_qf
+
+pub providers-guards-reusable {𝓁} : needs.providers-guards-reusable-needs {𝓁}
+providers-guards-reusable = grind_qf
+
+pub isolation-limits-restart {𝓁} : needs.isolation-limits-restart-needs {𝓁}
+isolation-limits-restart = grind_qf
+
+pub isolation-limits-pool {𝓁} : needs.isolation-limits-pool-needs {𝓁}
+isolation-limits-pool = grind_qf
+
+pub isolation-limits-elapsed {𝓁} : needs.isolation-limits-elapsed-needs {𝓁}
+isolation-limits-elapsed = grind_qf
+
+pub engine-admission-rules-fresh {𝓁} : needs.engine-admission-rules-fresh-needs {𝓁}
+engine-admission-rules-fresh = grind_qf
+
+pub engine-admission-rules-room {𝓁} : needs.engine-admission-rules-room-needs {𝓁}
+engine-admission-rules-room = grind_qf
+
+pub engine-admission-rules-fresh_allocation {𝓁} : needs.engine-admission-rules-fresh_allocation-needs {𝓁}
+engine-admission-rules-fresh_allocation = grind_qf
+
+pub engine-admission-rules-serial {𝓁} : needs.engine-admission-rules-serial-needs {𝓁}
+engine-admission-rules-serial = grind_qf
+
+pub hub-wire-policy-retry {𝓁} : needs.hub-wire-policy-retry-needs {𝓁}
+hub-wire-policy-retry = grind_qf

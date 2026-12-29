@@ -1,0 +1,20 @@
+// Whether a linked checkout can be moved out of the way. The facts come from
+// git::inspect. specs/Preserve.antt has the checkout's state machine, and
+// proofs/Preserve.antt that no order of events moves the only copy of work.
+#![dialect(Rattle)]
+
+#[total]
+pub fn may_move(underway: bool, dirty: bool, ignored: bool, unpushed: u64, reviewed: bool, on_base: bool) -> bool
+    ensures exact { result ≡ specs.may_move underway dirty ignored unpushed reviewed on_base }
+    ensures settled { result ≡ true → underway ≡ false × dirty ≡ false × ignored ≡ false }
+    ensures published { result ≡ true → 0 < unpushed → reviewed ≡ true }
+    ensures elsewhere { result ≡ true → on_base ≡ false }
+{
+    if underway { return false; }
+    if dirty { return false; }
+    if ignored { return false; }
+    if unpushed != 0 {
+        if !reviewed { return false; }
+    }
+    !on_base
+}

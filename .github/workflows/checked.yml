@@ -1,0 +1,167 @@
+name: Rattle checked build and suites
+run-name: Rattle verification • graph only if checked job skips
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['src/**', 'proofs/**', 'specs/**', 'tests/**', 'supervisor.py', 'child_reaper.c', 'sqlite_bridge.py', 'BUILD.bazel', 'MODULE.bazel', '.github/workflows/checked.yml', 'ci/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  graph:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    outputs:
+      compiler: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - name: Compare source spellings with pinned toolchain
+        run: python3 ci/resources.py compatibility python3 ci/compatibility.py toolchain/rattle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compatibility
+          path: compatibility/
+          if-no-files-found: error
+      - run: bash ci/bazel.sh
+      - name: Resolve checked rules and test harness
+        run: python3 ci/resources.py graph bazel --batch query 'deps(//:runner_test) + deps(//:optimized)' --output=label_kind | wc -l
+        shell: bash
+      - name: Check compiler availability
+        id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          lookup-only: true
+      - name: GRAPH ONLY — compilation, tests and proofs skipped
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          echo '::warning::Compiler unavailable. Graph only. All Rattle builds, tests and proofs skipped.'
+          echo '## GRAPH ONLY — no Rattle verdict' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Compiler bootstrap cache missing. Compilation, tests and proofs were skipped.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-graph
+          path: measurements/
+          if-no-files-found: warn
+  checked:
+    name: Checked Rattle builds, proofs and functional tests
+    needs: graph
+    if: needs.graph.outputs.compiler == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - run: bash ci/bazel.sh
+      - name: Stage compiler and fetch dependencies
+        run: bash ci/checked.sh prepare
+      - name: Restore checked standard library actions
+        id: std
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
+      - name: Check the pinned standard library
+        id: dependencies
+        run: |
+          echo 'CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }}' >> "$GITHUB_ENV"
+          CACHE_STATE=stdlib-${{ steps.std.outputs.cache-hit == 'true' && 'restored' || 'cold' }} bash ci/checked.sh std
+          du -sh "$RUNNER_TEMP/stdlib-actions"
+      - name: Save dependency actions before building runner code
+        if: steps.std.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: ${{ steps.std.outputs.cache-primary-key }}
+      - name: Build the test crate with proof checking
+        id: proofs
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash ci/checked.sh proofs
+      - name: Build the checked application
+        id: checked_app
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash ci/checked.sh debug
+      - name: Exercise the checked application
+        id: checked_suite
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        run: bash ci/checked.sh suite
+      - name: Summarize checked phases before unit and optimized work
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        run: python3 ci/suite_summary.py checked
+      - name: Publish the checked application checkpoint
+        if: ${{ !cancelled() && steps.checked_app.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-checkpoint-${{ github.run_attempt }}
+          path: |
+            measurements/checked-checkpoint.md
+            measurements/phases.jsonl
+          if-no-files-found: error
+      - name: Run checked Rattle units
+        id: units
+        if: ${{ !cancelled() && steps.proofs.outcome == 'success' }}
+        run: python3 ci/watch_unit.py
+      - name: Publish unit activity before optimization
+        if: ${{ !cancelled() && steps.units.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unit-checkpoint-${{ github.run_attempt }}
+          path: |
+            measurements/unit-pressure.jsonl
+            measurements/phases.jsonl
+          if-no-files-found: error
+      - name: Build the optimized application
+        id: optimized_app
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash ci/checked.sh optimized
+      - name: Exercise the optimized application
+        if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
+        run: bash ci/checked.sh optimized-suite
+      - name: Summarize optimized phases
+        if: ${{ !cancelled() && steps.optimized_app.outcome == 'success' }}
+        run: python3 ci/suite_summary.py optimized
+      - name: Link the pinned inventory to observed fixture outcomes
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          python3 ci/resources.py inventory python3 ci/inventory.py reference/runner-rs
+          python3 ci/resources.py evidence python3 ci/fixture_evidence.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-checked
+          path: measurements/
+          if-no-files-found: warn

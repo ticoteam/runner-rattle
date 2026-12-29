@@ -1,0 +1,135 @@
+name: One leg of the frozen runner study
+description: Collect isolated checked builds, tests, edits and machine checkpoints.
+runs:
+  using: composite
+  steps:
+    - name: Select the pinned checkout
+      shell: bash
+      id: source
+      run: |
+        set -euo pipefail
+        case "$CACHE_STATE" in
+          cold) location="$GITHUB_WORKSPACE" ;;
+          warm) location="$RUNNER_TEMP/pair-$STUDY_ROUND/warm/src" ;;
+          *) exit 2 ;;
+        esac
+        test "$(git -C "$location" rev-parse HEAD)" = 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+        echo "location=$location" >> "$GITHUB_OUTPUT"
+    - name: Measure debug
+      id: debug
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-debug
+    - name: Checkpoint debug
+      if: ${{ !cancelled() && (steps.debug.outcome == 'success' || steps.debug.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-debug
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure unit
+      id: unit
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-unit
+    - name: Checkpoint unit
+      if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-unit
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure tests
+      id: tests
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-tests
+    - name: Checkpoint tests
+      if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-tests
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure edit
+      id: edit
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-edit
+    - name: Checkpoint edit
+      if: ${{ !cancelled() && (steps.edit.outcome == 'success' || steps.edit.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-edit
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure proof
+      id: proof
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-proof
+    - name: Checkpoint proof
+      if: ${{ !cancelled() && (steps.proof.outcome == 'success' || steps.proof.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-proof
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure optimized
+      id: optimized
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-optimized
+    - name: Checkpoint optimized
+      if: ${{ !cancelled() && (steps.optimized.outcome == 'success' || steps.optimized.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-optimized
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure validation
+      id: validation
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-validation
+    - name: Checkpoint validation
+      if: ${{ !cancelled() && (steps.validation.outcome == 'success' || steps.validation.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-validation
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure opt-edit
+      id: opt_edit
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-opt-edit
+    - name: Checkpoint opt-edit
+      if: ${{ !cancelled() && (steps.opt_edit.outcome == 'success' || steps.opt_edit.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-opt-edit
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Measure transfer
+      if: env.CACHE_STATE == 'cold'
+      id: transfer
+      shell: bash
+      working-directory: ${{ steps.source.outputs.location }}
+      run: python3 "$GITHUB_WORKSPACE/driver/ci/watch_unit.py" pair-transfer
+    - name: Checkpoint transfer
+      if: ${{ !cancelled() && (steps.transfer.outcome == 'success' || steps.transfer.outcome == 'failure') }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: pair-${{ env.STUDY_ROUND }}-${{ github.run_attempt }}-${{ env.CACHE_STATE }}-transfer
+        path: ${{ steps.source.outputs.location }}/measurements/
+        if-no-files-found: error
+        retention-days: 30

@@ -1,0 +1,349 @@
+//! Local, declarative compatibility checks for four synthetic CLI probes.
+//! The service never retrieves, installs or updates a program.
+use crate::json::Json;
+mod actions;
+mod catalog;
+mod search;
+
+// Only this literal switch may reach a simulated version check. Manifest
+// settings are inert data, including on the replay path.
+pub(super) const NO_AGY_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+#[derive(Default)]
+pub struct Harness {
+    pub owner: actions::Owner,
+    live: bool,
+    pub pushed: bool,
+    branch: bool,
+    loaded: bool,
+    force: bool,
+    accepted: bool,
+    asking: bool,
+    rereading: bool,
+    stamp: Option<u64>,
+    pub changed: bool,
+    required: Vec<String>,
+    primary: String,
+    gateway: String,
+    models: bool,
+    computer_logins: Option<bool>,
+    compute_jobs: Option<bool>,
+    trust: Option<bool>,
+    legacy: bool,
+    reads: u64,
+}
+
+impl Harness {
+    pub fn hint(&mut self, live: bool, config: bool) {
+        self.live = live;
+        self.force |= config;
+    }
+
+    fn shared(&self) -> bool { self.live && self.loaded && !self.branch }
+
+    pub fn observe(&mut self, rows: &Json) {
+        let Json::List(items) = rows else { return };
+        self.loaded = true;
+        self.reads += 1;
+        self.branch = items.iter().any(|r| !r.get("config").get("shared_from").text().is_empty());
+        let mut wanted = Vec::new();
+        for item in items {
+            let spec = item.get("config");
+            let task = spec.get("task_model");
+            let fallback = spec.get("fallback");
+            let mut add = |value: &Json| {
+                let name = value.text().trim();
+                if !defaults(name).0.is_empty() { wanted.push(name.to_string()); }
+            };
+            add(spec.get("runtime"));
+            if !task.get("model").text().trim().is_empty() { add(task.get("runtime")); }
+            if !fallback.get("model").text().trim().is_empty() { add(fallback.get("harness")); }
+        }
+        wanted.sort();
+        wanted.dedup();
+        self.owner.required = Some(wanted.clone());
+        self.required = wanted;
+    }
+
+    pub fn project(&mut self, config: &mut Json, now: u64) {
+        config.set("_listed_models", Json::Flag(self.models));
+        if let Some(confirmed) = self.trust {
+            config.set("_server_trust", Json::Flag(confirmed));
+        }
+        if let Some(confirmed) = self.compute_jobs {
+            config.set("_server_compute_jobs", Json::Flag(confirmed));
+        }
+        if let Some(confirmed) = self.computer_logins {
+            config.set("_server_computer_logins", Json::Flag(confirmed));
+        }
+        config.set("_listed_legacy", Json::Flag(self.legacy));
+        if !config.get("synthetic_harness").flag() { return; }
+        search::prepare(config);
+        self.owner.configure(config, now);
+        let mut policies = config.get("harness_versions").clone();
+        if !matches!(policies, Json::Object(_)) { policies = Json::new(); }
+        for name in ["codex", "claude", "pi", "antigravity"] {
+            let mut policy = policies.get(name).clone();
+            if !matches!(policy, Json::Object(_)) { policy = Json::new(); }
+            let optional = (self.required.is_empty() && self.primary == name) ||
+                (config.get("synthetic_gateway").flag() && self.gateway == name);
+            let wanted = self.required.iter().any(|s| s == name) ||
+                (optional && policy.get("policy").text() != "off");
+            policy.set("wanted", Json::Flag(wanted));
+            self.owner.project(name, &mut policy, self.required.iter().any(|s| s == name));
+            policies.set(name, policy);
+        }
+        config.set("harness_versions", policies);
+    }
+
+    pub fn tick(&mut self, now: u64, actions: &mut Vec<Json>) {
+        if self.asking { return; }
+        if self.rereading {
+            self.rereading = false;
+            if !self.shared() {
+                self.asking = true;
+                actions.push(super::http("svc-harness", "assignments", "runners/assignments", "", Json::Null));
+                return;
+            }
+        }
+        let interval = if self.pushed && self.shared() && self.accepted { 300_000 } else { 60_000 };
+        if !self.force && self.stamp.is_some_and(|at| now.saturating_sub(at) < interval) { return; }
+        self.stamp = Some(now);
+        self.force = false;
+        self.asking = true;
+        actions.push(super::http("svc-harness", "config", "config", "", Json::Null));
+    }
+
+    pub(super) fn company(&mut self, body: &Json) {
+        let primary = body.get("default_runtime").text();
+        let gateway = body.get("gateway_runtime").text();
+        let models = body.get("readiness_listed_models").flag();
+        let shared = body.get("computer_logins_v1").flag();
+        self.changed |= self.computer_logins.unwrap_or(false) != shared;
+        self.computer_logins = Some(shared);
+        let compute = body.get("readiness_compute_jobs").flag();
+        self.changed |= self.compute_jobs != Some(compute);
+        self.compute_jobs = Some(compute);
+        let trust = body.get("readiness_trust").flag();
+        self.changed |= self.trust != Some(trust);
+        self.trust = Some(trust);
+        let legacy = body.get("readiness_listed_legacy").flag();
+        self.changed |= self.models != models || self.legacy != legacy;
+        self.models = models;
+        self.legacy = legacy;
+        self.changed |= self.primary != primary || self.gateway != gateway;
+        self.primary = primary.to_string();
+        self.gateway = gateway.to_string();
+    }
+
+    pub fn event(&mut self, answer: &Json) {
+        if !self.asking || answer.get("op").text() != "answer" { return; }
+        let ok = (200..300).contains(&answer.get("status").number());
+        let body = answer.get("body");
+        self.asking = false;
+        if answer.get("tag").text() == "config" {
+            self.accepted = ok && matches!(body, Json::Object(_));
+            if self.accepted { self.company(body); }
+            self.rereading = !self.shared();
+        } else if ok && answer.get("tag").text() == "assignments" {
+            let previous = self.required.clone();
+            self.observe(body);
+            self.changed |= self.required != previous;
+        }
+    }
+}
+
+#[test]
+fn assignment_refresh_without_poll_recomputation() {
+    let rows = Json::parse(r#"[{"config":{"runtime":"pi","task_model":{"model":"a","runtime":"codex"},"fallback":{"harness":"claude","model":"b"}}}]"#).unwrap();
+    let mut relay = Harness::default();
+    relay.hint(true, false);
+    relay.observe(&rows);
+    let mut requests = Vec::new();
+    for now in [1, 2, 3] { relay.tick(now, &mut requests); }
+    assert_eq!(relay.reads, 1);
+    assert!(relay.shared());
+    assert_eq!(relay.required.len(), 3);
+    relay.observe(&rows);
+    assert_eq!(relay.reads, 2);
+    let branch = Json::parse(r#"[{"config":{"runtime":"pi","shared_from":"demo"}}]"#).unwrap();
+    relay.observe(&branch);
+    assert!(!relay.shared());
+    let mut answer = Json::op("answer");
+    answer.set("tag", Json::string("config"));
+    answer.set("status", Json::uint(200));
+    answer.set("body", Json::new());
+    relay.event(&answer);
+    relay.tick(4, &mut requests);
+    assert_eq!(requests[1].get("path").text(), "runners/assignments");
+}
+
+fn release(value: &str) -> Option<Vec<u64>> {
+    let mut parts = Vec::new();
+    for component in value.split('.') {
+        if !component.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        parts.push(component.parse::<u64>().ok()?);
+    }
+    if parts.len() == 3 { Some(parts) } else { None }
+}
+
+fn installed(value: &str) -> Vec<u64> {
+    let value = value.strip_prefix("codex-cli ").unwrap_or(value);
+    let head = value.split(|c| c == '-' || c == '+').next().unwrap_or("");
+    head.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse::<u64>().ok()).collect()
+}
+
+#[test]
+fn codex_command_prefix_does_not_hide_an_old_release() {
+    assert_eq!(installed("codex-cli 0.139.0-rc.1"), vec![0, 139, 0]);
+}
+
+fn excludes(rules: &Json, version: &[u64]) -> Option<bool> {
+    if !matches!(rules, Json::Null | Json::List(_)) { return None; }
+    let mut blocked = false;
+    for rule in rules.list() {
+        let text = rule.text().trim();
+        if text.is_empty() { return None; }
+        let mut applies = !version.is_empty();
+        for part in text.split_whitespace() {
+            let digits = part.trim_start_matches(|c| matches!(c, '<' | '>' | '='));
+            let boundary = release(digits)?;
+            let limit = boundary.as_slice();
+            applies &= match &part[..part.len() - digits.len()] {
+                "" | "=" => version == limit,
+                ">" => version > limit,
+                ">=" => version >= limit,
+                "<" => version < limit,
+                "<=" => version <= limit,
+                _ => return None,
+            };
+        }
+        blocked |= applies;
+    }
+    Some(blocked)
+}
+
+pub(crate) fn blocked_release(version: &str, broken: &Json) -> bool {
+    let Some(token) = version.split_whitespace().find(|part| {
+        let raw = part.strip_prefix('v').unwrap_or(part);
+        raw.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+    }) else { return false };
+    let head = token.strip_prefix('v').unwrap_or(token).split(|c| c == '-' || c == '+').next().unwrap_or("");
+    release(head).is_some() && excludes(broken, &installed(token)) == Some(true)
+}
+
+#[test]
+fn broken_cli_requires_a_known_match() {
+    let rules = Json::parse(r#"["0.140.0", ">=0.142.1 <0.142.4"]"#).unwrap();
+    assert!(blocked_release("codex-cli 0.140.0", &rules));
+    assert!(blocked_release("v0.142.2-beta.1", &rules));
+    assert!(!blocked_release("0.142.4", &rules));
+    assert!(!blocked_release("0.142", &rules));
+    assert!(!blocked_release("0x142a2", &rules));
+    assert!(!blocked_release("unknown", &rules));
+    assert!(!blocked_release("0.142.2", &Json::string("0.142.2")));
+}
+
+fn defaults(name: &str) -> (&'static str, &'static str, &'static str) {
+    match name {
+        "claude" => ("claude-code", "Claude Code", "2.1.74"),
+        "codex" => ("codex", "Codex", "0.140.0"),
+        "antigravity" => ("antigravity", "Antigravity", "1.5.15"),
+        "pi" => ("pi", "pi (multi-provider)", ""),
+        _ => ("", "", ""),
+    }
+}
+
+fn evaluation(kind: &str, probe: &Json, policy: &Json) -> Option<Json> {
+    let (_, label, default) = defaults(kind);
+    if label.is_empty() { return None; }
+    let lower = match policy.get("minimum") {
+        Json::Null => default,
+        Json::Text(s) => s.as_str(),
+        _ => return None,
+    };
+    let floor = if lower.is_empty() { Vec::new() } else { release(lower)? };
+    let current = installed(probe.get("version").text());
+    let latest = installed(policy.get("latest").text());
+    let blocked = policy.get("broken");
+    let held = excludes(blocked, &latest)? && latest > current && policy.get("policy").text() != "pinned";
+    let mut out = Json::new();
+    let problem = if !current.is_empty() && current < floor {
+        format!("{label} is older than the supported minimum {lower}")
+    } else if excludes(blocked, &current)? {
+        format!("{label} is a known-broken release")
+    } else if held { format!("A known-broken {label} release is being held back") }
+    else { String::new() };
+    out.set("detail", Json::Text(problem));
+    out.set("held", Json::Flag(held));
+    out.set("newer", Json::Flag(!current.is_empty() && latest > current));
+    let mut best = Vec::new();
+    for offered in policy.get("listed").list().iter().take(4096) {
+        let Some(key) = release(offered.text()) else { continue };
+        if key < latest && key >= floor && key > best && !excludes(blocked, &key)? {
+            best = key;
+            out.set("fallback", offered.clone());
+        }
+    }
+    Some(out)
+}
+
+pub fn inspect(input: &Json) -> Json {
+    if input.has("manifests") { return catalog::inspect(input); }
+    if input.has("fixture_search") { return search::find(input.get("fixture_search")).unwrap_or(Json::Null); }
+    evaluation(input.get("runtime").text(), input, input).unwrap_or(Json::Null)
+}
+
+pub fn report(config: &Json) -> Json {
+    let mut result = Json::new();
+    for (kind, policy) in config.get("harness_versions").fields() {
+        let (id, label, _) = defaults(kind);
+        let mut probe = config.get("runtimes").get(kind).clone();
+        if config.get("synthetic_harness").flag() && policy.has("_fixture_version") {
+            probe.set("version", policy.get("_fixture_version").clone());
+        }
+        let Some(check) = evaluation(kind, &probe, policy) else { continue };
+        let hidden = config.get("synthetic_harness").flag() && policy.get("_fixture_hidden").flag();
+        let prepared = !hidden && config.get("synthetic_harness").flag() && policy.get("_fixture_managed").flag();
+        let present = !hidden && (probe.get("installed").flag() || prepared);
+        let managed = prepared || present && policy.get("managed").flag();
+        let pinned = policy.get("policy").text() == "pinned";
+        let auth = if !present { "missing" } else {
+            match probe.get("authenticated").text() {
+                "ready" => "ready", "missing" => "missing", "failed" | "rejected" => "failed", _ => "unknown",
+            }
+        };
+        let mut row = Json::new();
+        row.set("name", Json::string(label));
+        row.set("runtime", Json::string(kind));
+        row.set("installed", Json::Flag(present));
+        row.set("authenticated", Json::string(auth));
+        row.set("managed", Json::Flag(managed));
+        row.set("source", Json::string(if managed { "tools" } else if present { "path" } else { "" }));
+        row.set("pinned", Json::Flag(pinned));
+        row.set("pin", Json::Text(if pinned { policy.get("pin").text().chars().take(100).collect() }
+            else { String::new() }));
+        row.set("version", Json::Text(if hidden { String::new() } else {
+            probe.get("version").text().chars().take(100).collect()
+        }));
+        row.set("latest", Json::Text(policy.get("latest").text().chars().take(100).collect()));
+        row.set("wanted", Json::Flag(policy.get("wanted").flag()));
+        if hidden {
+            row.set("state", Json::string("idle"));
+            row.set("detail", Json::string("Turned off on this fixture"));
+        } else if config.get("synthetic_harness").flag() && policy.get("_fixture_failed").flag() {
+            row.set("state", Json::string("failed"));
+            row.set("detail", Json::string("The synthetic version check failed"));
+        } else if config.get("synthetic_harness").flag() && policy.get("_waiting").flag() {
+            row.set("state", Json::string("updating"));
+            row.set("detail", Json::string("Waiting for an idle session"));
+        } else {
+            row.set("state", Json::string("idle"));
+            row.set("detail", check.get("detail").clone());
+        }
+        row.set("update_available", Json::Flag(managed && check.get("newer").flag() && !check.get("held").flag()));
+        super::ready::controls(&probe, &mut row);
+        result.set(id, row);
+    }
+    result
+}

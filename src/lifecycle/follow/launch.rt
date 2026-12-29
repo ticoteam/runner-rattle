@@ -1,0 +1,337 @@
+//! Describe how a checkout update would start and interpret generated results.
+//! Each command is data for the loopback fixture. Nothing here runs a program,
+//! contacts a service manager or reads the process environment.
+use crate::hub::Reply;
+use crate::json::Json;
+use super::{number_or, refusal};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const RUNTIME: &str = "XDG_RUNTIME_DIR";
+const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+
+pub(super) enum Step {
+    Send(Json),
+    Started,
+    Refused(String),
+}
+
+#[derive(Clone, Copy)]
+enum Stage { Service, Mode, Detached }
+
+enum Outcome {
+    Exit(i64, String, String),
+    // The program never ran. The flag means that it does not exist.
+    Absent(String, bool),
+    Unknown,
+}
+
+pub(super) struct Launcher {
+    root: String,
+    python: String,
+    started: String,
+    roots: Json,
+    env: Json,
+    uid: u64,
+    directory: String,
+    version: String,
+    stage: Stage,
+    error: String,
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .chars().filter(|c| !c.is_control()).take(180).collect()
+}
+
+// Explicit settings win. An address on its own stays on its own, because a
+// runtime directory would take precedence over it.
+fn bus(env: &Json, uid: u64) -> Vec<(String, String)> {
+    let address = env.get(ADDRESS).text();
+    if !env.has(RUNTIME) && !address.is_empty() {
+        return vec![(ADDRESS.to_string(), address.to_string())];
+    }
+    let given = env.get(RUNTIME).text();
+    let runtime = if given.is_empty() { format!("/run/user/{uid}") } else { given.to_string() };
+    let address = if address.is_empty() { format!("unix:path={runtime}/bus") } else { address.to_string() };
+    vec![(RUNTIME.to_string(), runtime), (ADDRESS.to_string(), address)]
+}
+
+fn command(program: &str, args: Vec<String>, env: &[(String, String)]) -> Json {
+    let mut vars = Json::new();
+    for (name, value) in env { vars.set(name, Json::string(value)); }
+    let mut out = Json::new();
+    out.set("program", Json::string(program));
+    out.set("args", Json::List(args.into_iter().map(Json::Text).collect()));
+    out.set("env", vars);
+    out
+}
+
+fn outcome(body: &Json) -> Outcome {
+    let failure = body.get("failure").text();
+    if !failure.is_empty() { return Outcome::Absent(one_line(failure), body.get("missing").flag()); }
+    let code = match body.get("code") {
+        Json::Num(raw) => match raw.parse::<i64>() {
+            Ok(value) => value,
+            Err(_) => return Outcome::Unknown,
+        },
+        // A signal leaves no exit code.
+        Json::Null if body.has("code") => -1,
+        _ => return Outcome::Unknown,
+    };
+    Outcome::Exit(code, body.get("stdout").text().to_string(), body.get("stderr").text().to_string())
+}
+
+// These three failures happen before the manager is contacted. After any
+// other failure the unit may exist, so a second start could overlap it.
+fn before_contact(stderr: &str) -> bool {
+    ["Failed to connect to bus:", "Failed to set bus address:",
+        "Failed to connect to user scope bus via local transport:"]
+        .iter().any(|prefix| stderr.starts_with(*prefix))
+}
+
+impl Launcher {
+    // Opt in only. Without update_launcher the fixture keeps receiving the
+    // version alone. A container runner always asks its sidecar that way.
+    pub(super) fn new(config: &Json, directory: &str) -> Option<Self> {
+        let given = config.get("update_launcher");
+        if config.get("kind").text() == "docker" || !matches!(given, Json::Object(_)) { return None; }
+        let python = given.get("python").text();
+        Some(Self {
+            root: given.get("root").text().to_string(),
+            python: if python.is_empty() { "python3" } else { python }.to_string(),
+            started: given.get("started").text().to_string(),
+            roots: Json::List(given.get("owned_roots").list().to_vec()),
+            env: given.get("env").clone(),
+            uid: number_or(given, "uid", 1000),
+            directory: directory.to_string(), version: String::new(),
+            stage: Stage::Service, error: String::new(),
+        })
+    }
+
+    // The unit that a restart would stop. Anything else has no manager.
+    fn unit(&self) -> &str {
+        let unit = self.env.get("TICO_SYSTEMD_UNIT").text();
+        if unit.ends_with(".service") && !unit.contains('/') { unit } else { "" }
+    }
+
+    fn state(&self) -> String { format!("{}/{}", self.root, self.directory) }
+
+    fn arguments(&self) -> Vec<String> {
+        let pid = std::process::id().to_string();
+        let state = self.state();
+        ["-m", "runner_support.release_update", "--root", self.root.as_str(),
+            "--version", self.version.as_str(), "--state-dir", state.as_str(),
+            "--pid", pid.as_str(), "--started", self.started.as_str()]
+            .iter().map(|part| part.to_string()).collect()
+    }
+
+    fn log_file(&self) -> Result<File, String> {
+        let refused = || "cannot open update.log: not a private regular file".to_string();
+        let file = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(0x20800)
+            .open(format!("{}/update.log", self.directory).as_str()).map_err(|_| refused())?;
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) { return Err(refused()); }
+        Ok(file)
+    }
+
+    // A diagnostic line never changes the result it describes.
+    pub(super) fn log(&self, message: &str) {
+        if let Ok(mut file) = self.log_file() {
+            let _ = file.write_all(format!("Tico update: {message}\n").as_bytes());
+        }
+    }
+
+    pub(super) fn begin(&mut self, version: &str) -> Step {
+        self.version = version.to_string();
+        self.error.clear();
+        if !self.root.starts_with('/') {
+            return Step::Refused("the synthetic launcher has no absolute root".to_string());
+        }
+        if self.unit().is_empty() { return self.detached(); }
+        match crate::engine::id() {
+            Ok(fresh) => self.service(&fresh.replace('-', "")),
+            Err(why) => Step::Refused(why),
+        }
+    }
+
+    // A unit of its own outlives the control group that a restart ends.
+    fn service(&mut self, fresh: &str) -> Step {
+        self.stage = Stage::Service;
+        let mut args = vec!["--user".to_string(), "--quiet".to_string(), "--collect".to_string(),
+            "--service-type=exec".to_string(),
+            format!("--unit=tico-update-{}-{fresh}", std::process::id()),
+            format!("--working-directory={}", self.root)];
+        for name in ["PATH", "HOME", "TICO_SUPERVISED", "TICO_RUNNER_KIND"] {
+            let value = self.env.get(name).text();
+            if !value.is_empty() { args.push(format!("--setenv={name}={value}")); }
+        }
+        let mut env = bus(&self.env, self.uid);
+        for (name, value) in &env { args.push(format!("--setenv={name}={value}")); }
+        args.push(format!("--setenv=TICO_SYSTEMD_UNIT={}", self.unit()));
+        args.push(format!("--setenv=TICO_GIT_OWNED_ROOTS={}", self.roots.stringify()));
+        args.push("--setenv=TICO_UPDATE_RETRY=short".to_string());
+        for stream in ["StandardOutput", "StandardError"] {
+            args.push("-p".to_string());
+            args.push(format!("{stream}=append:{}/update.log", self.state()));
+        }
+        args.push(self.python.clone());
+        args.extend(self.arguments());
+        env.push(("SYSTEMD_COLORS".to_string(), "0".to_string()));
+        env.push(("SYSTEMD_URLIFY".to_string(), "0".to_string()));
+        Step::Send(command("systemd-run", args, &env))
+    }
+
+    fn detached(&mut self) -> Step {
+        self.stage = Stage::Detached;
+        if let Err(why) = self.log_file() { return Step::Refused(why); }
+        let mut env = vec![("TICO_GIT_OWNED_ROOTS".to_string(), self.roots.stringify()),
+            ("TICO_UPDATE_RETRY".to_string(), "short".to_string())];
+        if !self.unit().is_empty() { env.extend(bus(&self.env, self.uid)); }
+        let mut start = command(&self.python, self.arguments(), &env);
+        start.set("cwd", Json::string(&self.root));
+        start.set("output", Json::Text(format!("{}/update.log", self.state())));
+        start.set("new_session", Json::Flag(true));
+        Step::Send(start)
+    }
+
+    pub(super) fn advance(&mut self, reply: &Reply) -> Step {
+        match self.stage {
+            Stage::Service => self.service_answer(reply),
+            Stage::Mode => self.mode_answer(reply),
+            Stage::Detached => {
+                if !reply.ok() { return Step::Refused(refusal(reply.status)); }
+                match outcome(&reply.body) {
+                    Outcome::Exit(0, _, _) => Step::Started,
+                    Outcome::Absent(why, _) => Step::Refused(why),
+                    _ => Step::Refused("the updater sent no launch outcome".to_string()),
+                }
+            }
+        }
+    }
+
+    fn service_answer(&mut self, reply: &Reply) -> Step {
+        let (error, separate) = if !reply.ok() {
+            // A lost answer says nothing about whether the unit started.
+            (refusal(reply.status), false)
+        } else {
+            match outcome(&reply.body) {
+                Outcome::Exit(0, _, _) => return Step::Started,
+                Outcome::Exit(code, _, stderr) => {
+                    let stderr = one_line(&stderr);
+                    let detail = if stderr.is_empty() { String::new() } else { format!(": {stderr}") };
+                    (format!("systemd-run exited {code}{detail}"), before_contact(&stderr))
+                }
+                Outcome::Absent(why, missing) => (format!("systemd-run: {why}"), missing),
+                Outcome::Unknown => ("the updater sent no launch outcome".to_string(), false),
+            }
+        };
+        self.log(&error);
+        if !separate { return Step::Refused(error); }
+        self.error = error;
+        self.stage = Stage::Mode;
+        let args = ["--user", "show", "--property=KillMode", "--value", self.unit()]
+            .iter().map(|part| part.to_string()).collect();
+        Step::Send(command("systemctl", args, &bus(&self.env, self.uid)))
+    }
+
+    // A new session stays in the runner's control group. It survives a
+    // restart only when the manager leaves that group's processes alone.
+    fn mode_answer(&mut self, reply: &Reply) -> Step {
+        let mode = match outcome(&reply.body) {
+            Outcome::Exit(0, stdout, _) if reply.ok() => stdout.trim().to_string(),
+            _ => String::new(),
+        };
+        if mode == "process" || mode == "none" {
+            self.log(&format!("using a detached updater (KillMode={mode})"));
+            return self.detached();
+        }
+        let mode = if mode.is_empty() { "unknown" } else { mode.as_str() };
+        Step::Refused(format!("{}; detached update unsafe (KillMode={mode})", self.error))
+    }
+}
+
+#[cfg(test)]
+fn sample(env: &str) -> Launcher {
+    let text = format!(r#"{{"update_launcher":{{"root":"/fixture/project","env":{env}}}}}"#);
+    // No such directory exists, so these cases cannot create a log.
+    Launcher::new(&Json::parse(&text).unwrap(), "launch-unit-absent").unwrap()
+}
+
+#[cfg(test)]
+fn answer(status: u64, body: &str) -> Reply {
+    Reply { status, body: Json::parse(body).unwrap() }
+}
+
+#[test]
+fn launcher_is_only_for_an_opted_in_checkout() {
+    for text in [r#"{}"#, r#"{"update_launcher":true}"#, r#"{"kind":"docker","update_launcher":{"root":"/fixture"}}"#] {
+        assert!(Launcher::new(&Json::parse(text).unwrap(), "unused").is_none());
+    }
+    let config = Json::parse(r#"{"update_launcher":{"root":"relative"}}"#).unwrap();
+    assert!(matches!(Launcher::new(&config, "unused").unwrap().begin("2"), Step::Refused(_)));
+}
+
+#[test]
+fn bus_settings_keep_explicit_choices() {
+    for (env, expected) in [
+        ("{}", vec![(RUNTIME, "/run/user/123"), (ADDRESS, "unix:path=/run/user/123/bus")]),
+        (r#"{"XDG_RUNTIME_DIR":"/custom/runtime","DBUS_SESSION_BUS_ADDRESS":"unix:path=/custom/bus"}"#,
+            vec![(RUNTIME, "/custom/runtime"), (ADDRESS, "unix:path=/custom/bus")]),
+        (r#"{"XDG_RUNTIME_DIR":"/custom/runtime"}"#,
+            vec![(RUNTIME, "/custom/runtime"), (ADDRESS, "unix:path=/custom/runtime/bus")]),
+        (r#"{"DBUS_SESSION_BUS_ADDRESS":"unix:path=/custom/bus"}"#, vec![(ADDRESS, "unix:path=/custom/bus")]),
+        (r#"{"XDG_RUNTIME_DIR":"","DBUS_SESSION_BUS_ADDRESS":"unix:path=/custom/bus"}"#,
+            vec![(RUNTIME, "/run/user/123"), (ADDRESS, "unix:path=/custom/bus")]),
+    ] {
+        let found = bus(&Json::parse(env).unwrap(), 123);
+        assert_eq!(found.len(), expected.len());
+        for (i, (name, value)) in expected.iter().enumerate() {
+            assert!(found[i].0.as_str() == *name && found[i].1.as_str() == *value);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_are_one_bounded_line() {
+    assert_eq!(one_line("  Failed\n to\tstart \u{1b} \n"), "Failed to start ");
+    assert_eq!(one_line(&"é".repeat(400)).chars().count(), 180);
+}
+
+#[test]
+fn only_a_failure_before_contact_asks_for_the_kill_mode() {
+    let unit = r#"{"TICO_SYSTEMD_UNIT":"tico-bot.service"}"#;
+    for (status, body, error) in [
+        (200, r#"{"code":1,"stderr":"  Failed to start transient service unit:\n denied "}"#,
+            "systemd-run exited 1: Failed to start transient service unit: denied"),
+        (200, r#"{"code":1,"stderr":"denied: Failed to connect to bus: x"}"#,
+            "systemd-run exited 1: denied: Failed to connect to bus: x"),
+        (200, r#"{"code":4}"#, "systemd-run exited 4"),
+        (200, r#"{"code":null}"#, "systemd-run exited -1"),
+        (200, r#"{"failure":"denied"}"#, "systemd-run: denied"),
+        (200, r#"{}"#, "the updater sent no launch outcome"),
+        (0, r#"{"code":1,"stderr":"Failed to connect to bus: x"}"#, "the updater did not answer"),
+        (503, r#"{}"#, "the updater answered 503"),
+    ] {
+        let mut launcher = sample(unit);
+        assert!(matches!(launcher.begin("2"), Step::Send(_)));
+        let Step::Refused(why) = launcher.advance(&answer(status, body)) else { panic!("unexpected second start") };
+        assert_eq!(why, error);
+    }
+    // An unanswered query leaves the kill mode unknown.
+    for (status, body, end) in [
+        (503, r#"{"code":0,"stdout":"process"}"#, "x; detached update unsafe (KillMode=unknown)"),
+        (200, r#"{"code":1,"stdout":"process"}"#, "x; detached update unsafe (KillMode=unknown)"),
+        (200, r#"{"code":0,"stdout":" mixed\n"}"#, "x; detached update unsafe (KillMode=mixed)"),
+        // Safe to detach, but its output has nowhere to go.
+        (200, r#"{"code":0,"stdout":"process\n"}"#, "cannot open update.log: not a private regular file"),
+    ] {
+        let mut launcher = sample(unit);
+        launcher.begin("2");
+        let failed = answer(200, r#"{"code":1,"stderr":"Failed to connect to bus: x"}"#);
+        let Step::Send(query) = launcher.advance(&failed) else { panic!("no kill mode query") };
+        assert_eq!(query.get("program").text(), "systemctl");
+        let Step::Refused(why) = launcher.advance(&answer(status, body)) else { panic!("unsafe detached start") };
+        assert!(why.ends_with(end));
+    }
+}

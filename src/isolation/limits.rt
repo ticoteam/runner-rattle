@@ -1,0 +1,34 @@
+// Only integer decisions. No actual privileges, ACLs or OS state are modeled.
+#![dialect(Rattle)]
+
+#[total]
+pub fn restart(code: u64) -> u64
+    ensures { result ≤ 125 }
+    ensures preserved { code ≤ 125 → result ≡ code }
+    ensures refused { 125 < code → result ≡ 0 }
+{
+    if code > 125 { return 0; }
+    code
+}
+
+#[total]
+pub fn pool(first: u64, last: u64) -> bool
+    ensures lower { result ≡ true → 10100 ≤ first }
+    ensures upper { result ≡ true → last ≤ 10163 }
+    ensures ordered { result ≡ true → first ≤ last }
+    ensures complete { 10100 ≤ first → first ≤ last → last ≤ 10163 → result ≡ true }
+{
+    if first < 10100 { return false; }
+    if last > 10163 { return false; }
+    first <= last
+}
+
+#[total]
+pub fn elapsed(delay: u64, interval: u64) -> bool
+    ensures enabled { result ≡ true → 0 < delay }
+    ensures waited { result ≡ true → delay ≤ interval }
+    ensures complete { 0 < delay → delay ≤ interval → result ≡ true }
+{
+    if delay == 0 { return false; }
+    delay <= interval
+}

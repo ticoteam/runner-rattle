@@ -1,0 +1,242 @@
+//! The synthetic Claude control frame transfers a live fixture subtree.
+//! A persisted pid is only a status lookup key, never a signal target.
+mod store;
+pub(crate) use store::sweep_report;
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+use crate::process;
+
+const WITHHELD: &str = "[output withheld because the original redactor is unavailable]";
+
+struct Watch {
+    row: Json,
+    active: bool,
+    blind: bool,
+    until: u64,
+    killed: bool,
+    next: u64,
+    body: String,
+    call: Option<Call>,
+    done: bool,
+}
+
+impl Watch {
+    fn new(row: Json, active: bool, until: u64) -> Watch {
+        let blind = !active && !matches!(row.get("secrets"), Json::Flag(false));
+        let killed = row.get("killed").flag();
+        Watch { row, active, blind, until, killed, next: 0, body: String::new(), call: None, done: false }
+    }
+
+    fn payload(&self, dir: &str, values: &[String]) -> String {
+        let aid = self.row.get("aid").text();
+        let codes = store::statuses(dir, aid);
+        let mut rows = Vec::new();
+        for cmd in self.row.get("commands").list() {
+            let mut row = Json::new();
+            row.set("description", cmd.get("description").clone());
+            row.set("ci_watch", cmd.get("ci_watch").clone());
+            let pid = cmd.get("pid").number().to_string();
+            let code = codes.get(&pid);
+            row.set("exit", code.clone());
+            row.set("killed", Json::Flag(self.killed && matches!(code, Json::Num(n) if n == "-9")));
+            let tail = if self.blind { WITHHELD.to_string() } else {
+                store::tail(dir, aid, cmd.get("task_id").text(), values)
+            };
+            row.set("tail", Json::Text(tail));
+            rows.push(row);
+        }
+        let mut body = Json::new();
+        body.set("commands", Json::List(rows));
+        body.stringify()
+    }
+}
+
+struct Late {
+    aid: String,
+    body: String,
+    tries: u64,
+    next: u64,
+    call: Option<Call>,
+}
+
+pub struct Watches {
+    enabled: bool,
+    dir: String,
+    items: Vec<Watch>,
+    late: Vec<Late>,
+    values: Vec<String>,
+    delay: u64,
+    limit: u64,
+}
+
+fn signal(aid: &str, action: &str, selection: Vec<Json>) -> Result<(), String> {
+    let mut request = Json::op("signal");
+    request.set("id", Json::Text(format!("turn-{aid}")));
+    request.set("signal", Json::string(action));
+    if !selection.is_empty() { request.set("pids", Json::List(selection)); }
+    process::exchange(&request)?;
+    Ok(())
+}
+
+impl Watches {
+    pub fn watching(&self) -> bool { !self.items.is_empty() || !self.late.is_empty() }
+
+    pub fn open(config: &Json, dir: &str) -> Result<Watches, String> {
+        let enabled = config.get("synthetic_afterwatch").flag();
+        let mut values = Vec::new();
+        for grant in config.get("synthetic_watch_grants").list() {
+            if !grant.text().is_empty() { values.push(grant.text().to_string()); }
+        }
+        let delay = if config.has("synthetic_watch_retry_ms") {
+            config.get("synthetic_watch_retry_ms").number().clamp(50, 10_000)
+        } else { 10_000 };
+        let limit = if config.has("synthetic_watch_limit_ms") {
+            config.get("synthetic_watch_limit_ms").number().clamp(100, 3_600_000)
+        } else { 3_600_000 };
+        let mut watches = Watches { enabled, dir: dir.to_string(), items: Vec::new(), late: Vec::new(),
+            values, delay, limit };
+        if enabled {
+            for mut row in store::load(dir)? {
+                if !store::valid(row.get("aid").text()) { return Err("invalid watch identity".to_string()); }
+                let legacy = !matches!(row.get("secrets"), Json::Flag(_));
+                let mut commands = Vec::new();
+                for cmd in row.get("commands").list() {
+                    if !store::valid(cmd.get("task_id").text()) { return Err("invalid watch task".to_string()); }
+                    let mut clean = cmd.clone();
+                    clean.remove("command");
+                    clean.remove("output_file");
+                    if legacy { clean.set("description", Json::string("A background command")); }
+                    commands.push(clean);
+                }
+                row.set("commands", Json::List(commands));
+                if legacy { row.set("secrets", Json::Flag(true)); }
+                watches.items.push(Watch::new(row, false, 0));
+            }
+            if !watches.items.is_empty() { watches.save()?; }
+        }
+        Ok(watches)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        store::save(&self.dir, self.items.iter().map(|w| w.row.clone()).collect())
+    }
+
+    pub fn note(&self, bot: &str, session: &str) -> String {
+        if session.is_empty() { return String::new(); }
+        let mut names = Vec::new();
+        for watch in &self.items {
+            if watch.active && watch.row.get("bot").text() == bot && watch.row.get("session").text() == session {
+                for cmd in watch.row.get("commands").list() {
+                    names.push(cmd.get("description").text().to_string());
+                }
+            }
+        }
+        if names.is_empty() { return String::new(); }
+        format!("Earlier commands still running include {}. Wait for their completion report before starting them again.", names.join(", "))
+    }
+
+    pub fn keep(&mut self, aid: &str, bot: &str, session: &str, frame: &Json, now: u64) -> Result<(), String> {
+        if !self.enabled || !store::valid(aid) || self.items.iter().any(|w| w.row.get("aid").text() == aid) {
+            return Err("unexpected background transfer".to_string());
+        }
+        let mut commands = Vec::new();
+        let mut pids = Vec::new();
+        for cmd in frame.get("kept").list() {
+            let pid = cmd.get("pid").number();
+            if !store::valid(cmd.get("task_id").text()) || !(2..=2147483647).contains(&pid)
+                || pids.iter().any(|v: &Json| v.number() == pid)
+                || commands.len() >= 32 { return Err("invalid background task".to_string()); }
+            pids.push(Json::uint(pid));
+            let mut item = Json::new();
+            let description = crate::flight::redact(cmd.get("description").text(), &self.values);
+            item.set("description", Json::Text(description.chars().take(300).collect()));
+            item.set("task_id", cmd.get("task_id").clone());
+            item.set("ci_watch", Json::Flag(cmd.get("ci_watch").flag()));
+            item.set("pid", cmd.get("pid").clone());
+            commands.push(item);
+        }
+        if commands.is_empty() { return Err("empty background transfer".to_string()); }
+        let mut row = Json::new();
+        row.set("aid", Json::string(aid));
+        row.set("bot", Json::string(bot));
+        row.set("session", Json::string(session));
+        row.set("secrets", Json::Flag(!self.values.is_empty()));
+        row.set("commands", Json::List(commands));
+        self.items.push(Watch::new(row, true, now.saturating_add(self.limit)));
+        self.save()?;
+        signal(aid, "KEEP", pids)
+    }
+
+    pub fn event(&mut self, event: &Json) -> bool {
+        let Some(aid) = event.get("id").text().strip_prefix("turn-") else { return false };
+        let Some(item) = self.items.iter_mut().find(|w| w.row.get("aid").text() == aid) else { return false };
+        if event.get("op").text() == "exit" { item.active = false; }
+        true
+    }
+
+    pub fn late(&mut self, aid: &str, line: &str) {
+        if !self.enabled || self.late.iter().any(|item| item.aid == aid) { return; }
+        let Some(frame) = Json::parse(line) else { return };
+        if frame.get("type").text() != "fixture_late_reply" { return; }
+        self.wake(aid, &frame);
+    }
+
+    pub fn wake(&mut self, aid: &str, frame: &Json) {
+        if !self.enabled || self.late.iter().any(|item| item.aid == aid) { return; }
+        let scrub = |s: &Json| Json::Text(crate::flight::redact(s.text(), &self.values));
+        let mut body = Json::new();
+        body.set("text", scrub(frame.get("text")));
+        body.set("asked", Json::List(frame.get("asked").list().iter().map(scrub).collect()));
+        self.late.push(Late { aid: aid.to_string(), body: body.stringify(), tries: 0, next: 0, call: None });
+    }
+
+    pub fn tick(&mut self, hub: &Hub, now: u64) -> Result<Vec<String>, String> {
+        let mut unheard = Vec::new();
+        if !self.enabled { return Ok(unheard); }
+        let mut changed = false;
+        for item in &mut self.items {
+            let aid = item.row.get("aid").text();
+            if item.active {
+                if !item.killed && now >= item.until {
+                    signal(aid, "KILL", Vec::new())?;
+                    item.killed = true;
+                    item.row.set("killed", Json::Flag(true));
+                    changed = true;
+                }
+                continue;
+            }
+            if let Some(call) = &mut item.call {
+                let Some(reply) = call.poll() else { continue };
+                item.call = None;
+                if reply.ok() || !reply.retry() { item.done = true; changed = true; }
+                else { item.next = now.saturating_add(self.delay); }
+            } else if now >= item.next {
+                if item.body.is_empty() { item.body = item.payload(&self.dir, &self.values); }
+                item.call = Some(hub.send(&format!("attempts/{aid}/background-done"),
+                    &format!("background-done:{aid}"), &item.body));
+            }
+        }
+        if changed {
+            self.items.retain(|w| !w.done);
+            self.save()?;
+        }
+        for reply in &mut self.late {
+            if let Some(call) = &mut reply.call {
+                let Some(result) = call.poll() else { continue };
+                reply.call = None;
+                if result.ok() && matches!(result.body.get("woke"), Json::Flag(false)) {
+                    unheard.push(reply.aid.clone());
+                }
+                if !result.retry() { reply.tries = 6; }
+                else { reply.next = now.saturating_add(self.delay); }
+            } else if now >= reply.next && reply.tries < 6 {
+                reply.tries += 1;
+                let aid = &reply.aid;
+                reply.call = Some(hub.send(&format!("attempts/{aid}/late-reply"),
+                    &format!("late-reply:{aid}"), &reply.body));
+            }
+        }
+        self.late.retain(|r| r.call.is_some() || r.tries < 6);
+        Ok(unheard)
+    }
+}

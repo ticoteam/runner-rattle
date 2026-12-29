@@ -1,0 +1,90 @@
+//! A Burst checkout and its published copy are two explicitly paired
+//! generated repositories in the same private test root.
+use super::{Json, R, fs, git, names, safety};
+
+const MISSING: &str = "The prepared Burst checkout is no longer available";
+
+fn check(config: &Json, bot: &str, repo: &str, path: &str, publish: bool) -> R<()> {
+    let spec = config.get("synthetic_burst_checkouts").get(bot);
+    let source = spec.get("source").text();
+    if !names::component(bot) || !names::component(source) || !names::valid(repo) ||
+        !repo.eq_ignore_ascii_case(spec.get("repository").text()) ||
+        path != format!("repository-fixture/sources/{source}") ||
+        config.get("repos").get(bot).text() != path ||
+        std::env::args().nth(1).as_deref() != Some("run") ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return Err(MISSING.to_string());
+    }
+    paired(path, source, publish && spec.get("publish").flag(), true)
+}
+
+pub(super) fn paired(path: &str, source: &str, publish: bool, require_clean: bool) -> R<()> {
+    if !names::component(source) || path != format!("repository-fixture/sources/{source}") {
+        return Err(MISSING.to_string());
+    }
+    let bare = format!("repository-fixture/mirrors/{source}");
+    let _main = safety::guard(path)?;
+    let _copy = safety::guard(&bare)?;
+    let origin = fs::canonicalize(&bare).map_err(|_| MISSING.to_string())?;
+    if crate::services::files::instructions(path).is_none() ||
+        std::path::Path::new(git(path, &["remote", "get-url", "origin"])?.trim()) != origin ||
+        git(&bare, &["rev-parse", "--is-bare-repository"])?.trim() != "true" ||
+        git(&bare, &["symbolic-ref", "HEAD"])?.trim() != "refs/heads/main" ||
+        git(path, &["symbolic-ref", "HEAD"])?.trim() != "refs/heads/main" ||
+        git(path, &["symbolic-ref", "refs/remotes/origin/HEAD"])?.trim() != "refs/remotes/origin/main" ||
+        git(path, &["rev-parse", "--symbolic-full-name", "@{u}"])?.trim() != "refs/remotes/origin/main" ||
+        (require_clean && !git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty()) {
+        return Err(MISSING.to_string());
+    }
+    let head = git(path, &["rev-parse", "--verify", "HEAD"])?;
+    if git(&bare, &["rev-parse", "--verify", "HEAD"])? != head {
+        if !publish { return Err(MISSING.to_string()); }
+        // A local, fast-forward-only fetch into the generated bare copy.
+        // This never uses a URL from the hub or publishes during recovery.
+        git(&bare, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
+            &format!("../../sources/{source}"), "refs/heads/main:refs/heads/main"])?;
+        if git(&bare, &["rev-parse", "--verify", "HEAD"])? != head ||
+            git(path, &["rev-parse", "--verify", "HEAD"])? != head {
+            return Err(MISSING.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn ready(config: &Json, bot: &str, repository: &str, path: &str) -> bool {
+    check(config, bot, repository, path, false).is_ok()
+}
+
+pub fn admit(config: &Json, attempt: &Json, path: String) -> R<String> {
+    if let Json::Text(repo) = attempt.get("burst_repository") {
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if !ready(config, bot, repo, &path) { return Err(MISSING.to_string()); }
+    }
+    Ok(path)
+}
+
+pub fn finish(config: &Json, attempt: &Json, path: &str, started: bool, permitted: bool, result: &mut Json) {
+    let Json::Text(repo) = attempt.get("burst_repository") else { return };
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let complete = result.get("outcome").text() == "completed";
+    let problem = if !started {
+        if !path.is_empty() { return; }
+        "mismatch"
+    } else {
+        if check(config, bot, repo, path, complete && permitted).is_ok() { return; }
+        "unpublished"
+    };
+    result.set("burst_checkout", Json::string(problem));
+    result.set("outcome", Json::string("interrupted"));
+}
+
+// Only a running receipt needs a publication check. An unavailable
+// registration never authorizes uploading work after a crash.
+pub fn recovered(directory: &str, attempt: &Json) -> bool {
+    let Ok(text) = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
+        else { return false };
+    let Some(config) = Json::parse(&text) else { return false };
+    if directory != format!("state-{}", config.get("runner_id").text()) { return false; }
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    ready(&config, bot, attempt.get("burst_repository").text(), config.get("repos").get(bot).text())
+}

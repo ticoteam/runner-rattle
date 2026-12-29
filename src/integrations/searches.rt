@@ -1,0 +1,96 @@
+//! Replay sampled process trees. Only identify candidate fake workers.
+//! Neither the local process table nor a signal API is used.
+use super::*;
+
+fn covers(root: &str, path: &str) -> bool {
+    if !path.starts_with('/') || !root.starts_with('/') || path.contains("..") { return false; }
+    let clean = path.trim_end_matches('/');
+    root == clean || root.strip_prefix(clean).map(|tail| tail.starts_with('/')).unwrap_or(false)
+}
+
+fn broad(argv: &[Json], workspace: &str) -> bool {
+    let Some((program, args)) = argv.split_first() else { return false };
+    let cmd = program.text().rsplit('/').next().unwrap_or("");
+    if matches!(cmd, "find" | "bfs") {
+        let mut root = false;
+        let mut skip = false;
+        for arg in args {
+            let value = arg.text();
+            if skip { skip = false; continue; }
+            if matches!(value, "-S" | "-D" | "-regextype") { skip = true; continue; }
+            if matches!(value, "-H" | "-L" | "-P" | "-E" | "-X" | "-x") ||
+                value.starts_with("-j") || value.starts_with("-O") { continue; }
+            if value.starts_with('-') || value.starts_with('!') || value.starts_with('(') { break; }
+            root |= covers(workspace, value);
+        }
+        for pair in args.windows(2) {
+            if pair[0].text() == "-maxdepth" && pair[1].text().parse::<u64>().unwrap_or(3) <= 2 {
+                return false;
+            }
+        }
+        return root;
+    }
+    if !matches!(cmd, "rg" | "grep" | "ugrep") { return false; }
+    let mut recursive = cmd == "rg";
+    let mut files = false;
+    let mut last = "";
+    let mut plain = 0;
+    for arg in args {
+        let word = arg.text();
+        if word.starts_with('-') {
+            files |= cmd == "rg" && word == "--files";
+            recursive |= matches!(word, "--recursive" | "--dereference-recursive") ||
+                (!word.starts_with("--") && (word.contains('r') || word.contains('R')));
+        } else {
+            plain += 1;
+            last = word;
+        }
+    }
+    recursive && (files || plain >= 2) && covers(workspace, last)
+}
+
+fn owned(p: &Json, all: &[Json], runner: u64) -> bool {
+    if runner == 0 || p.get("zombie").flag() { return false; }
+    let mut parent = p.get("ppid").number();
+    if parent == runner { return p.get("sid").number() == p.get("pid").number(); }
+    for _ in 0..64 {
+        if parent == 0 { return false; }
+        let Some(ancestor) = all.iter().find(|row| row.get("pid").number() == parent) else { return false };
+        parent = ancestor.get("ppid").number();
+        if parent == runner { return true; }
+    }
+    false
+}
+
+pub fn run(req: &Json) -> Json {
+    let mut previous = Vec::new();
+    let mut actions = Vec::new();
+    let mut last = None;
+    for sample in req.get("samples").list() {
+        let now = sample.get("at_ms").number();
+        if let Some(t) = last {
+            if now.saturating_sub(t) < 20000 { continue; }
+        }
+        last = Some(now);
+        let mut seen = Vec::new();
+        let all = sample.get("processes").list();
+        if sample.get("io_psi").number() >= 20 {
+            for p in all {
+                let pid = p.get("pid").number();
+                let born = p.get("start").number();
+                if pid == 0 || born == 0 || !owned(p, all, req.get("runner").number()) ||
+                    !broad(p.get("argv").list(), text(req, "workspace")) { continue; }
+                if previous.contains(&(pid, born)) {
+                    let mut action = Json::new();
+                    action.set("pid", Json::uint(pid));
+                    action.set("start", Json::uint(born));
+                    action.set("signal", s("TERM"));
+                    actions.push(action);
+                }
+                seen.push((pid, born));
+            }
+        }
+        previous = seen;
+    }
+    status(true, "candidates", Json::List(actions))
+}

@@ -1,0 +1,172 @@
+//! Generated per-bot browser exit labels. The supervisor runs a fake
+//! process and only the existing loopback test hub receives a probe.
+use super::{Call, Hub, Json};
+
+const REFUSED: &str = "Synthetic browser exit unavailable";
+
+struct Slot {
+    bot: String,
+    generation: u64,
+    used: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Book {
+    slots: Vec<Slot>,
+    next: u64,
+}
+
+impl Book {
+    // A heartbeat sent before a later claim cannot retire that claim's
+    // label. Missing lists provide no evidence that a label was withdrawn.
+    pub fn heartbeat(&mut self, reply: &Json, asked: u64) {
+        if let Json::List(bots) = reply.get("browser_exit_bots") {
+            self.slots.retain(|slot| slot.used >= asked ||
+                bots.iter().any(|bot| bot.text().trim_start_matches("bot:") == slot.bot));
+        }
+    }
+
+    pub fn prepare(&mut self, config: &Json, a: &mut Json, now: u64) -> Result<(), &'static str> {
+        a.remove("_browser_slot");
+        if !a.has("browser_exit") { return Ok(()); }
+        let bot = a.get("bot").text().trim_start_matches("bot:");
+        let exit = a.get("browser_exit");
+        if matches!(exit, Json::Null) {
+            self.slots.retain(|slot| slot.bot != bot);
+            return Ok(());
+        }
+        if !config.get("synthetic_browser_exits").flag() || !crate::engine::safe(bot) ||
+            !exit.get("synthetic").flag() || !crate::engine::safe(exit.get("name").text()) ||
+            !matches!(exit.get("port"), Json::Num(value) if matches!(value.as_str(), "80" | "443")) ||
+            exit.fields().iter().any(|(k, _)| !matches!(k.as_str(), "name" | "port" | "synthetic")) {
+            return Err(REFUSED);
+        }
+        let generation = if let Some(slot) = self.slots.iter_mut().find(|slot| slot.bot == bot) {
+            slot.used = slot.used.max(now);
+            slot.generation
+        } else {
+            if self.slots.len() >= 256 { return Err(REFUSED); }
+            self.next = self.next.checked_add(1).ok_or(REFUSED)?;
+            self.slots.push(Slot { bot: bot.to_string(), generation: self.next, used: now });
+            self.next
+        };
+        a.set("_browser_slot", Json::uint(generation));
+        Ok(())
+    }
+}
+
+pub(crate) struct Probe {
+    slot: u64,
+    port: u64,
+    deadline: u64,
+    pending: Option<Call>,
+    accepted: bool,
+}
+
+impl Probe {
+    pub fn new(a: &Json) -> Self {
+        let slot = a.get("_browser_slot").number();
+        Self { slot, port: a.get("browser_exit").get("port").number(),
+            deadline: 0, pending: None, accepted: slot == 0 }
+    }
+
+    pub fn ready(&self) -> bool { self.accepted }
+
+    pub fn poll(&mut self, book: &Book, hub: &Hub, now: u64) -> Result<(), &'static str> {
+        if self.slot == 0 { return Ok(()); }
+        if !book.slots.iter().any(|slot| slot.generation == self.slot) {
+            self.accepted = false;
+            self.pending = None;
+            return Err(REFUSED);
+        }
+        if self.accepted { return Ok(()); }
+        let Some(pending) = &mut self.pending else {
+            self.deadline = now.saturating_add(25_000);
+            let mut body = Json::new();
+            body.set("kind", Json::string("browser_exit"));
+            body.set("generation", Json::uint(self.slot));
+            body.set("port", Json::uint(self.port));
+            self.pending = Some(hub.send("fixture-relay", "", &body.stringify()));
+            return Ok(());
+        };
+        if now >= self.deadline {
+            self.pending = None;
+            return Err(REFUSED);
+        }
+        let Some(reply) = pending.poll() else { return Ok(()) };
+        self.pending = None;
+        if !reply.ok() || !reply.body.get("synthetic").flag() || !reply.body.get("allowed").flag() ||
+            reply.body.get("generation").number() != self.slot ||
+            (reply.body.has("port") && reply.body.get("port").number() != self.port) {
+            return Err(REFUSED);
+        }
+        self.accepted = true;
+        Ok(())
+    }
+
+    pub fn project(&self, env: &mut Json) {
+        env.remove("TICO_FIXTURE_BROWSER_EXIT");
+        if self.accepted && self.slot != 0 {
+            env.set("TICO_FIXTURE_BROWSER_EXIT", Json::Text(format!("slot-{}", self.slot)));
+        }
+    }
+}
+
+#[test]
+fn claim_supersedes_an_older_exit_list() {
+    let config = Json::parse(r#"{"synthetic_browser_exits":true}"#).unwrap();
+    let mut a = Json::parse(r#"{"bot":"demo","browser_exit":{"synthetic":true,"name":"local","port":443}}"#).unwrap();
+    let mut b = Book::default();
+    b.prepare(&config, &mut a, 100).unwrap();
+    let first = Probe::new(&a);
+    assert!(!first.ready());
+    let none = Json::parse(r#"{"browser_exit_bots":[]}"#).unwrap();
+    b.heartbeat(&none, 99);
+    b.heartbeat(&none, 100);
+    b.prepare(&config, &mut a, 101).unwrap();
+    assert_eq!(first.slot, Probe::new(&a).slot);
+    b.heartbeat(&none, 102);
+    b.prepare(&config, &mut a, 103).unwrap();
+    assert_ne!(first.slot, Probe::new(&a).slot);
+    a.remove("browser_exit");
+    b.prepare(&config, &mut a, 104).unwrap();
+    assert!(Probe::new(&a).ready() && b.slots.len() == 1);
+    a.set("browser_exit", Json::Null);
+    b.prepare(&config, &mut a, 105).unwrap();
+    assert!(b.slots.is_empty());
+}
+
+#[test]
+fn browser_exit_enforces_capacity_prefix_normalization_and_revocation_scrub() {
+    let config = Json::parse(r#"{"synthetic_browser_exits":true}"#).unwrap();
+    let mut book = Book::default();
+    let mut a = Json::parse(r#"{"bot":"bot:demo","browser_exit":{"synthetic":true,"name":"local","port":443}}"#).unwrap();
+    book.prepare(&config, &mut a, 10).unwrap();
+    let mut probe = Probe::new(&a);
+    probe.accepted = true;
+    let mut env = Json::parse(r#"{"TICO_FIXTURE_BROWSER_EXIT":"spoof"}"#).unwrap();
+    probe.project(&mut env);
+    assert_eq!(env.get("TICO_FIXTURE_BROWSER_EXIT").text(), "slot-1");
+    // Heartbeat keeps prefixed bot while listed, then drops it when removed.
+    let keep = Json::parse(r#"{"browser_exit_bots":["bot:demo"]}"#).unwrap();
+    book.heartbeat(&keep, 20);
+    assert_eq!(book.slots.len(), 1);
+    let drop_all = Json::parse(r#"{"browser_exit_bots":[]}"#).unwrap();
+    book.heartbeat(&drop_all, 21);
+    let hub = Hub::new("http://127.0.0.1:8123").unwrap();
+    assert!(probe.poll(&book, &hub, 22).is_err());
+    assert!(!probe.ready());
+    probe.project(&mut env);
+    assert!(!env.has("TICO_FIXTURE_BROWSER_EXIT"));
+    // Capacity cap of 256 slots refuses the 257th distinct bot until one clears.
+    for i in 0..256u64 {
+        let mut claim = Json::parse(&format!(
+            "{{\"bot\":\"b{i}\",\"browser_exit\":{{\"synthetic\":true,\"name\":\"local\",\"port\":80}}}}")).unwrap();
+        book.prepare(&config, &mut claim, 30).unwrap();
+    }
+    let mut overflow = Json::parse(r#"{"bot":"overflow","browser_exit":{"synthetic":true,"name":"local","port":80}}"#).unwrap();
+    assert!(book.prepare(&config, &mut overflow, 30).is_err());
+    let mut clear_one = Json::parse(r#"{"bot":"b0","browser_exit":null}"#).unwrap();
+    book.prepare(&config, &mut clear_one, 31).unwrap();
+    book.prepare(&config, &mut overflow, 32).unwrap();
+}

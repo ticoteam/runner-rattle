@@ -1,0 +1,696 @@
+use super::{Counter, DAY, Json, add, counters, folder_state, git, listed};
+use std::fs::{self, File, Metadata};
+use std::os::unix::fs::MetadataExt;
+mod packages;
+mod scratch;
+mod tasks;
+
+// No caller-provided path is opened. Every file lives under this fixture
+// inside the private temporary directory created by the integration harness.
+const ROOT: &str = "disk-fixture";
+const LIMIT: usize = 2_000_000;
+
+fn full(relative: &str) -> String {
+    format!("{}/{}", ROOT, relative)
+}
+
+fn owned() -> Option<File> {
+    let cwd = fs::canonicalize(".").ok()?;
+    let name = cwd.to_str()?.strip_prefix("/tmp/runner-rattle-")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let here = fs::metadata(".").ok()?;
+    if here.mode() & 0o077 != 0 {
+        return None;
+    }
+    let fixture = fs::symlink_metadata(ROOT).ok()?;
+    if !fixture.is_dir() || fixture.uid() != here.uid() || fixture.dev() != here.dev() {
+        return None;
+    }
+    let seal = fs::symlink_metadata("disk-fixture/.synthetic").ok()?;
+    if !seal.is_file() || seal.uid() != here.uid() || seal.nlink() != 1 || seal.len() > 64 {
+        return None;
+    }
+    if fs::read_to_string("disk-fixture/.synthetic").ok()?.as_str() != "disposable-disk-fixture-v1" {
+        return None;
+    }
+    let guard = File::open(ROOT).ok()?;
+    guard.try_lock().ok()?;
+    Some(guard)
+}
+
+pub fn fixture_request() -> Option<Json> {
+    let guard = owned()?;
+    let path = "disk-fixture/request.json";
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 65536 || info.uid() != guard.metadata().ok()?.uid() {
+        return None;
+    }
+    Json::parse(&fs::read_to_string(path).ok()?)
+}
+
+struct Scope {
+    owner: u32,
+    device: u64,
+    now: u64,
+    low: bool,
+    migrated: bool,
+    git_enabled: bool,
+    // Once the first snapshot supplies a mount table, its recheck must too.
+    tabled: bool,
+}
+
+impl Scope {
+    // Only ordinary same-volume entries, through a chain of real directories.
+    fn safe(&self, path: &str) -> Option<Metadata> {
+        let mut prefix = ROOT.to_string();
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            prefix.push('/');
+            prefix.push_str(part);
+            let m = fs::symlink_metadata(prefix.as_str()).ok()?;
+            if m.uid() != self.owner || m.dev() != self.device || m.is_symlink() {
+                return None;
+            }
+        }
+        fs::symlink_metadata(prefix.as_str()).ok()
+    }
+
+    fn children(&self, path: &str) -> Option<Vec<String>> {
+        if !self.safe(path)?.is_dir() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for item in fs::read_dir(full(path)).ok()? {
+            if names.len() >= LIMIT {
+                return None;
+            }
+            names.push(item.ok()?.file_name().to_str()?.to_string());
+        }
+        names.sort();
+        Some(names)
+    }
+
+    // The device check cannot see a bind mount from the same volume. The
+    // optional table has mountinfo lines. A mount above the fixture is fine.
+    fn mounted(&self, snapshot: &Json, path: &str) -> Result<(), &'static str> {
+        if overlaps(snapshot.get("mounts"), path) {
+            return Err("mounted");
+        }
+        if !self.tabled && !snapshot.has("mount_table") {
+            return Ok(());
+        }
+        let Json::Text(table) = snapshot.get("mount_table") else { return Err("unknown_usage") };
+        let base = fs::canonicalize(ROOT).map_err(|_| "unreadable")?;
+        let base = base.to_str().ok_or("unreadable")?;
+        let own = format!("{base}/{path}");
+        let below = format!("{}/", own);
+        for line in table.lines() {
+            let field = line.split(' ').nth(4).ok_or("unknown_usage")?;
+            let point = mount_point(field).ok_or("unknown_usage")?;
+            if point == own || point.starts_with(below.as_str()) || point == base ||
+                (point.starts_with(format!("{base}/").as_str()) && own.starts_with(format!("{point}/").as_str())) {
+                return Err("mounted");
+            }
+        }
+        Ok(())
+    }
+
+    fn regular(&self, path: &str) -> bool {
+        match self.safe(path) {
+            Some(info) => info.is_file() && info.nlink() == 1,
+            None => false,
+        }
+    }
+
+    fn generated(&self, path: &str, snapshot: &Json) -> bool {
+        let Some((project, cache)) = path.rsplit_once('/') else { return false };
+        if (!self.git_enabled && !listed(snapshot.get("checked_projects"), project))
+            || !matches!(snapshot.get("shared"), Json::List(_))
+            || overlaps(snapshot.get("shared"), path)
+            || !self.no_shared_links(path).unwrap_or(false)
+            || self.safe(&format!("{}/.git", project)).is_none()
+            || !self.regular(&format!("{}/package.json", project))
+            || !self.regular(&format!("{}/package-lock.json", project)) {
+            return false;
+        }
+        match cache {
+            "node_modules" => self.regular(&format!("{}/.package-lock.json", path)),
+            ".next" => self.regular(&format!("{}/BUILD_ID", path))
+                && self.regular(&format!("{}/build-manifest.json", path)),
+            _ => false,
+        }
+    }
+
+    // Another bot's project can share a generated directory through a
+    // symlink. Compare the lexical destination inside the fixture without
+    // traversing the link. Unknown and chained destinations defer cleanup.
+    fn no_shared_links(&self, candidate: &str) -> Option<bool> {
+        let absolute = fs::canonicalize(ROOT).ok()?;
+        let prefix = format!("{}/", absolute.to_str()?);
+        let mut projects = Vec::new();
+        for base in ["workspace", "home"] {
+            match fs::symlink_metadata(full(base)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+                Ok(_) => {}
+            }
+            for leaf in self.children(base)? {
+                if (leaf.starts_with("bot-") || leaf.starts_with("emp-")) && leaf.ends_with(".data") {
+                    projects.push((format!("{}/{}", base, leaf), 0));
+                }
+            }
+        }
+        while let Some((parent, depth)) = projects.pop() {
+            for name in self.children(&parent)? {
+                let rel = format!("{}/{}", parent, name);
+                let here = full(&rel);
+                let m = fs::symlink_metadata(here.as_str()).ok()?;
+                if m.is_symlink() {
+                    let link = fs::read_link(here.as_str()).ok()?;
+                    let raw = link.to_str()?;
+                    let target = if raw.starts_with('/') {
+                        raw.strip_prefix(prefix.as_str())?.to_string()
+                    } else {
+                        format!("{}/{}", parent, raw)
+                    };
+                    let mut parts = Vec::new();
+                    for part in target.split('/') {
+                        if part == ".." {
+                            parts.pop()?;
+                        } else if !part.is_empty() && part != "." {
+                            parts.push(part);
+                        }
+                    }
+                    let resolved = parts.join("/");
+                    self.safe(&resolved)?;
+                    if resolved == candidate || candidate.starts_with(format!("{}/", resolved).as_str())
+                        || resolved.starts_with(format!("{}/", candidate).as_str()) {
+                        return Some(false);
+                    }
+                } else if m.is_dir() && depth < 2 && !name.starts_with('.') && name != "node_modules" {
+                    projects.push((rel, depth + 1));
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn rebuildable(&self, path: &str, leaf: &str) -> bool {
+        if leaf == "node_modules" || leaf.starts_with("pytest-of-")
+            || (leaf.starts_with("tmp") && leaf.contains("pytest"))
+            || self.regular(&format!("{}/pyvenv.cfg", path)) {
+            return true;
+        }
+        let tag = format!("{}/CACHEDIR.TAG", path);
+        let Some(info) = self.safe(&tag) else { return false };
+        if !info.is_file() || info.nlink() != 1 || info.len() > 4096 {
+            return false;
+        }
+        match fs::read_to_string(full(&tag)) {
+            Ok(data) => data.starts_with("Signature: 8a477f597d28d172789f06886806bc55"),
+            Err(_) => false,
+        }
+    }
+
+    fn check_parent(&self, path: &str, repos: &mut Vec<String>) -> Result<(), &'static str> {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            let dot = format!("{}/.git", parent);
+            match fs::symlink_metadata(full(&dot)) {
+                Ok(info) => {
+                    if !self.git_enabled || !info.is_dir() {
+                        return Err("git_checkout");
+                    }
+                    let repo = full(parent);
+                    git::clear(&repo, &full(path))?;
+                    repos.push(repo);
+                    return Ok(());
+                }
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err("git_unreadable");
+                    }
+                }
+            }
+            cursor = parent;
+        }
+        Ok(())
+    }
+}
+
+// Mountinfo writes spaces, tabs, newlines and backslashes as octal escapes.
+// A field that cannot be decoded leaves the whole table unknown.
+fn mount_point(field: &str) -> Option<String> {
+    let raw = field.as_bytes();
+    if !field.starts_with('/') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            if i + 4 > raw.len() {
+                return None;
+            }
+            out.push(match &raw[i + 1..i + 4] {
+                b"040" => b' ', b"011" => b'\t', b"012" => b'\n', b"134" => b'\\',
+                _ => return None,
+            });
+            i += 4;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn protected(leaf: &str) -> bool {
+    reserved(leaf) || loose(leaf)
+}
+
+// Sign-in, key, profile and retained-work names. Package metadata alone
+// never explains these. Only a matching checksum can, for a few of them.
+fn reserved(leaf: &str) -> bool {
+    let folded = leaf.to_lowercase();
+    let n = folded.as_str();
+    matches!(n, "cookies" | "login data" | "local state" | ".credentials.json" | "auth.json"
+        | "hosts.yml" | ".ssh" | ".netrc" | ".npmrc" | ".git-credentials" | ".gitconfig"
+        | ".codex" | ".claude" | ".claude.json" | ".gemini" | ".pi" | ".gnupg" | ".docker" | ".aws"
+        | ".azure" | ".kube" | ".pypirc" | ".mozilla" | ".password-store" | "runner.json"
+        | "keyrings" | "google-chrome" | "chromium" | "ms-playwright" | ".rattle-worktrees" | ".rattle-personal"
+        | ".left-behind")
+        || n.starts_with(".env") || n.starts_with("credentials") || n.starts_with("id_")
+        || n.starts_with(".antigravity") || n.starts_with(".yarnrc") || n.starts_with("state-")
+}
+
+// Names a token or key may use, as do many package sources.
+fn loose(leaf: &str) -> bool {
+    let folded = leaf.to_lowercase();
+    let n = folded.as_str();
+    for extension in [".whl", ".crate", ".tgz", ".tar.gz", ".zip", ".rlib", ".rmeta", ".d"] {
+        if n.ends_with(extension) {
+            return false;
+        }
+    }
+    n.contains("token") || n.ends_with(".pem") || n.ends_with(".key")
+}
+
+fn overlaps(items: &Json, path: &str) -> bool {
+    for entry in items.list() {
+        let value = entry.text();
+        if value.is_empty() || path == value || path.starts_with(format!("{}/", value).as_str())
+            || value.starts_with(format!("{}/", path).as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+struct Item {
+    class: &'static str,
+    path: String,
+    owner: String,
+    bytes: u64,
+    newest: u64,
+    inode: u64,
+    repos: Vec<String>,
+    snapshots: Vec<String>,
+    scratch: bool,
+}
+
+impl Item {
+    fn new(class: &'static str, path: String, owner: &str) -> Item {
+        Item { class, path, owner: owner.to_string(), bytes: 0, newest: 0, inode: 0,
+            repos: Vec::new(), snapshots: Vec::new(), scratch: false }
+    }
+
+    fn check(&mut self, scope: &Scope, snapshot: &Json) -> Result<(), &'static str> {
+        if !matches!(snapshot.get("held"), Json::List(_)) || !matches!(snapshot.get("mounts"), Json::List(_)) {
+            return Err("unknown_usage");
+        }
+        if overlaps(snapshot.get("keep"), &self.path) {
+            return Err("protected");
+        }
+        scope.mounted(snapshot, &self.path)?;
+        let scratch = self.class == "tmp" && scratch::selected(scope, snapshot, &self.path);
+        if self.inode != 0 && scratch != self.scratch {
+            return Err("changed");
+        }
+        if self.class == "tmp" && !scratch && self.path.starts_with("tmp/tico-") {
+            return Err("protected");
+        }
+        self.scratch = scratch;
+        // A fixture can lower the walk's bound, never raise it.
+        let cap = if snapshot.has("entry_cap") {
+            snapshot.get("entry_cap").number().min(LIMIT as u64) as usize
+        } else { LIMIT };
+        if self.class == "finished_task_cache" && folder_state(snapshot, &self.owner) != "closed" {
+            return Err("task_active");
+        }
+        if matches!(self.class, "orphaned_bot_data" | "migrated_cache") && (!matches!(snapshot.get("assigned"), Json::List(_))
+            || listed(snapshot.get("assigned"), &self.owner)) {
+            return Err("assigned");
+        }
+        if self.class == "migrated_cache" && !scope.generated(&self.path, snapshot) {
+            return Err("unsaved_work");
+        }
+        if self.class == "orphaned_bot_data" && !scope.no_shared_links(&self.path).unwrap_or(false) {
+            return Err("linked_worktree");
+        }
+        let identity = scope.safe(&self.path).ok_or("unreadable")?;
+        let mut repos = Vec::new();
+        if self.class == "finished_task_cache" || (self.class == "migrated_cache" && scope.git_enabled) {
+            scope.check_parent(&self.path, &mut repos)?;
+        }
+        if self.inode != 0 && self.inode != identity.ino() {
+            return Err("changed");
+        }
+        let recheck = self.inode != 0;
+        self.inode = identity.ino();
+        self.bytes = 0;
+        self.newest = 0;
+        let mut left = vec![(self.path.clone(), false)];
+        let mut visited = 0;
+        while let Some((path, sensitive_parent)) = left.pop() {
+            visited += 1;
+            if visited + left.len() > cap {
+                return Err("too_many_entries");
+            }
+            let label = path.split('/').last().unwrap_or("");
+            let mut sensitive = sensitive_parent || protected(label);
+            if sensitive && !packages::verified(scope, self.class, &self.path, &path, sensitive_parent) {
+                if !scratch {
+                    return Err("credential_name");
+                }
+                // A folder's own .git was cleared before its children were queued.
+                sensitive = scratch::source(scope, &repos, &path, sensitive_parent).ok_or("credential_name")?;
+            }
+            let meta = fs::symlink_metadata(full(&path)).map_err(|_| "unreadable")?;
+            if meta.dev() != scope.device {
+                return Err("mounted");
+            }
+            if meta.uid() != scope.owner {
+                return Err("foreign_owner");
+            }
+            self.newest = self.newest.max(meta.mtime().max(0) as u64);
+            if meta.is_file() && meta.nlink() == 1 {
+                self.bytes = self.bytes.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                let names = scope.children(&path).ok_or("unreadable")?;
+                let mut bare = 0;
+                for name in names {
+                    if name == ".git" {
+                        if scope.git_enabled && matches!(self.class, "orphaned_bot_data" | "tmp") {
+                            let repo = full(&path);
+                            if scratch {
+                                scratch::clear(scope, &repo)?;
+                                self.newest = self.newest.max(scratch::touched(&repo));
+                            } else {
+                                git::clear(&repo, "")?;
+                            }
+                            repos.push(repo);
+                            continue;
+                        }
+                        return Err("git_checkout");
+                    }
+                    if matches!(name.as_str(), "HEAD" | "objects" | "refs") {
+                        bare += 1;
+                    }
+                    left.push((format!("{}/{}", path, name), sensitive));
+                }
+                if bare == 3 {
+                    return Err("git_checkout");
+                }
+            } else {
+                return Err("live_file");
+            }
+        }
+        // Opting in covers clones only. A marked entry has to hold one.
+        if scratch && repos.is_empty() {
+            return Err("protected");
+        }
+        if recheck && repos != self.repos { return Err("changed"); }
+        self.repos = repos;
+        if overlaps(snapshot.get("held"), &self.path) {
+            return Err("in_use");
+        }
+        let age = match self.class {
+            "tmp" if scope.low => 14_400,
+            "tmp" | "orphaned_bot_data" | "migrated_cache" => DAY,
+            _ => 0,
+        };
+        if age > 0 && self.newest >= scope.now.saturating_sub(age) {
+            return Err("recent");
+        }
+        if !recheck {
+            for repo in &self.repos { self.snapshots.push(git::snapshot(repo)?); }
+        }
+        Ok(())
+    }
+
+    // Other repositories, package records and pending publication work
+    // can take time to check. Look for new Git activity before removal.
+    fn settled(&self, scope: &Scope) -> Result<(), &'static str> {
+        if self.repos.len() != self.snapshots.len() { return Err("changed"); }
+        for (repo, digest) in self.repos.iter().zip(&self.snapshots) {
+            if self.scratch { scratch::settled(scope, repo)?; } else { git::settled(repo)?; }
+            if git::snapshot(repo)? != *digest { return Err("changed"); }
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> bool {
+        let path = full(&self.path);
+        let Ok(meta) = fs::symlink_metadata(path.as_str()) else { return false };
+        if meta.ino() != self.inode {
+            return false;
+        }
+        if meta.is_file() {
+            return fs::remove_file(path.as_str()).is_ok();
+        }
+        meta.is_dir() && fs::remove_dir_all(path.as_str()).is_ok()
+    }
+}
+
+fn task_caches(scope: &Scope, req: &Json) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Some(tasks) = scope.children("workspace/tasks") else { return out };
+    for folder in tasks {
+        if folder.starts_with('.') || folder_state(req, &folder) != "closed" {
+            continue;
+        }
+        let mut queue = vec![(format!("workspace/tasks/{}", folder), 0)];
+        while let Some((parent, depth)) = queue.pop() {
+            let Some(children) = scope.children(&parent) else { continue };
+            if !scope.git_enabled && children.iter().any(|s| s.as_str() == ".git") {
+                continue;
+            }
+            for name in children {
+                if name == ".git" {
+                    continue;
+                }
+                let path = format!("{}/{}", parent, name);
+                if protected(&name) || !scope.safe(&path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                if scope.rebuildable(&path, &name) {
+                    out.push(Item::new("finished_task_cache", path, &folder));
+                } else if depth < 5 {
+                    queue.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn migrated(scope: &Scope) -> Vec<Item> {
+    let mut result = Vec::new();
+    for name in scope.children("workspace").unwrap_or_default() {
+        let Some(stem) = name.strip_suffix(".data") else { continue };
+        if !stem.starts_with("bot-") && !stem.starts_with("emp-") {
+            continue;
+        }
+        let mut projects = vec![(format!("workspace/{}", name), 0)];
+        while let Some((folder, depth)) = projects.pop() {
+            for leaf in scope.children(&folder).unwrap_or_default() {
+                let path = format!("{}/{}", folder, leaf);
+                if !scope.safe(&path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                if leaf == "node_modules" || leaf == ".next" {
+                    result.push(Item::new("migrated_cache", path, stem));
+                } else if depth < 2 && !leaf.starts_with('.') && !protected(&leaf) {
+                    projects.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn discover(scope: &Scope, req: &Json) -> Vec<Vec<Item>> {
+    let mut groups = Vec::new();
+    if scope.migrated {
+        groups.push(migrated(scope));
+        return groups;
+    }
+    if scope.low {
+        groups.push(task_caches(scope, req));
+    }
+    let mut temps = Vec::new();
+    for leaf in scope.children("tmp").unwrap_or_default() {
+        let path = format!("tmp/{}", leaf);
+        if !leaf.starts_with('.') && (!leaf.starts_with("tico-") || scratch::selected(scope, req, &path)) {
+            temps.push(Item::new("tmp", path, ""));
+        }
+    }
+    groups.push(temps);
+    let mut departed = Vec::new();
+    for leaf in scope.children("workspace").unwrap_or_default() {
+        let Some(stem) = leaf.strip_suffix(".data") else { continue };
+        if stem.starts_with("emp-") || stem.starts_with("bot-") {
+            departed.push(Item::new("orphaned_bot_data", format!("workspace/{}", leaf), stem));
+        }
+    }
+    groups.push(departed);
+    let mut caches = Vec::new();
+    for suffix in [
+        ".cache/pip", ".cache/uv", ".cache/pypoetry/cache", ".npm/_cacache",
+        ".cache/yarn", ".yarn/berry/cache", ".local/share/pnpm/store",
+        ".cache/node-gyp", ".cargo/registry/cache", ".cargo/registry/src",
+        ".cargo/git/checkouts", ".cache/go-build", "go/pkg/mod/cache/download",
+        ".gradle/caches", ".m2/repository", ".cache/bazel", ".cache/sccache", ".cache/ccache",
+    ] {
+        let path = format!("home/{}", suffix);
+        if scope.safe(&path).is_some_and(|m| m.is_dir()) {
+            caches.push(Item::new("home_cache", path, ""));
+        }
+    }
+    groups.push(caches);
+    groups
+}
+
+fn plan(scope: &Scope, req: &Json, blocked: &mut Vec<Counter>) -> Vec<Item> {
+    let mut result = Vec::new();
+    for group in discover(scope, req) {
+        let mut safe = Vec::new();
+        for mut item in group {
+            match item.check(scope, req) {
+                Ok(()) => {
+                    if item.bytes > 0 || item.class != "home_cache" {
+                        safe.push(item);
+                    }
+                }
+                Err(reason) => add(blocked, item.class, reason, item.bytes),
+            }
+        }
+        safe.sort_by(|a, b| {
+            if a.class == "tmp" || a.class == "migrated_cache" {
+                a.newest.cmp(&b.newest)
+            } else {
+                b.bytes.cmp(&a.bytes)
+            }
+        });
+        result.extend(safe);
+    }
+    result
+}
+
+pub fn run(req: &Json, policy: &Json, git_enabled: bool, config: &Json) -> Option<Json> {
+    let _guard = owned()?;
+    let metadata = fs::metadata(ROOT).ok()?;
+    let scope = Scope {
+        owner: metadata.uid(), device: metadata.dev(), now: req.get("now").number(),
+        low: policy.get("mode").text() == "low",
+        migrated: policy.get("mode").text() == "migrated",
+        git_enabled,
+        tabled: req.has("mount_table"),
+    };
+    let mut blocked = Vec::new();
+    let mut classes = Vec::new();
+    let mut out = policy.clone();
+    let mut freed = 0u64;
+    let before = req.get("free_bytes").number();
+    let todo = plan(&scope, req, &mut blocked);
+    out.set("candidate_count", Json::uint(todo.len() as u64));
+    let mut planned = Vec::new();
+    for item in &todo {
+        add(&mut planned, item.class, "", item.bytes);
+    }
+    out.set("planned", counters(planned, false));
+    if req.get("op").text() == "apply" || scope.migrated {
+        let live = req.get("recheck");
+        let mut removed = 0;
+        for mut item in todo {
+            if scope.migrated && removed >= 10 {
+                out.set("more", Json::Flag(true));
+                break;
+            }
+            if before.saturating_add(freed) >= policy.get("target").number() {
+                break;
+            }
+            let was = item.bytes;
+            let modified = item.newest;
+            // The task CLI uses one registry lock for every linked checkout
+            // under a workspace. Hold it across all final checks and removal.
+            let _tasks = if item.class == "finished_task_cache" {
+                let workspace = "workspace";
+                let registry = "workspace/.rattle-worktrees";
+                if !matches!(live.get("held"), Json::List(_)) || !matches!(live.get("mounts"), Json::List(_)) ||
+                    !scope.safe(workspace).is_some_and(|m| m.is_dir()) ||
+                    scope.mounted(live, registry).is_err() || overlaps(live.get("keep"), registry) ||
+                    overlaps(live.get("held"), registry) {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                }
+                let Ok(guard) = crate::worktrees::workspace_guard(&full(workspace)) else {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                };
+                if !scope.safe(registry).is_some_and(|m| m.is_dir()) {
+                    add(&mut blocked, item.class, "in_use", was);
+                    continue;
+                }
+                match tasks::gates(&scope, &item.owner, req, live) {
+                    Ok(bases) => Some((guard, bases)),
+                    Err(reason) => {
+                        add(&mut blocked, item.class, reason, was);
+                        continue;
+                    }
+                }
+            } else { None };
+            if let Err(reason) = item.check(&scope, live) {
+                add(&mut blocked, item.class, reason, was);
+            } else if crate::services::pending_under(config, &full(&item.path)) {
+                add(&mut blocked, item.class, "in_use", was);
+            } else if let Err(reason) = item.settled(&scope) {
+                add(&mut blocked, item.class, reason, was);
+            } else if was != item.bytes || modified != item.newest || !item.remove() {
+                add(&mut blocked, item.class, "changed", was);
+            } else {
+                add(&mut classes, item.class, "", was);
+                freed = freed.saturating_add(was);
+                removed += 1;
+            }
+        }
+    }
+    let after = before.saturating_add(freed);
+    out.set("free_before_bytes", Json::uint(before));
+    out.set("free_after_bytes", Json::uint(after));
+    out.set("freed_bytes", Json::uint(freed));
+    out.set("still_low", Json::Flag(after < policy.get("low_bytes").number()));
+    out.set("classes", counters(classes, false));
+    if req.get("op").text() == "apply" {
+        super::volumes::project(req, &mut out);
+    }
+    if !blocked.is_empty() {
+        out.set("blocked", counters(blocked, true));
+    }
+    Some(out)
+}

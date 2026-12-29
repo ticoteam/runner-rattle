@@ -1,0 +1,38 @@
+//! One revisioned stderr snapshot and the most recent 20 failed calls.
+use super::{query, statement, transaction, Json};
+
+pub fn stderr(dir: &str, aid: &str, clean: &str) -> Result<(), String> {
+    transaction(dir, vec![
+        statement("stderr-prune", Vec::new()),
+        statement("stderr-store", vec![Json::string(aid), Json::string(clean)]),
+    ])?;
+    Ok(())
+}
+
+pub fn failed(dir: &str, aid: &str, detail: &Json) -> Result<(), String> {
+    let id = Json::string(aid);
+    transaction(dir, vec![
+        statement("failed-prune", Vec::new()),
+        statement("failed-store", vec![id.clone(), detail.get("item_id").clone(), Json::Text(detail.stringify())]),
+        statement("failed-limit", vec![id.clone(), id, Json::uint(20)]),
+    ])?;
+    Ok(())
+}
+
+pub fn pending(dir: &str, tools: bool) -> Result<Vec<Json>, String> {
+    query(dir, if tools { "failed-pending" } else { "stderr-pending" }, Vec::new())
+}
+
+pub fn acknowledge(dir: &str, rows: &[Json]) -> Result<(), String> {
+    let mut commands = Vec::new();
+    for row in rows {
+        let id = row.get("attempt_id").clone();
+        if row.has("revision") {
+            commands.push(statement("stderr-sent", vec![row.get("revision").clone(), id]));
+        } else {
+            commands.push(statement("failed-sent", vec![id, row.get("item_id").clone(), row.get("detail").clone()]));
+        }
+    }
+    if !commands.is_empty() { transaction(dir, commands)?; }
+    Ok(())
+}

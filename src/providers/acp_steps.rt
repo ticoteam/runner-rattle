@@ -1,0 +1,233 @@
+//! The fixture child can report end_turn even when its native session log
+//! records a failed request. Consult only rows appended after this prompt.
+use super::{Host, Json, acp_store, n, s};
+
+fn request(h: &Host) -> Json {
+    let mut request = Json::op("fixture_acp_steps");
+    request.set("directory", h.config.get("home").clone());
+    request.set("session", s(&h.session));
+    request
+}
+
+pub(super) fn before(h: &mut Host) {
+    h.acp_history.cursor = None;
+    if !h.config.get("supervised").flag() || !h.config.get("synthetic_acp_steps").flag() ||
+        !acp_store::conversation(&h.session) { return; }
+    if let Ok(body) = crate::process::exchange(&request(h)) {
+        if let Json::Num(value) = body.get("cursor") {
+            h.acp_history.cursor = value.parse().ok();
+        }
+    }
+}
+
+pub(super) struct Failure {
+    pub(super) answered: bool,
+    pub(super) text: String,
+}
+
+pub(super) fn after(h: &mut Host) -> Option<Failure> {
+    let cursor = h.acp_history.cursor.take()?;
+    let mut query = request(h);
+    query.set("cursor", n(cursor));
+    let result = crate::process::exchange(&query).ok()?;
+    let kinds = result.get("kinds").list();
+    if kinds.first()?.number() != 17 { return None; }
+    Some(Failure {
+        answered: kinds.iter().any(|kind| kind.number() == 15),
+        text: result.get("payload").text().to_string(),
+    })
+}
+
+// Antigravity labels account errors as "STATUS (code NNN): message".
+fn labelled(text: &str) -> Option<u64> {
+    for (at, marker) in text.match_indices(" (code ") {
+        if !text[..at].ends_with(|c: char| c.is_ascii_uppercase() || c == '_') { continue; }
+        let Some((code, message)) = text[at + marker.len()..].split_once("): ") else { continue };
+        if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) &&
+            message.chars().next().is_some_and(|c| !c.is_control()) { return code.parse().ok(); }
+    }
+    None
+}
+
+// The complete object at the start of this text. Braces inside strings do
+// not count, and a body cut short yields nothing.
+fn object(text: &str) -> Option<Json> {
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for (at, byte) in text.bytes().enumerate() {
+        if quoted {
+            if escaped { escaped = false; }
+            else if byte == b'\\' { escaped = true; }
+            else if byte == b'"' { quoted = false; }
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 { return Json::parse(&text[..=at]); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Synthetic runs may name a sign-in domain under a reserved suffix. It
+// replaces the real one, so a fixture never needs a working link.
+pub(super) fn sign_in_domain(h: &Host) -> &str {
+    let name = h.config.get("synthetic_verify_host").text();
+    let reserved = [".example", ".test", ".invalid"].iter().any(|suffix| name.ends_with(*suffix));
+    if reserved && name.len() <= 100 && hostname(name) { name } else { "google.com" }
+}
+
+fn hostname(name: &str) -> bool {
+    name.split('.').all(|label| !label.is_empty() &&
+        label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+// Only plain https on the sign-in domain or below it. User names, ports,
+// escapes and backslashes in the authority all fail the hostname check.
+fn trusted(link: &str, domain: &str) -> bool {
+    if link.len() > 2048 || link.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
+    let Some(rest) = link.strip_prefix("https://") else { return false };
+    let host = rest.split(|c: char| matches!(c, '/' | '?' | '#')).next().unwrap_or("").to_ascii_lowercase();
+    hostname(&host) && (host == domain || host.strip_suffix(domain).is_some_and(|head| head.ends_with('.')))
+}
+
+// The account service refuses with a structured 403 until a person verifies
+// the account. An untrusted or absent link still leaves an empty string.
+fn verification(text: &str, domain: &str) -> Option<String> {
+    for (at, key) in text.match_indices("\"error\"") {
+        let Some(before) = text[..at].trim_end().strip_suffix('{') else { continue };
+        if !text[at + key.len()..].trim_start().starts_with(':') { continue; }
+        let Some(body) = object(&text[before.len()..]) else { continue };
+        let error = body.get("error");
+        if error.get("code").number() != 403 || error.get("status").text() != "PERMISSION_DENIED" { continue; }
+        for detail in error.get("details").list() {
+            if detail.get("@type").text() != "type.googleapis.com/google.rpc.ErrorInfo" ||
+                detail.get("domain").text() != "cloudcode-pa.googleapis.com" ||
+                detail.get("reason").text() != "VALIDATION_REQUIRED" { continue; }
+            let link = detail.get("metadata").get("validation_url").text();
+            return Some(if trusted(link, domain) { link.to_string() } else { String::new() });
+        }
+    }
+    None
+}
+
+fn http(text: &str) -> Option<u64> {
+    if let Some((_, line)) = text.split_once("Error ") {
+        if let Some((code, rest)) = line.split_once(", Message: ") {
+            if code.len() == 3 && rest.contains(", Status: ") { return code.parse().ok(); }
+        }
+    }
+    if let Some(code) = labelled(text) { return Some(code); }
+    let body = Json::parse(text)?;
+    let code = body.get("error").get("code").number();
+    if (100..=599).contains(&code) { Some(code) } else { None }
+}
+
+impl Failure {
+    pub(super) fn lost(&self) -> bool { self.answered && http(&self.text) == Some(404) }
+
+    // Spent quota wins over a verification request in the same step.
+    pub(super) fn verification(&self, domain: &str) -> Option<String> {
+        if self.text.contains("QUOTA_EXHAUSTED") { return None; }
+        verification(&self.text, domain)
+    }
+
+    // Keep arbitrary session log payloads, stacks and embedded URLs out of
+    // event and completion bodies. Only fixed diagnostic labels escape. A
+    // trusted verification link travels separately in its own event field.
+    pub(super) fn reason(&self, continued: bool, refused: bool) -> String {
+        let code = http(&self.text);
+        if self.text.contains("QUOTA_EXHAUSTED") { return "Quota exhausted".to_string(); }
+        match code {
+            Some(404) if !self.answered && !continued =>
+                "Antigravity HTTP 404. The model is unknown or not allowed for this account".to_string(),
+            Some(404) => "Antigravity HTTP 404. Requested entity was not found".to_string(),
+            Some(429) if self.text.to_lowercase().contains("capacity") &&
+                !self.text.contains("quotaResetDelay") => "Antigravity HTTP 429. Temporary model capacity".to_string(),
+            Some(429) => "Quota exhausted".to_string(),
+            Some(401) => "Antigravity HTTP 401. Authentication required".to_string(),
+            Some(other) => format!("Antigravity stopped this turn with HTTP {other}"),
+            None if refused => "Quota exhausted".to_string(),
+            None => "Antigravity stopped this turn because of an error".to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn refusal(link: &str) -> String {
+    let body = r#"{
+  "error": {
+    "code": 403,
+    "message": "Verify your account. {an unclosed \"brace",
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {"@type": "type.googleapis.com/google.rpc.Help", "links": [{"url": "https://help.example/x"}]},
+      {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
+       "domain": "cloudcode-pa.googleapis.com", "metadata": {"validation_url": LINK}}
+    ]
+  }
+}"#;
+    format!("PERMISSION_DENIED (code 403): Verify your account.\n{}\nstack [running]:",
+        body.replace("LINK", &s(link).stringify()))
+}
+
+#[test]
+fn verification_requires_the_structured_refusal() {
+    let link = "https://accounts.sign-in.example/continue?step=1&proof=synthetic";
+    let step = refusal(link);
+    assert_eq!(verification(&step, "sign-in.example").as_deref(), Some(link));
+    let earlier = format!("{{\"error\": {{\"code\": 500, \"message\": \"a }} in {{ text\"}}}} then {step}");
+    assert_eq!(verification(&earlier, "sign-in.example").as_deref(), Some(link));
+    assert_eq!(verification(&step.replace("validation_url", "other"), "sign-in.example").as_deref(), Some(""));
+    for text in [step.replace("VALIDATION_REQUIRED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
+                 step.replace("cloudcode-pa.googleapis.com", "other.example"),
+                 step.replace("\"code\": 403", "\"code\": 401"),
+                 step.replace("\"PERMISSION_DENIED\"", "\"UNAVAILABLE\""),
+                 step[..160].to_string(),
+                 "VALIDATION_REQUIRED".to_string(),
+                 "Error 403, Message: Permission denied., Status: PERMISSION_DENIED".to_string()] {
+        assert!(verification(&text, "sign-in.example").is_none());
+    }
+    let spent = Failure { answered: false, text: format!("{step} QUOTA_EXHAUSTED") };
+    assert!(spent.verification("sign-in.example").is_none());
+    assert_eq!(spent.reason(false, false), "Quota exhausted");
+}
+
+#[test]
+fn verification_links_stay_on_the_sign_in_domain() {
+    for link in ["https://sign-in.example", "https://ACCOUNTS.sign-in.example/a?b=c#d"] {
+        assert!(trusted(link, "sign-in.example"));
+    }
+    let long = format!("https://sign-in.example/{}", "x".repeat(2048));
+    for link in ["https://accounts.sign-in.example.invalid/verify", "https://other.example@sign-in.example/verify",
+                 "https://other.example\\.sign-in.example/verify", "https://other.example%2F.sign-in.example/verify",
+                 "https://not-sign-in.example/verify", "https://.sign-in.example/verify",
+                 "https://sign-in.example:8443/verify", "http://sign-in.example/verify",
+                 "https://sign-in.example/a b", "https:///sign-in.example", "javascript:alert(1)", "", long.as_str()] {
+        assert!(!trusted(link, "sign-in.example"));
+        assert_eq!(verification(&refusal(link), "sign-in.example").as_deref(), Some(""));
+    }
+    // The default domain never accepts a lookalike or a fixture host.
+    assert!(!trusted("https://accounts.google.com.example/verify", "google.com"));
+    let mut h = Host::new();
+    h.config = Json::new();
+    for name in ["", "sign-in.example.org", "Sign-in.example", ".example"] {
+        h.config.set("synthetic_verify_host", s(name));
+        assert_eq!(sign_in_domain(&h), "google.com");
+    }
+    h.config.set("synthetic_verify_host", s("sign-in.example"));
+    assert_eq!(sign_in_domain(&h), "sign-in.example");
+}
+
+#[test]
+fn labelled_statuses_are_read() {
+    assert_eq!(http("UNAUTHENTICATED (code 401): Sign in"), Some(401));
+    assert_eq!(http("PERMISSION_DENIED (code 403): Verify\n{}"), Some(403));
+    for text in ["exit (code 401): x", "UNAUTHENTICATED (code 4010): x", "UNAUTHENTICATED (code 401): \n"] {
+        assert_eq!(http(text), None);
+    }
+}

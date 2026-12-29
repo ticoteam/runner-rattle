@@ -1,0 +1,86 @@
+// Missing instructions in a generated checkout. See the behavior in
+// runner-rs/src/fetchrepo.rs at the comparison pin. No external remotes.
+use super::{files, fs, git, marked, path_ok, prepared, same_directory, update, Fetches, Stage};
+use crate::repositories::guard;
+
+pub(super) const BUSY: &str = "Checkout busy or unsafe for instruction repair";
+const REFUSED: &str = "Could not safely repair missing instructions";
+const TASKS: &str = "Checkout has task worktrees or saved task work";
+
+pub(super) fn absent(path: &str) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(super) fn needed(bot: &str, source: &str, folder: &str) -> bool {
+    !bot.is_empty() && !bot.contains('/') && folder == format!("projects/bot-{bot}") &&
+        path_ok(folder) && path_ok(source) && source != folder &&
+        !source.starts_with(&format!("{folder}/")) && !folder.starts_with(&format!("{source}/")) &&
+        files::safe(&format!("{folder}/.git"), false) &&
+        absent(&format!("{folder}/AGENTS.md")) && absent(&format!("{folder}/AGENT.md")) &&
+        marked(source, folder).is_some()
+}
+
+// Refuse even stale or relative registrations. A detached session may
+// have no worktree left but still rely on a packed ref in the old repo.
+fn independent(folder: &str) -> bool {
+    absent(&format!("{folder}/.git/worktrees")) &&
+        git(folder, &["rev-parse", "--glob=refs/rattle/wip/*", "--glob=refs/tico/session-wip/*",
+            "--glob=refs/tico/session-recovery/*", "--glob=refs/heads/rattle-session/*"])
+            .is_some_and(|refs| refs.is_empty())
+}
+
+fn current(folder: &str, source: &str) -> Option<String> {
+    let anchor = marked(source, folder)?;
+    let branch = git(folder, &["symbolic-ref", "-q", "HEAD"])?;
+    if !matches!(branch.trim(), "refs/heads/main" | "refs/heads/master") ||
+        !super::descends(folder, &anchor) { return None; }
+    git(folder, &["rev-parse", "--verify", "HEAD"])
+}
+
+fn replace(folder: &str, stage: &Stage, original: &fs::File, now: u64) -> bool {
+    for suffix in 0..64 {
+        let aside = format!("{folder}.set-aside-{now}-{suffix}");
+        // Reserve the name without overwriting any earlier recovery copy.
+        if fs::create_dir(&aside).is_err() { continue; }
+        if !stage.owns() || !same_directory(folder, original) || fs::rename(folder, &aside).is_err() {
+            let _ = fs::remove_dir(&aside);
+            return false;
+        }
+        if same_directory(&aside, original) && stage.owns() && absent(folder) &&
+            fs::rename(format!("{}/repo", stage.dir), folder).is_ok() {
+            return true;
+        }
+        // Never erase an intervening replacement. Leave the complete old
+        // checkout beside it when rolling back is no longer possible.
+        if same_directory(&aside, original) && absent(folder) {
+            let _ = fs::rename(&aside, folder);
+        }
+        return false;
+    }
+    false
+}
+
+impl Fetches {
+    pub(super) fn repair(&mut self, bot: &str, source: &str, folder: &str, now: u64)
+        -> Result<String, &'static str> {
+        if let Some(head) = update(source, folder, false, "", false) {
+            if files::instructions(folder).is_some() { return Ok(head); }
+        }
+        let _base_gate = guard(folder).map_err(|_| BUSY)?;
+        let _source_gate = guard(source).map_err(|_| BUSY)?;
+        if !needed(bot, source, folder) || !files::safe(&format!("{source}/.git"), false) {
+            return Err(REFUSED);
+        }
+        if !independent(folder) { return Err(TASKS); }
+        let original = fs::File::open(folder).map_err(|_| REFUSED)?;
+        let prior = current(folder, source).ok_or(REFUSED)?;
+        let stage = self.reserve(source, folder).ok_or(REFUSED)?;
+        let cloned = stage.start(source, None);
+        let head = if cloned { prepared(source, &stage, true) } else { None };
+        let placed = head.is_some() && needed(bot, source, folder) &&
+            current(folder, source).as_ref() == Some(&prior) && independent(folder) &&
+            replace(folder, &stage, &original, now);
+        stage.cleanup((cloned && !placed).then_some(source));
+        if placed { head.ok_or(REFUSED) } else { Err(REFUSED) }
+    }
+}

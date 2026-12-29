@@ -1,0 +1,316 @@
+//! Owner actions exercise only synthetic version labels.
+//! A session counts as busy at the moment the label would change.
+use super::{Json, defaults, evaluation, installed, release};
+mod state;
+mod checks;
+mod receipts;
+
+#[derive(Default)]
+pub struct Owner {
+    rows: Vec<Row>,
+    outstanding: Vec<ResultRow>,
+    seen: Vec<String>,
+    choices: Vec<(String, bool)>,
+    pub required: Option<Vec<String>>,
+    active: Vec<String>,
+    unknown: bool,
+    due: u64,
+    asking: bool,
+    store: state::Store,
+    pub changed: bool,
+}
+
+struct Row {
+    kind: String,
+    baseline: String,
+    managed: bool,
+    version: String,
+    pinned: bool,
+    pin: String,
+    busy: bool,
+    warm: Option<u64>,
+    staged: Option<Change>,
+    failures: u64,
+    retry: u64,
+    checks: checks::Checks,
+    hidden: bool,
+}
+
+struct Change {
+    target: String,
+    owner: String,
+    since: u64,
+}
+
+struct ResultRow {
+    id: String,
+    state: &'static str,
+    message: &'static str,
+    pending: bool,
+    due: u64,
+}
+
+fn result(id: &str, state: &'static str, message: &'static str) -> ResultRow {
+    ResultRow { id: id.to_string(), state, message, pending: false, due: 0 }
+}
+
+impl Row {
+    fn candidate(&mut self, policy: &Json, now: u64) -> bool {
+        let checks = policy.get("fixture_probes").list();
+        if checks.is_empty() || self.managed || self.staged.is_some() || now < self.retry ||
+            !policy.get("wanted").flag() { return false; }
+        let Some(target) = self.target(policy) else { return false };
+        let index = (self.failures as usize).min(checks.len() - 1);
+        if checks[index].flag() {
+            self.failures = 0;
+            self.retry = 0;
+            self.staged = Some(Change { target, owner: String::new(), since: now });
+        } else {
+            let delay = (60_000u64 << self.failures.min(5)).min(1_800_000);
+            self.retry = now.saturating_add(delay);
+            self.failures = self.failures.saturating_add(1);
+        }
+        true
+    }
+
+    fn activity(&mut self, active: &[String], now: u64) {
+        let before = self.busy;
+        self.busy = active.iter().any(|s| s == &self.kind);
+        if before || self.busy { self.warm = Some(now); }
+    }
+
+    fn target(&self, policy: &Json) -> Option<String> {
+        let latest = policy.get("latest").text();
+        let target = release(latest)?;
+        if target <= installed(&self.version) { return None; }
+        let minimum = match policy.get("minimum") {
+            Json::Null => defaults(&self.kind).2,
+            other => other.text(),
+        };
+        if !minimum.is_empty() && target < release(minimum)? { return None; }
+        let mut probe = Json::new();
+        probe.set("version", Json::string(&self.version));
+        let mut latest_policy = policy.clone();
+        latest_policy.set("policy", Json::string("latest"));
+        if evaluation(&self.kind, &probe, &latest_policy)?.get("held").flag() { return None; }
+        Some(latest.to_string())
+    }
+
+    fn request(&mut self, request: &str, action: &str, now: u64) -> ResultRow {
+        if action == "unpin" {
+            self.pinned = false;
+            self.pin.clear();
+            return result(request, "done", "Following the latest fixture version");
+        }
+        if !self.managed { return result(request, "failed", "This fixture version is not managed here"); }
+        match action {
+            "pin" if release(&self.version).is_some() => {
+                self.pin = self.version.clone();
+                self.pinned = true;
+                if self.staged.as_ref().is_some_and(|job| job.owner.is_empty()) {
+                    self.staged = None;
+                }
+                result(request, "done", "Pinned the current fixture version")
+            }
+            "update" if !self.staged.as_ref().is_some_and(|job| !job.owner.is_empty()) => {
+                self.staged = Some(Change { target: String::new(), since: now, owner: request.to_string() });
+                result(request, "running", "Waiting for the harness to be idle")
+            }
+            _ => result(request, "failed", "The fixture action is unavailable"),
+        }
+    }
+}
+
+impl Owner {
+    pub fn activity(&mut self, hint: bool, pending: bool, running: &[String], now: u64) {
+        if hint { self.due = 0; }
+        self.unknown = pending || running.iter().any(|r| defaults(r).0.is_empty());
+        self.active = running.to_vec();
+        let clock = self.store.clock(now);
+        for row in &mut self.rows {
+            let busy = row.busy;
+            row.activity(running, clock);
+            self.store.dirty |= row.busy != busy;
+        }
+    }
+
+    pub fn configure(&mut self, config: &Json, now: u64) {
+        if !config.get("synthetic_harness").flag() || !self.rows.is_empty() { return; }
+        for (kind, policy) in config.get("harness_versions").fields() {
+            if defaults(kind).0.is_empty() || !policy.has("managed") ||
+                self.rows.iter().any(|r| r.kind == *kind) { continue; }
+            let probe = config.get("runtimes").get(kind);
+            let row = Row {
+                kind: kind.clone(), managed: policy.get("managed").flag() && probe.get("installed").flag(),
+                baseline: probe.get("version").text().to_string(),
+                version: probe.get("version").text().to_string(), pinned: policy.get("policy").text() == "pinned",
+                pin: policy.get("pin").text().to_string(), warm: None, busy: false, staged: None,
+                failures: 0, retry: 0, checks: checks::Checks::default(), hidden: false,
+            };
+            self.rows.push(row);
+        }
+        if !self.rows.is_empty() {
+            self.store.open(config, &mut self.rows, now);
+            let clock = self.store.clock(now);
+            for row in &mut self.rows {
+                let interrupted = row.busy;
+                row.activity(&self.active, clock);
+                self.store.dirty |= interrupted || row.busy;
+            }
+        }
+    }
+
+    pub fn project(&self, kind: &str, policy: &mut Json, required: bool) {
+        if let Some((_, on)) = self.choices.iter().find(|(key, _)| key == defaults(kind).0) {
+            policy.set("wanted", Json::Flag(required || *on));
+        }
+        let Some(row) = self.rows.iter().find(|r| r.kind == kind) else { return };
+        policy.set("_fixture_failed", Json::Flag(self.store.blocked || row.failures > 0 || row.checks.failed));
+        if self.store.blocked { return; }
+        row.checks.project(policy);
+        policy.set("_fixture_hidden", Json::Flag(row.hidden && !required));
+        if row.pinned || policy.get("policy").text() != "off" {
+            policy.set("policy", Json::string(if row.pinned { "pinned" } else { "latest" }));
+        }
+        policy.set("pin", Json::string(&row.pin));
+        policy.set("_fixture_version", Json::string(&row.version));
+        policy.set("_fixture_managed", Json::Flag(row.managed));
+        policy.set("_waiting", Json::Flag(row.staged.is_some()));
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        if event.get("op").text() != "answer" { return; }
+        let status = event.get("status").number();
+        let ok = (200..300).contains(&status);
+        let tag = event.get("tag").text();
+        if tag != "actions" {
+            let Some(lease) = tag.strip_prefix("report-") else { return };
+            if let Some(i) = self.outstanding.iter().position(|r| r.id == lease && r.pending) {
+                if ok { self.outstanding.remove(i); }
+                else {
+                    self.outstanding[i].pending = false;
+                    self.outstanding[i].due = now.saturating_add(2000);
+                }
+            }
+            return;
+        }
+        if !self.asking { return; }
+        self.asking = false;
+        let answer = event.get("body");
+        if !ok { return; }
+        if matches!(answer.get("choices"), Json::Object(_)) {
+            let mut choices = Vec::new();
+            for kind in ["claude", "codex", "antigravity", "pi"] {
+                let name = defaults(kind).0;
+                if let Json::Flag(on) = answer.get("choices").get(name) { choices.push((name.to_string(), *on)); }
+            }
+            self.changed |= choices != self.choices;
+            self.choices = choices;
+        }
+        for action in answer.get("actions").list().iter().take(32) {
+            let id = action.get("id").text();
+            if !action.get("synthetic").flag() || id.is_empty() || id.len() > 80 ||
+                !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') ||
+                self.seen.iter().any(|old| old == id) || self.outstanding.len() >= 128 { continue; }
+            self.seen.push(id.to_string());
+            let name = action.get("harness").text();
+            let report = if self.store.blocked {
+                result(id, "failed", "Fixture state is unavailable")
+            } else if let Some(row) = self.rows.iter_mut().find(|r| defaults(&r.kind).0 == name) {
+                self.store.dirty = true;
+                row.request(id, action.get("action").text(), now)
+            } else { result(id, "failed", "Unknown fixture harness") };
+            self.outstanding.push(report);
+            self.changed = true;
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, pushed: bool, now: u64, actions: &mut Vec<Json>) {
+        if !config.get("synthetic_harness").flag() { return; }
+        self.configure(config, now);
+        if self.rows.is_empty() { return; }
+        if !self.asking && now >= self.due {
+            self.asking = true;
+            self.due = now.saturating_add(if pushed { 300_000 } else { 5000 });
+            actions.push(super::super::http("svc-harness-actions", "actions", "runner-harness-actions", "", Json::Null));
+        }
+        let clock = self.store.clock(now);
+        for row in &mut self.rows {
+            if self.store.blocked { break; }
+            // An explicit off choice only applies to a known optional
+            // runtime. A newer assignment or claimant can still arrive
+            // while the request is outstanding.
+            let off = row.managed &&
+                self.required.as_ref().is_some_and(|needed| !needed.contains(&row.kind)) &&
+                self.choices.iter().any(|(key, enabled)| key == defaults(&row.kind).0 && !*enabled);
+            if off && !row.staged.as_ref().is_some_and(|job| !job.owner.is_empty()) {
+                if !self.asking && !row.busy && !self.unknown && !row.hidden {
+                    row.hidden = true;
+                    self.store.dirty = true;
+                    self.changed = true;
+                }
+                continue;
+            }
+            self.changed |= row.hidden;
+            self.store.dirty |= row.hidden;
+            row.hidden = false;
+            let mut selected = config.get("harness_versions").get(&row.kind).clone();
+            if row.managed && row.staged.is_none() && row.checks.step(&selected, clock) {
+                self.store.dirty = true;
+                self.changed = true;
+            }
+            row.checks.project(&mut selected);
+            let policy = &selected;
+            if row.candidate(policy, clock) {
+                self.changed = true;
+                self.store.dirty = true;
+            }
+            if row.staged.is_none() && !row.pinned && row.managed && !row.checks.failed {
+                if let Some(target) = row.target(policy) {
+                    row.staged = Some(Change { target, owner: String::new(), since: clock });
+                    self.store.dirty = true;
+                    self.changed = true;
+                }
+            }
+            let Some(job) = &row.staged else { continue };
+            if row.busy || self.unknown { continue; }
+            let warm = row.warm.is_some_and(|t| clock.saturating_sub(t) < 3_600_000);
+            if row.managed && job.owner.is_empty() && warm &&
+                clock.saturating_sub(job.since) < 172_800_000 { continue; }
+            let Some(job) = row.staged.take() else { continue };
+            if job.owner.is_empty() {
+                row.version = job.target;
+                row.managed = true;
+            } else if let Some(target) = row.target(policy) {
+                row.version = target;
+                if row.pinned { row.pin = row.version.clone(); }
+                self.outstanding.push(result(&job.owner, "done", "Changed the fixture version"));
+            } else {
+                self.outstanding.push(result(&job.owner, "failed", "No newer supported fixture version"));
+            }
+            self.store.dirty = true;
+            self.changed = true;
+        }
+        if !self.store.save(&self.rows) {
+            for report in &mut self.outstanding {
+                if !report.pending { *report = result(&report.id, "failed", "Fixture state is unavailable"); }
+            }
+            self.changed = true;
+        }
+        let mut sent = 0;
+        let mut started = Vec::new();
+        for row in &mut self.outstanding {
+            if sent == 4 { break; }
+            if started.contains(&row.id) { continue; }
+            started.push(row.id.clone());
+            if row.pending || now < row.due { continue; }
+            let mut body = Json::new();
+            body.set("state", Json::string(row.state));
+            body.set("message", Json::string(row.message));
+            let path = format!("runner-harness-actions/{}/report", row.id);
+            actions.push(super::super::http("svc-harness-actions", &format!("report-{}", row.id), &path, "", body));
+            row.pending = true;
+            sent += 1;
+        }
+    }
+}

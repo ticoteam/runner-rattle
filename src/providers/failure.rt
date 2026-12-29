@@ -1,0 +1,307 @@
+//! Convert provider failures into the small negotiated completion schema.
+//! Keep raw provider errors and diagnostic output out of these fields.
+use super::{Json, s, tag};
+
+// Apply the last successful desired response exactly once at the journal
+// boundary. Standalone fixtures without the follower use the claim snapshot.
+pub fn negotiate(a: &Json, desired: Option<&Json>, completion: &mut Json) {
+    let active = |key: &str| crate::lifecycle::negotiated(
+        desired.is_some(), desired.is_some_and(|features| features.get(key).flag()),
+        a.get(key).flag() || a.get("features").get(key).flag());
+    if !active("run_failure") || completion.get("outcome").text() != "failed" {
+        completion.remove("failure");
+    }
+    if !active("limit_resets_at") || !completion.get("limited").flag() {
+        completion.remove("limit_resets_at");
+    }
+}
+
+pub fn unavailable(a: &Json, reason: &str, completion: &mut Json) {
+    let requested = a.get("_requested_profile").text();
+    if requested.is_empty() || !matches!(reason, "Subscription is signed out" |
+        "Subscription profile is missing" | "Subscription does not cover this runtime") { return; }
+    let runtime = a.get("config").get("runtime").text();
+    let mut row = tag("problem", reason);
+    row.set("profile", Json::Text(requested.chars().take(80).collect()));
+    row.set("runtime", Json::Text(runtime.chars().take(80).collect()));
+    completion.set("subscription_unavailable", row);
+}
+
+pub fn capture(event: &Json, completion: &mut Json) {
+    if completion.get("outcome").text() != "failed" { return; }
+    if event.get("code").text() == "codex_requirements" &&
+        event.get("error").text().starts_with("Codex managed requirements prohibit the ") {
+        completion.set("text", event.get("error").clone());
+        if completion.get("primary_limited").flag() { completion.set("limited", Json::Flag(true)); }
+    }
+    let limited = completion.get("limited").flag();
+    if limited {
+        let reset = event.get("resets_at").text();
+        if !reset.is_empty() && reset.len() <= 40 { completion.set("limit_resets_at", s(reset)); }
+    }
+    let class = event.get("class").text();
+    if !matches!(class, "usage_limit" | "provider_error" |
+        "transport_error" | "permission_error" | "validation_error" | "turn_memory_limit") { return; }
+    let mut row = tag("kind", class);
+    let code = event.get("code").text();
+    row.set("code", if code.is_empty() { Json::Null } else { Json::Text(code.chars().take(80).collect()) });
+    row.set("retryable", match event.get("retryable") {
+        Json::Flag(value) => Json::Flag(*value), _ => Json::Null,
+    });
+    row.set("capacity", Json::Flag(event.get("capacity").flag() && event.get("limit").flag()));
+    completion.set("failure", row);
+}
+
+#[test]
+fn terminal_features_are_independent() {
+    use super::{null, obj};
+    let mut a = Json::new();
+    let event = obj(vec![("limit", Json::Flag(true)), ("class", s("usage_limit")),
+        ("resets_at", s("2027-01-01T00:00:45+00:00")), ("error", s("fixture"))]);
+    let mut row = obj(vec![("outcome", s("failed")), ("limited", Json::Flag(true))]);
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
+    assert!(!row.has("failure") && !row.has("limit_resets_at"));
+    a.set("run_failure", Json::Flag(true));
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
+    assert!(null(row.get("failure").get("retryable")));
+    assert!(!row.has("limit_resets_at") && !row.get("failure").has("error"));
+    a.set("limit_resets_at", Json::Flag(true));
+    capture(&event, &mut row);
+    negotiate(&a, None, &mut row);
+    assert_eq!(row.get("limit_resets_at").text(), event.get("resets_at").text());
+    negotiate(&a, Some(&Json::Null), &mut row);
+    assert!(!row.has("failure") && !row.has("limit_resets_at"));
+}
+
+// A service page can mention overload, login errors or credit in boilerplate.
+// Limit only the explicitly identified provider failures. Keep external
+// identifiers out of this synthetic runner's summary.
+pub(super) fn edge(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("cloudflare") { return None; }
+    let marker = lower.split_once("\"cloudflare_error\"").and_then(|(_, tail)|
+        tail.trim_start().strip_prefix(':')).is_some_and(|value| value.trim_start().starts_with("true"));
+    let code = lower.split(|c: char| !c.is_ascii_alphanumeric()).find(|word|
+        word.len() == 3 && word.starts_with('5') && word.bytes().all(|b| b.is_ascii_digit()));
+    if !marker && !lower.contains("/cloudflare-5xx-errors/") &&
+        !(lower.contains("error code 5") && code.is_some()) { return None; }
+    let title = match code {
+        Some("502") => "502 Bad gateway",
+        Some("503") => "503 Service unavailable",
+        Some("504") => "504 Gateway timeout",
+        _ => "Server error",
+    };
+    Some(format!("{title} from Cloudflare"))
+}
+
+pub(super) fn limited(text: &str) -> bool {
+    if too_large(text) || edge(text).is_some() { return false; }
+    if credit(text) { return true; }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("disk quota exceeded") { return false; }
+    if ["usage limit", "session limit", "hit your weekly limit", "usage_limit_reached", "rate limit",
+        "rate_limit", "quota exceeded", "exceeded your current quota", "quota exhausted", "quota_exhausted",
+        "insufficient_quota", "insufficient quota", "spend limit", "spending limit", "monthly limit",
+        "no capacity available", "model is at capacity", "resource_exhausted"].iter()
+        .any(|value| lower.contains(*value)) { return true; }
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|v| !v.is_empty()) {
+        if matches!(word, "out_of_credit" | "overloaded" | "overloaded_error") { return true; }
+        if matches!(word, "429" | "503") && matches!(previous, "status" | "code" | "http" | "error") {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+// Recognize only a terminal refresh refusal. A transient lock or a login
+// that changed during refresh must leave the current synthetic label usable.
+pub fn dead_refresh(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("since logged out or signed in to another account") &&
+        (lower.contains("log out and sign in again") || lower.contains("has no refresh token; sign in again") ||
+         lower.contains("oauth session expired and could not be refreshed"))
+}
+
+#[test]
+fn terminal_refresh_and_provider_limits() {
+    for text in ["Refresh expired. Please log out and sign in again.",
+        "Codex account has no refresh token; sign in again", "OAuth session expired and could not be refreshed"] {
+        assert!(dead_refresh(text));
+    }
+    for text in ["Another process is refreshing", "OAuth lock_timeout",
+        "You have since logged out or signed in to another account. Please log out and sign in again."] {
+        assert!(!dead_refresh(text));
+    }
+    for text in ["Monthly spending limit reached", "Hit your weekly limit", "usage_limit_reached",
+        "HTTP 503 overloaded", "overloaded_error", "Model is at capacity", "RESOURCE_EXHAUSTED",
+        "Error 429", "out_of_credit"] {
+        assert!(limited(text));
+    }
+    for text in ["Disk quota exceeded", "payload too large: HTTP 429", "sample 14296", "record 429",
+        "overloaded_fields", "draft the monthly spend report", "Error code 502 Cloudflare overloaded"] {
+        assert!(!limited(text));
+    }
+}
+
+pub(super) fn too_large(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("payload too large") || lower.contains("request entity too large") ||
+        lower.contains("content too large") { return true; }
+    let trimmed = lower.trim_start();
+    for prefix in ["", "api error", "error", "http", "status"] {
+        if let Some(body) = trimmed.strip_prefix(prefix) {
+            if let Some(rest) = body.trim_start().trim_start_matches(':').trim_start().strip_prefix("413") {
+                return !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn credit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["insufficient credits", "credit balance is too low", "api_error_402", "402 payment required",
+        "status 402", "http 402", "api error: 402", "code 402"].iter().any(|word| lower.contains(*word))
+}
+
+pub(super) fn rejected(event: &mut Json, code: &str) {
+    event.set("class", s("validation_error"));
+    event.set("limit", Json::Flag(false));
+    event.set("retryable", Json::Flag(false));
+    event.set("code", s(code));
+}
+
+// Only accept ordered h, m, s units once each. The hub never receives a
+// reset farther away than eight days or earlier than the current instant.
+fn cooldown(text: &str, now: u64) -> Option<Json> {
+    if now == 0 { return None; }
+    let (_, rest) = text.split_once("(reset after ")?;
+    let (value, _) = rest.split_once(')')?;
+    let mut seconds = 0u64;
+    let mut tail = value;
+    for (unit, factor) in [('h', 3600u64), ('m', 60), ('s', 1)] {
+        if let Some((count, remaining)) = tail.split_once(unit) {
+            if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let number = count.parse::<u64>().ok()?;
+            seconds = seconds.saturating_add(number.saturating_mul(factor));
+            tail = remaining.trim_start();
+        }
+    }
+    if seconds == 0 || seconds > 691200 || !tail.is_empty() { return None; }
+    let stamp = super::usage::date(&Json::uint(now.saturating_add(seconds)));
+    if super::null(&stamp) { None } else { Some(stamp) }
+}
+
+fn brief_wait(text: &str) -> bool {
+    for marker in ["retry after ", "retry in ", "try again after ", "try again in "] {
+        if let Some((_, rest)) = text.split_once(marker) {
+            let number = rest.trim_end().split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("");
+            let unit = rest[number.len()..].trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            if number.parse::<f64>().is_ok() && matches!(unit, "s" | "sec" | "secs" | "seconds") { return true; }
+        }
+    }
+    false
+}
+
+pub fn busy(text: &str) -> bool {
+    let s = text.to_ascii_lowercase();
+    for word in ["quota", "usage limit", "weekly limit", "session limit", "usage_limit",
+                 "rate limit", "spend limit", "spending limit", "monthly limit", "credit",
+                 "billing", "reset", "cloudflare", "429"] {
+        if s.contains(word) { return false; }
+    }
+    let overloaded = s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| matches!(word, "overloaded" | "overloaded_error"));
+    overloaded || s.contains("model is at capacity") || s.contains("no capacity available") ||
+        s.contains("status 503") || s.contains("http 503") || s.contains("code 503") || brief_wait(&s)
+}
+
+fn claude_code(event: &mut Json, last: &Json, status: u64) {
+    let code = last.get("terminal_reason").text();
+    if status > 0 { event.set("code", s(&format!("api_error_{status}"))); }
+    else if !code.is_empty() && code.len() <= 80 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        event.set("code", s(code));
+    }
+}
+
+pub(super) fn claude(h: &super::Host, event: &mut Json) {
+    let last = h.pending.last().unwrap_or(&Json::Null);
+    let status = last.get("api_error_status").number();
+    let text = h.error.as_str();
+    let fallback = last.get("errors").list().first().map(|v| v.text()).unwrap_or("");
+    let auth = h.seen.iter().any(|k| k == "sign_in_failed");
+    let blocked = h.seen.iter().any(|k| k == "quota_refused");
+    let gateway = status == 503 && last.get("terminal_reason").text() == "api_error" &&
+        text.contains("[429]") && text.contains("\"rate_limit_error\"");
+    let balance = status == 402 || credit(text) || credit(fallback);
+    let quota = gateway || status == 429 || (blocked && status == 0);
+    if status == 413 || too_large(text) || too_large(fallback) {
+        rejected(event, "request_too_large");
+    } else if auth {
+        event.set("class", s("permission_error"));
+        event.set("limit", Json::Flag(false));
+        event.set("code", s("authentication_failed"));
+        event.set("auth_rejected", Json::Flag(true));
+        event.set("retryable", Json::Flag(false));
+    } else if let Some(note) = super::version::advice(text, h.config.get("synthetic_claude_version").text()) {
+        rejected(event, "unsupported_version");
+        event.set("error", Json::Text(note));
+    } else if !quota && !balance && status != 529 && super::limit(text) && busy(text) {
+        // An untyped busy model can continue an already active thread.
+        // A structured quota refusal retains its own cooldown.
+        event.set("class", s("usage_limit"));
+        event.set("limit", Json::Flag(true));
+        event.set("capacity", Json::Flag(true));
+        claude_code(event, last, status);
+    } else if quota || status == 529 || balance || super::limit(text) {
+        event.set("class", s("usage_limit"));
+        event.set("limit", Json::Flag(true));
+        event.set("retryable", Json::Flag(true));
+        if status == 529 {
+            event.set("capacity", Json::Flag(true));
+            event.set("code", s("api_error_529"));
+        } else if balance {
+            if status != 0 { event.set("code", s(&format!("api_error_{}", status))); }
+        } else {
+            event.set("code", s("api_error_429"));
+            let now = h.config.get("now").number();
+            if let Some(reset) = cooldown(text, now).or_else(|| cooldown(fallback, now)) {
+                event.set("resets_at", reset);
+            }
+        }
+    } else if text.to_lowercase().contains("authenticat") || text.contains("OAuth") ||
+        super::codex::login_refusal(&text.to_ascii_lowercase()) {
+        event.set("class", s("permission_error"));
+        event.set("code", s("authentication_failed"));
+        event.set("auth_rejected", Json::Flag(true));
+        event.set("retryable", Json::Flag(false));
+    } else {
+        event.set("class", s("provider_error"));
+        claude_code(event, last, status);
+    }
+}
+
+pub(super) fn managed(detail: &str) -> Option<Json> {
+    for (key, title) in [("approval_policy", "approval policy"), ("sandbox_mode", "sandbox mode")] {
+        let marker = format!("invalid value for `{key}`: `");
+        let Some((_, tail)) = detail.split_once(marker.as_str()) else { continue };
+        let (raw, _) = tail.split_once("` is not in the allowed set ")?;
+        let end = raw.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(raw.len());
+        if end == 0 || end > 32 { return None; }
+        let args = &raw[end..];
+        if !args.is_empty() && !(args.starts_with('(') && args.ends_with(')') ||
+            args.starts_with(" {") && args.ends_with('}')) { return None; }
+        // Paths can occur in the provider's arguments. Only a setting and a
+        // short ASCII type are safe to include in a shared error row.
+        let value = &raw[..end];
+        let mut row = super::failure(&format!(
+            "Codex managed requirements prohibit the {title} `{value}`. Check requirements.toml or the workspace policy."));
+        rejected(&mut row, "codex_requirements");
+        return Some(row);
+    }
+    None
+}

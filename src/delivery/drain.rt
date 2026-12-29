@@ -1,0 +1,125 @@
+//! Only later provider text waits for fragments across polls. This deadline
+//! runs before durable sequencing, independently of upload pacing.
+use super::{Json, Outbox, public_kind};
+
+const CAP: usize = 16 * 1024;
+const GATHER_US: u64 = 50_000;
+
+#[derive(Default)]
+pub(super) struct Drain {
+    first: u64,
+    bytes: usize,
+    events: Vec<(String, Json)>,
+}
+
+fn fragment(payload: &Json) -> Option<&str> {
+    if payload.has("voice_turn") { return None; }
+    if let Json::Text(text) = payload.get("text") { return Some(text); }
+    None
+}
+
+fn combine(prior: &mut Json, value: &Json) -> bool {
+    let Some(a) = fragment(prior) else { return false };
+    let Some(b) = fragment(value) else { return false };
+    if a.len().saturating_add(b.len()) > CAP || prior.fields().len() != value.fields().len() {
+        return false;
+    }
+    for (key, field) in prior.fields() {
+        if key == "text" { continue; }
+        if !value.has(key) { return false; }
+        let other = value.get(key);
+        let same = match (field, other) {
+            (Json::Text(left), Json::Text(right)) => left == right,
+            _ => field.stringify() == other.stringify(),
+        };
+        if !same { return false; }
+    }
+    // Reuse the allocation for the prefix. Reformatting the entire prefix
+    // for every small provider update makes a long sequence quadratic.
+    if let Json::Object(fields) = prior {
+        for (name, field) in fields {
+            if name == "text" {
+                if let Json::Text(text) = field {
+                    text.push_str(b);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Outbox {
+    pub(crate) fn begin_drain(&mut self) {
+        if self.collecting.is_none() && !self.voice { self.collecting = Some(Drain::default()); }
+    }
+
+    pub(crate) fn stage(&mut self, events: Vec<(String, Json)>, now: u64) -> bool {
+        if self.closed() || self.completion.is_some() || self.broken { return false; }
+        if self.collecting.as_ref().is_some_and(|batch| !batch.events.is_empty() &&
+            now.saturating_sub(batch.first) >= GATHER_US) {
+            if !self.end_drain() { return false; }
+            self.begin_drain();
+        }
+        let Some(batch) = &mut self.collecting else { return self.append_batch(&events, now) };
+        if events.iter().any(|(kind, row)| !public_kind(kind) || !matches!(row, Json::Object(_))) {
+            return false;
+        }
+        if batch.events.is_empty() { batch.first = now; }
+        let mut flush = false;
+        for (kind, row) in events {
+            if kind == "delta" && fragment(&row).is_some() {
+                batch.bytes = batch.bytes.saturating_add(row.get("text").text().len());
+                if let Some((previous, payload)) = batch.events.last_mut() {
+                    if previous.as_str() == "delta" && combine(payload, &row) { continue; }
+                }
+            } else {
+                flush = true;
+            }
+            batch.events.push((kind, row));
+        }
+        // Include a following control in the same durable transaction. Never
+        // hold it until the next poll, even if that poll would be immediate.
+        let close = flush || batch.bytes >= CAP || batch.events.len() >= super::MAX_ROWS;
+        !close || self.end_drain()
+    }
+
+    pub(crate) fn settle_drain(&mut self, now: u64, force: bool) -> bool {
+        if !force && self.emitted && !self.voice &&
+            self.collecting.as_ref().is_some_and(|batch| !batch.events.is_empty() &&
+                now.saturating_sub(batch.first) < GATHER_US) {
+            return true;
+        }
+        self.end_drain()
+    }
+
+    pub(crate) fn end_drain(&mut self) -> bool {
+        let Some(batch) = self.collecting.take() else { return true };
+        batch.events.is_empty() || self.store_batch(&batch.events, batch.first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combining_preserves_metadata_order_and_exact_byte_limit() {
+        let mut first = Json::new();
+        first.set("kind", Json::string("delta"));
+        first.set("text", Json::string("a"));
+        first.set("n", Json::Num("1.0".to_string()));
+        let mut next = first.clone();
+        next.set("text", Json::string("é"));
+        assert!(combine(&mut first, &next));
+        assert_eq!(first.stringify(), r#"{"kind":"delta","text":"aé","n":1.0}"#);
+        next.set("n", Json::uint(1));
+        assert!(!combine(&mut first, &next));
+        next = first.clone();
+        next.set("text", Json::Text("x".repeat(CAP - 3)));
+        assert!(combine(&mut first, &next));
+        assert!(!combine(&mut first, &next));
+        assert_eq!(first.get("text").text().len(), CAP);
+        assert!(first.get("text").text().starts_with("aé"));
+    }
+}

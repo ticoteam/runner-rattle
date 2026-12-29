@@ -1,0 +1,16 @@
+Runner Rattle
+Independent development implementation of Tico runner protocols.
+
+Portions of the public prompt text and test contracts are adapted from
+ticoteam/tico at c4cf6bd11319fd042c6d2156ad8bdc991ba35327.
+Tico
+Copyright 2026 The Tico Authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Changes include implementation in Rattle, synthetic-only host interfaces,
+an independent delivery journal and an external test process supervisor.
+
+Provider failure classification, usage limits and Claude model version
+metadata follow the Tico host contracts, which credit T3 Code
+(github.com/pingdotgg/t3code, commit b3b67b31860d).
+Copyright (c) 2026 T3 Tools Inc. MIT License, see licenses/MIT-T3-Code.txt.

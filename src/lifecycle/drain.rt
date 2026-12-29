@@ -1,0 +1,97 @@
+use crate::json::Json;
+use super::{guards, number_or};
+
+#[derive(Default)]
+pub struct Drain {
+    since: Option<u64>,
+    shutdown: Option<u64>,
+    immediate: bool,
+    cutoff: Option<u64>,
+    confirmed: u64,
+    fenced: bool,
+    pub handed_back: u64,
+}
+
+#[test]
+fn update_limits_without_an_override() {
+    let mut drain = Drain::default();
+    drain.update(true, 10_000);
+    for (resumes, cap) in [(true, 300_000u64), (false, 1_200_000u64)] {
+        assert!(!drain.capped(10_000 + cap - 1, None, resumes));
+        assert!(drain.capped(10_000 + cap, None, resumes));
+    }
+}
+
+impl Drain {
+    pub fn confirm(&mut self, event: &Json, now: u64) {
+        let lease = event.get("burst_lease");
+        if let Json::Object(_) = lease {
+            let stamp = lease.get("confirmed_at_ms").number();
+            let draining = lease.get("draining").flag();
+            if self.cutoff.is_some() && stamp <= self.confirmed {
+                if stamp == self.confirmed {
+                    self.fenced |= draining;
+                }
+                return;
+            }
+            let sent = number_or(event, "sent_ms", now).min(now);
+            let end = sent.saturating_add(lease.get("run_seconds").number().saturating_mul(1000));
+            self.cutoff = Some(guards::extend(self.cutoff.unwrap_or(0), end));
+            self.confirmed = stamp;
+            self.fenced = draining;
+        }
+    }
+
+    pub fn refuse(&mut self) {
+        self.fenced = self.cutoff.is_some();
+    }
+
+    pub fn update(&mut self, active: bool, now: u64) {
+        if active {
+            self.since = Some(self.since.unwrap_or(now));
+        } else if self.since.is_some() {
+            self.since = None;
+            if self.shutdown.is_none() {
+                self.handed_back = 0;
+            }
+        }
+    }
+
+    pub fn stop(&mut self, now: u64, force: bool) {
+        self.immediate |= force || self.shutdown.is_some();
+        self.shutdown = Some(self.shutdown.unwrap_or(now));
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.shutdown.is_some()
+    }
+
+    pub fn stop_deadline(&self, now: u64) -> bool {
+        let elapsed = now.saturating_sub(self.shutdown.unwrap_or(now));
+        guards::stop_deadline(self.stopping(), elapsed)
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        match self.cutoff {
+            Some(end) => now >= end,
+            None => false,
+        }
+    }
+
+    pub fn active(&self, now: u64) -> bool {
+        self.stopping() || self.since.is_some() || self.fenced || self.expired(now)
+    }
+
+    pub fn capped(&self, now: u64, timeout: Option<u64>, resumable: bool) -> bool {
+        let limit = timeout.unwrap_or(if resumable { 300_000 } else { 1_200_000 });
+        let update = match self.since {
+            Some(at) => now.saturating_sub(at) >= limit,
+            None => false,
+        };
+        let stop = match self.shutdown {
+            Some(at) => now.saturating_sub(at) >= 300_000,
+            None => false,
+        };
+        self.immediate || stop || update || self.expired(now)
+    }
+}

@@ -1,0 +1,161 @@
+//! Reconcile one pair of independent additions without changing merge drivers.
+//! Build unreachable objects first. Advance only to a verified descendant.
+use super::{Answer, Json, WITHHELD, git, scoped, publishable};
+
+fn refused() -> String { WITHHELD.to_string() }
+
+fn objects(path: &str, args: &[&str], input: Option<&str>) -> Answer<String> {
+    let mut cmd = Json::op("git");
+    cmd.set("cwd", Json::string(path));
+    cmd.set("args", Json::List(args.iter().map(|a| Json::string(a)).collect()));
+    cmd.set("note_objects", Json::Flag(true));
+    if let Some(data) = input { cmd.set("input", Json::string(data)); }
+    Ok(crate::process::exchange(&cmd)?.get("text").text().to_string())
+}
+
+pub(super) fn parents(path: &str, head: &str) -> Answer<Vec<String>> {
+    let line = scoped(path, &["rev-list", "--parents", "--max-count=1", head], &[])?;
+    let ids: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+    if ids.is_empty() || ids[0] != head { return Err(refused()); }
+    Ok(ids.into_iter().skip(1).collect())
+}
+
+// Compare complete tree listings with exactly one object ID removed. This
+// includes sibling names, file modes and every subtree outside the note.
+fn skeleton(entries: &str, expected: &str, target: &str) -> Answer<(String, String)> {
+    let mut id = None;
+    let mut result = String::new();
+    for item in entries.strip_suffix('\0').ok_or_else(refused)?.split('\0') {
+        let (metadata, name) = item.split_once('\t').ok_or_else(refused)?;
+        if name == ".gitattributes" { return Err(refused()); }
+        if name == target {
+            let value = metadata.strip_prefix(expected).ok_or_else(refused)?;
+            if id.is_some() || value.len() != 40 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(refused());
+            }
+            id = Some(value.to_string());
+        } else {
+            result.push_str(item);
+            result.push('\0');
+        }
+    }
+    Ok((result, id.ok_or_else(refused)?))
+}
+
+struct Snapshot {
+    root: String,
+    memory: String,
+    text: String,
+}
+
+fn snapshot(path: &str, id: &str) -> Answer<Snapshot> {
+    let top = objects(path, &["ls-tree", "-z", id], None)?;
+    let entries = objects(path, &["ls-tree", "-z", &format!("{id}:memory")], None)?;
+    let (root, _) = skeleton(&top, "040000 tree ", "memory")?;
+    let (memory, oid) = skeleton(&entries, "100644 blob ", "learnings.md")?;
+    let text = objects(path, &["cat-file", "blob", &oid], None)?;
+    Ok(Snapshot { root, memory, text })
+}
+
+fn join(base: &Snapshot, left: &Snapshot, right: &Snapshot) -> Option<String> {
+    for item in [base, left, right] {
+        if item.root != base.root || item.memory != base.memory ||
+            !item.text.ends_with('\n') || item.text.contains('\0') || item.text.contains('\r') {
+            return None;
+        }
+    }
+    let a = left.text.strip_prefix(base.text.as_str())?;
+    let b = right.text.strip_prefix(base.text.as_str())?;
+    if a.trim().is_empty() || b.trim().is_empty() || left.text.len() + b.len() > 1 << 20 {
+        return None;
+    }
+    let lines: std::collections::BTreeSet<&str> =
+        a.lines().filter(|line| !line.trim().is_empty()).collect();
+    if b.lines().any(|line| lines.contains(line)) { return None; }
+    Some(format!("{}{b}", left.text))
+}
+
+fn write_tree(path: &str, base: &Snapshot, joined: &str) -> Answer<String> {
+    let blob = objects(path, &["hash-object", "-w", "--stdin"], Some(joined))?;
+    let files = format!("{}100644 blob {}\tlearnings.md\0", base.memory, blob.trim());
+    let memory = objects(path, &["mktree", "-z"], Some(&files))?;
+    let root = format!("{}040000 tree {}\tmemory\0", base.root, memory.trim());
+    Ok(objects(path, &["mktree", "-z"], Some(&root))?.trim().to_string())
+}
+
+fn clean(path: &str, expected: &str) -> Answer<()> {
+    if git::head(path, "HEAD")? != expected || git::named(path)? != "main" ||
+        !scoped(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"], &[])?.is_empty() ||
+        scoped(path, &["ls-files", "-v", "-z"], &[])?.split_terminator('\0').any(|s| !s.starts_with("H ")) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+pub(super) fn reconcile(attempt: &Json, path: &str, dest: &str, head: &str, prior: &str) -> Answer<String> {
+    clean(path, head)?;
+    let history = parents(path, head)?;
+    // A restart after advancing locally must verify the entire join again.
+    let local = if history.len() == 1 { head }
+        else if history.len() == 2 && history[1] == prior { history[0].as_str() }
+        else { return Err(refused()); };
+    let before = parents(path, local)?;
+    if before.len() != 1 || before[0] == prior || !publishable(attempt, path, local, &before[0])? {
+        return Err(refused());
+    }
+    let source = format!("../.rattle-published/bot-{}", attempt.get("bot").text());
+    objects(path, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        "--", &source, prior], None)?;
+    if parents(path, prior)? != before { return Err(refused()); }
+    let base = snapshot(path, &before[0])?;
+    let left = snapshot(path, local)?;
+    let right = snapshot(path, prior)?;
+    let joined = join(&base, &left, &right).ok_or_else(refused)?;
+    let mut masks = crate::flight::Masks::default();
+    masks.include(attempt);
+    masks.include(attempt.get("config"));
+    for value in [&left.text, &right.text, &joined] {
+        if masks.credentials(value) != value.as_str() { return Err(refused()); }
+    }
+    let tree = write_tree(path, &base, &joined)?;
+    let message = "Keep both additions to learnings";
+    let target = if local == head {
+        let id = objects(path, &["commit-tree", &tree, "-p", local, "-p", prior, "-m", message], None)?;
+        id.trim().to_string()
+    } else {
+        let row = scoped(path, &["rev-list", "--max-count=1", "--format=%B%x00", head], &[])?;
+        if row != format!("commit {head}\n{message}\n\0\n") { return Err(refused()); }
+        head.to_string()
+    };
+    let actual = scoped(path, &["rev-parse", &format!("{target}^{{tree}}")], &[])?;
+    if actual.trim() != tree || git::head(dest, "refs/heads/main")? != prior { return Err(refused()); }
+    if local == head {
+        clean(path, local)?;
+        objects(path, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", &target], None)?;
+    }
+    clean(path, &target)?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn note(text: &str) -> Snapshot {
+        Snapshot { root: String::new(), memory: String::new(), text: text.to_string() }
+    }
+
+    #[test]
+    fn only_disjoint_complete_additions_can_join() {
+        let first = note("start\n");
+        let local = note("start\none\n");
+        let mut peer = note("start\ntwo\n");
+        assert_eq!(join(&first, &local, &peer).unwrap(), "start\none\ntwo\n");
+        assert_eq!(join(&first, &note("start\n\none\n"), &note("start\n\ntwo\n")).unwrap(),
+            "start\n\none\n\ntwo\n");
+        peer.root.push('x');
+        assert!(join(&first, &local, &peer).is_none());
+        for text in ["start\n", "start\none\n", "start\ntwo", "edit\ntwo\n", "start\nx\0\n"] {
+            assert!(join(&first, &local, &note(text)).is_none());
+        }
+    }
+}

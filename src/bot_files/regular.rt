@@ -1,0 +1,110 @@
+//! Bounded leaf access under a relative directory in the synthetic workspace.
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+pub const SMALL: u64 = 4096;
+pub const CONTENT: u64 = 1024 * 1024;
+const BAD: &str = "not a bounded private regular file";
+const NOFOLLOW_NONBLOCK: i32 = 0x20800;
+
+fn io_error(_: std::io::Error) -> String { BAD.to_string() }
+
+pub(super) fn parents(name: &str, create: bool) -> Result<String, String> {
+    let (folder, leaf) = name.rsplit_once('/').unwrap_or((".", name));
+    if matches!(leaf, "" | "." | "..") || name.starts_with('/') || name.contains('\\') ||
+        name.contains('\0') { return Err(BAD.to_string()); }
+    let mut path = String::new();
+    for part in folder.split('/') {
+        if part == "." { continue; }
+        if part.is_empty() || part == ".." { return Err(BAD.to_string()); }
+        if !path.is_empty() { path.push('/'); }
+        path.push_str(part);
+        match fs::symlink_metadata(&path) {
+            Ok(info) if info.is_dir() => {}
+            Err(err) if create && err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&path).map_err(io_error)?;
+            }
+            _ => return Err(BAD.to_string()),
+        }
+    }
+    Ok(folder.to_string())
+}
+
+fn bounded(info: &Metadata, limit: u64) -> bool {
+    info.is_file() && info.nlink() == 1 && info.len() <= limit
+}
+
+fn same(first: &Metadata, other: &Metadata) -> bool {
+    first.dev() == other.dev() && first.ino() == other.ino()
+}
+
+pub fn read(name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    bytes(name, limit, false)
+}
+
+// Return at most limit bytes and one sentinel byte when a file continues.
+// A prefix is appropriate for prompt excerpts, never for parsing metadata.
+pub fn prefix(name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    bytes(name, limit, true)
+}
+
+fn bytes(name: &str, limit: u64, excerpt: bool) -> Result<Vec<u8>, String> {
+    parents(name, false)?;
+    let before = fs::symlink_metadata(name).map_err(io_error)?;
+    let size = if excerpt { u64::MAX } else { limit };
+    if !bounded(&before, size) { return Err(BAD.to_string()); }
+    let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW_NONBLOCK)
+        .open(name).map_err(io_error)?;
+    let info = file.metadata().map_err(io_error)?;
+    if !same(&before, &info) || !bounded(&info, size) { return Err(BAD.to_string()); }
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(io_error)?;
+    if data.len() as u64 != info.len().min(limit.saturating_add(1)) { return Err(BAD.to_string()); }
+    Ok(data)
+}
+
+pub fn text(name: &str, limit: u64) -> Result<String, String> {
+    String::from_utf8(read(name, limit)?).map_err(|_| BAD.to_string())
+}
+
+fn save(mut file: File, data: &[u8]) -> Result<(), String> {
+    file.write_all(data).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
+}
+
+pub(super) fn replace(name: &str, data: &[u8], limit: u64, fresh: bool, bot: bool) -> Result<(), String> {
+    if data.len() as u64 > limit { return Err(BAD.to_string()); }
+    let folder = parents(name, bot)?;
+    match fs::symlink_metadata(name) {
+        Ok(info) if !fresh && (bounded(&info, limit) || (bot && info.is_symlink())) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        _ => return Err(BAD.to_string()),
+    }
+    // Do not open an existing leaf for truncation. A bot instruction write
+    // may replace a symlink, while a supervisor metadata write must refuse it.
+    let temporary = if fresh { name.to_string() }
+        else { format!("{folder}/.rattle-write-{}.tmp", std::process::id()) };
+    let file = OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .custom_flags(NOFOLLOW_NONBLOCK).open(&temporary).map_err(io_error)?;
+    let created = file.metadata().map_err(io_error)?;
+    if !bounded(&created, 0) { return Err(BAD.to_string()); }
+    let result = save(file, data);
+    let current = fs::symlink_metadata(&temporary).map_err(io_error)?;
+    if !same(&created, &current) || !bounded(&current, limit) { return Err(BAD.to_string()); }
+    if result.is_err() || current.len() != data.len() as u64 ||
+        (!fresh && fs::rename(&temporary, name).is_err()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(BAD.to_string());
+    }
+    sync(&folder)
+}
+
+pub(super) fn sync(folder: &str) -> Result<(), String> {
+    OpenOptions::new().read(true).custom_flags(0x30000).open(folder)
+        .and_then(|file| file.sync_all()).map_err(io_error)
+}
+
+pub fn write(name: &str, data: &[u8], limit: u64, fresh: bool) -> Result<(), String> {
+    replace(name, data, limit, fresh, false)
+}

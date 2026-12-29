@@ -1,0 +1,76 @@
+-- What holds of the seats after any arrivals and exits in any order.
+from Prim.Native.Nat use suc, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.runner.specs.Admission use
+    Balanced, Bounded, Event, Limits, Seats, Unattended, adopt, ask, leave, run, step, unattended, vacant
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- Conservation. No exit is counted twice and no seat is lost.
+
+balanced_step : (m : Limits) (s : Seats) (event : Event) → Balanced s → Balanced (step m s event)
+balanced_step m s (ask person) even = grind_qf
+balanced_step m s adopt even = grind_qf
+balanced_step m s leave even = grind_qf
+
+pub balanced_run : (m : Limits) (s : Seats) (events : List Event) → Balanced s → Balanced (run m s events)
+balanced_run m s [] even = even
+balanced_run m s (event ∷ rest) even = balanced_run m (step m s event) rest (balanced_step m s event even)
+
+vacant_balanced : Balanced vacant
+vacant_balanced = omega
+
+pub seats_conserved : (m : Limits) (events : List Event) → Balanced (run m vacant events)
+seats_conserved m events = balanced_run m vacant events vacant_balanced
+
+freed_within : (s : Seats) → Balanced s → s.freed ≤ s.taken + s.adopted
+freed_within s even = omega
+
+-- The count cannot go below zero: there are never more exits than entries.
+pub no_underflow : (m : Limits) (events : List Event) →
+    (run m vacant events).freed ≤ (run m vacant events).taken + (run m vacant events).adopted
+no_underflow m events = freed_within (run m vacant events) (seats_conserved m events)
+
+-- ---- The machine's limit.
+
+bounded_step : (m : Limits) (s : Seats) (event : Event) → Bounded m s → Bounded m (step m s event)
+bounded_step m s (ask person) fits = grind_qf
+bounded_step m s adopt fits = grind_qf
+bounded_step m s leave fits = grind_qf
+
+-- The bound holds for whatever limits are in force. Reservations that the
+-- server made are its own count, and are the only way past it.
+pub bounded_run : (m : Limits) (s : Seats) (events : List Event) → Bounded m s → Bounded m (run m s events)
+bounded_run m s [] fits = fits
+bounded_run m s (event ∷ rest) fits = bounded_run m (step m s event) rest (bounded_step m s event fits)
+
+vacant_bounded : (m : Limits) → Bounded m vacant
+vacant_bounded m = omega
+
+pub never_over_capacity : (m : Limits) (events : List Event) → Bounded m (run m vacant events)
+never_over_capacity m events = bounded_run m vacant events (vacant_bounded m)
+
+-- ---- Seats held back for people.
+
+routine_step : (m : Limits) (s : Seats) (event : Event) → unattended event ≡ true →
+    s.occupied ≤ m.routine → (step m s event).occupied ≤ m.routine
+routine_step m s (ask person) is fits = grind_qf
+routine_step m s adopt is fits = grind_qf
+routine_step m s leave is fits = grind_qf
+
+pub routine_run : (m : Limits) (s : Seats) (events : List Event) → Unattended events →
+    s.occupied ≤ m.routine → (run m s events).occupied ≤ m.routine
+routine_run m s [] nobody fits = fits
+routine_run m s (event ∷ rest) (now, later) fits =
+  routine_run m (step m s event) rest later (routine_step m s event now fits)
+
+person_enters : (m : Limits) (s : Seats) → m.routine < m.maximum → s.occupied ≤ m.routine →
+    (step m s (ask true)).occupied ≡ suc s.occupied
+person_enters m s held_back fits = grind_qf
+
+-- However much unattended work arrives, a person's message still gets a seat.
+pub person_always_enters : (m : Limits) (s : Seats) (events : List Event) → m.routine < m.maximum →
+    s.occupied ≤ m.routine → Unattended events →
+    (step m (run m s events) (ask true)).occupied ≡ suc (run m s events).occupied
+person_always_enters m s events held_back fits nobody =
+  person_enters m (run m s events) held_back (routine_run m s events nobody fits)

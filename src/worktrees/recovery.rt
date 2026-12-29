@@ -1,0 +1,118 @@
+//! Select an existing commit from generated, preloaded local refs. Only a
+//! fresh branch or an unchanged existing tip may be used for a checkout.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+
+const UNAPPROVED: &str = "Recovery differs from the local task link";
+const PUBLISHED: &str = "Missing the recorded published history";
+
+fn authorize(config: &Json, base: &str, row: &Json) -> Answer<()> {
+    let sandbox = storage::canonical(".")?;
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') ||
+        !base.starts_with("projects/repos/") {
+        return Err(UNAPPROVED.to_string());
+    }
+    let fresh = regular::text("runner.json", regular::CONTENT)?;
+    let current = Json::parse(&fresh).ok_or_else(|| UNAPPROVED.to_string())?;
+    let id = row.get("link_id").text();
+    let spec = current.get("synthetic_worktree_links").get(id);
+    let repo = row.get("repo").text();
+    if !storage::component(id) || spec.stringify() != config.get("synthetic_worktree_links").get(id).stringify() ||
+        current.get("runner_id").text() != config.get("runner_id").text() ||
+        current.get("projects_dir").text() != "projects" || config.get("projects_dir").text() != "projects" ||
+        current.get("repos").get(repo).text() != base || current.get("task_busy").flag() ||
+        spec.get("bot").text() != config.get("bot").text() ||
+        spec.get("repo").text() != repo || spec.get("task_id").text() != row.get("task_id").text() ||
+        spec.get("path").text() != row.get("path").text() || spec.get("branch").text() != row.get("branch").text() ||
+        spec.get("recovery").stringify() != row.get("synthetic_recovery").stringify() {
+        return Err(UNAPPROVED.to_string());
+    }
+    Ok(())
+}
+
+fn verify_floor(base: &str, tip: &str, head: &str) -> Answer<()> {
+    if head.len() != tip.len() || !head.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        git::head(base, head)? != head || !git::includes(base, tip, head)? {
+        return Err(PUBLISHED.to_string());
+    }
+    Ok(())
+}
+
+fn choose(base: &str, local: Option<&str>, published: Option<&str>, saved: Option<&str>) -> Answer<String> {
+    let mut best = None;
+    for candidate in [local, published, saved] {
+        let Some(tip) = candidate else { continue };
+        if let Some(required) = local {
+            if !git::includes(base, tip, required)? { continue; }
+        }
+        if let Some(required) = published {
+            if !git::includes(base, tip, required)? { continue; }
+        }
+        if let Some(previous) = best {
+            if !git::includes(base, tip, previous)? { continue; }
+        }
+        best = Some(tip);
+    }
+    best.map(|s| s.to_string()).ok_or_else(|| "Separate histories kept".to_string())
+}
+
+pub(super) fn select(config: &Json, base: &str, row: &mut Json) -> Answer<String> {
+    authorize(config, base, row)?;
+    let task = row.get("task_id").text();
+    let target = row.get("branch").text();
+    let policy = row.get("synthetic_recovery");
+    let branch = policy.get("branch").text();
+    git::branch(base, branch)?;
+    let local_ref = format!("refs/heads/{branch}");
+    let snapshot_ref = git::backup_ref(task)?;
+    let published_ref = format!("refs/rattle/published/{task}");
+    let local = git::optional(base, &local_ref)?;
+    let published = git::optional(base, &published_ref)?;
+    let saved = git::optional(base, &snapshot_ref)?;
+    let missing = published.is_none() && saved.is_none();
+    let mut skipped = false;
+    let tip = if missing {
+        if target == branch || target != policy.get("fallback_branch").text() {
+            return Err("Expected a new approved recovery branch".to_string());
+        }
+        git::head(base, "refs/heads/main")?
+    } else {
+        if target != branch && target != policy.get("new_branch").text() {
+            return Err(UNAPPROVED.to_string());
+        }
+        let tip = choose(base, local.as_deref(), published.as_deref(), saved.as_deref())?;
+        let heads = policy.get("published_heads");
+        if policy.has("published_heads") && !matches!(heads, Json::List(_)) {
+            return Err(PUBLISHED.to_string());
+        }
+        if heads.list().len() > 8 { return Err(PUBLISHED.to_string()); }
+        if heads.list().is_empty() {
+            verify_floor(base, &tip, policy.get("published_head").text())?;
+        } else {
+            for head in heads.list() { verify_floor(base, &tip, head.text())?; }
+        }
+        if let Some(snapshot) = &saved { skipped = !git::includes(base, &tip, snapshot)?; }
+        tip
+    };
+    if let Some(old) = git::optional(base, &format!("refs/heads/{target}"))? {
+        if target != branch || old != tip {
+            return Err("Existing recovery branch kept unchanged".to_string());
+        }
+    }
+    if git::optional(base, &local_ref)? != local || git::optional(base, &published_ref)? != published ||
+        git::optional(base, &snapshot_ref)? != saved {
+        return Err("Saved history changed during recovery".to_string());
+    }
+    authorize(config, base, row)?;
+    row.set("recovery_branch_missing", Json::Flag(missing));
+    row.remove("snapshot_skipped");
+    // This disk never wrote the carried copy. Adopt it as the prior value for
+    // later backups only when the new checkout contains all of it. Otherwise
+    // the next conditional backup must refuse and leave that copy in place.
+    row.remove("backup_head");
+    if let Some(snapshot) = saved {
+        row.set(if skipped { "snapshot_skipped" } else { "backup_head" }, Json::Text(snapshot));
+    }
+    Ok(tip)
+}

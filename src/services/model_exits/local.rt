@@ -1,0 +1,141 @@
+//! A managed child can exercise an inference during the turn. The listener
+//! accepts only an empty JSON object on a declared synthetic route. It sends
+//! freshly constructed metadata to the configured loopback hub.
+use super::{Call, Hub, Json, Reservation, ResultOrder, inference, target};
+use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::time::Instant;
+
+pub(super) struct Listener {
+    socket: TcpListener,
+    address: String,
+    label: String,
+    peers: Vec<Peer>,
+    sequence: u64,
+}
+
+struct Peer {
+    socket: TcpStream,
+    start: Instant,
+    input: Vec<u8>,
+    reply: Vec<u8>,
+    written: usize,
+    pending: Option<Call>,
+    sequence: u64,
+    generation: u64,
+    inference: bool,
+    reservation: Option<Reservation>,
+}
+
+impl Listener {
+    pub(super) fn start(env: &mut Json, open: &mut Json) -> Result<Self, String> {
+        let socket = TcpListener::bind("127.0.0.1:0").map_err(|_| "Cannot open simulated model route")?;
+        socket.set_nonblocking(true).map_err(|_| "Cannot configure simulated model route")?;
+        let address = socket.local_addr().map_err(|_| "Cannot identify simulated model route")?.to_string();
+        let label = crate::engine::id()?;
+        let mut values = open.get("redact_values").list().to_vec();
+        values.push(Json::string(&label));
+        open.set("redact_values", Json::List(values));
+        env.set("TICO_FIXTURE_EXIT_LABEL", Json::string(&label));
+        env.set("TICO_FIXTURE_EXIT_PORT", Json::Text(address.split_once(':').ok_or("No port")?.1.to_string()));
+        Ok(Self { socket, address, label, peers: Vec::new(), sequence: 0 })
+    }
+
+    pub(super) fn poll(&mut self, hub: &Hub, routes: &[Json], order: &mut ResultOrder) {
+        for _ in 0..8 {
+            let Ok((socket, _)) = self.socket.accept() else { break };
+            if self.peers.len() >= 8 || socket.set_nonblocking(true).is_err() { continue; }
+            self.peers.push(Peer { socket, start: Instant::now(), input: Vec::new(), reply: Vec::new(),
+                written: 0, pending: None, sequence: 0, generation: 0, inference: false, reservation: None });
+        }
+        let mut i = 0;
+        while i < self.peers.len() {
+            let peer = &mut self.peers[i];
+            if peer.poll(hub, routes, &self.address, &self.label, &mut self.sequence, order) {
+                i += 1;
+            } else { self.peers.swap_remove(i); }
+        }
+    }
+}
+
+impl Peer {
+    fn respond(&mut self, status: u64, metadata: &str) {
+        let (head, body) = match status {
+            200 => ("200 OK", r#"{"synthetic":true}"#),
+            401 => ("401 Unauthorized", "{}"),
+            403 => ("403 Forbidden", r#"{"error":{"code":"model_exit_refused"}}"#),
+            404 => ("404 Not Found", "{}"),
+            405 => ("405 Method Not Allowed", "{}"),
+            413 => ("413 Payload Too Large", "{}"),
+            429 => ("429 Too Many Requests", r#"{"error":{"code":"model_exit_refused"}}"#),
+            503 => ("503 Service Unavailable", r#"{"error":{"code":"model_exit_offline"}}"#),
+            _ => ("400 Bad Request", "{}"),
+        };
+        self.reply = format!("HTTP/1.1 {head}\r\n{metadata}Content-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
+    }
+
+    fn poll(&mut self, hub: &Hub, routes: &[Json], address: &str, label: &str,
+            next: &mut u64, order: &mut ResultOrder) -> bool {
+        if self.start.elapsed().as_secs() >= 12 {
+            if self.pending.is_some() { order.settle(self.sequence, self.inference, "timeout"); }
+            return false;
+        }
+        if self.pending.is_none() && self.reply.is_empty() {
+            let mut buf = [0u8; 2048];
+            match self.socket.read(&mut buf) {
+                Ok(0) => return false,
+                Ok(n) => self.input.extend_from_slice(&buf[..n]),
+                Err(e) => return e.kind() == ErrorKind::WouldBlock,
+            }
+            let mut code = 404;
+            for blueprint in routes {
+                let op = blueprint.get("operation").text();
+                let Some(path) = target(blueprint.get("runtime").text(), op) else { continue };
+                let Some(status) = crate::hub::fixture::request(&self.input, label, false, path, Some(address))
+                    else { return true };
+                code = status;
+                if code == 404 { continue; }
+                if code != 200 { break; }
+                *next = next.saturating_add(1);
+                self.sequence = *next;
+                self.generation = blueprint.get("generation").number();
+                self.inference = inference(op);
+                self.reservation = Reservation::obtain(2);
+                if self.reservation.is_none() {
+                    order.settle(self.sequence, self.inference, "busy");
+                    code = 503;
+                    break;
+                }
+                let mut row = blueprint.clone();
+                row.set("sequence", Json::uint(self.sequence));
+                row.set("bytes", Json::uint(2));
+                self.pending = Some(hub.send("fixture-relay", "", &row.stringify()));
+                break;
+            }
+            self.input.clear();
+            if self.pending.is_none() { self.respond(code, ""); }
+        }
+        if let Some(call) = &mut self.pending {
+            let Some(reply) = call.poll() else { return true };
+            self.pending = None;
+            self.reservation = None;
+            let result = if reply.ok() && super::response::matches_route(&reply.body, self.generation, self.sequence) {
+                reply.body.get("result").text()
+            } else { "offline" };
+            order.settle(self.sequence, self.inference, result);
+            let code = match result {
+                "complete" => 200,
+                "refused" if reply.body.get("provider_status").number() == 429 => 429,
+                "refused" => 403,
+                _ => 503,
+            };
+            let metadata = if code == 503 { String::new() } else { super::response::headers(&reply.body) };
+            self.respond(code, &metadata);
+        }
+        match self.socket.write(&self.reply[self.written..]) {
+            Ok(0) => false,
+            Ok(n) => { self.written += n; self.written < self.reply.len() }
+            Err(e) => e.kind() == ErrorKind::WouldBlock,
+        }
+    }
+}

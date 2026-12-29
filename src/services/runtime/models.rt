@@ -1,0 +1,142 @@
+//! Normalize synthetic model discovery replies to the listed-model wire shape.
+use crate::json::Json;
+
+const LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+struct Model {
+    slug: String,
+    display: String,
+    levels: Vec<String>,
+    legacy: bool,
+}
+
+fn name(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() <= 80 &&
+        value.chars().all(|c| c.is_alphanumeric() || " .()_+-/".contains(c))
+}
+
+fn merge<'a>(models: &'a mut Vec<Model>, slug: &str, label: &str, old: bool) -> Option<&'a mut Model> {
+    if slug.is_empty() || slug.len() > 80 || !slug.as_bytes()[0].is_ascii_alphanumeric() ||
+        !slug.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.') {
+        return None;
+    }
+    let index = match models.iter().position(|m| m.slug == slug) {
+        Some(i) => i,
+        None => {
+            models.push(Model { slug: slug.to_string(), display: String::new(), levels: Vec::new(), legacy: old });
+            models.len() - 1
+        }
+    };
+    let model = &mut models[index];
+    model.legacy &= old;
+    if model.display.is_empty() && name(label) { model.display = label.to_string(); }
+    Some(model)
+}
+
+fn finish(models: Vec<Model>, agy: bool) -> Vec<Json> {
+    if models.len() > 100 { return Vec::new(); }
+    let mut rows = Vec::new();
+    for mut model in models {
+        if agy { model.levels.sort_by_key(|v| LEVELS.iter().position(|e| *e == v)); }
+        let default = agy && model.levels.iter().any(|e| e == "high");
+        let mut row = Json::new();
+        row.set("slug", Json::Text(model.slug));
+        row.set("display_name", if model.display.is_empty() { Json::Null } else { Json::Text(model.display) });
+        row.set("efforts", Json::List(model.levels.into_iter().map(Json::Text).collect()));
+        row.set("default_effort", if default { Json::string("high") } else { Json::Null });
+        if model.legacy { row.set("legacy", Json::Flag(true)); }
+        rows.push(row);
+    }
+    rows
+}
+
+pub fn agy(text: &str) -> Vec<Json> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(id) = line.split_whitespace().next() else { continue };
+        if id.len() > 80 || !id.as_bytes()[0].is_ascii_lowercase() { continue; }
+        let mut show = line[id.len()..].trim();
+        let mut slug = id;
+        let mut level = "";
+        for effort in LEVELS {
+            if let Some(prefix) = id.strip_suffix(&format!("-{effort}")) {
+                slug = prefix;
+                level = *effort;
+                if let Some((title, suffix)) = show.rsplit_once(" (") {
+                    if suffix.strip_suffix(')').is_some_and(|v| v.eq_ignore_ascii_case(effort)) {
+                        show = title.trim();
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(model) = merge(&mut models, slug, show, false) {
+            if !level.is_empty() && !model.levels.iter().any(|v| v == level) {
+                model.levels.push(level.to_string());
+            }
+        }
+        if models.len() > 100 { return Vec::new(); }
+    }
+    finish(models, true)
+}
+
+fn current(id: &str) -> &str {
+    let Some((base, date)) = id.rsplit_once('-') else { return id };
+    if date.len() == 8 && date.bytes().all(|n| n.is_ascii_digit()) &&
+        matches!(base, "claude-haiku-4-5" | "claude-haiku-5-5" | "claude-opus-4-5" |
+            "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" |
+            "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-4-6" | "claude-sonnet-5" |
+            "claude-sonnet-5-5" | "claude-sonnet-5-6" | "claude-fable-5" | "claude-fable-5-1" |
+            "claude-fable-5-2") { base } else { id }
+}
+
+pub fn claude(reply: &Json) -> Vec<Json> {
+    let envelope = reply.get("response");
+    if envelope.get("subtype").text() != "success" || envelope.get("request_id").text() != "tico-models" {
+        return Vec::new();
+    }
+    let mut models = Vec::new();
+    for item in envelope.get("response").get("models").list() {
+        let slug = current(item.get("resolvedModel").text().trim());
+        let label = if item.get("value").text() == "default" { "" } else { item.get("displayName").text().trim() };
+        let Some(model) = merge(&mut models, slug, label, item.get("overflow").flag()) else { continue };
+        for effort in item.get("supportedEffortLevels").list() {
+            let level = effort.text();
+            if LEVELS[1..].contains(&level) && !model.levels.iter().any(|e| e == level) {
+                model.levels.push(level.to_string());
+            }
+        }
+        if models.len() > 100 { return Vec::new(); }
+    }
+    finish(models, false)
+}
+
+pub fn allowed(list: &[Json], models: bool, legacy: bool) -> bool {
+    models && !list.is_empty() && list.len() <= 100 &&
+        (legacy || !list.iter().any(|m| m.get("legacy").flag()))
+}
+
+#[test]
+fn model_aliases_and_old_server_gates() {
+    let rows = agy("Available models\ngemini-helium-high\tHelium (High)\ngemini-helium-low Helium (Low)");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("display_name").text(), "Helium");
+    assert_eq!(rows[0].get("efforts").stringify(), r#"["low","high"]"#);
+    assert!(allowed(&rows, true, false) && !allowed(&rows, false, false));
+    let input = Json::parse(r#"{"response":{"subtype":"success","request_id":"tico-models","response":{"models":[
+        {"value":"default","resolvedModel":"claude-haiku-4-5-20251001","overflow":true,"displayName":"Wrong"},
+        {"resolvedModel":"claude-haiku-4-5","displayName":"Haiku","supportedEffortLevels":["minimal","low","low"]},
+        {"resolvedModel":"older","overflow":true}]}}}"#).unwrap();
+    let rows = claude(&input);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get("display_name").text(), "Haiku");
+    assert_eq!(rows[0].get("efforts").stringify(), r#"["low"]"#);
+    assert!(!rows[0].has("legacy") && rows[1].get("legacy").flag());
+    assert!(!allowed(&rows, true, false) && allowed(&rows, true, true));
+    let text = (0..101).map(|n| format!("sample-{n}")).collect::<Vec<_>>().join("\n");
+    assert!(agy(&text).is_empty());
+    let entries = (0..101).map(|n| format!(r#"{{"resolvedModel":"demo-{n}"}}"#)).collect::<Vec<_>>().join(",");
+    let too_many = Json::parse(&format!(r#"{{"response":{{"subtype":"success","request_id":"tico-models","response":{{"models":[{entries}]}}}}}}"#)).unwrap();
+    assert!(claude(&too_many).is_empty() && claude(&Json::Null).is_empty());
+}

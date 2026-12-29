@@ -1,0 +1,174 @@
+//! Terminal, best-effort push counts for registered task worktrees. Reading
+//! the files backend directly keeps reflog identities out of supervisor I/O.
+use super::{Json, git, storage, verify};
+use crate::hub::{Call, Hub};
+use crate::bot_files::regular;
+
+fn count(log: &str, since: u64) -> u64 {
+    let mut n = 0;
+    for line in log.split_inclusive('\n') {
+        let Some(meta) = line.strip_suffix("\tupdate by push\n") else { continue };
+        let Some((identity, stamp)) = meta.rsplit_once("> ") else { continue };
+        let Some((timestamp, offset)) = stamp.split_once(' ') else { continue };
+        let Some((old, rest)) = identity.split_once(' ') else { continue };
+        let Some((new, who)) = rest.split_once(' ') else { continue };
+        if !matches!(old.len(), 40 | 64) || old.len() != new.len() ||
+            !old.bytes().chain(new.bytes()).all(|b| b.is_ascii_hexdigit()) ||
+            who.contains('\t') || !who.contains('<') || offset.len() != 5 ||
+            !matches!(offset.as_bytes()[0], b'+' | b'-') ||
+            !offset[1..].bytes().all(|b| b.is_ascii_digit()) ||
+            !timestamp.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        if timestamp.parse::<u64>().ok().is_some_and(|t| t >= since) {
+            n += 1;
+            if n == 1000 { break; }
+        }
+    }
+    n
+}
+
+fn on_branch(base: &str, path: &str, branch: &str, since: u64) -> u64 {
+    let origin = format!("refs/remotes/origin/{branch}");
+    let read = |name: &str| {
+        let file = format!("{base}/.git/logs/{name}");
+        regular::text(&file, regular::CONTENT).map(|s| count(&s, since)).unwrap_or(0)
+    };
+    let mut n = read(&origin);
+    if let Ok(value) = crate::process::git(path, vec!["rev-parse".to_string(),
+            "--symbolic-full-name".to_string(), "@{upstream}".to_string()]) {
+        let name = value.trim();
+        let suffix = format!("/{branch}");
+        if name != origin && name.starts_with("refs/remotes/") && name.ends_with(suffix.as_str()) {
+            n += read(name);
+        }
+    }
+    n.min(1000)
+}
+
+fn accepted(link: &Json, task: &str, owner: &str, listed: bool) -> bool {
+    if listed || link.has("task_id") {
+        if link.get("task_id").text() != task { return false; }
+    }
+    if listed || link.has("owner") {
+        if link.get("owner").text() != owner { return false; }
+    }
+    !link.get("path").text().is_empty()
+}
+
+fn report(config: &Json, attempt: &Json, bot: &str, listed: &Json, since: u64) -> Vec<Json> {
+    let task = attempt.get("task").get("id").text();
+    let owner = format!("bot:{bot}");
+    let mut result = Vec::new();
+    let Ok(root) = storage::workspace(config) else { return result };
+    let mut names = Vec::new();
+    for (links, extra) in [(attempt.get("worktrees"), false), (listed.get("worktrees"), true)] {
+        for link in links.list() {
+            if names.len() >= 128 { break; }
+            if !accepted(link, task, &owner, extra) { continue; }
+            let name = link.get("path").text();
+            if !names.contains(&name) { names.push(name); }
+        }
+    }
+    // Look up local task registrations, never a path sent by the server.
+    let mut counts = Json::new();
+    if names.is_empty() { return result; }
+    for (key, value) in config.get("repos").fields() {
+        let base = value.text();
+        let Ok(marker) = storage::marker(&root, task, key) else { continue };
+        let Ok(Some(row)) = storage::read(&marker) else { continue };
+        let rel = row.get("path").text();
+        if !names.contains(&rel) || counts.has(rel) || row.get("checkout_state").text() != "ready" ||
+            row.get("setup_pending").flag() { continue; }
+        let Ok(path) = storage::place(&root, base, rel) else { continue };
+        if verify(&row, task, key, base).is_err() || git::metadata(base, &path).is_err() { continue; }
+        let Ok(branch) = git::named(&path) else { continue };
+        if branch.is_empty() || row.get("branch").text() != branch { continue; }
+        let n = on_branch(base, &path, &branch, since);
+        if n > 0 { counts.set(rel, Json::uint(n)); }
+    }
+    for name in names {
+        if !counts.has(name) { continue; }
+        let mut row = Json::new();
+        row.set("path", Json::string(name));
+        row.set("count", counts.get(name).clone());
+        result.push(row);
+    }
+    result
+}
+
+#[derive(Default)]
+pub(crate) struct Pushes {
+    since: Option<u64>,
+    hosted: bool,
+    listing: Option<Call>,
+    deadline: u64,
+    listed: Option<Json>,
+}
+
+impl Pushes {
+    pub fn at_claim() -> Self {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .ok().map(|t| t.as_secs());
+        Self { since, ..Self::default() }
+    }
+
+    pub fn allocated(&mut self) { self.hosted = true; }
+
+    pub fn eligible(&self, granted: bool, attempt: &Json, active: bool) -> bool {
+        crate::turn::report_pushes(granted, self.hosted,
+            !attempt.get("task").get("id").text().is_empty(), active)
+    }
+
+    // Poll before any one-shot settlement actions. Missing listings still
+    // allow links carried by the claim. The sealed outbox owns later retries.
+    pub fn pending(&mut self, hub: &Hub, now: u64) -> bool {
+        if !self.hosted || self.since.is_none() || self.listed.is_some() { return false; }
+        if self.listing.is_none() {
+            self.listing = Some(hub.send("runners/me/worktrees", "", ""));
+            self.deadline = now.saturating_add(3000);
+        }
+        let Some(call) = &mut self.listing else { return false };
+        let data = match call.poll() {
+            Some(reply) if reply.ok() => reply.body,
+            None if now < self.deadline => return true,
+            _ => Json::Null,
+        };
+        self.listing = None;
+        self.listed = Some(data);
+        false
+    }
+
+    pub fn record(&self, config: &Json, attempt: &Json, bot: &str, completion: &mut Json) {
+        if !self.hosted { return; }
+        let Some(since) = self.since else { return };
+        let rows = report(config, attempt, bot, self.listed.as_ref().unwrap_or(&Json::Null), since);
+        if !rows.is_empty() { completion.set("pushes", Json::List(rows)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count;
+    fn record(time: &str, action: &str) -> String {
+        format!("{} {} Fixture <test@example.invalid> {time} +0000\t{action}\n", "0".repeat(40), "1".repeat(40))
+    }
+
+    #[test]
+    fn push_time_includes_start_and_excludes_future_cutoff() {
+        let log = record("99", "update by push") + &record("100", "update by push");
+        assert_eq!(count(&log, 99), 2);
+        assert_eq!(count(&log, 100), 1);
+        assert_eq!(count(&log, 101), 0);
+        assert_eq!(count(&log.repeat(501), 0), 1000);
+    }
+
+    #[test]
+    fn only_complete_push_records_count() {
+        for timestamp in ["", "１２３", "-1", "18446744073709551616"] {
+            assert_eq!(count(&record(timestamp, "update by push"), 0), 0);
+        }
+        for subject in ["update by push ", "fetch origin: fast-forward", "update by push\tmore"] {
+            assert_eq!(count(&record("100", subject), 0), 0);
+        }
+        assert_eq!(count(record("99", "update by push").trim_end(), 0), 0);
+    }
+}

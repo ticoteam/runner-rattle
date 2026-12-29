@@ -1,0 +1,237 @@
+//! Synthetic environment projection. Never inspect the operator's environment
+//! or accept credentials, executable settings or provider endpoints.
+use super::*;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+fn label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+const HUB_TOOLS: &str = "TICO_FIXTURE_HUB_MCP";
+const REPOSITORY: &str = "TICO_FIXTURE_GH_REPO";
+const SETTING: &str = "TICO_FIXTURE_SETTING_";
+
+// The claim's own fields decide these labels. A raw fixture cannot.
+fn owned(name: &str) -> bool {
+    name == HUB_TOOLS || name == REPOSITORY || name == "TICO_FIXTURE_AGY_SCRATCH" || name.starts_with(SETTING)
+}
+
+// Names the runner or the computer uses. A setting cannot replace one.
+fn reserved(name: &str) -> bool {
+    ["HOME", "PATH", "SHELL", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR", "TICO_AGENT_CONFIG_DIR", "TICO_BROWSER_PROXY", "TICO_CATALOG_DIR",
+        "TICO_CONFIG", "TICO_CRED_SOCKET", "TICO_ENVIRONMENTS_DIR", "TICO_PROFILE",
+        "TICO_PROJECTS", "TICO_PROJECTS_DIR", "TICO_REGISTRY_DIR"].iter().any(|k| name == *k) ||
+        ["HUB_", "TICO_RUNNER_", "TICO_TOOL_", "TICO_TURN_", "TICO_CREDENTIAL_", "TICO_ROOT",
+            "TICO_HUB_", "TICO_GITHUB_", "TICO_TOKEN", "DYLD_", "LD_"].iter().any(|p| name.starts_with(*p))
+}
+
+fn setting_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 40 && !name.as_bytes()[0].is_ascii_digit() && !reserved(name) &&
+        name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') &&
+        // Refuse a secret mislabeled as a plain setting.
+        !["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"].iter().any(|part| name.contains(*part))
+}
+
+// Hosts, regions, ports and project ids. No path, link or command fits.
+fn plain(value: &Json) -> Option<&str> {
+    let value = match value {
+        Json::Text(s) | Json::Num(s) => s.as_str(),
+        _ => return None,
+    };
+    let ok = !value.is_empty() && value.len() <= 120 && !value.starts_with("tico-credential-") &&
+        value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if ok { Some(value) } else { None }
+}
+
+// Only kind "setting" is delivered, and nothing here adds it to the masks.
+// Every other kind of grant stays out of the synthetic turn.
+fn settings(grants: &[Json], env: &mut Json) {
+    for item in grants {
+        if text(item, "kind") != "setting" { continue; }
+        let name = text(item, "env");
+        if !setting_name(name) { continue; }
+        // Two grants for one variable have no right answer. Deliver neither.
+        if grants.iter().filter(|o| text(o, "env") == name).take(2).count() != 1 { continue; }
+        if let Some(value) = plain(item.get("value")) {
+            env.set(&format!("{SETTING}{name}"), Json::string(value));
+        }
+    }
+}
+
+// The task's one repository as owner/name. An address is reduced to its
+// name, so no link reaches the child.
+fn repository(value: &str) -> Option<String> {
+    let mut rest = value.trim();
+    for prefix in ["https://github.com/", "http://github.com/", "git@github.com:"] {
+        let n = prefix.len();
+        if rest.len() >= n && rest.is_char_boundary(n) && rest[..n].eq_ignore_ascii_case(prefix) {
+            rest = &rest[n..];
+            break;
+        }
+    }
+    let mut parts = rest.trim_start_matches('/').split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    for part in [owner, repo] {
+        if part.is_empty() || part.len() > 100 || part == "." || part == ".." ||
+            !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return None;
+        }
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+pub fn projected(a: &Json) -> Json {
+    let mut env = Json::new();
+    for (name, value) in a.get("fixture_environment").fields() {
+        let Some(suffix) = name.strip_prefix("TICO_FIXTURE_") else { continue };
+        if !owned(name) && !suffix.is_empty() && suffix.len() <= 40 && label(value.text()) &&
+            suffix.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+            env.set(name, value.clone());
+        }
+    }
+    settings(a.get("fixture_grants").list(), &mut env);
+    // Only an explicit false turns hub tools off. Older hubs omit the field.
+    if matches!(a.get("hub_mcp"), Json::Flag(false)) { env.set(HUB_TOOLS, Json::string("off")); }
+    if let Some(name) = repository(text(a, "github_repository")) { env.set(REPOSITORY, Json::Text(name)); }
+    let bot = text(a, "bot").trim_start_matches("bot:");
+    if label(bot) { env.set("HUB_BOT", Json::string(bot)); }
+    env
+}
+
+fn replace(folder: &str, body: &str) -> std::io::Result<()> {
+    let tmp = format!("{folder}/lease-pending");
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp.as_str())?;
+    let result = file.write_all(body.as_bytes()).and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(tmp.as_str(), format!("{folder}/lease-token")));
+    // Only this successful create_new gives us ownership of the temporary.
+    if result.is_err() { let _ = fs::remove_file(tmp.as_str()); }
+    result
+}
+
+pub struct Lease {
+    folder: String,
+}
+
+impl Lease {
+    pub fn new() -> Lease { Lease { folder: String::new() } }
+
+    pub fn lend(&mut self, dir: &str, child: &str, aid: &str) -> Result<(String, String), String> {
+        let root = format!("{dir}/warm");
+        let folder = format!("{root}/{child}");
+        if !crate::engine::safe(child) || !crate::engine::safe(aid) ||
+            !skills::folder(&root) || !skills::folder(&folder) {
+            return Err("Invalid warm fixture directory".to_string());
+        }
+        let label = format!("fixture-{aid}");
+        replace(&folder, &label).map_err(|_| "Cannot lend warm fixture".to_string())?;
+        self.folder = folder;
+        Ok((format!("{}/lease-token", self.folder), label))
+    }
+
+    pub fn revoke(&mut self) -> Result<(), String> {
+        if self.folder.is_empty() { return Ok(()); }
+        let root = self.folder.rsplit_once('/').map(|(base, _)| base).unwrap_or("");
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) ||
+            !fs::symlink_metadata(self.folder.as_str()).is_ok_and(|m| m.is_dir()) {
+            return Err("Cannot confirm warm fixture ownership".to_string());
+        }
+        let result = replace(&self.folder, "");
+        if result.is_err() {
+            let _ = fs::remove_file(format!("{}/lease-token", self.folder));
+            return Err("Cannot revoke warm fixture".to_string());
+        }
+        self.folder.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.revoke();
+    }
+}
+
+#[test]
+fn hub_tools_turn_off_only_for_an_explicit_false() {
+    for (claim, off) in [("{}", false), (r#"{"hub_mcp":true}"#, false), (r#"{"hub_mcp":null}"#, false),
+        (r#"{"hub_mcp":"false"}"#, false), (r#"{"hub_mcp":false}"#, true)] {
+        let mut a = Json::parse(claim).unwrap();
+        let mut spoof = Json::new();
+        spoof.set(HUB_TOOLS, Json::string("spoof"));
+        a.set("fixture_environment", spoof);
+        let env = projected(&a);
+        assert_eq!(env.has(HUB_TOOLS), off);
+        if off { assert_eq!(env.get(HUB_TOOLS).text(), "off"); }
+    }
+}
+
+#[test]
+fn only_unambiguous_plain_settings_are_delivered() {
+    let a = Json::parse(r#"{"fixture_grants":[
+        {"id":"s1","env":"ACME_HOST","kind":"setting","value":"eu.acme.example"},
+        {"id":"s2","env":"ACME_PORT","kind":"setting","value":8443},
+        {"id":"s3","env":"ACME_LABEL","kind":"env","value":"other-kind"},
+        {"id":"s4","env":"ACME_API_KEY","kind":"setting","value":"mislabeled"},
+        {"id":"s5","env":"TICO_PROFILE","kind":"setting","value":"elsewhere"},
+        {"id":"s6","env":"ACME_LINK","kind":"setting","value":"https://acme.example"},
+        {"id":"s7","env":"ACME_FILE","kind":"setting","value":"tico-credential-sample"},
+        {"id":"s8","env":"ACME_ZONE","kind":"setting","value":"one"},
+        {"id":"s9","env":"ACME_ZONE","kind":"env","value":"two"}]}"#).unwrap();
+    let env = projected(&a);
+    assert_eq!(env.fields().len(), 2);
+    assert_eq!(env.get("TICO_FIXTURE_SETTING_ACME_HOST").text(), "eu.acme.example");
+    assert_eq!(env.get("TICO_FIXTURE_SETTING_ACME_PORT").text(), "8443");
+}
+
+#[test]
+fn a_repository_is_only_an_owner_and_name() {
+    for value in ["Acme/web", " https://GitHub.com/Acme/web.git ", "git@github.com:Acme/web",
+        "http://github.com/Acme/web/pull/46"] {
+        assert_eq!(repository(value), Some("Acme/web".to_string()));
+    }
+    for value in ["", "web", "web; echo /", "../web", "Acme/..", "Acme/", "https://acme.example/Acme/web",
+        "Acme/wéb", "Acme/web?x=1"] {
+        assert!(repository(value).is_none());
+    }
+}
+
+#[test]
+fn dropped_fixture_labels_are_revoked_without_recreating_a_removed_home() {
+    let dir = format!("/tmp/runner-rattle-labels-{}", crate::engine::id().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let lend = |child: &str| {
+        let mut owner = Lease::new();
+        let (file, label) = owner.lend(&dir, child, child).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), label);
+        (owner, file)
+    };
+    let (label, file) = lend("ordinary");
+    drop(label);
+    assert_eq!(fs::read_to_string(file).unwrap(), "");
+
+    let (label, file) = lend("occupied");
+    let pending = format!("{dir}/warm/occupied/lease-pending");
+    fs::write(&pending, b"leave alone").unwrap();
+    drop(label);
+    assert_eq!(fs::read_to_string(pending).unwrap(), "leave alone");
+    assert!(fs::symlink_metadata(file).is_err());
+
+    let (mut label, file) = lend("replaced");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(label.revoke().is_err());
+    drop(label);
+    assert!(fs::symlink_metadata(file).unwrap().is_dir());
+
+    let (label, _) = lend("removed");
+    let removed = format!("{dir}/warm/removed");
+    fs::remove_dir_all(&removed).unwrap();
+    drop(label);
+    assert!(fs::symlink_metadata(removed).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}

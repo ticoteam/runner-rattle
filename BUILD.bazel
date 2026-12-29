@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load(":source_id.bzl", "RUNNER_BUILD_ID")
+
+rattle_binary(
+    name = "runner",
+    crate_env = {"TICO_BUILD_ID": RUNNER_BUILD_ID},
+    const_eval = True,
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    # The Rattle rules use the prefix before "." for the proof namespace.
+    name = "runner.optimized",
+    crate_env = {"TICO_BUILD_ID": RUNNER_BUILD_ID},
+    const_eval = True,
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)
+
+alias(name = "optimized", actual = ":runner.optimized")
+
+rattle_test(
+    name = "runner_test",
+    crate = ":runner",
+)

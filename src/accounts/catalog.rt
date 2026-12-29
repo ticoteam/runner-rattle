@@ -1,0 +1,126 @@
+//! A failed or truncated discovery must never shrink a plan's model list.
+//! Probe replies contain synthetic pages only, never login material.
+use super::{Json, report::ordinary};
+
+fn effort(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 20 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn pages(value: &Json, names: bool) -> Option<Vec<Json>> {
+    let mut output: Vec<Json> = Vec::new();
+    for page in value.list().iter().take(20) {
+        let Json::List(items) = page.get("data") else { return None };
+        if page.has("error") { return None; }
+        for item in items {
+            if item.get("hidden").flag() { continue; }
+            let id = if matches!(item.get("model"), Json::Text(_)) { item.get("model") } else { item.get("id") };
+            let slug = id.text().trim();
+            if slug.is_empty() || slug.len() > 80 || !ordinary(slug) ||
+                !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b)) ||
+                output.iter().any(|row| row.get("slug").text() == slug) { continue; }
+            if output.len() == 100 { return None; }
+            let mut row = Json::new();
+            row.set("slug", Json::string(slug));
+            let levels = item.get("supportedReasoningEfforts").list().iter()
+                .map(|e| e.get("reasoningEffort").text()).filter(|v| effort(v))
+                .take(12).map(Json::string).collect();
+            row.set("efforts", Json::List(levels));
+            let default = item.get("defaultReasoningEffort").text();
+            row.set("default_effort", if effort(default) { Json::string(default) } else { Json::Null });
+            if names {
+                let display = item.get("displayName").text().trim();
+                let valid = !display.is_empty() && display.chars().count() <= 80 &&
+                    !display.chars().any(char::is_control) && ordinary(display);
+                row.set("display_name", if valid { Json::string(display) } else { Json::Null });
+            }
+            output.push(row);
+        }
+        if page.get("nextCursor").text().is_empty() { return Some(output); }
+    }
+    None
+}
+
+fn codex(frame: &Json, names: bool) -> Option<Json> {
+    let first = pages(frame.get("model_pages"), names)?;
+    if frame.has("models_cache") {
+        let started = frame.get("spawned_ms").number();
+        if started == 0 || !crate::services::codex_refreshed(frame.get("models_cache").text(), started) {
+            return Some(Json::List(first));
+        }
+    }
+    if frame.has("refreshed_pages") { pages(frame.get("refreshed_pages"), names).map(Json::List) }
+    else { Some(Json::List(first)) }
+}
+
+#[test]
+fn only_refresh_pages_written_since_spawn_replace_the_first_list() {
+    let mut frame = Json::parse(r#"{"model_pages":[{"data":[{"id":"first"}]}],
+        "refreshed_pages":[{"data":[{"id":"second"}]}]}"#).unwrap();
+    frame.set("models_cache", Json::string(r#"{"fetched_at":"2026-11-28T10:00:00.250Z"}"#));
+    for (ms, slug) in [(0, "first"), (1795860000250, "second"), (1795860000251, "first")] {
+        frame.set("spawned_ms", Json::uint(ms));
+        assert_eq!(codex(&frame, false).unwrap().list()[0].get("slug").text(), slug);
+    }
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    cache: Vec<(String, String, u64, Vec<Json>)>,
+}
+
+impl Catalog {
+    pub fn prepare(result: &mut Json, frame: &Json, kind: &str, names: bool) -> Option<String> {
+        if result.get("state").text() != "succeeded" { return None; }
+        if kind == "codex" {
+            if let Some(rows) = codex(frame, names) { result.set("codex_models", rows); }
+            return None;
+        }
+        if kind != "claude" { return None; }
+        let version = frame.get("version").text();
+        if version.len() > 100 || !ordinary(version) { return None; }
+        let models = crate::services::claude_models(frame.get("initialize"));
+        if !models.is_empty() { result.set("claude_models", Json::List(models)); }
+        Some(version.to_string())
+    }
+
+    // A child may emit a frame before ending unsuccessfully. Publish
+    // nothing to the shared cache until its owner accepts the result.
+    pub fn commit(&mut self, result: &mut Json, id: &str, version: &str, now: u64) {
+        self.cache.retain(|(_, _, until, _)| *until > now);
+        if let Some((_, _, _, rows)) = self.cache.iter().find(|(plan, ver, _, _)| plan == id && ver == version) {
+            result.remove("claude_models");
+            if !rows.is_empty() { result.set("claude_models", Json::List(rows.clone())); }
+            return;
+        }
+        let models = result.get("claude_models").list().to_vec();
+        if self.cache.len() >= 128 { self.cache.remove(0); }
+        self.cache.push((id.to_string(), version.to_string(), now.saturating_add(3_600_000), models));
+    }
+}
+
+#[test]
+fn plan_models_require_complete_pages() {
+    let mut frame = Json::parse(r#"{"model_pages":[{"data":[{"id":"old"}]}],"refreshed_pages":[
+        {"data":[{"model":"demo","displayName":"Demo","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}],"nextCursor":"next"},
+        {"data":[{"id":"demo"},{"id":"second"},{"id":"hidden","hidden":true}]}]}"#).unwrap();
+    let visible = codex(&frame, true).unwrap();
+    assert_eq!(visible.list().len(), 2);
+    assert_eq!(visible.list()[0].get("display_name").text(), "Demo");
+    assert_eq!(visible.list()[0].get("efforts").list()[0].text(), "ultra");
+    assert!(!codex(&frame, false).unwrap().list()[0].has("display_name"));
+    frame.set("refreshed_pages", Json::parse(r#"[{"error":"not available"}]"#).unwrap());
+    assert!(codex(&frame, false).is_none());
+    frame.set("refreshed_pages", Json::parse(r#"[{"data":[{"id":"hidden","hidden":true}]}]"#).unwrap());
+    assert_eq!(codex(&frame, true).unwrap().stringify(), "[]");
+    let endless = Json::parse(r#"{"data":[],"nextCursor":"more"}"#).unwrap();
+    frame.set("refreshed_pages", Json::List(vec![endless; 21]));
+    assert!(codex(&frame, false).is_none());
+    let mut page = Json::new();
+    page.set("data", Json::List((0..101).map(|i| {
+        let mut item = Json::new();
+        item.set("id", Json::Text(format!("model-{i}")));
+        item
+    }).collect()));
+    frame.set("refreshed_pages", Json::List(vec![page]));
+    assert!(codex(&frame, false).is_none());
+}

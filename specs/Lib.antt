@@ -1,0 +1,23 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use cond
+
+-- One state machine in each. The names below are those that clauses use.
+pub mod Admission
+pub mod Delivery
+pub mod Lifecycle
+pub mod Preserve
+pub from Rattle.runner.specs.Admission use admits
+pub from Rattle.runner.specs.Delivery use admits_answer, readable, reserve_end, shrink
+pub from Rattle.runner.specs.Lifecycle use
+    Same, finish, hand_back, implies, lose, park, settle, start, step, stop, turn_of
+pub from Rattle.runner.specs.Preserve use may_move
+
+abbrev pub later : ℕ → ℕ → ℕ
+later a b = cond (ltb a b) b a
+
+abbrev pub earlier : ℕ → ℕ → ℕ
+earlier a b = cond (ltb a b) a b
+
+abbrev pub upload_window : ℕ → ℕ
+upload_window delay = earlier (later delay 50000) 1000000

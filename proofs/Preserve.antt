@@ -1,0 +1,77 @@
+-- No order of events moves a checkout that holds the only copy of some work.
+from Prim.Native.Nat use ◌<◌
+from Rattle.runner.specs.Preserve use
+    Checkout, Event, Unsettled, allowed, at_risk, commit, conclude, edit, ignore, merge, occupy, push,
+    release, resolve, review, run, step, unsettled
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- One decision.
+
+pub risk_refused : (c : Checkout) → at_risk c ≡ true → allowed c ≡ false
+risk_refused c risk = grind_qf
+
+pub conflict_refused : (c : Checkout) → 0 < c.conflicts → allowed c ≡ false
+conflict_refused c some_left = grind_qf
+
+pub open_merge_refused : (c : Checkout) → c.underway ≡ true → allowed c ≡ false
+open_merge_refused c still = grind_qf
+
+pub edit_refused : (c : Checkout) → 0 < c.edits → allowed c ≡ false
+edit_refused c some_left = grind_qf
+
+pub unpublished_refused : (c : Checkout) → 0 < c.unpushed → c.reviewed ≡ false → allowed c ≡ false
+unpublished_refused c some_left unknown = grind_qf
+
+-- ---- Any history.
+
+harmless_step : (c : Checkout) (event : Event) → c.harmed ≡ false → (step c event).harmed ≡ false
+harmless_step c edit safe = safe
+harmless_step c ignore safe = safe
+harmless_step c commit safe = safe
+harmless_step c (merge paths) safe = safe
+harmless_step c resolve safe = safe
+harmless_step c conclude safe = safe
+harmless_step c push safe = safe
+harmless_step c review safe = safe
+harmless_step c (occupy base) safe = safe
+harmless_step c release safe = grind_qf
+
+pub never_harmed : (c : Checkout) (events : List Event) → c.harmed ≡ false → (run c events).harmed ≡ false
+never_harmed c [] safe = safe
+never_harmed c (event ∷ rest) safe = never_harmed (step c event) rest (harmless_step c event safe)
+
+conflicts_step : (c : Checkout) (event : Event) → unsettled event ≡ true → 0 < c.conflicts →
+    0 < (step c event).conflicts
+conflicts_step c edit is left = left
+conflicts_step c ignore is left = left
+conflicts_step c commit is left = left
+conflicts_step c (merge paths) is left = grind_qf
+conflicts_step c resolve is left = grind_qf
+conflicts_step c conclude is left = left
+conflicts_step c push is left = left
+conflicts_step c review is left = left
+conflicts_step c (occupy base) is left = left
+conflicts_step c release is left = left
+
+stays_step : (c : Checkout) (event : Event) → 0 < c.conflicts → c.moved ≡ false → (step c event).moved ≡ false
+stays_step c edit left here = here
+stays_step c ignore left here = here
+stays_step c commit left here = here
+stays_step c (merge paths) left here = here
+stays_step c resolve left here = here
+stays_step c conclude left here = here
+stays_step c push left here = here
+stays_step c review left here = here
+stays_step c (occupy base) left here = here
+stays_step c release left here = grind_qf
+
+-- While a conflict is unresolved, no edits, commits, pushes, reviews or
+-- repeated releases get the checkout moved.
+pub conflicted_stays : (c : Checkout) (events : List Event) → 0 < c.conflicts → c.moved ≡ false →
+    Unsettled events → (run c events).moved ≡ false
+conflicted_stays c [] left here nothing_left = here
+conflicted_stays c (event ∷ rest) left here (now, later) =
+  conflicted_stays (step c event) rest
+    (conflicts_step c event now left) (stays_step c event left here) later

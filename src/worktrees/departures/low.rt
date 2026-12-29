@@ -1,0 +1,137 @@
+//! One bounded low-space pass in a private generated root. Count only the
+//! tracked file blocks observed before a confirmed removal. Directory and
+//! Git administrative blocks, and free-space changes elsewhere, are separate.
+use super::{Json, POLICY, regular, review, storage};
+use crate::worktrees::git;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+mod archive;
+
+#[derive(Default)]
+pub(super) struct Reclaim {
+    target: u64,
+    bytes: u64,
+    count: u64,
+    stopped: bool,
+}
+
+struct Sample {
+    base: String,
+    path: String,
+    admin: String,
+    head: String,
+    reference: String,
+    bytes: u64,
+}
+
+fn sample(config: &Json, bot: &str, task: &str) -> Option<Sample> {
+    let base = config.get("repos").get(bot).text();
+    let marker = storage::marker("projects", task, bot).ok()?;
+    let _registry = storage::lock("projects").ok()?;
+    let _repository = crate::repositories::guard(base).ok()?;
+    let row = storage::read(&marker).ok()??;
+    let branch = format!("rattle-session/{bot}/{task}");
+    let path = format!("projects/sessions/bot-{bot}/{task}");
+    if row.get("branch").text() != branch || row.get("expected_base").text() != storage::identity(base).ok()? ||
+        row.get("path").text() != format!("sessions/bot-{bot}/{task}") ||
+        row.has("release_slot") || row.has("retention_slot") || row.has("synthetic_recovery") ||
+        row.get("setup_pending").flag() || crate::services::pending_under(config, &path) {
+        return None;
+    }
+    let admin = git::metadata(base, &path).ok()?;
+    if storage::exists(&format!("{admin}/locked")).ok()? { return None; }
+    let info = git::inspect(base, &path, &branch).ok()?;
+    if info.get("operation_in_progress").flag() { return None; }
+    if info.get("dirty").flag() {
+        if config.get("synthetic_session_archives").flag() {
+            // Success or failure, this is a retained checkout. Never count
+            // a backup as evidence that removal is authorized.
+            let _ = archive::save(config, bot, task, &path, &marker, info.get("head").text());
+        }
+        return None;
+    }
+    if info.get("unpushed").number() != 0 || info.get("head").text() != row.get("expected_head").text() {
+        return None;
+    }
+    git::no_ignored(&path).ok()?;
+    git::verify_files(&path, &marker).ok()?;
+    let names = crate::process::git(&path, vec!["ls-files".to_string(), "-z".to_string()]).ok()?;
+    let root = fs::symlink_metadata("projects").ok()?;
+    let mut inodes = Vec::new();
+    let mut bytes = 0u64;
+    for name in names.split('\0') {
+        if name.is_empty() { continue; }
+        storage::relative(name).ok()?;
+        let leaf = format!("{path}/{name}");
+        if !storage::exists(&leaf).ok()? { return None; }
+        let file = fs::symlink_metadata(&leaf).ok()?;
+        if !file.is_file() || file.nlink() != 1 || file.dev() != root.dev() || file.uid() != root.uid() ||
+            inodes.len() >= 64 || inodes.contains(&file.ino()) {
+            return None;
+        }
+        inodes.push(file.ino());
+        bytes = bytes.checked_add(file.blocks().checked_mul(512)?)?;
+    }
+    if bytes == 0 { return None; }
+    Some(Sample { base: base.to_string(), path, admin, head: info.get("head").text().to_string(),
+        reference: format!("refs/heads/{branch}"), bytes })
+}
+
+impl Sample {
+    fn confirmed(&self) -> Option<bool> {
+        let _held = crate::repositories::guard(&self.base).ok()?;
+        Some(!storage::exists(&self.path).ok()? && !storage::exists(&self.admin).ok()? &&
+            git::head(&self.base, &self.reference).ok()? == self.head)
+    }
+}
+
+fn report(config: &Json) -> String {
+    format!("state-{}/session-space.json", config.get("runner_id").text())
+}
+
+impl Reclaim {
+    pub(super) fn arm(&mut self, config: &Json) -> bool {
+        let requested = config.get(POLICY).get("low_space").get("target_payload_bytes").number();
+        if self.stopped || requested == 0 || requested > 1 << 40 { return false; }
+        if self.target == 0 {
+            // One invocation per generated state directory. Never replay a
+            // previously interrupted or completed budget on a later startup.
+            if storage::exists(&report(config)) != Ok(false) { return false; }
+            self.target = requested;
+        }
+        self.target == requested && self.bytes < self.target
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.stopped || (self.target > 0 && self.bytes >= self.target)
+    }
+
+    fn save(&mut self, config: &Json, phase: &str) -> bool {
+        let mut data = Json::new();
+        data.set("phase", Json::string(phase));
+        data.set("target_payload_bytes", Json::uint(self.target));
+        data.set("estimated_released_payload_bytes", Json::uint(self.bytes));
+        data.set("removed", Json::uint(self.count));
+        if regular::write(&report(config), data.stringify().as_bytes(), 8192, false).is_err() {
+            self.stopped = true;
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn remove(&mut self, config: &Json, bot: &str, task: &str) -> bool {
+        if self.target == 0 { return review::remove(config, bot, task, POLICY); }
+        if self.done() { return false; }
+        let Some(item) = sample(config, bot, task) else { return false };
+        if !self.save(config, "checking") { return false; }
+        if !review::remove(config, bot, task, POLICY) || item.confirmed() != Some(true) {
+            self.stopped = true;
+            self.save(config, "uncertain");
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(item.bytes);
+        self.count += 1;
+        self.save(config, if self.bytes >= self.target { "target" } else { "progress" });
+        true
+    }
+}

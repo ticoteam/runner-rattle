@@ -1,0 +1,119 @@
+//! Busy Codex turns can continue with empty input on the same live process.
+//! The first message or tool makes a fresh replay unsafe.
+use super::{Json, Worker};
+use crate::providers::failure::busy;
+use crate::turn;
+
+#[derive(Default)]
+pub struct Capacity {
+    tries: usize,
+    due: u64,
+    pending: Option<Json>,
+    pub message: bool,
+}
+
+const DELAYS: [u64; 5] = [2000, 4000, 8000, 16000, 30000];
+
+fn classified(failure: &Json) -> bool {
+    if failure.has("class") { return failure.get("capacity").flag() && failure.get("limit").flag(); }
+    busy(failure.get("error").text())
+}
+
+impl Worker {
+    pub fn require_thread(&mut self, session: &str, now: u64) -> Result<(), String> {
+        let expected = self.attempt.get("continue_thread").text();
+        if self.admission.lost_continuation || (!expected.is_empty() && expected != session) {
+            self.interrupted = true;
+            self.keep = false;
+            let detail = "The original thread could not be resumed on this computer. Starting a new thread could repeat work, so the run is held for review.";
+            let mut report = Json::new();
+            report.set("error", Json::string(detail));
+            if !self.outbox.append("error", &report, now.saturating_mul(1000)) {
+                return Err("Cannot journal the continuation failure".to_string());
+            }
+            return Err(detail.to_string());
+        }
+        Ok(())
+    }
+
+    fn settle_busy(&mut self, failure: &Json) {
+        let acted = self.tools_ran || self.capacity.message;
+        self.fail(failure.get("error").text());
+        if acted {
+            self.completion.remove("limited");
+            let can_keep = turn::source::side(&self.attempt) ||
+                (!self.attempt.get("fallback_side").flag() && turn::sessions::reusable(&self.attempt));
+            if self.attempt.get("capacity_continue").flag() && can_keep && !self.host.session_id().is_empty() {
+                self.completion.set("continues", Json::Flag(true));
+            }
+        } else {
+            let mut typed = failure.clone();
+            typed.set("limit", Json::Flag(true));
+            typed.set("capacity", Json::Flag(true));
+            self.completion.set("limited", Json::Flag(true));
+            self.fallback = turn::fallback(&self.attempt, &typed);
+        }
+    }
+
+    pub fn retry_busy(&mut self, failure: &Json, now: u64) -> bool {
+        if !classified(failure) || self.interrupted { return false; }
+        let runtime = self.attempt.get("config").get("runtime").text();
+        if matches!(runtime, "codex" | "") && !self.exited && !self.goal.request().has("action")
+            && self.capacity.tries < DELAYS.len() && !self.host.session_id().is_empty() {
+            let delay = DELAYS[self.capacity.tries];
+            self.capacity.tries += 1;
+            self.capacity.pending = Some(failure.clone());
+            self.capacity.due = now.saturating_add(delay);
+            true
+        } else {
+            self.settle_busy(failure);
+            true
+        }
+    }
+
+    pub fn busy_note(&self) -> Json {
+        let mut note = Json::new();
+        note.set("error", Json::Text(format!("Model overloaded, retrying ({}/{})", self.capacity.tries, DELAYS.len())));
+        note
+    }
+
+    pub fn waiting_capacity(&self) -> bool { self.capacity.pending.is_some() }
+
+    pub fn drive_busy(&mut self, now: u64, permitted: bool) {
+        if !self.waiting_capacity() { return; }
+        if !permitted || self.interrupted {
+            self.capacity.pending = None;
+            self.interrupted = true;
+            self.fail("interrupted while waiting for model capacity");
+        } else if self.exited {
+            if let Some(failure) = self.capacity.pending.take() { self.settle_busy(&failure); }
+        } else if now >= self.capacity.due {
+            self.capacity.pending = None;
+            self.completion.remove("text");
+            let mut begin = Json::op("turn");
+            begin.set("prompt", Json::string(""));
+            begin.set("effort", self.attempt.get("config").get("reasoning_effort").clone());
+            if self.handle(&begin, now).is_err() {
+                self.fail("Retry start uncertain. Held for review");
+            }
+        }
+    }
+}
+
+#[test]
+fn separate_capacity_from_quota() {
+    for text in ["Overloaded_error", "HTTP 503", "no capacity available", "retry after 1.2 seconds"] {
+        assert!(busy(text));
+    }
+    for text in ["overloaded but quota reset", "billing issue retry in 1 s",
+                 "Cloudflare HTTP 503", "not_overloaded", "try again in 20 minutes"] {
+        assert!(!busy(text));
+    }
+    let mut row = Json::new();
+    row.set("limit", Json::Flag(true));
+    row.set("error", Json::string("model is at capacity"));
+    assert!(classified(&row));
+    row.set("class", Json::string("usage_limit"));
+    assert!(!classified(&row));
+    assert_eq!(DELAYS, [2000, 4000, 8000, 16000, 30000]);
+}

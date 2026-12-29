@@ -1,0 +1,164 @@
+use super::{Json, names, safety, sync};
+use crate::hub::{Call, Hub};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// Remote reports supply names only. The local test config explicitly maps
+// names to source fixture leaves and optionally selects a base for a bot.
+pub struct Manager {
+    pub catalog: super::catalog::Catalog,
+    backlog_read: bool,
+    call: Option<Call>,
+    next: u64,
+    rows: Json,
+    bound: Json,
+    queued: Option<(Json, usize)>,
+}
+
+impl Manager {
+    pub fn new() -> Manager {
+        Manager { call: None, next: 0, rows: Json::Null, bound: Json::new(), backlog_read: false,
+            catalog: super::catalog::Catalog::default(), queued: None }
+    }
+
+    pub fn backlog(&mut self, config: &Json, assignments: &Json) {
+        if self.backlog_read || !matches!(assignments, Json::List(_)) { return; }
+        self.backlog_read = true;
+        super::backlog::publish(config, assignments.list());
+    }
+
+    pub fn loading(&self) -> bool {
+        self.queued.is_some() || (self.call.is_some() && matches!(self.rows, Json::Null))
+    }
+
+    pub fn pending(&self) -> bool { self.call.is_some() || self.queued.is_some() }
+
+    // A bot explicitly mapped to a generated repository must never fall
+    // through to a generic workspace on a failed or incomplete refresh.
+    pub fn require(config: &Json, bot: &str) -> Result<(), String> {
+        let mapped = config.get("synthetic_repository_bots");
+        if !mapped.has(bot) { return Ok(()); }
+        let key = mapped.get(bot).text().to_ascii_lowercase();
+        let leaf = key.replace('/', "__");
+        let path = format!("repository-fixture/bases/{leaf}");
+        if !names::valid(&key) || !names::component(&leaf) ||
+            !names::component(config.get("synthetic_repository_sources").get(&key).text()) ||
+            config.get("repos").get(bot).text() != path ||
+            config.get("_managed_bindings").get(bot).text() != path {
+            return Err("Managed checkout is not ready".to_string());
+        }
+        let _gate = safety::guard(&path)?;
+        sync::admission(&path, &key, config.get("synthetic_repository_sources").get(&key).text())?;
+        if config.get("synthetic_repository_instructions").get(&key).flag() {
+            sync::require_instructions(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn report(&self, body: &mut Json) {
+        if let Json::List(rows) = &self.rows {
+            let mut public = Vec::new();
+            for row in rows {
+                let mut item = row.clone();
+                if row.get("state").text() == "ready" { item.set("state", Json::string("cloned")); }
+                if matches!(row.get("last_fetch"), Json::Num(_)) {
+                    let stamp = crate::accounts::stamp(row.get("last_fetch").number());
+                    item.set("last_fetch", stamp.map(Json::Text).unwrap_or(Json::Null));
+                }
+                public.push(item);
+            }
+            body.set("repositories", Json::List(public));
+        }
+    }
+
+    fn bind(&mut self, config: &mut Json, targets: &[Json]) {
+        let mut repos = config.get("repos").clone();
+        if !matches!(repos, Json::Object(_)) { repos = Json::new(); }
+        for (bot, old) in self.bound.fields() {
+            if repos.get(bot).text() == old.text() { repos.remove(bot); }
+        }
+        self.bound = Json::new();
+        for (bot, name) in config.get("synthetic_repository_bots").fields() {
+            if repos.has(bot) || !names::component(bot) { continue; }
+            let key = name.text().to_ascii_lowercase();
+            if !targets.iter().any(|s| s.get("full_name").text().eq_ignore_ascii_case(&key)) {
+                continue;
+            }
+            if self.rows.list().iter().any(|r| r.get("full_name").text().eq_ignore_ascii_case(&key)
+                && r.get("state").text() == "ready") {
+                let path = Json::Text(format!("repository-fixture/bases/{}", key.replace('/', "__")));
+                repos.set(bot, path.clone());
+                self.bound.set(bot, path);
+            }
+        }
+        config.set("repos", repos);
+        config.set("_managed_bindings", self.bound.clone());
+    }
+
+    fn unavailable(&mut self, config: &mut Json) -> bool {
+        let changed = !matches!(self.rows, Json::Null);
+        self.rows = Json::Null;
+        self.queued = None;
+        self.bind(config, &[]);
+        changed
+    }
+
+    fn refresh(&mut self, config: &mut Json, input: Json, remaining: usize) -> bool {
+        let Ok(report) = sync::run(&input) else { return self.unavailable(config) };
+        let changed = report.get("rows").stringify() != self.rows.stringify();
+        self.rows = report.get("rows").clone();
+        self.bind(config, input.get("repositories").list());
+        // Run at most one Git sync per idle pass. The selection advances
+        // using the on-disk success or retry time written by the last pass.
+        if remaining > 1 && report.has("selected") {
+            self.queued = Some((input, remaining - 1));
+        }
+        changed
+    }
+
+    pub fn tick(&mut self, config: &mut Json, hub: &Hub, now: u64) -> bool {
+        if let Some((input, remaining)) = self.queued.take() {
+            return self.refresh(config, input, remaining);
+        }
+        let sources = config.get("synthetic_repository_sources");
+        if sources.fields().is_empty() || now < self.next { return false; }
+        if self.call.is_none() {
+            self.call = Some(hub.send("runners/me/repositories", "", ""));
+        }
+        let Some(call) = &mut self.call else { return false };
+        let Some(reply) = call.poll() else { return false };
+        self.call = None;
+        self.next = now.saturating_add(10_000);
+        let listed = reply.body.get("repositories");
+        if !reply.ok() || !matches!(listed, Json::List(_)) || listed.list().len() > 256 {
+            // Losing the assignment snapshot must never cause retirement.
+            return self.unavailable(config);
+        }
+        let mut targets = Vec::new();
+        let mut seen = Vec::new();
+        for row in listed.list() {
+            let full = row.get("full_name").text();
+            let key = full.to_ascii_lowercase();
+            if !names::valid(full) || !names::component(&key.replace('/', "__")) || seen.contains(&key) {
+                return self.unavailable(config);
+            }
+            seen.push(key.clone());
+            if !sources.has(&key) { continue; }
+            let source = sources.get(&key).text();
+            if !names::component(source) || targets.len() >= 32 { return self.unavailable(config); }
+            let mut spec = Json::new();
+            spec.set("full_name", Json::string(full));
+            spec.set("source", Json::string(source));
+            if config.get("synthetic_repository_instructions").get(&key).flag() {
+                spec.set("require_instructions", Json::Flag(true));
+            }
+            targets.push(spec);
+        }
+        let Ok(true) = safety::exists("repository-fixture") else { return self.unavailable(config) };
+        let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else { return self.unavailable(config) };
+        let count = targets.len();
+        let mut input = Json::op("sync");
+        input.set("now", Json::uint(time.as_secs()));
+        input.set("repositories", Json::List(targets));
+        self.refresh(config, input, count)
+    }
+}

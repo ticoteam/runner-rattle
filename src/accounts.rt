@@ -1,0 +1,658 @@
+// Synthetic account relay. Only a fixture can opt into the service, and a
+// successful child exit still requires an explicit verified status frame.
+mod report;
+mod marks;
+mod removal;
+mod receipts;
+mod windows;
+mod catalog;
+pub use windows::{subscribed, window, Window};
+mod credits;
+pub(crate) use credits::timestamp;
+pub(crate) use report::stamp;
+mod plans;
+mod after_usage;
+mod named;
+pub(crate) mod profile;
+pub(crate) mod activation;
+pub(crate) mod slot;
+mod work;
+mod progress;
+pub use plans::binding;
+use crate::{json::Json, process};
+use report::{label, runtime};
+use work::Work;
+
+// An attempt confirms the computer-wide login contract independently.
+// For legacy requests preserve explicit selection, local bot binding, then
+// the default fixture. Never substitute a default for a missing request.
+pub fn select(config: &Json, request: &Json, turn: bool) -> Result<String, String> {
+    let explicit = request.get("profile").text();
+    if !config.get("synthetic_accounts").flag() { return Ok(explicit.to_string()); }
+    let confirmed = request.get("computer_logins_v1").flag() &&
+        (turn || config.get("features").get("computer_logins_v1").flag());
+    let bot = request.get("bot").text().trim_start_matches("bot:");
+    let local = config.get("bot_profiles").get(bot).text();
+    let manual = !confirmed && !explicit.is_empty();
+    let name = if manual { explicit } else if !confirmed && !local.is_empty() { local }
+        else { config.get("default_profile").text() };
+    let kind = request.get("config").get("runtime").text();
+    if manual && turn && !matches!(kind, "codex" | "claude") {
+        return Err("Subscription does not cover this runtime".to_string());
+    }
+    let dir = config.get("profiles").get(name).get("dir").text();
+    if !label(name) || dir != format!("profiles/{name}") {
+        if manual { return Err("Subscription profile is missing".to_string()); }
+        return Ok(String::new());
+    }
+    let row = config.get("runtimes").get(kind).get("profiles").get(name);
+    if manual && turn && (matches!(row.get("authenticated").text(), "missing" | "rejected") ||
+        matches!(row.get("signed_in"), Json::Flag(false))) {
+        return Err("Subscription is signed out".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn object(value: &Json) -> Json {
+    if matches!(value, Json::Object(_)) { value.clone() } else { Json::new() }
+}
+
+// Project the category and variable name only. A shared-source action
+// uses the same label validation as the heartbeat.
+pub(crate) fn key_label(probe: &Json) -> Option<Json> {
+    let key = probe.get("key");
+    let name = key.get("name").text();
+    let source = key.get("source").text();
+    if !probe.get("synthetic").flag() || name.len() > 64 || !name.ends_with("_API_KEY") ||
+        name.as_bytes()[0].is_ascii_digit() ||
+        !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') ||
+        !matches!(source, "computer" | "terminal" | "shared") { return None; }
+    let mut hint = Json::new();
+    hint.set("name", Json::string(name));
+    hint.set("source", Json::string(source));
+    Some(hint)
+}
+
+fn http(id: &str, tag: &str, path: &str, body: Json) -> Json {
+    let mut action = Json::op("http");
+    action.set("id", Json::string(id));
+    action.set("tag", Json::string(tag));
+    action.set("path", Json::string(path));
+    action.set("body", body);
+    action
+}
+
+fn child(id: &str, op: &str, kind: &str, name: &str) -> Json {
+    let mut action = Json::op("spawn");
+    action.set("id", Json::string(id));
+    action.set("provider", Json::string("login"));
+    action.set("cwd", Json::string("."));
+    action.set("args", Json::List(vec![Json::string(op), Json::string(kind), Json::string(name)]));
+    action
+}
+
+fn kill(id: &str) -> Json {
+    let mut action = Json::op("signal");
+    action.set("id", Json::string(id));
+    action.set("signal", Json::string("KILL"));
+    action
+}
+
+pub fn cli(config: &mut Json, kind: &str, name: &str, op: &str) -> Result<Json, String> {
+    if !config.get("synthetic_accounts").flag() || !runtime(kind) || !label(name) ||
+        !config.get("profiles").has(name) || config.get("profiles").get(name).get("share_operator").flag()
+        || !matches!(op, "login" | "sign_out") {
+        return Err("unsupported account fixture".to_string());
+    }
+    let home = profile::Profile::open(config, name, kind)
+        .ok_or_else(|| "invalid fixture profile".to_string())?;
+    let mut start = child("login", op, kind, name);
+    start.set("cwd", Json::string(&home.directory));
+    process::exchange(&start)?;
+    let mut verified = false;
+    let mut account = Json::Null;
+    for _ in 0..100 {
+        let batch = process::poll(100)?;
+        for item in batch.get("events").list() {
+            if item.get("id").text() != "login" { continue; }
+            if item.get("op").text() == "in" {
+                let answer = Json::parse(item.get("line").text()).unwrap_or(Json::Null);
+                verified = answer.get("synthetic").flag() && answer.get("verified").flag();
+                account = report::account(kind, &answer);
+            } else if item.get("op").text() == "exit" {
+                if item.get("code").stringify() != "0" || !verified || !home.current(config) {
+                    return Err("account fixture did not verify".to_string());
+                }
+                let mut out = Json::new();
+                out.set("runtime", Json::string(kind));
+                out.set("profile", Json::string(name));
+                out.set("signed_in", Json::Flag(op == "login"));
+                if op == "login" && !matches!(account, Json::Null) { out.set("account", account); }
+                return Ok(out);
+            }
+        }
+    }
+    let _ = process::exchange(&kill("login"));
+    Err("account fixture timeout".to_string())
+}
+
+struct Entry {
+    profile: String,
+    runtime: String,
+    removed: bool,
+    generation: u64,
+    signed: bool,
+    signed_out: bool,
+    unknown: bool,
+    operator_generation: Option<u64>,
+    operator_rejected: bool,
+    account: Json,
+    usage: Json,
+    rejected_until: u64,
+}
+
+impl Entry {
+    fn project(&self, now: u64, gates: &windows::Gates) -> Json {
+        let mut status = Json::new();
+        let rejected = self.operator_rejected || now < self.rejected_until;
+        if self.unknown && !rejected {
+            status.set("signed_in", Json::Null);
+            status.set("authenticated", Json::string("unknown"));
+            return status;
+        }
+        let signed = self.signed && !rejected;
+        status.set("signed_in", Json::Flag(signed));
+        let state = if rejected { "rejected" } else if self.signed { "ready" } else { "missing" };
+        status.set("authenticated", Json::string(state));
+        if signed {
+            if !matches!(self.account, Json::Null) { status.set("account", self.account.clone()); }
+        }
+        gates.attach(&mut status, &self.usage, signed);
+        status
+    }
+}
+
+#[derive(Default)]
+pub struct Accounts {
+    after_usage: after_usage::Queue,
+    catalog: catalog::Catalog,
+    gates: windows::Gates,
+    marks: marks::Marks,
+    receipts: receipts::Receipts,
+    enabled: bool,
+    now: u64,
+    epoch: u64,
+    changed: bool,
+    probe_requested: bool,
+    named: Option<named::Reports>,
+    rows: Vec<Entry>,
+    serial: u64,
+    jobs: Vec<Work>,
+    due: [u64; 3],
+    more_live: Vec<Json>,
+    missing_live_until: u64,
+    pending: [bool; 3],
+    pub plans: plans::Plans,
+    rejected: Vec<(String, u64, u64)>,
+    primary: String,
+    configured: Vec<String>,
+    shared: Vec<String>,
+    computer_login: bool,
+}
+
+impl Accounts {
+    // Doctor can read these labels without acquiring a writable directory
+    // for either the sign-out marks or the refresh receipts.
+    pub(crate) fn inspect(&mut self, config: &mut Json) {
+        if config.get("synthetic_accounts").flag() {
+            self.marks.snapshot(config.get("runner_id").text());
+        }
+        self.project(config, 0);
+    }
+
+    fn ensure(&mut self, kind: &str, name: &str) -> usize {
+        if let Some(i) = self.rows.iter().position(|r| r.profile == name && r.runtime == kind) { return i; }
+        self.rows.push(Entry { profile: name.to_string(), runtime: kind.to_string(), generation: 0, removed: false,
+            signed: false, signed_out: false, unknown: false,
+            operator_generation: None, operator_rejected: false,
+            account: Json::Null, usage: Json::Null, rejected_until: 0 });
+        self.rows.len() - 1
+    }
+
+    pub fn initialize(&mut self, config: &Json) {
+        if self.enabled || !config.get("synthetic_accounts").flag() { return; }
+        self.enabled = true;
+        if crate::cli::running_path().is_some() { self.named = Some(named::Reports::default()); }
+        self.marks.open(config);
+        self.epoch = config.get("fixture_epoch_s").number();
+        self.primary = config.get("default_profile").text().to_string();
+        self.computer_login = config.get("features").get("computer_logins_v1").flag();
+        self.sharing(config);
+        for (kind, probe) in config.get("runtimes").fields() {
+            if !runtime(kind) { continue; }
+            self.observe(kind, "", probe);
+            for (name, fixture) in probe.get("profiles").fields() {
+                if label(name) { self.observe(kind, name, fixture); }
+            }
+        }
+        self.resume();
+    }
+
+    fn observe(&mut self, kind: &str, name: &str, fixture: &Json) {
+        let i = self.ensure(kind, name);
+        let row = &mut self.rows[i];
+        row.signed = (!name.is_empty() || !self.marks.has(kind)) &&
+            (fixture.get("authenticated").text() == "ready" || fixture.get("verified").flag());
+        row.signed_out = !row.signed && (fixture.get("authenticated").text() == "missing" ||
+            matches!(fixture.get("signed_in"), Json::Flag(false)));
+        row.account = report::account(kind, fixture);
+        let now = self.epoch.saturating_add(self.now / 1000);
+        if fixture.has("agy_usage") {
+            let mut tagged = fixture.clone();
+            tagged.set("runtime", Json::string(kind));
+            row.usage = report::windows(&tagged, now);
+        } else {
+            row.usage = report::windows(fixture, now);
+        }
+        self.changed = true;
+    }
+
+    pub fn changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
+    pub fn take_probe(&mut self) -> bool { std::mem::take(&mut self.probe_requested) }
+
+    fn generation(&self, kind: &str, name: &str) -> u64 {
+        self.rows.iter().find(|r| r.runtime == kind && r.profile == name)
+            .map(|r| r.generation).unwrap_or(0)
+    }
+
+    pub fn read(&mut self, kind: &str, generation: u64, frame: &Json, now: u64, notify: bool) {
+        if !self.enabled || self.marks.has(kind) || !matches!(kind, "claude" | "codex") { return; }
+        let Some(row) = self.rows.iter_mut().find(|r| r.runtime == kind && r.profile.is_empty() &&
+            !r.removed && r.generation == generation && now >= r.rejected_until) else { return };
+        let signed = !matches!(frame, Json::Null);
+        let mut account = Json::Null;
+        if signed {
+            let mut source = frame.clone();
+            if kind == "codex" && frame.get("account_read").get("result").has("account") {
+                source.set("account", frame.get("account_read").get("result").get("account").clone());
+            }
+            account = report::account(kind, &source);
+            if matches!(account, Json::Null) { return; }
+            if let Some(at) = stamp(self.epoch.saturating_add(now / 1000)) {
+                account.set("checked_at", Json::Text(at));
+            }
+        }
+        let email = row.account.get("email").text();
+        let next = account.get("email").text();
+        let altered = (!email.is_empty() && !next.is_empty() && email != next) ||
+            (row.account.get("kind").text() == "api_key") != (account.get("kind").text() == "api_key");
+        if altered || (!signed && row.signed) {
+            row.generation += 1;
+            for key in ["five_hour", "weekly", "model_weekly"] {
+                if row.usage.get(key).get("origin").text() != "subscription" { row.usage.remove(key); }
+            }
+        }
+        self.changed |= notify && (row.signed != signed || row.account.stringify() != account.stringify());
+        row.account = account;
+        row.signed = signed;
+        row.signed_out = !signed;
+    }
+
+    // Conversation bindings may be shared between plans. A live child
+    // additionally depends on which synthetic login launched it.
+    pub fn host(&self, config: &Json, attempt: &mut Json) -> Json {
+        attempt.remove("_login_generation");
+        let name = attempt.get("profile").text();
+        let shared = !name.is_empty() && config.get("profiles").get(name).get("share_operator").flag();
+        let mut generations = Json::new();
+        if self.enabled {
+            for kind in ["claude", "codex", "pi", "antigravity"] {
+                let mut entry = Json::new();
+                entry.set("profile", Json::uint(self.generation(kind, name)));
+                if shared { entry.set("operator", Json::uint(self.generation(kind, ""))); }
+                generations.set(kind, entry);
+            }
+        }
+        let mut identity = Json::new();
+        let kind = attempt.get("config").get("runtime").text();
+        identity.set("shared", Json::Flag(shared));
+        if attempt.has("_profile_binding") { identity.set("binding", attempt.get("_profile_binding").clone()); }
+        identity.set("generation", generations.get(kind).clone());
+        if !binding(attempt).is_empty() {
+            let subscription = attempt.get("synthetic_subscription");
+            identity.set("plan", subscription.get("id").clone());
+            identity.set("kind", subscription.get("kind").clone());
+        }
+        if self.enabled { attempt.set("_login_generation", generations); }
+        identity
+    }
+    fn refusal(&mut self, event: &Json) -> Json {
+        let kind = event.get("runtime").text();
+        let profile = event.get("profile").text();
+        let bot = event.get("bot").text();
+        if !runtime(kind) || (!profile.is_empty() && !label(profile)) || !self.enabled { return Json::Null; }
+        let i = self.ensure(kind, profile);
+        let row = &mut self.rows[i];
+        let op = event.get("op").text();
+        let mut response = Json::new();
+        let scoped = kind == "pi" && profile.is_empty() && label(bot);
+        if scoped {
+            let grants = event.get("grant_revision").number();
+            self.rejected.retain(|(name, rev, until)| self.now < *until &&
+                (name != bot || (grants == *rev && op == "check")));
+            if op == "reject" {
+                self.rejected.push((bot.to_string(), grants, self.now.saturating_add(300_000)));
+            }
+        } else if op != "check" {
+            row.generation += 1;
+            row.rejected_until = if op == "reject" { self.now.saturating_add(300_000) } else { 0 };
+            if kind == "pi" && profile.is_empty() && op != "reject" { self.rejected.clear(); }
+            if op == "forget" {
+                row.account = Json::Null;
+                row.usage = Json::Null;
+                row.signed = false;
+                row.signed_out = true;
+            }
+        }
+        let rejected = self.now < row.rejected_until || (scoped && self.rejected.iter().any(|(name, _, _)| name == bot));
+        response.set("rejected", Json::Flag(rejected));
+        if !rejected && !event.get("signed_out").flag() && !event.get("key_off").flag() {
+            for key in ["computer", "terminal", "shared"] {
+                if event.get("available").get(key).flag() {
+                    response.set("source", Json::string(key));
+                    break;
+                }
+            }
+        }
+        response
+    }
+    pub fn refused(&mut self, attempt: &Json, now: u64) -> Option<Json> {
+        let kind = attempt.get("config").get("runtime").text();
+        if !self.enabled || !runtime(kind) { return None; }
+        let mut report = Json::new();
+        report.set("runtime", Json::string(kind));
+        report.set("reason", Json::string("Account verification required"));
+        if attempt.get("synthetic_subscription").get("runtime").text() == kind ||
+            !attempt.get("subscriptions").get(kind).text().is_empty() { return Some(report); }
+        let profile = attempt.get("profile").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if kind == "pi" && profile.is_empty() && !label(bot) { return Some(report); }
+        self.now = now;
+        let mut event = Json::op("reject");
+        event.set("bot", Json::string(bot));
+        event.set("profile", Json::string(profile));
+        event.set("runtime", Json::string(kind));
+        event.set("grant_revision", attempt.get("grant_revision").clone());
+        self.refusal(&event);
+        self.changed = true;
+        Some(report)
+    }
+
+    fn expire(&mut self, now: u64) {
+        for row in &mut self.rows {
+            if row.rejected_until != 0 && row.rejected_until <= now {
+                row.rejected_until = 0;
+                self.changed = true;
+            }
+        }
+        let old = self.rejected.len();
+        self.rejected.retain(|(_, _, until)| now < *until);
+        self.changed |= old != self.rejected.len();
+    }
+    pub fn start(&mut self, attempt: &Json) -> bool {
+        if !self.enabled || !self.plans.acquire(attempt) { return false; }
+        self.due[2] = 0;
+        true
+    }
+    pub fn end(&mut self, aid: &str, park: bool, now: u64) {
+        if !self.enabled { return; }
+        let before = self.plans.report().stringify();
+        self.plans.release(aid, park, now);
+        if self.plans.report().stringify() != before { self.due[2] = 0; }
+    }
+    pub fn keepers(&mut self, parked: &Json) {
+        if self.enabled && self.plans.trim_parked(parked) { self.due[2] = 0; }
+    }
+    pub fn hint(&mut self, key: &str) {
+        match key {
+            "logins" => self.due[0] = 0,
+            "refresh" => self.due[1] = 0,
+            "claude_logins" => self.due[2] = 0,
+            "keys" => {
+                self.rejected.clear();
+                self.changed |= self.enabled;
+            }
+            _ => {}
+        }
+    }
+
+    fn sharing(&mut self, config: &Json) {
+        self.shared = config.get("profiles").fields().iter()
+            .filter(|(name, spec)| label(name) && spec.get("share_operator").flag())
+            .map(|(name, _)| name.clone()).collect();
+    }
+
+    // A shared profile names the computer's login. Sign-in and account
+    // status follow that login while usage remains scoped to the profile.
+    fn shared_status(&mut self, now: u64) {
+        for kind in ["codex", "claude", "antigravity", "pi"] {
+            let Some(owner) = self.rows.iter().find(|r| r.runtime == kind && r.profile.is_empty()) else {
+                continue;
+            };
+            let generation = owner.generation;
+            let rejected = now < owner.rejected_until;
+            let account = owner.account.clone();
+            let signed = owner.signed;
+            let signed_out = owner.signed_out;
+            for row in &mut self.rows {
+                if row.runtime != kind || row.profile.is_empty() || row.removed { continue; }
+                let shared = self.shared.contains(&row.profile);
+                let next = if shared { Some(generation) } else { None };
+                if next != row.operator_generation {
+                    row.generation += 1;
+                    row.operator_generation = next;
+                    row.operator_rejected = false;
+                    row.rejected_until = 0;
+                    row.signed = false;
+                    row.signed_out = false;
+                    row.unknown = false;
+                    row.account = Json::Null;
+                    row.usage = Json::Null;
+                    self.changed = true;
+                }
+                if shared {
+                    row.signed = signed;
+                    row.signed_out = signed_out;
+                    row.operator_rejected = rejected;
+                    row.account = account.clone();
+                }
+            }
+        }
+    }
+
+    pub fn project(&mut self, config: &mut Json, now: u64) {
+        self.initialize(config);
+        if !self.enabled { return; }
+        self.expire(now);
+        let mut rejected = Json::new();
+        for (bot, _, _) in &self.rejected { rejected.set(bot, Json::Flag(true)); }
+        config.set("account_rejections", rejected);
+        self.primary = config.get("default_profile").text().to_string();
+        self.sharing(config);
+        let names: Vec<String> = config.get("profiles").fields().iter()
+            .filter(|(name, spec)| label(name) && spec.get("dir").text() == format!("profiles/{name}"))
+            .map(|(name, _)| name.clone()).collect();
+        if self.configured != names {
+            for entry in &mut self.rows {
+                if self.configured.contains(&entry.profile) && !names.contains(&entry.profile) {
+                    entry.generation += 1;
+                    entry.removed = true;
+                    entry.unknown = false;
+                    entry.signed = false;
+                    entry.signed_out = false;
+                    entry.usage = Json::Null;
+                    entry.account = Json::Null;
+                }
+            }
+            let mut added = false;
+            for name in &names {
+                if self.configured.contains(name) { continue; }
+                added = true;
+                for kind in ["codex", "claude"] {
+                    if config.get("runtimes").has(kind) {
+                        let i = self.ensure(kind, name);
+                        let row = &mut self.rows[i];
+                        row.removed = false;
+                        if self.named.is_some() && !self.shared.contains(name) &&
+                            label(config.get("runtimes").get(kind).get("probe").text()) &&
+                            !row.signed && !row.signed_out {
+                            row.unknown = true;
+                        }
+                    }
+                }
+            }
+            // A claim can refresh configuration before this heartbeat creates
+            // the account rows. A probe plan cached in that interval is stale.
+            if added {
+                if let Some(named) = &mut self.named { named.rescan(); }
+            }
+            self.configured = names;
+            self.changed = true;
+        }
+        self.shared_status(now);
+        let mut runtimes = object(config.get("runtimes"));
+        let mut profiles = Json::new();
+        for row in &self.rows {
+            let mut global = object(runtimes.get(&row.runtime));
+            if row.removed {
+                let mut group = object(global.get("profiles"));
+                group.remove(&row.profile);
+                global.set("profiles", group);
+                runtimes.set(&row.runtime, global);
+                continue;
+            }
+            let mut values = row.project(now, &self.gates);
+            if row.profile.is_empty() {
+                global.set("signed_out", Json::Flag(self.marks.has(&row.runtime)));
+                global.set("key_off", Json::Flag(self.marks.off(&row.runtime)));
+                if global.has("probe") { global.set("_login_generation", Json::uint(row.generation)); }
+                for field in ["account", "weekly", "five_hour", "model_weekly", "authenticated"] { global.remove(field); }
+                for (key, value) in values.fields() { global.set(key, value.clone()); }
+            } else {
+                let mut group = object(global.get("profiles"));
+                group.set(&row.profile, values.clone());
+                global.set("profiles", group);
+                let mut view = object(profiles.get(&row.profile));
+                values.remove("authenticated");
+                view.set(&row.runtime, values);
+                profiles.set(&row.profile, view);
+            }
+            runtimes.set(&row.runtime, global);
+        }
+        let mut result = Vec::new();
+        for (name, view) in profiles.fields() {
+            let mut row = Json::new();
+            row.set("name", Json::string(name));
+            row.set("runtimes", view.clone());
+            result.push(row);
+        }
+        result.sort_by(|a, b| a.get("name").text().cmp(b.get("name").text()));
+        result.truncate(100);
+        config.set("runtimes", runtimes);
+        config.set("account_profiles", Json::List(result));
+    }
+
+    pub fn busy(&self) -> bool { self.after_usage.running() || self.jobs.iter().any(|w| !w.finished()) }
+    pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        self.after_usage.stop(actions);
+        if let Some(named) = &mut self.named { named.shutdown(actions); }
+        for row in &self.jobs { if row.live() { actions.push(kill(&row.id)); } }
+    }
+}
+
+#[test]
+fn changing_profile_sharing_discards_the_old_account() {
+    let mut accounts = Accounts::default();
+    let mut cfg = Json::parse(r#"{"synthetic_accounts":true,"profiles":{"sample":{"dir":"profiles/sample"}},"runtimes":{"claude":{"synthetic":true,"authenticated":"ready","loggedIn":true,"email":"operator@example.test","profiles":{"sample":{"synthetic":true,"authenticated":"ready","loggedIn":true,"email":"local@example.test"}}}}}"#).unwrap();
+    let address = |config: &Json| config.get("runtimes").get("claude").get("profiles")
+        .get("sample").get("account").get("email").text().to_string();
+    accounts.project(&mut cfg, 0);
+    assert_eq!(address(&cfg), "local@example.test");
+    let before = accounts.generation("claude", "sample");
+    cfg.set("profiles", Json::parse(r#"{"sample":{"dir":"profiles/sample","share_operator":true}}"#).unwrap());
+    accounts.project(&mut cfg, 1);
+    assert_eq!(address(&cfg), "operator@example.test");
+    let shared = accounts.generation("claude", "sample");
+    assert!(shared > before);
+    accounts.project(&mut cfg, 2);
+    assert_eq!(accounts.generation("claude", "sample"), shared);
+    cfg.set("profiles", Json::parse(r#"{"sample":{"dir":"profiles/sample","share_operator":false}}"#).unwrap());
+    accounts.project(&mut cfg, 3);
+    assert!(address(&cfg).is_empty());
+    assert!(accounts.generation("claude", "sample") > shared);
+    assert!(!cfg.get("runtimes").get("claude").get("profiles").get("sample").get("signed_in").flag());
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut config = input.get("config").clone();
+    let mut accounts = Accounts::default();
+    accounts.initialize(&config);
+    let mut states = Vec::new();
+    for event in input.get("events").list() {
+        let mut actions = Vec::new();
+        let now = accounts.now.max(event.get("at_ms").number());
+        accounts.now = now;
+        accounts.plans.sweep(now);
+        match event.get("op").text() {
+            "tick" => accounts.tick(&config, now, false, &mut actions),
+            "hint" => accounts.hint(event.get("channel").text()),
+            "shutdown" => accounts.shutdown(&mut actions),
+            "weekly" => actions.push(report::windows(event, accounts.epoch.saturating_add(now / 1000))),
+            "account" => actions.push(report::account(event.get("runtime").text(), event)),
+            "beat" => accounts.gates(event),
+            "read" => accounts.read(event.get("runtime").text(), event.get("generation").number(),
+                event.get("frame"), now, true),
+            "host" => actions.push(accounts.host(&config, &mut event.get("attempt").clone())),
+            "window" => {
+                if let Some(value) = window(event.get("attempt"), event) { accounts.remember(value, now); }
+            }
+            "limit" => {
+                let mut reply = event.get("completion").clone();
+                accounts.limits(event.get("attempt"), &mut reply, now);
+                crate::providers::failure::negotiate(event.get("attempt"), None, &mut reply);
+                actions.push(reply);
+            }
+            "select" => {
+                let outcome = match select(&config, event, event.get("turn").flag()) {
+                    Ok(name) => Json::Text(name),
+                    Err(_) => Json::Null,
+                };
+                actions.push(outcome);
+            }
+            "start" if accounts.enabled => {
+                let mut result = Json::new();
+                result.set("ok", Json::Flag(accounts.plans.acquire(event)));
+                result.set("binding", Json::Text(binding(event)));
+                actions.push(result);
+            }
+            "end" => accounts.plans.release(event.get("id").text(), event.get("park").flag(), now),
+            "rotate" => actions.push(Json::Flag(accounts.plans.rotate(event.get("id").text(), event.get("revision").number()))),
+            "reject" | "forget" | "replace" | "check" => actions.push(accounts.refusal(event)),
+            _ => accounts.event(event, now),
+        }
+        accounts.project(&mut config, now);
+        let mut row = Json::new();
+        row.set("profiles", config.get("account_profiles").clone());
+        if event.get("op").text() == "readiness" {
+            row.set("readiness", crate::services::readiness(&config, input.get("assignments")));
+        }
+        row.set("actions", Json::List(actions));
+        row.set("live", accounts.plans.report());
+        row.set("busy", Json::Flag(accounts.busy()));
+        row.set("probe", Json::Flag(accounts.take_probe()));
+        states.push(row);
+    }
+    let mut result = Json::new();
+    result.set("states", Json::List(states));
+    result
+}

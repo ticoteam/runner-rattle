@@ -1,0 +1,132 @@
+//! An app-scoped device label for disposable enrollment. The fixture carries
+//! an invented Linux machine ID or ioreg listing. Nothing here inspects the
+//! computer, and only a salted digest reaches the registration or the hub.
+use crate::json::Json;
+
+const SALT: &[u8] = b"tico:device-id:v1\0";
+const INVALID: &str = "expected a synthetic device source and text";
+
+// Accept the spellings of the reference UUID reader: plain, hyphenated,
+// braced and URN. Case and surrounding whitespace do not matter.
+fn machine(raw: &str) -> Option<[u8; 16]> {
+    let raw = raw.trim();
+    let text = match raw.len() {
+        32 | 36 => raw,
+        38 => raw.strip_prefix("{")?.strip_suffix("}")?,
+        45 => raw.strip_prefix("urn:uuid:")?,
+        _ => return None,
+    };
+    let hyphens = text.len() == 36;
+    let mut id = [0u8; 16];
+    let mut digits = 0usize;
+    for (at, c) in text.chars().enumerate() {
+        if hyphens && matches!(at, 8 | 13 | 18 | 23) {
+            if c != '-' { return None; }
+            continue;
+        }
+        let half = c.to_digit(16)? as u8;
+        let slot = id.get_mut(digits / 2)?;
+        *slot = if digits % 2 == 0 { half * 16 } else { *slot + half };
+        digits += 1;
+    }
+    // An image or firmware placeholder cannot identify one computer.
+    if digits != 32 || id.iter().all(|b| *b == 0) || id.iter().all(|b| *b == 255) { return None; }
+    Some(id)
+}
+
+// Read only the quoted platform UUID property. A serial number or any other
+// property is never a substitute, even when it looks like a UUID.
+fn platform(listing: &str) -> Option<[u8; 16]> {
+    for line in listing.lines() {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        if name.trim() != "\"IOPlatformUUID\"" { continue; }
+        let quoted = value.trim().strip_prefix("\"").and_then(|v| v.strip_suffix("\""));
+        if let Some(id) = quoted.and_then(machine) { return Some(id); }
+    }
+    None
+}
+
+fn salted(id: &[u8; 16]) -> Vec<u8> {
+    let mut data = SALT.to_vec();
+    data.extend_from_slice(id);
+    data
+}
+
+/// `None` means an unknown device, which still enrolls without a label.
+/// Malformed fixtures fail before any request.
+pub(super) fn label(sample: &Json) -> Result<Option<String>, String> {
+    let Json::Text(text) = sample.get("text") else { return Err(INVALID.to_string()) };
+    let id = match sample.get("source").text() {
+        "linux" => machine(text),
+        "ioreg" => platform(text),
+        _ => return Err(INVALID.to_string()),
+    };
+    match sample.get("kind") {
+        Json::Null => {}
+        // Containers from one image share its machine ID.
+        Json::Text(kind) if kind == "docker" => return Ok(None),
+        Json::Text(kind) if matches!(kind.as_str(), "linux" | "mac") => {}
+        _ => return Err(INVALID.to_string()),
+    }
+    let Some(id) = id else { return Ok(None) };
+    match crate::services::digest(&salted(&id)) {
+        Some(hex) => Ok(Some(hex)),
+        None => Err("cannot digest synthetic device".to_string()),
+    }
+}
+
+#[test]
+fn spellings_share_an_identity_and_devices_differ() {
+    let raw = "0123456789abcdef0123456789abcdef";
+    let id = machine(raw).unwrap();
+    assert_eq!(id, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    for other in ["0123456789ABCDEF0123456789ABCDEF\n", " 01234567-89AB-CDEF-0123-456789ABCDEF ",
+        "{01234567-89ab-cdef-0123-456789abcdef}", "urn:uuid:01234567-89ab-cdef-0123-456789abcdef"] {
+        assert_eq!(machine(other), Some(id));
+    }
+    assert!(machine("1123456789abcdef0123456789abcdef") != Some(id));
+    let data = salted(&id);
+    assert!(data.len() == 34 && data.starts_with(b"tico:device-id:v1\0") && data.ends_with(&id));
+}
+
+#[test]
+fn unknown_machine_ids_are_refused() {
+    for raw in ["", "uninitialized", "00000000000000000000000000000000",
+        "ffffffffffffffffffffffffffffffff", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+        "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdeg",
+        "012345678-9ab-cdef-0123-456789abcdef",
+        "0123456789abcdef0123456789abcdé"] {
+        assert!(machine(raw).is_none());
+    }
+}
+
+#[test]
+fn ioreg_supplies_only_the_platform_uuid() {
+    let expected = machine("0123456789abcdef0123456789abcdef");
+    let listing = r#"+-o SyntheticExpert <class SyntheticExpert>
+    {
+      "IOPlatformSerialNumber" = "11111111111111111111111111111111"
+      "IOPlatformUUID" = "01234567-89AB-CDEF-0123-456789ABCDEF"
+    }"#;
+    assert!(expected.is_some());
+    assert_eq!(platform(listing), expected);
+    for other in [r#""IOPlatformSerialNumber" = "0123456789abcdef0123456789abcdef""#,
+        r#""IOPlatformUUID" = """#, r#""IOPlatformUUID" = ""#,
+        r#""IOPlatformUUID" = 0123456789abcdef0123456789abcdef"#,
+        r#"IOPlatformUUID = "0123456789abcdef0123456789abcdef""#, ""] {
+        assert!(platform(other).is_none());
+    }
+}
+
+#[test]
+fn incomplete_samples_fail_before_a_digest() {
+    for text in [r#"true"#, r#"{}"#, r#"{"source":"linux"}"#, r#"{"source":"host","text":""}"#,
+        r#"{"source":"linux","text":"","kind":"other"}"#, r#"{"source":"linux","text":"","kind":true}"#] {
+        assert!(label(&Json::parse(text).unwrap()).is_err());
+    }
+    for text in [r#"{"source":"linux","text":"uninitialized"}"#,
+        r#"{"source":"linux","text":"0123456789abcdef0123456789abcdef","kind":"docker"}"#] {
+        assert_eq!(label(&Json::parse(text).unwrap()), Ok(None));
+    }
+}

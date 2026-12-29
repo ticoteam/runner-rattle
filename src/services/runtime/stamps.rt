@@ -1,0 +1,59 @@
+//! When a synthetic Codex model cache was written, in epoch milliseconds.
+//! Whole seconds would make a cache written just before a process started
+//! look as new as that process. Follows fetched_at_ms and its caller in
+//! runner-rs/src/hosts/codex_models.rs (c4cf6bd1, Apache-2.0).
+use crate::json::Json;
+
+fn fetched(cache: &str) -> Option<u64> {
+    let cache = Json::parse(cache)?;
+    let at = cache.get("fetched_at").text().trim();
+    // Accepts only ASCII dates with a zone and any fraction after byte 19.
+    let seconds = crate::accounts::timestamp(at)?;
+    let mut millis = 0;
+    if let Some(fraction) = at[19..].strip_prefix('.') {
+        let mut scale = 1000;
+        for byte in fraction.bytes().take_while(|b| b.is_ascii_digit()).take(4) {
+            scale /= 10;
+            let digit = u64::from(byte - b'0');
+            // The fourth digit only rounds the third.
+            if scale > 0 { millis += digit * scale; } else if digit >= 5 { millis += 1; }
+        }
+    }
+    let total = seconds * 1000 + millis;
+    if total > 0 { Some(total) } else { None }
+}
+
+/// Whether the cache text was fetched at or after the process started.
+/// An absent, malformed or undated cache is never fresh.
+pub fn refreshed(cache: &str, spawned_ms: u64) -> bool {
+    fetched(cache).is_some_and(|at| at >= spawned_ms)
+}
+
+#[test]
+fn cache_stamps_keep_milliseconds() {
+    let base = 1_795_860_000_000u64;
+    for (at, expected) in [
+        ("2026-11-28T10:00:00.250Z", Some(base + 250)),
+        ("2026-11-28T10:00:00Z", Some(base)),
+        ("2026-11-28T10:00:00.7Z", Some(base + 700)),
+        ("2026-11-28T10:00:00.001499999Z", Some(base + 1)),
+        ("2026-11-28T10:00:00.0015Z", Some(base + 2)),
+        ("2026-11-28T10:00:00.9996Z", Some(base + 1000)),
+        ("2026-11-28T12:30:00.250+02:30", Some(base + 250)),
+        ("1970-01-01T00:00:00Z", None),
+        ("2026-11-28T10:00:00.250", None),
+        ("2026-11-28T10:00:00.Z", None),
+        ("2026-11-31T10:00:00.250Z", None),
+        ("", None),
+    ] {
+        let cache = format!(r#"{{"fetched_at":"{at}","models":[]}}"#);
+        assert_eq!(fetched(&cache), expected);
+    }
+    for cache in ["", "{", "[]", r#"{"models":[]}"#, r#"{"fetched_at":1795860000250}"#] {
+        assert_eq!(fetched(cache), None);
+        assert!(!refreshed(cache, 0));
+    }
+    let cache = r#"{"fetched_at":"2026-11-28T10:00:00.250Z"}"#;
+    assert!(refreshed(cache, base + 249) && refreshed(cache, base + 250));
+    assert!(!refreshed(cache, base + 251));
+}

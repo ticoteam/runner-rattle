@@ -1,0 +1,93 @@
+name: Rattle managed Pi CPU by process role
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/stream-roles.yml']
+permissions:
+  contents: read
+jobs:
+  trial:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma' && github.triggering_actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 28ceb1fbf56ce0d7c81d02e3a0d8809264ecbe9f
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Verify fixed point compiler and stage pinned dependencies
+        run: |
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          bash ci/bazel.sh
+      - run: bash ci/checked.sh prepare
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/stdlib-actions
+          key: stdlib-v1-ubuntu24-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'ci/checked.sh') }}
+      - name: Build checked optimized Rattle runner
+        run: |
+          bash ci/checked.sh std
+          bash ci/checked.sh optimized
+
+          test "$(bazel-bin/runner.optimized --build-id)" = "$(python3 ci/stamp.py)"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 410aa47b24e79e8c6924c64a6e60b64467c88d6c
+          path: earlier
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 2a6cc18bef646953763714807e0e9e12d194fdf7
+          path: sampler
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Build the earlier revision on this worker
+        working-directory: earlier
+        run: |
+          ln -s "$GITHUB_WORKSPACE/toolchain" toolchain
+          python3 ci/stamp.py
+          bash ci/reaper.sh
+          bash ci/checked.sh optimized
+          test "$(bazel-bin/runner.optimized --build-id)" = "$(python3 ci/stamp.py)"
+      - name: Alternate both revisions under paced and burst input
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\):'
+          sha256sum sampler/ci/{overlap,stream_roles}.py bazel-bin/runner.optimized earlier/bazel-bin/runner.optimized
+          failed=0
+          for round in {1..6}; do
+            order=(earlier .)
+            if (( round % 2 == 0 )); then order=(. earlier); fi
+            for mode in paced stream; do
+              for size in 1 10 30; do
+                for work in "${order[@]}"; do
+                  echo "Round $round, $mode, $size turns, checkout $work"
+                  export APP_REVISION="$(git -C "$work" rev-parse HEAD)"
+                  export MEASURE_FLAVOR="managed-$mode"
+                  (cd "$work" && timeout 280 python3 "$GITHUB_WORKSPACE/sampler/ci/overlap.py" bazel-bin/runner.optimized "$size" "$round" "$mode") || failed=1
+                done
+              done
+            done
+          done
+          exit "$failed"
+      - name: Preserve all observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stream-roles-${{ github.run_attempt }}
+          path: |
+            measurements/
+            earlier/measurements/
+          if-no-files-found: error
+          retention-days: 30

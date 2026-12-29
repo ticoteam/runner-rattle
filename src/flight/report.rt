@@ -1,0 +1,203 @@
+//! The report accepts copied flight files as data. Only explicitly typed
+//! fields are displayed. Unknown labels are never copied into the report.
+use super::*;
+use std::io::{BufRead, BufReader};
+
+pub fn duration_ms(input: &str) -> Option<u64> {
+    let input = input.trim();
+    let (value, scale) = if let Some(x) = input.strip_suffix('s') { (x, 1000) }
+        else if let Some(x) = input.strip_suffix('m') { (x, 60000) }
+        else if let Some(x) = input.strip_suffix('h') { (x, 3600000) }
+        else if let Some(x) = input.strip_suffix('d') { (x, 86400000) }
+        else { (input, 1000) };
+    if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return None; }
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty() && fraction.is_empty() { return None; }
+    if fraction.contains('.') { return None; }
+    let units = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
+    let mut divisor = 1u64;
+    let mut decimals = 0u64;
+    for digit in fraction.bytes().take(9) {
+        decimals = decimals * 10 + (digit - b'0') as u64;
+        divisor *= 10;
+    }
+    units.checked_mul(scale)?.checked_add(decimals * scale / divisor)
+}
+
+fn seconds(ms: u64) -> String {
+    let tenths = ms.saturating_add(50) / 100;
+    format!("{}.{}s", tenths / 10, tenths % 10)
+}
+
+fn clock(ts: u64) -> String {
+    let mut out = String::new();
+    for n in [ts / 3600000 % 24, ts / 60000 % 60, ts / 1000 % 60] {
+        if !out.is_empty() { out.push(':'); }
+        if n < 10 { out.push('0'); }
+        out.push_str(&n.to_string());
+    }
+    out
+}
+
+fn median(values: &mut Vec<u64>) -> String {
+    if values.is_empty() { return "-".to_string(); }
+    values.sort();
+    seconds(values[values.len() / 2])
+}
+
+struct Step {
+    name: String,
+    samples: Vec<u64>,
+    max: u64,
+}
+
+#[derive(Default)]
+struct Report {
+    files: usize,
+    starts: usize,
+    count: usize,
+    turns: Vec<String>,
+    steps: Vec<Step>,
+    acknowledged: usize,
+    asks: usize,
+    skipped: Vec<u64>,
+    fetched: Vec<u64>,
+    heartbeats: Vec<(u64, String)>,
+    failed: usize,
+    git: Vec<(u64, String)>,
+    dropped: u64,
+    peak: u64,
+    current: u64,
+    open: u64,
+    sampled: bool,
+}
+
+impl Report {
+    fn observe(&mut self, name: String, sample: u64) {
+        for step in &mut self.steps {
+            if step.name == name {
+                step.max = step.max.max(sample);
+                step.samples.push(sample);
+                return;
+            }
+        }
+        self.steps.push(Step { name, samples: vec![sample], max: sample });
+    }
+
+    fn turn(&mut self, data: &Json, time: &str) {
+        self.count += 1;
+        let p = data.get("phases");
+        let mut line = format!("  {} {}", time, seconds(data.get("total_ms").number()));
+        let mut last = "";
+        let mut previous = 0;
+        for &name in PHASES {
+            let mark = p.get(name);
+            if !matches!(mark, Json::Num(_)) { continue; }
+            let ms = mark.number();
+            if name != "claimed" { line.push_str(&format!(" {}+{}", name, seconds(ms))); }
+            if !last.is_empty() { self.observe(format!("{} -> {}", last, name), ms.saturating_sub(previous)); }
+            last = name;
+            previous = ms;
+        }
+        if p.has("acknowledged") {
+            self.acknowledged += 1;
+            if p.has("start_asked") { self.asks += 1; }
+        }
+        if p.has("prepared") && p.has("refreshed") {
+            let ms = p.get("refreshed").number().saturating_sub(p.get("prepared").number());
+            if p.has("fetch_skipped") { self.skipped.push(ms); }
+            if p.has("fetched_first") { self.fetched.push(ms); }
+        }
+        self.turns.push(line);
+        if self.turns.len() > 20 { self.turns.remove(0); }
+    }
+
+    fn read(&mut self, record: &Json, cutoff: u64) {
+        let Some(ts) = duration_ms(&record.get("ts").stringify()) else { return };
+        if ts < cutoff { return; }
+        let time = clock(ts);
+        let ms = record.get("ms").number();
+        match record.get("kind").text() {
+            "runner.turn" => self.turn(record, &time),
+            "runner.start" => self.starts += 1,
+            "runner.heartbeat" => {
+                let failed = if record.get("ok").flag() { "" } else { self.failed += 1; " failed" };
+                self.heartbeats.push((ms, format!("  {} {} tries {}{}", time, seconds(ms),
+                    record.get("tries").number(), failed)));
+            }
+            "runner.git" => {
+                let verb = match record.get("verb").text() {
+                    "push" | "pull" | "checkout" | "clone" | "status" | "fetch" | "commit" | "diff" |
+                    "rebase" | "add" | "merge" | "worktree" | "show" | "log" => record.get("verb").text(),
+                    _ => "other",
+                };
+                self.git.push((ms, format!("  {} git {} {}", time, verb, seconds(ms))));
+            }
+            "runner.process" => {
+                self.dropped = self.dropped.saturating_add(record.get("dropped").number());
+                self.current = record.get("rss_bytes").number();
+                self.peak = self.peak.max(self.current);
+                self.open = record.get("turns").number();
+                self.sampled = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, cutoff: u64) -> String {
+        if self.files == 0 { return "No flight file in the selected state directory\n".to_string(); }
+        let mut output = vec![format!("Flight file flight.ndjson since {} UTC", clock(cutoff))];
+        if self.starts != 0 { output.push(format!("Runner starts: {}", self.starts)); }
+        output.push(format!("\nTurns: {}", self.count));
+        for line in self.turns.iter().rev() { output.push(line.clone()); }
+        if !self.steps.is_empty() {
+            output.push("\nSlowest phases (max, median, turns):".to_string());
+            self.steps.sort_by(|a, b| b.max.cmp(&a.max).then(a.name.cmp(&b.name)));
+            for step in self.steps.iter_mut().take(8) {
+                output.push(format!("  {}: {} max, {} median, {}", step.name,
+                    seconds(step.max), median(&mut step.samples), step.samples.len()));
+            }
+        }
+        if !self.skipped.is_empty() || !self.fetched.is_empty() {
+            output.push(format!("\nChat turns' checkout refresh (prepared -> refreshed, median): {} on the runner's recent fetch ({} turns), {} fetching first ({} turns)",
+                median(&mut self.skipped), self.skipped.len(), median(&mut self.fetched), self.fetched.len()));
+        }
+        if self.acknowledged > 0 {
+            output.push(format!("\nStart-place asks before `started`: {} of {} turns asked at least once", self.asks, self.acknowledged));
+        }
+        output.push(format!("\nSlow or failed heartbeats: {} ({} failed; slow is 1.0s+)", self.heartbeats.len(), self.failed));
+        self.heartbeats.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, line) in self.heartbeats.iter().take(5) { output.push(line.clone()); }
+        output.push(format!("\nSlow git commands: {} (slow is 2.0s+)", self.git.len()));
+        self.git.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, line) in self.git.iter().take(10) { output.push(line.clone()); }
+        if self.sampled {
+            output.push(format!("\nProcess: {} MB resident now, {} MB peak; {} turns open",
+                self.current >> 20, self.peak >> 20, self.open));
+        }
+        output.push(format!("Dropped records: {}\n", self.dropped));
+        output.join("\n")
+    }
+}
+
+pub fn render(dir: &str, cutoff: u64) -> String {
+    let mut report = Report::default();
+    for index in (0..5).rev() {
+        let name = path(dir, index);
+        let Ok(reader) = OpenOptions::new().read(true).custom_flags(0x20000).open(name.as_str()) else { continue };
+        report.files += 1;
+        for line in BufReader::new(reader).lines() {
+            let Ok(text) = line else { break };
+            if let Some(row) = Json::parse(&text) { report.read(&row, cutoff); }
+        }
+    }
+    report.finish(cutoff)
+}
+
+#[test]
+fn decimal_duration() {
+    assert_eq!(duration_ms("1.5h"), Some(5400000));
+    assert_eq!(duration_ms(".01d"), Some(864000));
+    assert_eq!(duration_ms("-1m"), None);
+    assert_eq!(duration_ms("1.0.1s"), None);
+}

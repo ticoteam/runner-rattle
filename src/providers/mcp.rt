@@ -1,0 +1,93 @@
+//! Synthetic endpoint descriptions. Drop everything except explicitly
+//! supplied loopback servers and environment-name placeholders.
+use super::*;
+
+pub fn settings(h: &Host) -> Json {
+    let mut result = Json::new();
+    let stream = matches!(h.provider.as_str(), "claude" | "antigravity");
+    for server in h.config.get("mcp_servers").list() {
+        let name = server.get("name").text();
+        let url = server.get("url").text();
+        let transport = server.get("transport").text();
+        if name.is_empty() || name == "tico" || !crate::integrations::local_url(url) ||
+            !(transport == "http" || (stream && transport == "sse")) { continue; }
+        let mut row = tag("url", url);
+        if stream { row.set("type", s(transport)); }
+        if h.provider == "pi" { row.set("exposure", s("deferred")); }
+        let var = server.get("env").text();
+        let mut headers = Json::new();
+        if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            let literal = format!("\u{24}{{{}}}", var);
+            let bearer = format!("Bearer {}", literal);
+            for (header, value) in server.get("headers").fields() {
+                let auth = header.eq_ignore_ascii_case("authorization") && value.text() == bearer.as_str();
+                if !auth && value.text() != literal.as_str() { continue; }
+                if h.provider == "codex" {
+                    if auth { row.set("bearer_token_env_var", s(var)); }
+                    else { headers.set(header, s(var)); }
+                } else { headers.set(header, value.clone()); }
+            }
+        }
+        if !headers.fields().is_empty() {
+            let key = if h.provider == "codex" { "env_http_headers" } else { "headers" };
+            row.set(key, headers);
+        }
+        result.set(name, row);
+    }
+    result
+}
+
+// Compare projected header names only. No substitution or lookup of an
+// actual value is performed, including for the synthetic hub placeholder.
+pub(super) fn turn_scoped(h: &Host) -> bool {
+    settings(h).fields().iter().any(|(_, entry)| {
+        entry.get("bearer_token_env_var").text() == "HUB_TOKEN" ||
+            entry.get("env_http_headers").fields().iter().any(|(_, value)| value.text() == "HUB_TOKEN")
+    })
+}
+
+pub fn acp(h: &Host) -> Json {
+    let supported = h.acp_init.get("agentCapabilities").get("mcpCapabilities");
+    let mut rows = Vec::new();
+    for (name, entry) in settings(h).fields() {
+        let transport = entry.get("type").text();
+        if !supported.get(transport).flag() { continue; }
+        let mut headers = Vec::new();
+        for (key, value) in entry.get("headers").fields() {
+            headers.push(obj(vec![("name", s(key)), ("value", value.clone())]));
+        }
+        rows.push(obj(vec![("type", s(transport)), ("name", s(name)), ("url", entry.get("url").clone()),
+            ("headers", Json::List(headers))]));
+    }
+    Json::List(rows)
+}
+
+#[test]
+fn only_projected_turn_headers_and_manual_compaction_exclude_codex() {
+    let mut h = Host::new();
+    h.provider = "codex".to_string();
+    h.config = Json::new();
+    h.prompt = "/compact".to_string();
+    assert!(h.parkable());
+    h.command = true;
+    assert!(!h.parkable());
+    h.prompt = "/review".to_string();
+    assert!(h.parkable());
+    let mut server = tag("name", "sample");
+    server.set("url", s("http://127.0.0.1:8123/tools"));
+    server.set("transport", s("http"));
+    server.set("env", s("HUB_TOKEN"));
+    for (key, value, scoped) in [
+        ("Authorization", "Bearer ${HUB_TOKEN}", true),
+        ("X-Fixture", "${HUB_TOKEN}", true),
+        ("X-Fixture", "${MISSING}", false),
+    ] {
+        server.set("headers", tag(key, value));
+        h.config.set("mcp_servers", Json::List(vec![server.clone()]));
+        assert_eq!(h.parkable(), !scoped);
+    }
+    server.set("transport", s("sse"));
+    server.set("headers", tag("Authorization", "Bearer ${HUB_TOKEN}"));
+    h.config.set("mcp_servers", Json::List(vec![server]));
+    assert!(h.parkable());
+}

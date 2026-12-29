@@ -1,0 +1,344 @@
+//! Session scheduling only. The screen fixture acknowledges synthetic
+//! sessions and never touches a display or transports input. Browser pages
+//! exist solely in memory and come from the disposable registration.
+use crate::{integrations, json::Json};
+use super::{http, signal, spawn};
+
+mod profiles;
+
+struct Command {
+    row: Json,
+    deadline: u64,
+    waiting: Option<(String, Json)>,
+}
+
+struct Report {
+    action: Json,
+    profile: String,
+    due: u64,
+    tries: u64,
+}
+
+#[derive(Default)]
+pub struct Optional {
+    supported: bool,
+    per_display: bool,
+    pushed: bool,
+    due: [u64; 3],
+    asking: [bool; 3],
+    reported: bool,
+    sessions: Vec<String>,
+    turns: Vec<(String, String, u64)>,
+    waiting: Vec<Json>,
+    commands: Vec<Command>,
+    reports: Vec<Report>,
+    browser: integrations::Browser,
+    profiles: profiles::Profiles,
+    began: u64,
+    backoff: u64,
+    count: u64,
+}
+
+const ROUTES: [&str; 3] = ["runners/desired", "runners/me/screen/sessions", "runner-browser-commands?wait=25"];
+const TAGS: [&str; 3] = ["features", "sessions", "commands"];
+
+fn id(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 200 &&
+        text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn browser(config: &Json) -> bool {
+    config.get("synthetic_browser").flag() &&
+        matches!(config.get("synthetic_integrations").get("pages"), Json::List(_))
+}
+
+fn limited(row: &Json, now: u64) -> Command {
+    let seconds = match row.get("expires_in") {
+        Json::Num(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(30.0),
+        _ => 30.0,
+    };
+    let ms = (seconds.clamp(0.0, 30.0) * 1000.0) as u64;
+    let mut fields = Json::new();
+    for key in ["id", "profile", "verb"] { fields.set(key, row.get(key).clone()); }
+    let mut args = Json::new();
+    for key in ["keep", "url", "ref", "key", "name"] {
+        if row.get("args").has(key) { args.set(key, row.get("args").get(key).clone()); }
+    }
+    fields.set("args", args);
+    Command { row: fields, deadline: now.saturating_add(ms.saturating_sub(250)), waiting: None }
+}
+
+impl Optional {
+    pub fn changed(&mut self) -> bool { std::mem::take(&mut self.reported) }
+
+    pub fn wake(&mut self, hint: bool, pushed: bool) {
+        if hint || pushed != self.pushed { self.due[1] = 0; }
+        self.pushed = pushed;
+    }
+
+    pub fn display(&mut self, config: &Json, attempt: &mut Json) {
+        if !config.get("synthetic_screen").flag() || !attempt.get("integrations").get("screen").flag() {
+            return;
+        }
+        let screen = integrations::screen(config, &Json::Null);
+        if !screen.get("available").flag() { return; }
+        let aid = attempt.get("id").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        if !id(aid) || !id(bot) || bot.len() > 128 { return; }
+        let settings = config.get("synthetic_integrations");
+        let disabled = matches!(settings.get("turn_displays"), Json::Flag(false)) ||
+            matches!(settings.get("turn_displays").text().trim().to_ascii_lowercase().as_str(),
+                "0" | "no" | "off" | "false");
+        let mut env = match attempt.get("fixture_environment") {
+            Json::Object(_) => attempt.get("fixture_environment").clone(),
+            _ => Json::new(),
+        };
+        env.remove("TICO_FIXTURE_DISPLAY");
+        let previous = self.turns.iter().find(|t| t.0 == aid).map(|t| t.2);
+        let chosen = if disabled { None } else { previous.or_else(|| (121u64..=199).find(|n| {
+            let display = format!(":{n}");
+            screen.get("display").text() != display && !integrations::occupied(config, *n) &&
+                !self.turns.iter().any(|turn| turn.2 == *n) &&
+                !settings.get("displays").list().iter().any(|r| r.get("display").text() == display)
+        })) };
+        if let Some(number) = chosen {
+            if previous.is_none() {
+                self.turns.push((aid.to_string(), bot.to_string(), number));
+                self.reported = true;
+            }
+            // Fixture labels are integers only. No display variable or
+            // socket is installed in the child's environment.
+            env.set("TICO_FIXTURE_DISPLAY", Json::Text(number.to_string()));
+        }
+        attempt.set("fixture_environment", env);
+    }
+
+    pub fn release(&mut self, aid: &str) {
+        let old = self.turns.len();
+        self.turns.retain(|t| t.0 != aid);
+        self.reported |= old != self.turns.len();
+    }
+
+    pub fn project(&self, config: &mut Json) {
+        config.remove("screen_report");
+        config.remove("browser_report");
+        if config.get("synthetic_screen").flag() && self.supported {
+            let status = integrations::screen(config, &Json::Null);
+            if status.get("screen").flag() {
+                let mut row = Json::new();
+                for key in ["available", "reason", "width", "height"] {
+                    if status.has(key) { row.set(key, status.get(key).clone()); }
+                }
+                if self.per_display && row.get("available").flag() {
+                    let mut displays = Vec::new();
+                    for (_, bot, number) in self.turns.iter().take(64) {
+                        let mut item = Json::new();
+                        item.set("display", Json::Text(format!(":{number}")));
+                        item.set("bot", Json::string(bot));
+                        displays.push(item);
+                    }
+                    for d in config.get("synthetic_integrations").get("displays").list() {
+                        if displays.len() == 64 { break; }
+                        let display = d.get("display").text();
+                        let bot = d.get("bot").text();
+                        if !id(bot) || bot.len() > 128 || display.is_empty() ||
+                            integrations::screen(config, d).get("display").text() != display { continue; }
+                        let mut item = Json::new();
+                        item.set("bot", Json::string(bot));
+                        item.set("display", Json::string(display));
+                        displays.push(item);
+                        if displays.len() == 64 { break; }
+                    }
+                    if !displays.is_empty() { row.set("displays", Json::List(displays)); }
+                }
+                config.set("screen_report", row);
+            }
+        }
+        if config.get("synthetic_browser").flag() {
+            let mut row = Json::new();
+            row.set("chrome", Json::Flag(browser(config)));
+            row.set("open", Json::uint(self.count));
+            let version = config.get("synthetic_integrations").get("browser_version").text();
+            row.set("version", if version.is_empty() { Json::Null } else {
+                Json::Text(version.chars().take(80).collect())
+            });
+            config.set("browser_report", row);
+        }
+    }
+
+    fn poll(&mut self, channel: usize, now: u64, actions: &mut Vec<Json>) {
+        if self.asking[channel] || now < self.due[channel] { return; }
+        self.asking[channel] = true;
+        self.due[channel] = now.saturating_add(match channel {
+            0 => 300_000,
+            1 if self.pushed => 20_000,
+            1 => 10_000,
+            _ => { self.began = now; 0 }
+        });
+        actions.push(http("svc-optional", TAGS[channel], ROUTES[channel], "", Json::Null));
+    }
+
+    pub fn event(&mut self, e: &Json, now: u64) {
+        let child = e.get("id").text();
+        if child.starts_with("svc-optional-page-") {
+            self.profiles.event(e, &mut self.browser);
+            return;
+        }
+        if child.starts_with("svc-optional-screen-") && e.get("op").text() == "exit" {
+            self.sessions.retain(|name| name != child);
+            return;
+        }
+        if e.get("op").text() != "answer" { return; }
+        let status = e.get("status").number();
+        let ok = (200..300).contains(&status);
+        let body = e.get("body");
+        let tag = e.get("tag").text();
+        if tag == "report" {
+            if let Some(i) = self.reports.iter().position(|r| r.action.get("id").text() == child) {
+                if !ok && (status == 0 || status == 429 || status >= 500) && self.reports[i].tries < 3 {
+                    self.reports[i].due = now.saturating_add(1_000);
+                } else { self.reports.remove(i); }
+            }
+            return;
+        }
+        let Some(index) = TAGS.iter().position(|key| *key == tag) else { return };
+        if !self.asking[index] { return; }
+        self.asking[index] = false;
+        match tag {
+            "features" if ok || matches!(status, 404 | 405) => {
+                let screen = ok && body.get("features").get("screen_v1").flag();
+                let displays = ok && body.get("features").get("screen_displays_v1").flag();
+                self.reported |= screen != self.supported || displays != self.per_display;
+                self.supported = screen;
+                self.per_display = displays;
+            }
+            "sessions" if ok => {
+                self.waiting = body.get("sessions").list().iter().take(64).cloned().collect();
+            }
+            "commands" if ok => {
+                let batch = body.get("commands").list();
+                for cmd in batch.iter().take(64) {
+                    let key = cmd.get("id").text();
+                    if !id(key) || self.commands.iter().any(|c| c.row.get("id").text() == key) { continue; }
+                    let child = format!("svc-optional-browser-{key}");
+                    if !self.reports.iter().any(|r| r.action.get("id").text() == child) {
+                        self.commands.push(limited(cmd, now));
+                    }
+                }
+                self.backoff = 1000;
+                if batch.is_empty() && now.saturating_sub(self.began) < 2000 {
+                    self.due[2] = now.saturating_add(5_000);
+                }
+            }
+            "commands" if status == 404 => self.due[2] = now.saturating_add(300_000),
+            "commands" => {
+                let delay = self.backoff.max(1000);
+                self.due[2] = now.saturating_add(delay);
+                self.backoff = (delay * 2).min(60_000);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64, closing: bool, actions: &mut Vec<Json>) {
+        let screen = integrations::screen(config, &Json::Null);
+        if !closing && config.get("synthetic_screen").flag() && screen.get("screen").flag() {
+            self.poll(0, now, actions);
+            if self.supported && screen.get("available").flag() {
+                self.poll(1, now, actions);
+                for row in std::mem::take(&mut self.waiting) {
+                    let session = row.get("session_id").text();
+                    let child = format!("svc-optional-screen-{session}");
+                    if !id(session) || self.sessions.len() >= 64 || self.sessions.contains(&child) { continue; }
+                    let target = integrations::screen(config, &row);
+                    if !target.get("available").flag() { continue; }
+                    actions.push(spawn(&child, "screen", ".", vec![Json::string(session),
+                        target.get("endpoint").clone(), target.get("display").clone()]));
+                    self.sessions.push(child);
+                }
+            }
+        }
+        if !closing && browser(config) {
+            let pages = config.get("synthetic_integrations").get("pages").list();
+            let supervised = config.get("synthetic_browser_process").flag();
+            self.browser.count(now);
+            self.profiles.retire(&self.browser, actions);
+            // The previous command on this profile owns it until its report
+            // is settled. A retry must never stall another profile's work.
+            for mut entry in std::mem::take(&mut self.commands) {
+                let profile = entry.row.get("profile").text();
+                if self.reports.iter().any(|r| r.profile == profile) ||
+                    self.commands.iter().any(|c| c.row.get("profile").text() == profile) {
+                    self.commands.push(entry);
+                    continue;
+                }
+                let command = entry.row.get("id").text();
+                let child = format!("svc-optional-browser-{command}");
+                let mut body = Json::new();
+                body.set("signed_in", Json::Null);
+                if now >= entry.deadline {
+                    if entry.waiting.is_some() {
+                        self.browser.forget(profile);
+                        self.profiles.retire(&self.browser, actions);
+                    }
+                    body.set("ok", Json::Flag(false));
+                    body.set("error", Json::string("browser_timeout"));
+                    body.set("text", Json::string("Browser command expired"));
+                } else if !self.browser.configure(config.get("synthetic_integrations").get("browser_launch")) {
+                    body.set("ok", Json::Flag(false));
+                    body.set("error", Json::string("invalid_launch"));
+                    body.set("text", Json::string("Invalid synthetic browser configuration"));
+                } else {
+                    let reply = if supervised {
+                        let Some(reply) = self.profiles.apply(&mut self.browser, &entry.row,
+                            &mut entry.waiting, pages, now, actions) else {
+                            self.commands.push(entry);
+                            continue;
+                        };
+                        reply
+                    } else { self.browser.apply(&entry.row, pages, now) };
+                    if reply.get("pending").flag() {
+                        self.commands.push(entry);
+                        continue;
+                    }
+                    body.set("ok", reply.get("ok").clone());
+                    if !reply.get("ok").flag() {
+                        body.set("error", reply.get("code").clone());
+                    }
+                    if reply.has("text") {
+                        body.set("text", reply.get("text").clone());
+                    } else if !reply.get("ok").flag() {
+                        body.set("text", Json::string("Synthetic browser command unavailable"));
+                    } else if reply.has("elements") {
+                        body.set("text", Json::Text(reply.get("elements").stringify()));
+                    }
+                }
+                let key = format!("browser-report-{command}");
+                let path = format!("runner-browser-commands/{command}/report");
+                let action = http(&child, "report", &path, &key, body);
+                self.reports.push(Report { action, profile: profile.to_string(), due: now, tries: 0 });
+            }
+            let count = if supervised { self.profiles.active() } else { self.browser.count(now) };
+            self.reported |= count != self.count;
+            self.count = count;
+            if self.reports.len() + self.commands.len() <= 64 { self.poll(2, now, actions); }
+        }
+        for report in &mut self.reports {
+            if report.due <= now {
+                actions.push(report.action.clone());
+                report.due = u64::MAX;
+                report.tries += 1;
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        for child in &self.sessions { actions.push(signal(child, "KILL")); }
+        self.profiles.shutdown(actions);
+        self.browser = integrations::Browser::default();
+        self.commands.clear();
+        self.reports.clear();
+        self.count = 0;
+        self.asking = [false; 3];
+    }
+}

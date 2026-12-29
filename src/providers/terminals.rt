@@ -1,0 +1,315 @@
+//! A turn can end before Codex accounts for all command items. Keep its
+//! terminal event with the same owner until the terminal list is complete.
+//! The original command line never enters this table.
+use super::{Host, Json, emit, rpc, s, send, tag};
+
+const PAGE_LIMIT: usize = 32;
+const ITEM_LIMIT: usize = 1024;
+const DEADLINE_MS: u64 = 10000;
+
+struct Command {
+    thread: String,
+    turn: String,
+    id: String,
+    process: String,
+    interrupted: Json,
+}
+
+struct Pending {
+    call: u64,
+    started: u64,
+    thread: String,
+    turn: String,
+    event: Json,
+    live: Vec<String>,
+    cursors: Vec<String>,
+}
+
+struct Stop {
+    call: u64,
+    thread: String,
+    turn: String,
+    acknowledged: bool,
+    completed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Commands {
+    open: Vec<Command>,
+    tools: Vec<(String, String, String)>,
+    pending: Option<Pending>,
+    stop: Option<Stop>,
+    overflow: bool,
+}
+
+impl Host {
+    pub(crate) fn settled_codex_stop(&self) -> bool {
+        let Some(stop) = &self.commands.stop else { return false };
+        self.provider == "codex" && self.running && self.interrupted && !self.active && !self.closing &&
+            self.confirmed && self.accepted_turn && !self.command && !self.goal_active &&
+            self.waiting.is_empty() && !self.commands.pending() &&
+            self.session == self.thread && !self.thread.is_empty() && !self.turn.is_empty() &&
+            stop.thread == self.thread && stop.turn == self.turn && stop.acknowledged && stop.completed
+    }
+}
+
+impl Commands {
+    pub(super) fn begin(&mut self) { self.stop = None; }
+
+    pub(super) fn interrupt(&mut self, call: u64, thread: &str, turn: &str) {
+        self.stop = Some(Stop { call, thread: thread.to_string(), turn: turn.to_string(),
+            acknowledged: false, completed: false });
+    }
+
+    pub(super) fn finished(&mut self, params: &Json) {
+        let Some(stop) = &mut self.stop else { return };
+        let turn = params.get("turn");
+        stop.completed = params.get("threadId").text() == stop.thread.as_str() &&
+            turn.get("id").text() == stop.turn.as_str() && turn.get("status").text() == "interrupted";
+    }
+
+    pub(super) fn busy(&self) -> bool { self.overflow || !self.open.is_empty() || !self.tools.is_empty() }
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub(super) fn complete(&mut self, params: &Json) {
+        let item = params.get("item");
+        if item.get("type").text() != "commandExecution" { return; }
+        self.open.retain(|c| c.thread != params.get("threadId").text() ||
+            c.turn != params.get("turnId").text() || c.id != item.get("id").text());
+    }
+
+    pub(super) fn start(&mut self, params: &Json, event: &Json) {
+        let item = params.get("item");
+        let thread = params.get("threadId").text();
+        let turn = params.get("turnId").text();
+        let id = item.get("id").text();
+        if thread.is_empty() || turn.is_empty() || id.is_empty() { return; }
+        let process = item.get("processId").text();
+        if let Some(c) = self.open.iter_mut().find(|c| c.thread == thread && c.turn == turn && c.id == id) {
+            if !process.is_empty() { c.process = process.to_string(); }
+            return;
+        }
+        if self.open.len() >= ITEM_LIMIT { self.overflow = true; return; }
+        let mut interrupted = event.clone();
+        interrupted.remove("summary");
+        interrupted.set("status", s("interrupted"));
+        interrupted.set("thread_id", s(thread));
+        interrupted.set("turn_id", s(turn));
+        self.open.push(Command { thread: thread.to_string(), turn: turn.to_string(),
+            id: id.to_string(), process: process.to_string(), interrupted });
+    }
+}
+
+// Account for a child's work independently of which turn is currently
+// receiving output. A later waiter never owns the earlier child's call.
+pub(super) fn observe(h: &mut Host, method: &str, params: &Json) {
+    if !matches!(method, "item/started" | "item/completed") || h.waiting == "initialize" { return; }
+    let thread = params.get("threadId").text();
+    let turn = params.get("turnId").text();
+    let child = h.children.has(thread);
+    if thread.is_empty() || turn.is_empty() || (!child && thread != h.thread.as_str()) { return; }
+    let item = params.get("item");
+    let (id, running) = match item.get("type").text() {
+        "userMessage" | "reasoning" | "plan" | "agentMessage" | "contextCompaction" | "" => return,
+        "commandExecution" if !child => {
+            if method == "item/completed" { h.commands.complete(params); }
+            return;
+        }
+        "subAgentActivity" => {
+            let agent = item.get("agentThreadId").text();
+            let phase = item.get("kind").text();
+            if agent.is_empty() || !matches!(phase, "started" | "completed" | "interrupted") { return; }
+            (format!("agent:{agent}"), phase == "started")
+        }
+        _ => (item.get("id").text().to_string(), method == "item/started"),
+    };
+    if id.is_empty() { return; }
+    let tools = &mut h.commands.tools;
+    let prior = tools.iter().position(|(t, u, key)| t == thread && u == turn && key == &id);
+    if !running {
+        if let Some(index) = prior { tools.remove(index); }
+    } else if prior.is_none() && (child || (h.active && turn == h.turn.as_str())) {
+        if tools.len() >= ITEM_LIMIT { h.commands.overflow = true; }
+        else { tools.push((thread.to_string(), turn.to_string(), id)); }
+    }
+}
+
+fn query(h: &mut Host, out: &mut Vec<Json>) {
+    let Some(page) = &mut h.commands.pending else { return };
+    let mut args = tag("threadId", &page.thread);
+    if let Some(cursor) = page.cursors.last() { args.set("cursor", s(cursor)); }
+    h.next_control += 1;
+    page.call = h.next_control;
+    send(out, rpc("thread/backgroundTerminals/list", args, page.call));
+}
+
+pub(super) fn hold(h: &mut Host, out: &mut Vec<Json>, thread: &str, turn: &str, end: &Json) -> bool {
+    if !h.active || h.waiting == "initialize" || thread != h.thread.as_str() || turn != h.turn.as_str() ||
+        !h.commands.open.iter().any(|c| c.thread == thread && c.turn == turn) { return false; }
+    let mut event = end.clone();
+    event.set("thread_id", s(thread));
+    event.set("turn_id", s(turn));
+    h.commands.pending = Some(Pending { call: 0, started: h.elapsed_ms, thread: thread.to_string(),
+        turn: turn.to_string(), event, live: Vec::new(), cursors: Vec::new() });
+    h.retry_since = None;
+    query(h, out);
+    true
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>, listed: bool) {
+    let Some(page) = h.commands.pending.take() else { return };
+    if listed && !h.commands.overflow {
+        // Any unclaimed process could belong to a command with no process ID.
+        let unknown = page.live.iter().any(|pid| !h.commands.open.iter().any(|c| c.process == *pid));
+        h.commands.open.retain(|c| {
+            if c.thread != page.thread || c.turn != page.turn { return true; }
+            if c.process.is_empty() && unknown || page.live.contains(&c.process) { return true; }
+            emit(out, c.interrupted.clone());
+            false
+        });
+    }
+    h.active = false;
+    emit(out, page.event);
+}
+
+pub(super) fn poll(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    let Some(page) = &h.commands.pending else { return false };
+    if !h.running || h.elapsed_ms.saturating_sub(page.started) >= DEADLINE_MS {
+        release(h, out, false);
+    }
+    true
+}
+
+pub(super) fn response(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
+    if let Some(stop) = &mut h.commands.stop {
+        if frame.get("id").number() == stop.call {
+            if matches!(frame.get("error"), Json::Null) && matches!(frame.get("result"), Json::Object(_)) {
+                stop.acknowledged = true;
+            } else { h.commands.stop = None; }
+            return true;
+        }
+    }
+    let Some(page) = &mut h.commands.pending else { return false };
+    if page.call != frame.get("id").number() { return false; }
+    let result = frame.get("result");
+    let data = result.get("data");
+    if !matches!(frame.get("error"), Json::Null) || !matches!(data, Json::List(_)) ||
+        page.live.len().saturating_add(data.list().len()) > ITEM_LIMIT ||
+        h.elapsed_ms.saturating_sub(page.started) >= DEADLINE_MS {
+        release(h, out, false);
+        return true;
+    }
+    for entry in data.list() {
+        let id = entry.get("processId").text();
+        if id.is_empty() || id.len() > 256 {
+            release(h, out, false);
+            return true;
+        }
+        page.live.push(id.to_string());
+    }
+    match result.get("nextCursor") {
+        Json::Null => release(h, out, true),
+        Json::Text(cursor) if cursor.len() <= 1024 && page.cursors.len() + 1 < PAGE_LIMIT &&
+            !page.cursors.contains(cursor) => {
+                page.cursors.push(cursor.clone());
+                query(h, out);
+            }
+        _ => release(h, out, false),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{codex, dispatch};
+
+    fn accept(h: &mut Host, body: &str) -> Vec<Json> {
+        let mut rows = Vec::new();
+        codex::receive(h, &mut rows, &Json::parse(body).unwrap());
+        rows
+    }
+
+    fn start() -> Host {
+        let mut h = Host::new();
+        h.provider = "codex".to_string();
+        h.running = true;
+        h.active = true;
+        h.thread = "parent".to_string();
+        h.turn = "earlier".to_string();
+        accept(&mut h, r#"{"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"parent"}}}"#);
+        h
+    }
+
+    const START: &str = r#"{"method":"item/started","params":{"threadId":"child","turnId":"nested","item":{"type":"commandExecution","id":"shared","command":"demo"}}}"#;
+    const FAIL: &str = r#"{"method":"item/completed","params":{"threadId":"child","turnId":"nested","item":{"type":"commandExecution","id":"shared","status":"failed","exitCode":2}}}"#;
+    const FINISH: &str = r#"{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"earlier","status":"completed"}}}"#;
+
+    #[test]
+    fn waiter_does_not_adopt_the_original_tool_or_its_failure() {
+        let mut h = start();
+        let one = accept(&mut h, START);
+        let frame = one[0].get("frame");
+        assert_eq!(frame.get("parent_id").text(), "child");
+        assert_eq!(frame.get("turn_id").text(), "earlier");
+        accept(&mut h, FINISH);
+        dispatch(&mut h, &Json::op("park"));
+        assert!(h.background(1));
+        assert!(h.take_parked());
+        h.turn = "later".to_string();
+        h.active = true;
+        accept(&mut h, r#"{"method":"item/started","params":{"threadId":"parent","turnId":"later","item":{"type":"collabAgentToolCall","id":"waiter","tool":"wait","receiverThreadIds":["child"]}}}"#);
+        assert_eq!(h.children.get("child").text(), "earlier");
+        assert!(accept(&mut h, FAIL).is_empty());
+        assert!(h.commands.busy());
+        accept(&mut h, r#"{"method":"item/completed","params":{"threadId":"parent","turnId":"later","item":{"type":"collabAgentToolCall","id":"waiter","tool":"wait"}}}"#);
+        assert!(!h.commands.busy());
+    }
+
+    #[test]
+    fn only_a_confirmed_interrupted_turn_can_be_retained() {
+        for case in ["confirmed", "wrong-call", "refused", "no-id", "completed", "wrong-thread", "wrong-turn"] {
+            let mut h = start();
+            h.confirmed = true;
+            h.accepted_turn = true;
+            h.session = h.thread.clone();
+            let sent = dispatch(&mut h, &Json::op("interrupt"));
+            let id = sent[0].get("frame").get("id").number();
+            let mut ack = Json::new();
+            ack.set("id", Json::uint(if case == "wrong-call" { id + 1 } else { id }));
+            ack.set(if case == "refused" { "error" } else { "result" }, Json::new());
+            accept(&mut h, &ack.stringify());
+            assert!(!h.settled_codex_stop());
+            let mut turn = tag("status", if case == "completed" { "completed" } else { "interrupted" });
+            if case != "no-id" { turn.set("id", s(if case == "wrong-turn" { "other" } else { "earlier" })); }
+            let mut args = tag("threadId", if case == "wrong-thread" { "other" } else { "parent" });
+            args.set("turn", turn);
+            let mut event = tag("method", "turn/completed");
+            event.set("params", args);
+            accept(&mut h, &event.stringify());
+            assert_eq!(h.settled_codex_stop(), case == "confirmed");
+            if case == "confirmed" {
+                let mut resume = Json::op("turn");
+                resume.set("prompt", s("another"));
+                dispatch(&mut h, &resume);
+                assert!(!h.settled_codex_stop());
+            }
+        }
+    }
+
+    #[test]
+    fn child_start_survives_a_newer_turn_interruption() {
+        let mut h = start();
+        accept(&mut h, FINISH);
+        h.turn = "later".to_string();
+        h.active = true;
+        assert!(accept(&mut h, START).is_empty());
+        accept(&mut h, r#"{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"later","status":"interrupted"}}}"#);
+        dispatch(&mut h, &Json::op("park"));
+        assert!(h.background(1));
+        let mut frame = Json::op("in");
+        frame.set("frame", Json::parse(FAIL).unwrap());
+        assert!(dispatch(&mut h, &frame).is_empty());
+        assert!(!h.background(2));
+    }
+}

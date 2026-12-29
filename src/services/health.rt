@@ -1,0 +1,216 @@
+//! Optional machine checks. Only a local fixture child is consulted.
+//! Neither raw output nor the synthetic listing enters the heartbeat.
+use super::{signal, spawn, Json};
+
+const SLOW: u64 = 900_000;
+const RETRY: u64 = 300_000;
+
+fn choose(list: &str, wanted: &str) -> Option<String> {
+    let priority = ["ghcr.io/ticoteam/tico", "tico-runner", "busybox", "alpine", "debian", "ubuntu", "python"];
+    let mut best = None;
+    let mut rank = priority.len() + 1;
+    for line in list.lines() {
+        let Some((id, tag)) = line.trim().split_once(' ') else { continue };
+        let Some(hex) = id.strip_prefix("sha256:") else { continue };
+        if hex.is_empty() || hex.len() > 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) ||
+            tag.is_empty() || tag.contains("<none>") { continue; }
+        if !wanted.is_empty() {
+            if tag == wanted { return Some(id.to_string()); }
+            continue;
+        }
+        let order = priority.iter().position(|p| tag.starts_with(*p)).unwrap_or(priority.len());
+        if order < rank {
+            best = Some(id.to_string());
+            rank = order;
+        }
+    }
+    best
+}
+
+fn outcome(kind: &str, data: &Json) -> Option<(bool, &'static str)> {
+    let Json::Num(raw) = data.get("code") else { return None };
+    let code = raw.parse::<u64>().ok()?;
+    let detail = data.get("reason").text().to_ascii_lowercase();
+    match kind {
+        "github_auth" => match code {
+            200..=299 => Some((true, "")),
+            401 => Some((false, "Synthetic GitHub check returned 401")),
+            _ => None,
+        },
+        "browser_launch" => {
+            if code == 0 { Some((true, "")) }
+            else if detail.contains("shared librar") { Some((false, "Missing shared library")) }
+            else { Some((false, "Browser did not start")) }
+        }
+        "container_exec" => {
+            let started = matches!(code, 0 | 126 | 127) || detail.contains("executable file not found") ||
+                (detail.contains("exec") && detail.contains("no such file or directory"));
+            if started { Some((true, "")) }
+            else if detail.contains("no such image") { None }
+            else { Some((false, "Container did not start")) }
+        }
+        _ => None,
+    }
+}
+
+struct Probe {
+    kind: &'static str,
+    id: String,
+    chosen: Option<String>,
+    wanted: String,
+    first: u64,
+    started: u64,
+    deadline: u64,
+    next: u64,
+    killed: bool,
+    repeat: bool,
+    result: Json,
+    answer: Option<Json>,
+}
+
+impl Probe {
+    fn schedule(&mut self, id: String, now: u64) -> Json {
+        let mut args = vec![Json::string("health")];
+        let operation = if self.kind == "container_exec" && self.chosen.is_none() {
+            "images"
+        } else { self.kind };
+        args.push(Json::string(operation));
+        if let Some(image) = &self.chosen {
+            args.push(Json::string(image));
+        } else {
+            self.started = now;
+            if !self.repeat { self.first = now; }
+        }
+        self.deadline = now.saturating_add(match operation {
+            "github_auth" => 15_000,
+            "browser_launch" => 30_000,
+            "images" => 10_000,
+            _ => 20_000,
+        });
+        self.id = id;
+        self.killed = false;
+        self.answer = None;
+        spawn(&self.id, "tool", ".", args)
+    }
+
+    fn complete(&mut self, exit: &Json, epoch: u64, now: u64) -> bool {
+        self.id.clear();
+        let data = self.answer.take().unwrap_or(Json::Null);
+        let verdict = if self.killed || now >= self.deadline {
+            if self.kind == "github_auth" { None } else { Some((false, "Check timed out")) }
+        } else if !data.get("synthetic").flag() || exit.get("code").stringify() != "0" {
+            None
+        } else if self.kind == "container_exec" && self.chosen.is_none() {
+            if let Json::Text(list) = data.get("listed") {
+                self.chosen = choose(list, &self.wanted);
+                if self.chosen.is_some() { return false; }
+                Some((true, ""))
+            } else { None }
+        } else {
+            outcome(self.kind, &data)
+        };
+        self.chosen = None;
+        let failing = matches!(verdict, Some((false, _)));
+        if failing && !self.repeat && !matches!(self.result.get("ok"), Json::Flag(false)) {
+            self.repeat = true;
+            return false;
+        }
+        self.repeat = false;
+        self.next = self.first.saturating_add(if failing { RETRY } else { SLOW });
+        let mut row = Json::Null;
+        if let Some((ok, error)) = verdict {
+            if let Some(stamp) = crate::accounts::stamp(epoch.saturating_add(now / 1000)) {
+                let tenths = now.saturating_sub(self.started).min(3_600_000).saturating_add(50) / 100;
+                row = Json::new();
+                row.set("ok", Json::Flag(ok));
+                row.set("error", Json::string(error));
+                row.set("checked_at", Json::Text(stamp));
+                row.set("seconds", Json::Num(format!("{}.{}", tenths / 10, tenths % 10)));
+            }
+        }
+        let changed = row.stringify() != self.result.stringify();
+        self.result = row;
+        changed
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Health {
+    probes: Vec<Probe>,
+    serial: u64,
+    epoch: u64,
+    pub(super) changed: bool,
+}
+
+impl Health {
+    pub(super) fn tick(&mut self, config: &Json, now: u64, closing: bool, actions: &mut Vec<Json>) {
+        let settings = config.get("synthetic_health");
+        if self.probes.is_empty() && !closing {
+            for kind in ["container_exec", "browser_launch", "github_auth"] {
+                if settings.get(kind).flag() {
+                    self.probes.push(Probe {
+                        kind, id: String::new(), chosen: None, wanted: settings.get("image").text().to_string(),
+                        first: 0, started: 0, deadline: 0, next: 0, killed: false,
+                        repeat: false, result: Json::Null, answer: None,
+                    });
+                }
+            }
+            self.epoch = config.get("fixture_epoch_s").number();
+        }
+        for probe in &mut self.probes {
+            if !probe.id.is_empty() {
+                if !probe.killed && (now >= probe.deadline || closing) {
+                    actions.push(signal(&probe.id, "KILL"));
+                    probe.killed = true;
+                }
+            } else if !closing && now >= probe.next {
+                self.serial += 1;
+                actions.push(probe.schedule(format!("svc-health-{}", self.serial), now));
+            }
+        }
+    }
+
+    pub(super) fn event(&mut self, e: &Json, now: u64) {
+        let id = e.get("id").text();
+        if id.is_empty() { return; }
+        let Some(p) = self.probes.iter_mut().find(|p| p.id == id) else { return };
+        match e.get("op").text() {
+            "in" => {
+                let line = e.get("line").text();
+                p.answer = Some(if line.len() <= 65536 && p.answer.is_none() && now < p.deadline {
+                    Json::parse(line).unwrap_or(Json::Null)
+                } else { Json::Null });
+            }
+            "exit" => self.changed |= p.complete(e, self.epoch, now),
+            _ => {}
+        }
+    }
+}
+
+impl super::Services {
+    pub(crate) fn health(&self, readiness: &mut Json) {
+        for p in &self.health.probes {
+            if !matches!(p.result, Json::Null) { readiness.set(p.kind, p.result.clone()); }
+        }
+    }
+}
+
+#[test]
+fn image_order_and_start_verdict() {
+    let listed = "sha256:ee python:demo\nsha256:aa <none>:<none>\nsha256:cc busybox:demo\nsha256:ff busybox:demo";
+    assert_eq!(choose(listed, "").as_deref(), Some("sha256:cc"));
+    assert_eq!(choose(listed, "python:demo").as_deref(), Some("sha256:ee"));
+    assert!(choose(listed, "absent").is_none());
+    assert!(choose("sha256:alias/path alpine", "").is_none());
+    for (code, reason, result) in [
+        (126, "", Some(true)), (127, "", Some(true)),
+        (125, "exec /bin/true: no such file or directory", Some(true)),
+        (1, "executable file not found", Some(true)),
+        (125, "no such image", None), (125, "unable to reach daemon", Some(false)),
+    ] {
+        let mut frame = Json::new();
+        frame.set("code", Json::uint(code));
+        frame.set("reason", Json::string(reason));
+        assert_eq!(outcome("container_exec", &frame).map(|p| p.0), result);
+    }
+}

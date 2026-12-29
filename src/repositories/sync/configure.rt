@@ -1,0 +1,95 @@
+//! Install one additional local mirror address on a previously generated
+//! base. Only a fresh clone can establish the configuration baseline.
+use super::{Json, R, fs, mirror, safety};
+use super::super::instructions;
+use crate::bot_files::regular;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const CHANGED: &str = "generated configuration changed, original retained";
+const LOCK: &str = "configuration lock unavailable";
+const LIMIT: u64 = 8192;
+
+fn stamp(folder: &str, content: &str) -> R<String> {
+    let dev = mirror::private_root()?;
+    let dir = fs::symlink_metadata(folder).map_err(|_| CHANGED.to_string())?;
+    if !dir.is_dir() || dir.dev() != dev { return Err(CHANGED.to_string()); }
+    let digest = instructions::digest(content)?;
+    Ok(format!("{dev}:{}:{digest}", dir.ino()))
+}
+
+struct Pending {
+    path: String,
+    file: fs::File,
+}
+
+impl Pending {
+    fn acquire(folder: &str, updated: &str) -> R<Pending> {
+        let path = format!("{folder}/config.lock");
+        let dir = fs::symlink_metadata(folder).map_err(|_| LOCK.to_string())?;
+        if !dir.is_dir() || dir.mode() & 0o200 == 0 {
+            return Err("read-only repository metadata retained".to_string());
+        }
+        if updated.len() as u64 > LIMIT || safety::exists(&path)? { return Err(LOCK.to_string()); }
+        let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .custom_flags(0x20800).open(&path).map_err(|_| LOCK.to_string())?;
+        let mut held = Pending { path, file };
+        if !held.owns() { return Err(LOCK.to_string()); }
+        held.file.write_all(updated.as_bytes()).and_then(|_| held.file.sync_all())
+            .map_err(|_| LOCK.to_string())?;
+        Ok(held)
+    }
+
+    fn owns(&self) -> bool {
+        let Ok(info) = self.file.metadata() else { return false };
+        fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file() && m.nlink() == 1 &&
+            m.dev() == info.dev() && m.ino() == info.ino())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.owns() { let _ = fs::remove_file(&self.path); }
+    }
+}
+
+pub(super) fn apply(base: &str, leaf: &str, fresh: bool, row: &mut Json) -> R<()> {
+    let folder = format!("{base}/.git");
+    let config = format!("{folder}/config");
+    if !leaf.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+        return Err(CHANGED.to_string());
+    }
+    let original = regular::text(&config, LIMIT)?;
+    let before = stamp(&folder, &original)?;
+    let suffix = format!("[remote \"tico-mirror\"]\n\turl = ../../mirrors/{leaf}\n");
+    if fresh {
+        if row.has("base_stamp") || original.contains("tico-mirror") {
+            return Err(CHANGED.to_string());
+        }
+        row.set("base_stamp", Json::Text(before));
+        return Ok(());
+    }
+    if !row.get("managed").flag() || row.get("base_stamp").text() != before {
+        return Err(CHANGED.to_string());
+    }
+    if original.ends_with(suffix.as_str()) { return Ok(()); }
+    if !original.ends_with('\n') || original.contains("tico-mirror") {
+        return Err(CHANGED.to_string());
+    }
+    let updated = format!("{original}{suffix}");
+    let guard = Pending::acquire(&folder, &updated)?;
+    // Git writers respect config.lock. Detect one completing after the
+    // initial read, and keep a private copy before installing anything.
+    let after = stamp(&folder, &updated)?;
+    if regular::text(&config, LIMIT)? != original || !guard.owns() {
+        return Err(CHANGED.to_string());
+    }
+    let backup = format!("{folder}/tico-config-backup-fixture");
+    regular::write(&backup, original.as_bytes(), LIMIT, true)?;
+    if regular::text(&guard.path, LIMIT)? != updated || regular::text(&config, LIMIT)? != original ||
+        !guard.owns() { return Err(CHANGED.to_string()); }
+    fs::rename(&guard.path, &config).map_err(|_| LOCK.to_string())?;
+    fs::File::open(&folder).and_then(|dir| dir.sync_all()).map_err(|_| LOCK.to_string())?;
+    row.set("base_stamp", Json::Text(after));
+    Ok(())
+}

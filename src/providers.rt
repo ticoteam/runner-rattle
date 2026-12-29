@@ -1,0 +1,758 @@
+//! Stateful provider protocols. The caller performs IO and feeds its outcomes
+//! back one line at a time. No credentials or ambient provider discovery.
+use crate::json::Json;
+
+mod acp;
+pub(crate) mod agy_scratch;
+pub(crate) use acp::SIGN_IN as ACP_SIGN_IN;
+mod acp_late;
+mod acp_store;
+mod acp_limit;
+mod acp_steps;
+mod acp_work;
+pub(crate) use acp_store::conversation as acp_conversation;
+pub(crate) use acp_limit::notice as acp_notice;
+mod claude;
+mod codex;
+pub mod codex_reset;
+mod codex_windows;
+mod context;
+mod echo;
+pub mod failure;
+mod goal_log;
+mod guards;
+mod mcp;
+pub mod meter;
+mod park;
+mod pi;
+mod pi_agent;
+mod pi_relay;
+mod permissions;
+mod progress;
+mod roots;
+mod shell;
+mod terminals;
+use shell::{labels as shell_labels, program};
+mod transcript;
+mod usage;
+pub(crate) use usage::date as utc_date;
+mod version;
+
+pub(crate) fn supported_claude_models(version: &str) -> Vec<Json> {
+    version::compatible(version)
+}
+
+pub(crate) fn claude_windows(info: &Json) -> Vec<Json> {
+    claude::rate_windows(info)
+}
+
+pub struct Host {
+    provider: String,
+    config: Json,
+    pub(crate) masks: crate::flight::Masks,
+    session: String,
+    thread: String,
+    effort: String,
+    running: bool,
+    prestart: bool,
+    thread_requested: bool,
+    prepared: bool,
+    setup_since: Option<u64>,
+    closing: bool,
+    interrupted: bool,
+    active: bool,
+    confirmed: bool,
+    rpc: u64,
+    next_control: u64,
+    steer_ids: Json,
+    recorded: Vec<String>,
+    refused: Vec<String>,
+    accepted_turn: bool,
+    goal: Json,
+    goal_active: bool,
+    goal_check: Option<(u64, u64)>,
+    goal_log: goal_log::Reader,
+    claude_held: Option<bool>,
+    claude_wait: claude::Wait,
+    claude_limit_at: Option<u64>,
+    claude_eof: Option<claude::Closed>,
+    progress: progress::Progress,
+    echo: echo::Echo,
+    emitted: Vec<String>,
+    parking: park::Parking,
+    command: bool,
+    task_declined: bool,
+    codex_totals: Json,
+    commands: terminals::Commands,
+    roots: roots::Roots,
+    codex_windows: codex_windows::Windows,
+    keeps_context: bool,
+    instructions: String,
+    turn_text: String,
+    acp_init: Json,
+    acp_options: Json,
+    acp_step: u8,
+    acp_bare: bool,
+    acp_key: String,
+    acp_choice: String,
+    acp_wait: Vec<u64>,
+    acp_answer: Json,
+    acp_usage: Json,
+    acp_loaded: bool,
+    acp_history: acp_store::History,
+    pi_queue: Vec<String>,
+    pi_clear: Option<u64>,
+    pi_cutoff: bool,
+    pi_agent: Option<pi_agent::Agent>,
+    pub(crate) codex_home: Option<crate::accounts::slot::Home>,
+    tool_relay: Option<pi_relay::Relay>,
+    pi_input: Option<pi::Pending>,
+    pi_controls_closed: bool,
+    waiting: String,
+    turns: u64,
+    turn: String,
+    prior_turn: String,
+    elapsed_ms: u64,
+    retry_since: Option<u64>,
+    retry_error: Json,
+    child_turns: Json,
+    child_retries: Json,
+    prompt: String,
+    seen: Vec<String>,
+    tools: Json,
+    children: Json,
+    requests: Vec<usage::Charge>,
+    streams: Json,
+    pending: Vec<Json>,
+    cost_state: Json,
+    answer: String,
+    message_id: String,
+    questions: String,
+    error: String,
+    compacted: bool,
+    compact_since: Option<u64>,
+}
+
+impl Host {
+    pub fn line(&self, frame: &Json) -> String {
+        if self.provider == "claude" { crate::turn::pretty(frame) } else { frame.stringify() }
+    }
+    pub fn task_declined(&self) -> bool { self.task_declined }
+    pub fn prestart(&self) -> bool { self.prestart }
+    pub fn prepared_id(&self) -> &str {
+        if self.prestart && self.prepared && !self.closing { self.thread.as_str() } else { "" }
+    }
+    pub fn allocated(&self) -> bool { self.running && !self.closing }
+
+    pub fn session_id(&self) -> &str {
+        if self.provider == "antigravity" && self.config.get("supervised").flag() {
+            if self.confirmed || (self.acp_loaded && !self.config.get("session_id").text().is_empty()) {
+                return self.thread.as_str();
+            }
+            return "";
+        }
+        if self.provider == "antigravity" && !self.confirmed && self.config.get("session_id").text().is_empty() {
+            return "";
+        }
+        self.session.as_str()
+    }
+    pub fn resume_rpc(&self) -> bool {
+        matches!(self.waiting.as_str(), "thread/resume" | "session/resume" | "session/load")
+    }
+    pub fn child_turn(&self, thread: &str) -> bool {
+        self.provider == "codex" && !thread.is_empty() && self.children.has(thread)
+    }
+    pub fn is_active(&self) -> bool { self.active }
+    pub(crate) fn idle_pi(&self) -> bool { self.provider == "pi" && !self.active }
+    pub(crate) fn codex_process(&self) -> bool { self.provider == "codex" }
+
+    pub fn missing_prompts(&self) -> Vec<Json> {
+        if self.provider != "claude" { return Vec::new(); }
+        self.steer_ids.fields().iter().map(|(_, request)| request.clone()).collect()
+    }
+
+    pub fn restore_prompts(&mut self, requests: Vec<Json>) {
+        if self.provider == "claude" && !requests.is_empty() {
+            self.config.set("_restore_prompts", Json::List(requests));
+        }
+    }
+
+    pub fn supports_steer(&self) -> bool {
+        if !self.active || self.closing || self.interrupted || self.prompt == "/compact" { return false; }
+        if self.config.has("steer") && !self.config.get("steer").flag() { return false; }
+        match self.provider.as_str() {
+            "codex" => self.accepted_turn && !self.commands.pending(),
+            "antigravity" => acp::steerable(self),
+            "claude" => self.claude_limit_at.is_none() && version::allows(&self.config, 296) &&
+                (!self.config.has("echo") || self.config.get("echo").flag()),
+            "pi" => !self.pi_controls_closed && self.pi_input.is_none(),
+            _ => false,
+        }
+    }
+
+    pub fn accepted(&self) -> bool { self.provider != "codex" || self.accepted_turn }
+
+    // Input eligibility and the receipt for a specific prompt are separate.
+    // A spawn, a queued stdin write or a prepared thread alone is not a receipt.
+    pub fn took_prompt(&self) -> bool { self.accepted_turn }
+
+    pub fn acp_replaced(&self) -> bool { self.acp_history.replaced && self.confirmed }
+    pub fn acp_refresh(&self) -> bool { self.acp_history.owed }
+
+    pub fn steer_read(&self, mid: &str) -> bool {
+        !matches!(self.provider.as_str(), "codex" | "pi") || self.recorded.iter().any(|seen| seen == mid)
+    }
+
+    pub fn refused(&self, mid: &str) -> bool {
+        self.refused.iter().any(|seen| seen == mid)
+    }
+
+    pub fn new() -> Host {
+        Host {
+            provider: String::new(), config: Json::Null, masks: crate::flight::Masks::default(), session: String::new(),
+            thread: String::new(), effort: String::new(), running: false,
+            closing: false, interrupted: false, active: false, confirmed: false,
+            prestart: false, thread_requested: false, prepared: false, setup_since: None,
+            steer_ids: Json::new(), recorded: Vec::new(), refused: Vec::new(), accepted_turn: false,
+            goal: Json::Null, goal_active: false, goal_check: None, command: false, task_declined: false,
+            goal_log: goal_log::Reader::default(),
+            claude_held: None,
+            claude_wait: claude::Wait::default(),
+            claude_limit_at: None,
+            claude_eof: None,
+            progress: progress::Progress::default(),
+            echo: echo::Echo::default(),
+            emitted: Vec::new(),
+            parking: park::Parking::default(),
+            codex_totals: Json::new(),
+            commands: terminals::Commands::default(),
+            roots: roots::Roots::default(),
+            codex_windows: codex_windows::Windows::default(),
+            rpc: 0, next_control: 1000000, waiting: String::new(), turns: 0, turn: String::new(),
+            acp_init: Json::Null, acp_options: Json::Null, acp_step: 0, prior_turn: String::new(),
+            acp_bare: false, acp_key: String::new(), acp_choice: String::new(),
+            acp_wait: Vec::new(), acp_answer: Json::Null, acp_usage: Json::new(), acp_loaded: false,
+            acp_history: acp_store::History::default(),
+            codex_home: None,
+            pi_queue: Vec::new(), pi_clear: None, pi_cutoff: false, pi_agent: None, pi_input: None,
+            tool_relay: None,
+            pi_controls_closed: false,
+            elapsed_ms: 0, retry_since: None, retry_error: Json::Null,
+            child_turns: Json::new(), child_retries: Json::new(),
+            prompt: String::new(), seen: Vec::new(), tools: Json::new(),
+            children: Json::new(), requests: Vec::new(), streams: Json::new(),
+            keeps_context: false, instructions: String::new(), turn_text: String::new(),
+            pending: Vec::new(), cost_state: Json::Null, answer: String::new(), message_id: String::new(),
+            questions: String::new(), error: String::new(), compacted: false, compact_since: None,
+        }
+    }
+
+    fn begin(&mut self, req: &Json) {
+        self.active = true;
+        self.codex_windows.begin();
+        self.interrupted = false;
+        self.compacted = false;
+        self.compact_since = None;
+        self.steer_ids = Json::new();
+        self.recorded.clear();
+        self.refused.clear();
+        self.accepted_turn = false;
+        self.goal = if req.has("goal") { req.get("goal").clone() }
+            else if self.turns == 0 { self.config.get("goal").clone() } else { Json::Null };
+        self.command = req.get("command").flag();
+        self.goal_check = None;
+        self.task_declined = false;
+        self.goal_active = self.goal.has("action") && !matches!(self.goal.get("action").text(), "pause" | "clear");
+        self.acp_wait.clear();
+        self.acp_history.replaced = false;
+        self.acp_history.since = None;
+        self.acp_history.busy.clear();
+        self.acp_history.work.next_turn();
+        self.acp_history.boundary = false;
+        self.acp_history.notice.clear();
+        self.acp_history.prompt = req.get("acp_replacement").text().to_string();
+        self.acp_history.required = req.get("require_existing").flag() || self.config.get("require_existing").flag();
+        self.acp_answer = Json::Null;
+        self.acp_usage = Json::new();
+        self.pi_queue.clear();
+        self.pi_clear = None;
+        self.pi_input = None;
+        self.pi_controls_closed = false;
+        self.pi_cutoff = false;
+        self.turns += 1;
+        self.prior_turn = self.turn.clone();
+        self.elapsed_ms = 0;
+        self.retry_since = None;
+        self.retry_error = Json::Null;
+        self.child_turns = Json::new();
+        self.child_retries = Json::new();
+        self.turn = format!("turn-{}", self.turns);
+        self.prompt = req.get("prompt").text().to_string();
+        self.instructions = req.get("instructions").text().to_string();
+        self.turn_text = req.get("turn_text").text().to_string();
+        self.answer.clear();
+        self.message_id.clear();
+        self.questions.clear();
+        self.error.clear();
+        self.seen.clear();
+        self.tools = Json::new();
+        self.progress = progress::Progress::default();
+        self.streams = Json::new();
+        self.requests.clear();
+        self.pending.clear();
+    }
+
+    fn start(&mut self, out: &mut Vec<Json>, args: Vec<Json>) {
+        self.running = true;
+        self.closing = false;
+        self.rpc = 0;
+        let mut action = obj(vec![("op", s("spawn")), ("provider", s(&self.provider)), ("args", Json::List(args))]);
+        if self.provider == "claude" && self.config.get("supervised").flag() {
+            action.set("observe_eof", Json::Flag(true));
+        }
+        if !self.config.get("fixture_env").fields().is_empty() {
+            action.set("env", self.config.get("fixture_env").clone());
+        }
+        if self.provider == "pi" {
+            let settings = mcp::settings(self);
+            if !settings.fields().is_empty() { action.set("mcp", obj(vec![("mcpServers", settings)])); }
+        }
+        out.push(action);
+    }
+
+    fn stop(&mut self, out: &mut Vec<Json>, signal: bool) {
+        if guards::can_stop(self.running, self.closing) {
+            self.closing = true;
+            out.push(tag("op", "close"));
+            if signal {
+                out.push(obj(vec![("op", s("signal")), ("signal", s("TERM"))]));
+            }
+        }
+    }
+
+    fn call(&mut self, out: &mut Vec<Json>, method: &str, params: Json) {
+        if self.prestart && self.setup_since.is_some() { self.setup_since = Some(self.elapsed_ms); }
+        if self.provider == "antigravity" {
+            self.acp_history.since = if self.elapsed_ms == 0 { None } else { Some(self.elapsed_ms) };
+        }
+        self.rpc += 1;
+        self.waiting = method.to_string();
+        send(out, rpc(method, params, self.rpc));
+    }
+
+    fn first(&mut self, key: String) -> bool {
+        for old in &self.seen {
+            if old == &key { return false; }
+        }
+        self.seen.push(key);
+        true
+    }
+}
+
+fn obj(entries: Vec<(&str, Json)>) -> Json {
+    let mut result = Json::new();
+    for (k, v) in entries { result.set(k, v); }
+    result
+}
+
+fn s(value: &str) -> Json { Json::string(value) }
+fn n(value: u64) -> Json { Json::uint(value) }
+fn tag(k: &str, v: &str) -> Json { obj(vec![(k, s(v))]) }
+fn null(v: &Json) -> bool { matches!(v, Json::Null) }
+fn nullable(value: &str) -> Json { if value.is_empty() { Json::Null } else { s(value) } }
+fn item(kind: &str) -> Json { tag("kind", kind) }
+fn status(state: &str) -> Json { obj(vec![("kind", s("status")), ("state", s(state))]) }
+fn input(text: &str) -> Json {
+    Json::List(vec![obj(vec![("type", s("text")), ("text", s(text))])])
+}
+
+fn rpc(method: &str, params: Json, id: u64) -> Json {
+    let mut frame = obj(vec![("jsonrpc", s("2.0")), ("method", s(method)), ("params", params)]);
+    if id != 0 { frame.set("id", n(id)); }
+    frame
+}
+
+fn send(out: &mut Vec<Json>, frame: Json) {
+    out.push(obj(vec![("op", s("out")), ("frame", frame)]));
+}
+
+fn emit(out: &mut Vec<Json>, frame: Json) {
+    out.push(obj(vec![("op", s("event")), ("frame", frame)]));
+}
+
+fn reject(out: &mut Vec<Json>, reason: &str) {
+    out.push(obj(vec![("op", s("error")), ("error", s(reason))]));
+}
+
+fn delta(out: &mut Vec<Json>, kind: &str, text: &str) {
+    emit(out, obj(vec![("kind", s("delta")), ("delta_kind", s(kind)), ("text", s(text))]));
+}
+
+fn message(text: &str, last: bool) -> Json {
+    obj(vec![("kind", s("message")), ("text", s(text)), ("final", Json::Flag(last))])
+}
+
+fn limit(text: &str) -> bool {
+    failure::limited(text)
+}
+
+fn failure(error: &str) -> Json {
+    let mut row = obj(vec![("kind", s("turn_failed")), ("error", s(error)), ("limit", Json::Flag(limit(error)))]);
+    if failure::too_large(error) { failure::rejected(&mut row, "request_too_large"); }
+    row
+}
+
+fn finish(h: &mut Host, out: &mut Vec<Json>, event: Json) {
+    if !h.active { return; }
+    h.active = false;
+    emit(out, event);
+    emit(out, status("idle"));
+}
+
+fn complete(h: &mut Host, out: &mut Vec<Json>) {
+    let state = if h.interrupted { "interrupted" } else { "completed" };
+    let mut event = item("turn_completed");
+    event.set("status", s(state));
+    if h.compacted { event.set("compacted", Json::Flag(true)); }
+    finish(h, out, event);
+}
+
+fn open(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.running || h.active { reject(out, "host busy"); return; }
+    let name = req.get("provider").text();
+    if !matches!(name, "codex" | "claude" | "claude-code" | "antigravity" | "pi") {
+        reject(out, "unknown provider");
+        return;
+    }
+    *h = Host::new();
+    h.provider = if name == "claude-code" { "claude".to_string() } else { name.to_string() };
+    h.config = req.clone();
+    h.masks.include(req);
+    h.config.remove("_restore_prompts");
+    h.session = req.get("session_id").text().to_string();
+    if h.provider == "claude" {
+        if h.session.is_empty() && req.get("fork_from").text().is_empty() {
+            h.cost_state = obj(vec![("totalCostUSD", n(0)), ("modelUsage", Json::new())]);
+        } else {
+            h.cost_state = req.get("synthetic_cost_state").clone();
+        }
+    }
+    h.thread = req.get("thread_id").text().to_string();
+    if !h.session.is_empty() { h.thread = h.session.clone(); }
+    h.effort = req.get("effort").text().to_string();
+}
+
+// The server can decline a start after a provider has selected a thread.
+// A prepared host never sends a prompt, goal or compaction without a turn.
+fn prepare(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.prestart { return; }
+    if h.provider.is_empty() || h.active || h.closing || h.running || h.turns != 0 {
+        reject(out, "host unavailable for preparation");
+        return;
+    }
+    h.prestart = true;
+    if h.provider == "codex" {
+        if req.has("elapsed_ms") { h.setup_since = Some(h.elapsed_ms); }
+        codex::start(h, out);
+    }
+}
+
+fn prepare_thread(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if !h.prestart { reject(out, "host preparation required"); return; }
+    if h.thread_requested { return; }
+    h.thread_requested = true;
+    if h.provider == "codex" {
+        if !h.allocated() { reject(out, "provider exited before start"); return; }
+        if h.waiting.is_empty() {
+            if req.has("elapsed_ms") { h.setup_since = Some(h.elapsed_ms); }
+            codex::setup(h, out);
+        }
+    } else if h.provider == "antigravity" && h.config.get("supervised").flag() {
+        match acp_store::load(h) {
+            Ok(()) => h.prepared = true,
+            Err(reason) => emit(out, failure(&reason)),
+        }
+    } else if !h.thread.trim().is_empty() && h.thread.chars().count() <= 200 {
+        // A fresh ACP conversation and a provider-confirmed id arrive after admission.
+        h.prepared = true;
+    } else { reject(out, "missing or invalid provisional thread"); }
+}
+
+fn turn(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if h.parked() && !h.take_parked() { reject(out, "waiting for goal pause"); return; }
+    if h.provider.is_empty() || h.active || h.closing { reject(out, "host unavailable"); return; }
+    if h.prestart && !h.prepared { reject(out, "provider is still preparing"); return; }
+    h.prestart = false;
+    h.prepared = false;
+    h.setup_since = None;
+    h.begin(req);
+    if !matches!(h.provider.as_str(), "codex" | "claude") {
+        match h.goal.get("action").text() {
+            "task" => {
+                h.task_declined = true;
+                h.goal_active = false;
+            }
+            "" | "continue" => {}
+            _ => {
+                finish(h, out, failure("this harness has no native goals"));
+                return;
+            }
+        }
+    }
+    let mut requested = req.get("effort").text();
+    if h.provider == "pi" && req.has("effort") { requested = pi::level(requested); }
+    if h.provider == "antigravity" && requested.is_empty() {
+        requested = h.config.get("effort").text();
+        if requested.is_empty() { requested = "high"; }
+    }
+    let changed = !requested.is_empty() && requested != h.effort.as_str();
+    if changed { h.effort = requested.to_string(); }
+    match h.provider.as_str() {
+        "claude" => claude::start(h, out, req),
+        "codex" => codex::start(h, out),
+        "pi" => pi::start(h, out, changed),
+        _ => acp::start(h, out, changed),
+    }
+}
+
+fn control(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if req.has("turn_number") && req.get("turn_number").number() != h.turns {
+        reject(out, "turn has ended");
+        return;
+    }
+    if !h.running || !h.active || h.closing || h.interrupted {
+        reject(out, "no controllable turn");
+        return;
+    }
+    let op = req.get("op").text();
+    if op == "steer" && h.commands.pending() {
+        reject(out, "turn has ended");
+        return;
+    }
+    if op == "background" && h.provider != "claude" {
+        reject(out, "background control requires Claude");
+        return;
+    }
+    h.interrupted = op == "interrupt";
+    if h.interrupted { h.goal_check = None; }
+    match h.provider.as_str() {
+        "claude" => claude::control(h, out, req),
+        "pi" => pi::control(h, out, req),
+        "codex" => codex::control(h, out, req),
+        _ => acp::control(h, out, req),
+    }
+}
+
+fn receive(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    if !h.running { return; }
+    let frame = req.get("frame");
+    if h.provider == "claude" && h.active && !echo::accepts(h, out, frame) { return; }
+    match h.provider.as_str() {
+        "codex" => codex::receive(h, out, frame),
+        "claude" if h.active => claude::receive(h, out, frame),
+        "pi" if h.active => pi::receive(h, out, frame),
+        "antigravity" if h.active || (!null(frame.get("id")) && frame.has("method")) =>
+            acp::receive(h, out, frame, req.get("line").text()),
+        _ => {}
+    }
+}
+
+fn exited(h: &mut Host, req: &Json, out: &mut Vec<Json>) {
+    let lost = h.prestart && h.allocated();
+    let eof = h.claude_eof.take();
+    h.pi_agent = None;
+    h.running = false;
+    h.closing = false;
+    if h.provider == "codex" && terminals::poll(h, out) { return; }
+    h.prepared = false;
+    h.setup_since = None;
+    if lost {
+        let mut event = failure("provider exited before start");
+        event.set("process_exit", Json::Flag(true));
+        emit(out, event);
+        return;
+    }
+    if !h.active { return; }
+    if h.provider == "claude" {
+        // The supervisor uses negative exit codes for terminating signals.
+        let code = req.get("code");
+        let nonzero = matches!(code, Json::Num(value) if value != "0");
+        let stopped = matches!(eof, Some(claude::Closed::Terminating(_) | claude::Closed::Killed)) &&
+            matches!(code, Json::Num(value) if matches!(value.as_str(), "-15" | "-9")) &&
+            h.pending.last().is_some_and(|row| !row.get("is_error").flag());
+        claude::exited(h, out, if nonzero && !stopped { Some(code) } else { None });
+    }
+    if h.provider == "antigravity" && h.acp_history.work.holding { acp::spent(h, out); }
+    if !h.active { return; }
+    if h.interrupted { complete(h, out); return; }
+    let code = req.get("code");
+    let stderr = req.get("stderr").text().trim();
+    let detail = if stderr.is_empty() { h.error.trim() } else { stderr };
+    let mut text = crate::flight::diagnostics::reason(code);
+    if h.provider != "claude" && !h.config.get("supervised").flag() && !detail.is_empty() {
+        text.push_str(": "); text.push_str(detail);
+    }
+    let mut event = failure(&text);
+    event.set("process_exit", Json::Flag(true));
+    event.set("exit_code", code.clone());
+    if h.provider == "claude" {
+        if let Some(label) = claude::startup_failure(code, stderr) {
+            event.set("error", s(label));
+            event.set("limit", Json::Flag(false));
+        }
+    } else if h.provider == "antigravity" {
+        acp_limit::exited(&mut event, &h.error, stderr, h.config.get("now").number());
+    } else if text.contains("401") {
+        event.set("class", s("permission_error"));
+        event.set("code", s("api_error_401"));
+        event.set("retryable", Json::Flag(false));
+    }
+    finish(h, out, event);
+}
+
+pub fn dispatch(h: &mut Host, req: &Json) -> Vec<Json> {
+    let mut out = Vec::new();
+    if req.has("turn_number") && req.get("turn_number").number() != h.turns &&
+        matches!(req.get("op").text(), "tick" | "in" | "eof" | "exit" | "timeout") { return out; }
+    h.elapsed_ms = h.elapsed_ms.max(req.get("elapsed_ms").number());
+    match req.get("op").text() {
+        "open" => open(h, req, &mut out),
+        "prepare" => prepare(h, req, &mut out),
+        "prepare_thread" => prepare_thread(h, req, &mut out),
+        "turn" => turn(h, req, &mut out),
+        "withdraw_inputs" if h.provider == "pi" && h.active => pi::withdraw_inputs(h, &mut out),
+        "park" => {
+            if !h.config.get("supervised").flag() && req.get("wake").flag() { h.allow_late(req.get("masks")); }
+            park::start(h, &mut out);
+        }
+        "unheard" if h.parked() && h.provider == "antigravity" => acp_late::refused(h, &mut out),
+        "in" if h.parked() => park::receive(h, &mut out, req.get("frame")),
+        "in" => receive(h, req, &mut out),
+        "eof" if h.provider == "claude" => claude::eof(h, &mut out),
+        "tick" if h.parked() => park::expire(h, &mut out),
+        "tick" => {
+            if h.prestart && !h.waiting.is_empty() && h.allocated() {
+                if let Some(started) = h.setup_since {
+                    if h.elapsed_ms.saturating_sub(started) >= 60000 {
+                        emit(&mut out, failure("provider preparation timed out"));
+                        h.stop(&mut out, true);
+                    }
+                } else { h.setup_since = Some(h.elapsed_ms); }
+            }
+            if (h.active || h.goal_check.is_some()) && h.provider == "codex" { codex::tick(h, &mut out); }
+            if h.active && h.provider == "pi" { pi::tick(h, &mut out); }
+            if h.provider == "claude" && (h.active || h.claude_eof.is_some()) { claude::tick(h, &mut out); }
+            if h.active && h.provider == "antigravity" { acp::tick(h, &mut out); }
+            if h.active && h.goal_log.enabled() { h.goal_log.poll(h.elapsed_ms, false, &mut out); }
+        }
+        "interrupt" | "steer" | "background" => control(h, req, &mut out),
+        "timeout" if h.interrupted && h.active => h.stop(&mut out, true),
+        "exit" => exited(h, req, &mut out),
+        "close" => {
+            h.prepared = false;
+            h.thread_requested = true;
+            h.stop(&mut out, true);
+        }
+        _ => reject(&mut out, "unsupported operation"),
+    }
+    if !h.masks.empty() {
+        for action in &mut out {
+            if action.get("op").text() == "event" { mask(action, &h.masks, 0); }
+        }
+    }
+    out
+}
+
+pub(crate) fn transfer_ready(h: &Host) -> Option<Json> {
+    if h.provider != "claude" { return None; }
+    claude::transfer_ready(h)
+}
+
+// Only the engine can call this after the watch journal accepts ownership.
+pub(crate) fn transferred(h: &mut Host) -> Vec<Json> {
+    h.running = false;
+    h.closing = true;
+    let mut out = Vec::new();
+    claude::exited(h, &mut out, None);
+    if !h.masks.empty() {
+        for action in &mut out {
+            if action.get("op").text() == "event" { mask(action, &h.masks, 0); }
+        }
+    }
+    out
+}
+
+pub fn tick(h: &mut Host, elapsed_ms: u64) -> Vec<Json> {
+    h.elapsed_ms = h.elapsed_ms.max(elapsed_ms);
+    if !h.prestart && !h.pausing() && !h.commands.pending() && !h.roots.pending() &&
+        h.claude_eof.is_none() && h.retry_since.is_none() && h.child_retries.fields().is_empty() &&
+        h.pi_clear.is_none() && h.pi_input.is_none() && h.compact_since.is_none() && h.goal_check.is_none() &&
+        !(h.active && (h.goal_log.enabled() || h.provider == "antigravity" || h.echo.waiting() ||
+            h.claude_limit_at.is_some() || h.claude_wait.timing())) { return Vec::new(); }
+    dispatch(h, &obj(vec![("op", s("tick")), ("elapsed_ms", n(elapsed_ms))]))
+}
+
+fn mask(value: &mut Json, values: &crate::flight::Masks, depth: usize) {
+    match value {
+        Json::Text(raw) => *raw = values.apply(raw),
+        Json::List(items) => { for item in items { mask(item, values, depth + 1); } }
+        Json::Object(fields) => {
+            for (key, field) in fields {
+                if depth > 1 || !matches!(key.as_str(), "op" | "kind" | "state" | "class" | "code" | "status" | "delta_kind") {
+                    mask(field, values, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn refuses_unknown_provider_and_idle_interrupt() {
+    let mut h = Host::new();
+    let mut req = tag("op", "open");
+    req.set("provider", s("unknown"));
+    assert_eq!(dispatch(&mut h, &req)[0].get("op").text(), "error");
+    assert_eq!(dispatch(&mut h, &tag("op", "interrupt"))[0].get("op").text(), "error");
+}
+
+#[test]
+fn prepared_local_id_does_not_imply_running_or_confirmed() {
+    for provider in ["pi", "claude", "antigravity"] {
+        let mut h = Host::new();
+        let open = obj(vec![("op", s("open")), ("provider", s(provider)), ("thread_id", s("reserved"))]);
+        assert!(dispatch(&mut h, &open).is_empty());
+        assert!(dispatch(&mut h, &tag("op", "prepare")).is_empty());
+        assert!(h.prestart() && !h.allocated() && h.prepared_id().is_empty());
+        assert_eq!(dispatch(&mut h, &tag("op", "turn"))[0].get("op").text(), "error");
+        assert!(dispatch(&mut h, &tag("op", "prepare_thread")).is_empty());
+        assert_eq!(h.prepared_id(), "reserved");
+        assert!(!h.allocated() && h.session_id().is_empty());
+        assert!(dispatch(&mut h, &tag("op", "close")).is_empty());
+        assert!(h.prepared_id().is_empty());
+        assert_eq!(dispatch(&mut h, &tag("op", "turn"))[0].get("op").text(), "error");
+    }
+}
+
+#[test]
+fn codex_prepares_a_thread_without_sending_a_turn() {
+    let mut h = Host::new();
+    let open = obj(vec![("op", s("open")), ("provider", s("codex")), ("thread_id", s("placeholder"))]);
+    assert!(dispatch(&mut h, &open).is_empty());
+    assert_eq!(dispatch(&mut h, &tag("op", "prepare")).len(), 2);
+    assert!(h.prestart() && h.allocated() && !h.is_active());
+    let init = Json::parse(r#"{"op":"in","frame":{"id":1,"result":{}}}"#).unwrap();
+    assert_eq!(dispatch(&mut h, &init).len(), 1);
+    assert!(h.prepared_id().is_empty());
+    assert!(tick(&mut h, 200000).is_empty());
+    assert_eq!(dispatch(&mut h, &tag("op", "prepare_thread")).len(), 1);
+    let started = Json::parse(r#"{"op":"in","frame":{"id":2,"result":{"thread":{"id":"offered"}}}}"#).unwrap();
+    assert!(dispatch(&mut h, &started).is_empty());
+    assert_eq!(h.prepared_id(), "offered");
+    assert!(h.session_id().is_empty());
+    let launch = dispatch(&mut h, &obj(vec![("op", s("turn")), ("prompt", s("request"))]));
+    assert_eq!(launch.len(), 1);
+    assert_eq!(launch[0].get("frame").get("method").text(), "turn/start");
+    assert_eq!(launch[0].get("frame").get("params").get("threadId").text(), "offered");
+    assert!(h.allocated() && !h.prestart() && h.is_active());
+}

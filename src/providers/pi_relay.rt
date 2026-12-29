@@ -1,0 +1,191 @@
+//! Disposable loopback listener for the supervised Pi fixture. Only a
+//! fixed model or tool request can reach the existing synthetic Hub. Caller input
+//! never becomes an upstream header, request body, identifier or path.
+use crate::hub::{Hub, Call};
+use crate::json::Json;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use crate::hub::fixture::MAX_REQUEST;
+const CAPACITY: usize = 8;
+const TOOL_PATH: &str = "/api/v2/tool-proxy/fixture/probe";
+
+pub(super) struct Relay {
+    listener: TcpListener,
+    label: String,
+    peers: Vec<Peer>,
+    tool_generation: Option<u64>,
+}
+
+impl Relay {
+    pub(super) fn start() -> Option<Relay> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.set_nonblocking(true).ok()?;
+        Some(Relay { listener, label: String::new(), peers: Vec::new(), tool_generation: None })
+    }
+
+    pub(super) fn url(&self) -> Option<String> {
+        let address = self.listener.local_addr().ok()?;
+        Some(format!("http://127.0.0.1:{}/gateway", address.port()))
+    }
+
+    pub(super) fn grant(&mut self) -> Option<&str> {
+        self.pause();
+        self.label = crate::engine::id().ok()?;
+        Some(self.label.as_str())
+    }
+
+    pub(super) fn pause(&mut self) -> bool {
+        if self.label.is_empty() { return false; }
+        self.peers.clear();
+        self.label.clear();
+        true
+    }
+
+    pub(super) fn poll(&mut self, hub: Option<&Hub>) {
+        // Bound the work in each supervisor cycle even under a burst.
+        for _ in 0..CAPACITY {
+            let Ok((mut socket, _)) = self.listener.accept() else { break };
+            if socket.set_nonblocking(true).is_err() { continue; }
+            if self.peers.len() >= CAPACITY {
+                let _ = socket.write(&response(503));
+                continue;
+            }
+            self.peers.push(Peer {
+                socket, opened: Instant::now(), bytes: Vec::new(), upstream: None,
+                reply: Vec::new(), offset: 0, paused: self.label.is_empty() || hub.is_none(),
+            });
+        }
+        let mut i = 0;
+        while i < self.peers.len() {
+            if self.peers[i].keep(hub, &self.label, self.tool_generation) { i += 1; }
+            else { self.peers.swap_remove(i); }
+        }
+    }
+}
+
+impl super::Host {
+    pub(crate) fn setup_tool(&mut self, enabled: bool) -> Result<(), String> {
+        let mut env = self.config.get("fixture_env").clone();
+        env.remove("TICO_FIXTURE_TOOL_PORT");
+        env.remove("TICO_FIXTURE_TOOL_LABEL");
+        if enabled {
+            if self.provider != "pi" || !self.config.get("supervised").flag() ||
+                std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+                return Err("Tool fixture unavailable".to_string());
+            }
+            let mut relay = Relay::start().ok_or("Cannot open tool fixture".to_string())?;
+            let port = relay.listener.local_addr().map_err(|_| "Cannot name tool fixture".to_string())?.port();
+            relay.label = crate::engine::id()?;
+            relay.tool_generation = Some(0);
+            self.masks.add(&relay.label);
+            env.set("TICO_FIXTURE_TOOL_PORT", Json::Text(port.to_string()));
+            env.set("TICO_FIXTURE_TOOL_LABEL", Json::string(&relay.label));
+            self.tool_relay = Some(relay);
+        }
+        self.config.set("fixture_env", env);
+        Ok(())
+    }
+
+    pub(super) fn poll_tool(&mut self, hub: Option<&Hub>) {
+        let Some(relay) = &mut self.tool_relay else { return };
+        // Keep the child address and fixture label stable. No in-flight
+        // request can pass from one active turn into its successor.
+        let next = if hub.is_some() { self.turns } else { 0 };
+        if relay.tool_generation != Some(next) {
+            if relay.tool_generation != Some(0) { relay.peers.clear(); }
+            relay.tool_generation = Some(next);
+        }
+        relay.poll(hub);
+    }
+}
+
+struct Peer {
+    socket: TcpStream,
+    opened: Instant,
+    bytes: Vec<u8>,
+    upstream: Option<Call>,
+    reply: Vec<u8>,
+    offset: usize,
+    paused: bool,
+}
+
+impl Peer {
+    fn keep(&mut self, hub: Option<&Hub>, label: &str, tool: Option<u64>) -> bool {
+        if self.opened.elapsed() >= Duration::from_secs(12) { return false; }
+        if self.reply.is_empty() && self.upstream.is_none() {
+            let mut buffer = [0u8; 2048];
+            match self.socket.read(&mut buffer) {
+                Ok(0) => return false,
+                Ok(n) => self.bytes.extend_from_slice(&buffer[..n]),
+                Err(error) => return error.kind() == ErrorKind::WouldBlock,
+            }
+            let Some(status) = request(&self.bytes, label, tool.is_some()) else { return true };
+            self.bytes.clear();
+            if self.paused || label.is_empty() || hub.is_none() || tool == Some(0) {
+                self.reply = response(if tool.is_some() { 401 } else { 503 });
+            } else if status != 200 {
+                self.reply = response(status);
+            } else if let Some(hub) = hub {
+                self.upstream = if let Some(generation) = tool {
+                    let mut body = Json::new();
+                    body.set("kind", Json::string("tool"));
+                    body.set("generation", Json::uint(generation));
+                    body.set("method", Json::string("POST"));
+                    body.set("path", Json::string(TOOL_PATH));
+                    Some(hub.send("fixture-relay", "", &body.stringify()))
+                } else { Some(hub.fixture_model()) };
+            }
+        }
+        if let Some(upstream) = &mut self.upstream {
+            let Some(reply) = upstream.poll() else { return true };
+            self.upstream = None;
+            let ok = reply.status == 200 && reply.body.get("fixture").flag();
+            self.reply = response(if ok { 200 } else { 502 });
+        }
+        match self.socket.write(&self.reply[self.offset..]) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.offset += n;
+                self.offset < self.reply.len()
+            }
+            Err(error) => error.kind() == ErrorKind::WouldBlock,
+        }
+    }
+}
+
+fn response(code: u64) -> Vec<u8> {
+    let (status, body) = match code {
+        200 => ("200 OK", "{\"fixture\":true}"),
+        401 => ("401 Unauthorized", ""),
+        404 => ("404 Not Found", ""),
+        405 => ("405 Method Not Allowed", ""),
+        413 => ("413 Payload Too Large", ""),
+        502 => ("502 Bad Gateway", ""),
+        503 => ("503 Service Unavailable", ""),
+        _ => ("400 Bad Request", ""),
+    };
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+fn request(bytes: &[u8], label: &str, tool: bool) -> Option<u64> {
+    let path = if tool { TOOL_PATH } else { "/gateway/chat/completions" };
+    crate::hub::fixture::request(bytes, label, tool, path, None)
+}
+
+#[test]
+fn partial_head_waits_and_invalid_frames_cannot_reach_hub() {
+    let prefix = "POST /gateway/chat/completions HTTP/1.1\r\nAuthorization: Bearer demo\r\nContent-Length: 2\r\n";
+    let frame = format!("{prefix}\r\n{{}}");
+    for pos in 0..frame.len() { assert_eq!(request(&frame.as_bytes()[..pos], "demo", false), None); }
+    assert_eq!(request(frame.as_bytes(), "demo", false), Some(200));
+    assert_eq!(request(frame.as_bytes(), "other", false), Some(401));
+    assert_eq!(request(frame.as_bytes(), "demo", true), Some(404));
+    for extra in ["Content-Length: 2", "Transfer-Encoding: chunked", " invalid: x"] {
+        let invalid = format!("{prefix}{extra}\r\n\r\n{{}}");
+        assert_eq!(request(invalid.as_bytes(), "demo", false), Some(400));
+    }
+    assert_eq!(request(&vec![32; MAX_REQUEST], "demo", false), Some(413));
+}

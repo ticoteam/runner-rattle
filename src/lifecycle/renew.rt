@@ -1,0 +1,191 @@
+// One lazy worker owns a separate loopback client. It never uses the
+// supervisor pipe and polls all outstanding renewals independently.
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+use std::sync::mpsc::{channel, Receiver, Sender, RecvTimeoutError, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Registration {
+    aid: String,
+    serial: u64,
+    origin: Instant,
+    registered: u64,
+    due: u64,
+    sent: u64,
+    call: Option<Call>,
+    timer: Option<super::preparation::Timer>,
+}
+
+enum Command {
+    Add(Registration),
+    Drop(u64),
+}
+
+struct Renewal {
+    serial: u64,
+    event: Json,
+}
+
+struct Pipe {
+    commands: Sender<Command>,
+    replies: Receiver<Renewal>,
+}
+
+fn retire(rows: &mut Vec<Registration>, draining: &mut Vec<Call>, serial: u64) {
+    if let Some(index) = rows.iter().position(|r| r.serial == serial) {
+        // A fully written request can race completion. Read only its reply
+        // until the original deadline, without delivering it or renewing again.
+        if let Some(call) = rows.swap_remove(index).call {
+            if call.sent() { draining.push(call); }
+        }
+    }
+}
+
+fn run(hub: Hub, interval: u64, commands: Receiver<Command>, replies: Sender<Renewal>) {
+    let mut rows: Vec<Registration> = Vec::new();
+    let mut draining: Vec<Call> = Vec::new();
+    loop {
+        if rows.is_empty() && draining.is_empty() {
+            match commands.recv() {
+                Ok(Command::Add(row)) => rows.push(row),
+                Ok(Command::Drop(_)) => {}
+                Err(_) => return,
+            }
+            continue;
+        }
+        let delay = if rows.iter().any(|r| r.call.is_some()) { 2 } else { 25 };
+        match commands.recv_timeout(Duration::from_millis(delay)) {
+            Ok(Command::Add(row)) => rows.push(row),
+            Ok(Command::Drop(id)) => retire(&mut rows, &mut draining, id),
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Honor queued retirements before starting any network operations.
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Add(row)) => rows.push(row),
+                Ok(Command::Drop(id)) => retire(&mut rows, &mut draining, id),
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        draining.retain_mut(|call| call.poll().is_none());
+        for row in &mut rows {
+            let elapsed = row.origin.elapsed().as_millis() as u64;
+            if let Some(timer) = &mut row.timer {
+                if timer.done(&hub, &row.aid, elapsed) { row.timer = None; }
+            }
+            if elapsed < row.due { continue; }
+            if row.call.is_none() {
+                row.sent = row.registered.saturating_add(elapsed);
+                row.call = Some(hub.send(&format!("attempts/{}/renew", row.aid), "", "{}"));
+            }
+            let Some(call) = row.call.as_mut() else { continue };
+            let Some(reply) = call.poll() else { continue };
+            row.call = None;
+            let mut event = Json::op("renew");
+            event.set("aid", Json::string(&row.aid));
+            event.set("sent_ms", Json::uint(row.sent));
+            let malformed = reply.ok() && !crate::hub::wire::readable("renew", &reply.body);
+            let status = if reply.retry() { 0 } else if malformed { 422 } else { reply.status };
+            event.set("status", Json::uint(status));
+            for key in ["lease_seconds", "stop", "stop_reason"] {
+                if reply.body.has(key) { event.set(key, reply.body.get(key).clone()); }
+            }
+            row.due = if (reply.ok() && !malformed) || reply.retry() { elapsed.saturating_add(interval) } else { u64::MAX };
+            if replies.send(Renewal { serial: row.serial, event }).is_err() { return; }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Renewer {
+    url: String,
+    every: u64,
+    pipe: Option<Pipe>,
+    next: u64,
+    live: Vec<(String, u64)>,
+}
+
+impl Renewer {
+    pub fn configure(&mut self, config: &Json) {
+        self.url = config.get("url").text().to_string();
+        self.every = super::number_or(config, "synthetic_renew_ms", 10_000).clamp(50, 10_000);
+    }
+
+    fn open(&self) -> Option<Pipe> {
+        let hub = Hub::new(&self.url).ok()?;
+        let every = self.every;
+        let (commands, input) = channel();
+        let (output, replies) = channel();
+        thread::Builder::new().spawn(move || run(hub, every, input, output)).ok()?;
+        Some(Pipe { commands, replies })
+    }
+
+    pub fn add(&mut self, aid: &str, now: u64, timer: Option<super::preparation::Timer>) {
+        if self.url.is_empty() { return; }
+        if self.pipe.is_none() { self.pipe = self.open(); }
+        let Some(pipe) = &self.pipe else { return };
+        self.next += 1;
+        let row = Registration {
+            aid: aid.to_string(), serial: self.next, origin: Instant::now(), registered: now,
+            due: self.every, sent: 0, call: None, timer,
+        };
+        if pipe.commands.send(Command::Add(row)).is_ok() {
+            self.live.push((aid.to_string(), self.next));
+        } else {
+            self.live.clear();
+            self.pipe = None;
+        }
+    }
+
+    pub fn remove(&mut self, aid: &str) {
+        if let Some(i) = self.live.iter().position(|(key, _)| key == aid) {
+            let (_, serial) = self.live.remove(i);
+            if let Some(pipe) = &self.pipe { let _ = pipe.commands.send(Command::Drop(serial)); }
+        }
+    }
+
+    pub fn registered(&self, aid: &str) -> bool {
+        self.live.iter().any(|(key, _)| key == aid)
+    }
+
+    pub fn receive(&mut self) -> Option<Json> {
+        let pipe = self.pipe.as_ref()?;
+        loop {
+            match pipe.replies.try_recv() {
+                Ok(reply) => {
+                    if self.live.iter().any(|(_, serial)| *serial == reply.serial) { return Some(reply.event); }
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        // A lost worker reopens the ordinary main-loop renewal path.
+        self.live.clear();
+        self.pipe = None;
+        None
+    }
+}
+
+#[test]
+fn stale_renewal_after_re_registration() {
+    let (commands, pending) = channel();
+    let (finished, replies) = channel();
+    let mut renewer = Renewer::default();
+    renewer.url = "http://127.0.0.1:14567".to_string();
+    renewer.pipe = Some(Pipe { commands, replies });
+    renewer.add("one", 100, None);
+    renewer.remove("one");
+    renewer.add("one", 200, None);
+    assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));
+    assert!(matches!(pending.try_recv(), Ok(Command::Drop(1))));
+    assert!(matches!(pending.try_recv(), Ok(Command::Add(_))));
+    assert!(finished.send(Renewal { serial: 1, event: Json::op("lost") }).is_ok());
+    assert!(finished.send(Renewal { serial: 2, event: Json::op("renew") }).is_ok());
+    assert!(renewer.receive().unwrap().get("op").text() == "renew");
+    assert!(renewer.receive().is_none());
+    drop(finished);
+    assert!(renewer.receive().is_none() && !renewer.registered("one"));
+}

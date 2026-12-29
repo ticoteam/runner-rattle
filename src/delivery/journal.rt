@@ -1,0 +1,316 @@
+// Private per-attempt files. A newline commits one transaction, including its
+// cumulative ack. File locks exclude a second writer and the startup scanner.
+use super::{Json, Outbox, Row, cursor};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const EXT: &str = ".outbox";
+
+fn valid_id(aid: &str) -> bool {
+    if aid.is_empty() || aid.len() > 220 || aid == "." || aid == ".." {
+        return false;
+    }
+    for ch in aid.bytes() {
+        if !ch.is_ascii_alphanumeric() && ch != b'-' && ch != b'_' && ch != b'.' {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn pending(directory: &str) -> Vec<String> {
+    scan(directory, false).unwrap_or_default()
+}
+
+pub(crate) fn checked_pending(directory: &str) -> Result<Vec<String>, String> {
+    scan(directory, true)
+}
+
+fn scan(directory: &str, strict: bool) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let error = "cannot inspect durable delivery journals";
+    let entries = fs::read_dir(directory).map_err(|_| error.to_string())?;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            if strict { return Err(error.to_string()); }
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(aid) = name.strip_suffix(EXT) else { continue };
+        if !valid_id(aid) { continue; }
+        if let Some(log) = Outbox::load(directory, aid, false) {
+            if !log.closed() {
+                found.push(aid.to_string());
+            }
+        } else if strict {
+            return Err(error.to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+// Read one committed record at a time from the locked file. An unterminated
+// suffix can end inside a UTF-8 character. Do not decode it before repair.
+fn records(file: &mut File, mut visit: impl FnMut(&Json) -> Result<(), String>) -> Result<u64, String> {
+    let error = "invalid delivery journal";
+    file.rewind().map_err(|_| error.to_string())?;
+    let mut input = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut end = 0u64;
+    loop {
+        line.clear();
+        let len = input.read_until(b'\n', &mut line).map_err(|_| error.to_string())?;
+        if line.last() != Some(&b'\n') { return Ok(end); }
+        let text = std::str::from_utf8(&line).map_err(|_| error.to_string())?;
+        let record = Json::parse(text.trim_end()).ok_or_else(|| error.to_string())?;
+        visit(&record)?;
+        end = end.checked_add(len as u64).ok_or_else(|| error.to_string())?;
+    }
+}
+
+// Reclaim no more than three fully synced journals per completion. An active
+// owner, a rejected result or a corrupt file must never be selected.
+pub(super) fn prune(directory: &str) {
+    let Ok(entries) = fs::read_dir(directory) else { return };
+    let mut order = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        let Some(id) = name.strip_suffix(EXT) else { continue };
+        if !valid_id(id) {
+            continue;
+        }
+        let Ok(info) = entry.metadata() else { continue };
+        if !info.is_file() {
+            continue;
+        }
+        let stamp = match info.created() {
+            Ok(at) => at,
+            Err(_) => match info.modified() {
+                Ok(at) => at,
+                Err(_) => continue,
+            },
+        };
+        order.push((stamp, id.to_string()));
+    }
+    if order.len() <= 200 {
+        return;
+    }
+    order.sort();
+    let mut removed = 0;
+    for (_, id) in order.iter().take(order.len() - 200) {
+        if let Some(owner) = Outbox::load(directory, id, false) {
+            if owner.synced {
+                let path = format!("{}/{}{}", directory, id, EXT);
+                if fs::remove_file(path.as_str()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        if removed == 3 {
+            return;
+        }
+    }
+}
+
+impl Outbox {
+    // The hub has already reclaimed an unstarted attempt. Persist one
+    // terminal record with no completion, including across a torn SQL update.
+    pub fn returned(&mut self) -> bool {
+        if self.closed() || self.completion.is_some() || !self.end_drain() { return false; }
+        self.historical = self.save("returned", Json::Flag(true));
+        self.historical
+    }
+
+    // A different owner can have delivered the attempt during the initial
+    // assignment read. Preserve the original receipt but take it out of the
+    // pending namespace before the terminal SQL row ages out of retention.
+    pub fn retire(directory: &str, aid: &str) -> Result<(), String> {
+        let error = "cannot retire superseded receipt";
+        let owner = Self::load(directory, aid, false).ok_or(error.to_string())?;
+        if owner.closed() { return Ok(()); }
+        let path = format!("{directory}/{aid}{EXT}");
+        let retired = format!("{path}.retired");
+        if !matches!(fs::symlink_metadata(&retired), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(error.to_string());
+        }
+        fs::rename(path, retired).map_err(|_| error.to_string())?;
+        File::open(directory).and_then(|f| f.sync_all()).map_err(|_| error.to_string())
+    }
+
+    // The real runner has a supervisor. Standalone journal tests and the
+    // in-memory timing model exercise delivery without any supervisor calls.
+    pub fn attach_state(&mut self) -> Result<(), String> {
+        self.unreported_burst = crate::state::validate(&self.directory, &self.aid)?;
+        self.sqlite = true;
+        Ok(())
+    }
+
+    pub fn restore_checkpoint(&mut self, upto: u64) -> bool {
+        if self.sqlite || self.closed()
+            || !cursor::readable(self.ack, self.reserved_end, self.last_seq(), upto) {
+            return false;
+        }
+        self.acknowledge(upto);
+        self.checkpoint()
+    }
+
+    pub(crate) fn accepts_restore(&self, upto: u64) -> bool {
+        upto <= self.ack || (!self.closed() && (self.reserved_end == 0 || upto <= self.reserved_end))
+    }
+
+    pub(crate) fn inspect_records(&mut self, visit: impl FnMut(&Json) -> Result<(), String>) -> Result<(), String> {
+        let error = "delivery journal changed during recovery";
+        let file = self.file.as_mut().ok_or_else(|| error.to_string())?;
+        let end = records(file, visit)?;
+        if file.metadata().map_err(|_| error.to_string())?.len() != end {
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn open(directory: &str, aid: &str) -> Option<Outbox> {
+        if !valid_id(aid) || directory.is_empty() {
+            return None;
+        }
+        fs::create_dir_all(directory).ok()?;
+        Self::load(directory, aid, true)
+    }
+
+    fn load(directory: &str, aid: &str, create: bool) -> Option<Outbox> {
+        if !valid_id(aid) {
+            return None;
+        }
+        let path = format!("{}/{}{}", directory, aid, EXT);
+        // Linux O_NOFOLLOW guards the final component of a supplied test store.
+        let mut file = OpenOptions::new()
+            .read(true).append(true).create(create)
+            .mode(0o600).custom_flags(0x20800)
+            .open(path.as_str()).ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file() || info.nlink() != 1 { return None; }
+        file.try_lock().ok()?;
+        let mut log = Outbox::fresh(aid);
+        let end = records(&mut file, |record| {
+            if log.replay(record) { Ok(()) } else { Err("invalid outbox transition".to_string()) }
+        }).ok()?;
+        if end != info.len() {
+            if end > info.len() || file.metadata().ok()?.len() != info.len() { return None; }
+            file.set_len(end).ok()?;
+            file.sync_all().ok()?;
+        }
+        if create && end == 0 {
+            // The existence of an empty file records a claimed attempt.
+            file.sync_all().ok()?;
+            File::open(directory).ok()?.sync_all().ok()?;
+        }
+        log.file = Some(file);
+        log.directory = directory.to_string();
+        Some(log)
+    }
+
+    fn replay(&mut self, record: &Json) -> bool {
+        let Json::Num(value) = record.get("ack") else { return false };
+        let Ok(upto) = value.parse::<u64>() else { return false };
+        if self.closed() || !cursor::readable(self.ack, self.reserved_end, self.last_seq(), upto) {
+            return false;
+        }
+        self.acknowledge(upto);
+        self.persisted = upto;
+        let value = record.get("data");
+        match record.get("op").text() {
+            "events" => {
+                if self.completion.is_some() || value.list().is_empty() {
+                    return false;
+                }
+                for row in value.list() {
+                    if row.get("kind").text().is_empty() || self.last_seq() == u64::MAX
+                        || row.get("seq").number() != self.last_seq() + 1 {
+                        return false;
+                    }
+                    self.rows.push_back(Row::new(row, 0));
+                }
+            }
+            "checkpoint" => {}
+            "sending" => {
+                let last = value.get("last").number();
+                let cap = value.get("cap").number();
+                let through = value.get("through").number();
+                if last <= self.ack || last > through || through > self.last_seq()
+                    || cap > super::MAX_ROWS as u64 || last - self.ack > cap
+                    || !matches!(value.get("legacy"), Json::Flag(_)) {
+                    return false;
+                }
+                self.through = through;
+                self.cap = cap as usize;
+                self.legacy = value.get("legacy").flag();
+                self.reserved_end = last;
+            }
+            "completion" => {
+                if self.completion.is_some() || !matches!(value.get("last_seq"), Json::Num(_))
+                    || value.get("last_seq").number() != self.last_seq() {
+                    return false;
+                }
+                self.completion = Some(value.stringify());
+            }
+            "synced" => {
+                if self.completion.is_none() || !self.rows.is_empty() || !value.flag() {
+                    return false;
+                }
+                self.synced = true;
+            }
+            "historical" | "returned" => {
+                let returned = record.get("op").text() == "returned";
+                if self.completion.is_some() == returned || !value.flag() {
+                    return false;
+                }
+                self.historical = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn save(&mut self, op: &str, data: Json) -> bool {
+        if self.broken {
+            return false;
+        }
+        let Some(file) = &mut self.file else {
+            // Only the in-memory simulator constructs a fileless owner.
+            self.persisted = self.ack;
+            return true;
+        };
+        let mut record = Json::new();
+        record.set("ack", Json::uint(self.ack));
+        record.set("op", Json::string(op));
+        record.set("data", data);
+        let mut line = record.stringify();
+        line.push('\n');
+        if file.write_all(line.as_bytes()).is_err() || file.sync_data().is_err() {
+            // A write failure might have left a prefix. Never concatenate
+            // another transaction onto it. Reopen and inspect the journal.
+            self.broken = true;
+            return false;
+        }
+        // The request boundary and previous ack are durable together above.
+        // A range reservation has no separate SQLite representation. Never
+        // put its ack-only UPDATE ahead of an already committed control row.
+        // The next batch, seal or idle checkpoint mirrors the cumulative ack.
+        if self.sqlite && op != "sending" &&
+            crate::state::mirror(&self.directory, &self.aid, &record).is_err() {
+            // A committed journal prefix repairs the interrupted transaction.
+            self.broken = true;
+            return false;
+        }
+        self.persisted = self.ack;
+        true
+    }
+
+    pub fn checkpoint(&mut self) -> bool {
+        !self.broken && (self.persisted == self.ack || self.save("checkpoint", Json::Null))
+    }
+}

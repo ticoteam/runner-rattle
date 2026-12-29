@@ -1,0 +1,241 @@
+//! Resolve only synthetic plan labels at the boundary of a provider
+//! switch. A pending candidate never serves as an already delivered plan.
+use super::{Json, label, plans, slot};
+use crate::{hub::{Call, Hub}, services::Services};
+mod payer;
+
+const MISSING: &str = "Synthetic subscription is unavailable";
+const REFUSED: &str = "Automatic fallback subscription could not be activated";
+
+fn metadata(row: &Json) -> bool {
+    row.get("synthetic").flag() && label(row.get("id").text()) &&
+        matches!(row.get("runtime").text(), "claude" | "codex" | "antigravity") &&
+        matches!(row.get("activate"), Json::Null | Json::Flag(_)) &&
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(), "synthetic" | "id" | "runtime" | "activate"))
+}
+
+fn delivery(row: &Json, attempts: bool) -> bool {
+    let acp = row.get("runtime").text() == "antigravity";
+    let encoding = if acp { matches!(row.get("encoding").text(), "legacy" | "unified") }
+        else { !row.has("encoding") };
+    let scoped = attempts && row.get("source").text() == "attempt" &&
+        row.get("kind").text() == "codex_login";
+    plans::valid(row) && encoding && (!row.has("source") || scoped) &&
+        (!row.has("billing") || matches!(row.get("billing").text(), "api" | "subscription")) &&
+        matches!(row.get("revision"), Json::Num(raw) if raw.parse::<i64>().is_ok_and(|n| n > 0)) &&
+        row.fields().iter().all(|(k, _)| matches!(k.as_str(),
+            "synthetic" | "id" | "runtime" | "kind" | "revision" | "encoding" | "billing" | "source"))
+}
+
+pub fn prepare(config: &Json, a: &mut Json) -> bool {
+    a.remove("_managed_plans");
+    a.remove("_attempt_plans");
+    if let Some(valid) = payer::prepare(config, a) { return valid; }
+    let managed = config.get("synthetic_plans").flag();
+    let supplied = a.get("subscriptions");
+    if matches!(supplied, Json::Null) { return true; }
+    let requests = supplied.list();
+    if requests.is_empty() && matches!(supplied, Json::List(_)) { return true; }
+    if !managed && !requests.iter().any(|r| r.get("synthetic").flag()) { return true; }
+    let valid = config.get("synthetic_accounts").flag() && config.get("synthetic_plans").flag() &&
+        (config.get("synthetic_acp_plans").flag() ||
+            !requests.iter().any(|r| r.get("runtime").text() == "antigravity")) &&
+        matches!(a.get("synthetic_subscription"), Json::Null) &&
+        !requests.is_empty() && requests.len() <= 2 &&
+        requests.iter().all(metadata) && (requests.len() == 1 ||
+            (requests[0].get("runtime").text() != requests[1].get("runtime").text() &&
+             requests[0].get("id").text() != requests[1].get("id").text()));
+    if !valid {
+        a.remove("subscriptions");
+        return false;
+    }
+    a.set("_managed_plans", Json::Flag(true));
+    a.set("_attempt_plans", Json::Flag(config.get("synthetic_attempt_plans").flag()));
+    true
+}
+
+// Only a fully matched, pre-delivered plan label has a stable
+// identity before keeper selection. Never lend a pending or routed plan,
+// a command slot, or a plan for which the hub supplied no revision.
+pub fn keeper_plan(a: &Json) -> Option<&Json> {
+    if !a.get("_managed_plans").flag() || a.get("_attempt_shell").flag() { return None; }
+    let [row] = a.get("_paid_labels").list() else { return None };
+    let runtime = a.get("config").get("runtime").text();
+    if row.get("source").text() != "attempt" || row.get("runtime").text() != runtime ||
+        !matches!(row.get("revision"), Json::Num(n) if n.parse::<u64>().is_ok_and(|x| x > 0)) ||
+        !plans::valid(row) { return None; }
+    match runtime {
+        "antigravity" if matches!(row.get("encoding").text(), "legacy" | "unified") => Some(row),
+        "codex" if row.get("kind").text() == "codex_login" && !row.has("encoding") &&
+            a.get("attempt_credential_required").flag() && a.get("synthetic_lease").flag() => Some(row),
+        _ => None,
+    }
+}
+
+pub fn available(a: &Json, runtime: &str) -> bool {
+    a.get("_managed_plans").flag() && a.get("subscriptions").list().iter()
+        .any(|row| metadata(row) && row.get("runtime").text() == runtime)
+}
+
+fn matches_request(request: &Json, row: &Json) -> bool {
+    request.get("runtime").text() == row.get("runtime").text() &&
+        request.get("id").text() == row.get("id").text()
+}
+
+fn read(reply: &Json, activation: bool, attempts: bool) -> Option<Vec<Json>> {
+    if activation && !reply.get("subscription_activated").flag() { return None; }
+    if !reply.fields().iter().all(|(k, _)| matches!(k.as_str(), "subscriptions" | "subscription_activated")) {
+        return None;
+    }
+    let rows = reply.get("subscriptions").list();
+    if rows.is_empty() || rows.len() > 2 || !rows.iter().all(|r| delivery(r, attempts)) { return None; }
+    if rows.len() == 2 && (rows[0].get("runtime").text() == rows[1].get("runtime").text() ||
+        rows[0].get("id").text() == rows[1].get("id").text()) { return None; }
+    Some(rows.to_vec())
+}
+
+pub(crate) struct Gate {
+    waiting: Option<Call>,
+    expected: bool,
+    direct: Vec<Json>,
+    loaded: bool,
+    active: String,
+    attempts: bool,
+    scoped: bool,
+    home: Option<slot::Home>,
+    claude: Option<slot::Home>,
+    paid_claude: bool,
+}
+
+impl Gate {
+    pub(crate) fn take_codex_home(&mut self) -> Option<slot::Home> {
+        if self.active == "codex" { self.home.take() } else { None }
+    }
+
+    pub fn new(a: &Json) -> Self {
+        let expected = a.get("_managed_plans").flag();
+        let upfront = a.get("subscriptions").list().iter().any(|r| !r.get("activate").flag());
+        let direct = a.get("_paid_labels").list().to_vec();
+        let paid_claude = direct.first().is_some_and(|row| row.get("runtime").text() == "claude" &&
+            row.get("source").text() == "attempt");
+        Self { waiting: None, expected, loaded: !upfront || !direct.is_empty(), direct,
+            active: String::new(), claude: None, paid_claude,
+            attempts: a.get("_attempt_plans").flag(), scoped: false, home: None }
+    }
+
+    pub fn ready(&self) -> bool { !self.expected || !self.active.is_empty() }
+
+    fn fetch(&mut self, hub: &Hub, runtime: &str) -> Result<Option<Vec<Json>>, &'static str> {
+        let automatic = !runtime.is_empty();
+        let reason = if automatic { REFUSED } else { MISSING };
+        let Some(call) = &mut self.waiting else {
+            let path = if automatic { format!("credential-runtime?subscription_runtime={runtime}") }
+                else { "credential-runtime".to_string() };
+            self.waiting = Some(hub.send(&path, "", ""));
+            return Ok(None);
+        };
+        let Some(reply) = call.poll() else { return Ok(None) };
+        self.waiting = None;
+        if !reply.ok() { return Err(reason); }
+        read(&reply.body, automatic, self.attempts).map(Some).ok_or(reason)
+    }
+
+    // One generated slot per process. It contains only the word "attempt".
+    // Ignore arbitrary slot references from caller-supplied fixture fields.
+    pub fn process(&mut self, directory: &str, env: &mut Json) -> Result<(), String> {
+        env.remove("TICO_FIXTURE_CODEX_SLOT");
+        env.remove("TICO_FIXTURE_CLAUDE_SLOT");
+        self.home = None;
+        self.claude = None;
+        if self.expected && self.paid_claude {
+            let slot = slot::create(directory, "attempt").ok_or(MISSING.to_string())?;
+            env.set("TICO_FIXTURE_CLAUDE_SLOT", Json::Text(format!("{directory}/{}", slot.name)));
+            self.claude = Some(slot);
+        }
+        if !self.expected || !self.scoped { return Ok(()); }
+        let home = slot::create(directory, "attempt").ok_or(MISSING.to_string())?;
+        env.set("TICO_FIXTURE_CODEX_SLOT", Json::Text(format!("{directory}/{}", home.name)));
+        self.home = Some(home);
+        Ok(())
+    }
+
+    pub fn poll(&mut self, a: &mut Json, hub: &Hub, services: &mut Services, now: u64)
+        -> Result<bool, &'static str> {
+        if !self.expected { return Ok(true); }
+        let runtime = match a.get("config").get("runtime").text() {
+            "agy" => "antigravity",
+            "claude-code" | "claude_code" => "claude",
+            other => other,
+        }.to_string();
+        if runtime.is_empty() { return Err(MISSING); }
+        if self.active == runtime { return Ok(true); }
+        if !self.active.is_empty() {
+            services.account_end(a.get("id").text(), false, now);
+            self.active.clear();
+            self.home = None;
+        }
+        a.remove("synthetic_subscription");
+        let declared = a.get("subscriptions").list();
+        if !self.loaded {
+            let Some(rows) = self.fetch(hub, "")? else { return Ok(false) };
+            for row in &rows {
+                if !declared.iter().any(|request| !request.get("activate").flag() && matches_request(request, row)) {
+                    return Err(MISSING);
+                }
+            }
+            self.direct = rows;
+            self.loaded = true;
+        }
+        // A Claude process can also receive a scoped Codex command label.
+        // That separate slot has no effect on the active runtime's billing.
+        self.scoped = runtime != "codex" && (a.get("_attempt_shell").flag() ||
+            self.direct.iter().any(|row| row.get("source").text() == "attempt" &&
+                row.get("runtime").text() == "codex"));
+        if let Some(target) = declared.iter().find(|r| r.get("runtime").text() == runtime) {
+            let automatic = target.get("activate").flag();
+            let candidates = if automatic {
+                if !a.get("fallback_side").flag() || a.get("fallback_named").flag() || !metadata(target) {
+                    return Err(REFUSED);
+                }
+                let Some(rows) = self.fetch(hub, &runtime)? else { return Ok(false) };
+                rows
+            } else { self.direct.clone() };
+            let mut hits = candidates.iter().filter(|row| matches_request(target, row));
+            let failure = if automatic { REFUSED } else { MISSING };
+            let selected = hits.next().ok_or(failure)?.clone();
+            if hits.next().is_some() { return Err(failure); }
+            let one_turn = selected.get("source").text() == "attempt";
+            let routed = selected.get("source").text() == "model_exit";
+            self.scoped |= one_turn && runtime == "codex";
+            a.set("synthetic_subscription", selected);
+            if !one_turn && !routed && !services.account_start(a) { return Err(failure); }
+        }
+        self.active = runtime;
+        Ok(true)
+    }
+}
+
+#[test]
+fn codex_keeper_needs_an_exact_attempt_plan_and_a_rotating_lease() {
+    let a = Json::parse(r#"{"_managed_plans":true,"attempt_credential_required":true,"synthetic_lease":true,
+        "config":{"runtime":"codex"},"_paid_labels":[{"id":"fixture-kept","kind":"codex_login",
+        "runtime":"codex","source":"attempt","revision":7,"synthetic":true}]}"#).unwrap();
+    let plan = keeper_plan(&a).unwrap().clone();
+    for (key, value) in [("kind", Json::string("codex_key")), ("runtime", Json::string("claude")),
+        ("revision", Json::uint(0)), ("revision", Json::string("7")), ("synthetic", Json::Flag(false)),
+        ("encoding", Json::Null), ("source", Json::string("model_exit"))] {
+        let mut row = plan.clone();
+        row.set(key, value);
+        let mut candidate = a.clone();
+        candidate.set("_paid_labels", Json::List(vec![row]));
+        assert!(keeper_plan(&candidate).is_none());
+    }
+    for key in ["synthetic_lease", "_managed_plans", "attempt_credential_required", "_attempt_shell"] {
+        let mut candidate = a.clone();
+        candidate.set(key, Json::Flag(key == "_attempt_shell"));
+        assert!(keeper_plan(&candidate).is_none());
+    }
+    let mut multiple = a.clone();
+    multiple.set("_paid_labels", Json::List(vec![plan.clone(), plan]));
+    assert!(keeper_plan(&multiple).is_none());
+}

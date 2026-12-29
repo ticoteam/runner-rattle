@@ -1,0 +1,168 @@
+//! Explicit fixture permission to use a bot's main directory when there
+//! is positively no upstream. Unknown Git state never grants permission.
+use super::{Answer, Json, git, storage};
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const REFUSE: &str = "No approved task checkout fallback";
+
+fn approved(config: &Json, bot: &str, path: &str) -> bool {
+    config.get("synthetic_session_checkouts").flag() &&
+        config.get("projects_dir").text() == "projects" &&
+        config.get("synthetic_task_fallbacks").get(bot).text() == path &&
+        config.get("repos").get(bot).text() == path && path == format!("projects/bot-{bot}")
+}
+
+fn local(path: &str) -> Answer<String> {
+    let sandbox = storage::canonical(".")?;
+    let bot = path.strip_prefix("projects/bot-").unwrap_or("");
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !sandbox.starts_with("/tmp/runner-rattle-") || sandbox[5..].contains('/') ||
+        !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) ||
+        !storage::component(bot) || !storage::exists(path)? ||
+        storage::exists(".git")? || storage::exists("projects/.git")? {
+        return Err(REFUSE.to_string());
+    }
+    let settings = regular::text("runner.json", regular::CONTENT)?;
+    let current = Json::parse(&settings).ok_or_else(|| REFUSE.to_string())?;
+    if !approved(&current, bot, path) { return Err(REFUSE.to_string()); }
+    Ok(current.get("runner_id").text().to_string())
+}
+
+pub(crate) fn plain_stamp(path: &str) -> Answer<String> {
+    let runner = local(path)?;
+    let tag = format!("{path}/.rattle-unversioned");
+    if runner.is_empty() || storage::exists(&format!("{path}/.git"))? ||
+        regular::text(&tag, 200)? != path.strip_prefix("projects/bot-").unwrap_or("") {
+        return Err(REFUSE.to_string());
+    }
+    let directory = fs::symlink_metadata(path).map_err(|_| REFUSE.to_string())?;
+    let marker = fs::symlink_metadata(&tag).map_err(|_| REFUSE.to_string())?;
+    if !directory.is_dir() || !marker.is_file() || directory.uid() != marker.uid() ||
+        directory.dev() != marker.dev() { return Err(REFUSE.to_string()); }
+    Ok(format!("{runner}:{}:{}:{}:{}", directory.dev(), directory.ino(), marker.dev(), marker.ino()))
+}
+
+// This fixture recognizes a tiny complete config, not arbitrary Git syntax.
+// Missing evidence, duplicate entries and every unrecognized header fail.
+enum Tracking { None, Local, Origin }
+
+fn tracking(contents: &str) -> Answer<Tracking> {
+    let mut group = "";
+    let mut known = Vec::new();
+    let mut version = false;
+    let mut ordinary = false;
+    let mut branch = false;
+    let mut source = "";
+    let mut merge = "";
+    let mut origin = false;
+    let mut url = false;
+    let mut fetch = false;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() { continue; }
+        if line.starts_with('[') {
+            group = match line {
+                "[core]" => "core",
+                "[user]" => "user",
+                "[branch \"main\"]" => { branch = true; "branch" }
+                "[remote \"origin\"]" => { origin = true; "origin" }
+                _ => return Err(REFUSE.to_string()),
+            };
+            let heading = group.to_string();
+            if known.contains(&heading) { return Err(REFUSE.to_string()); }
+            known.push(heading);
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or_else(|| REFUSE.to_string())?;
+        let key = format!("{group}.{}", name.trim().to_ascii_lowercase());
+        if known.contains(&key) { return Err(REFUSE.to_string()); }
+        match (key.as_str(), value.trim()) {
+            ("core.repositoryformatversion", "0") => version = true,
+            ("core.bare", "false") => ordinary = true,
+            ("core.logallrefupdates", "true") => (),
+            ("core.filemode" | "core.ignorecase" | "core.precomposeunicode" | "core.symlinks", "true" | "false") => (),
+            ("user.name", "Fixture" | "Synthetic") => (),
+            ("user.email", "local@example.invalid" | "synthetic@example.invalid" | "fixture@example.invalid") => (),
+            ("origin.url", "../.rattle-never-fetched") => url = true,
+            ("origin.fetch", "+refs/heads/*:refs/remotes/origin/*") => fetch = true,
+            ("branch.remote", "." | "origin") => source = value.trim(),
+            ("branch.merge", "refs/heads/fixture-upstream" | "refs/heads/main") => merge = value.trim(),
+            _ => return Err(REFUSE.to_string()),
+        }
+        known.push(key);
+    }
+    if !version || !ordinary || origin != url || origin != fetch { return Err(REFUSE.to_string()); }
+    match (branch, source, merge, origin) {
+        (false, "", "", false) => Ok(Tracking::None),
+        (true, ".", "refs/heads/fixture-upstream", false) => Ok(Tracking::Local),
+        (true, "origin", "refs/heads/main", true) => Ok(Tracking::Origin),
+        _ => Err(REFUSE.to_string()),
+    }
+}
+
+// A failed revision lookup alone cannot distinguish an absent tracking
+// branch from corrupt metadata. Require a successful Git enumeration and
+// unambiguous absence in this fixture's loose-ref repository.
+fn missing_origin(base: &str) -> Answer<bool> {
+    let reference = "refs/remotes/origin/main";
+    if git::optional(base, reference)?.is_some() {
+        return Ok(false);
+    }
+    for file in [reference, "packed-refs", "reftable", "commondir", "FETCH_HEAD"] {
+        if storage::exists(&format!("{base}/.git/{file}"))? { return Err(REFUSE.to_string()); }
+    }
+    Ok(true)
+}
+
+pub(super) fn ordinary(config: &Json, bot: &str, task: &str, base: &str) -> Answer<bool> {
+    if !config.get("synthetic_task_fallbacks").has(bot) { return Ok(false); }
+    if !approved(config, bot, base) || local(base)? != config.get("runner_id").text() {
+        return Err(REFUSE.to_string());
+    }
+    let _held = storage::lock("projects")?;
+    let marker = storage::marker("projects", task, bot)?;
+    if storage::exists(&marker)? {
+        return Ok(false); // Normal registration verification takes precedence.
+    }
+    let relative = format!("sessions/bot-{bot}/{task}");
+    let destination = format!("projects/{relative}");
+    if !storage::exists(&format!("{base}/.git"))? {
+        if storage::exists(&destination)? { return Err(REFUSE.to_string()); }
+        plain_stamp(base)?;
+        return Ok(true);
+    }
+    storage::identity(base)?;
+    let _gate = crate::repositories::guard(base)?;
+    let config_file = format!("{base}/.git/config");
+    let contents = regular::text(&config_file, 262144)?;
+    let tracking = tracking(&contents)?;
+    if git::named(base)? != "main" { return Err(REFUSE.to_string()); }
+    git::head(base, "HEAD")?;
+    let expected = match tracking {
+        Tracking::None => None,
+        Tracking::Local => Some("refs/heads/fixture-upstream"),
+        Tracking::Origin if missing_origin(base)? => None,
+        Tracking::Origin => Some("refs/remotes/origin/main"),
+    };
+    if let Some(target) = expected {
+        let upstream = git::head(base, "@{upstream}")
+            .map_err(|_| "Cannot read the configured task upstream".to_string())?;
+        if upstream != git::head(base, target)? {
+            return Err(REFUSE.to_string());
+        }
+    }
+    if storage::exists(&destination)? {
+        // Nothing will open or modify an unrelated leftover directory.
+        // Keep refusing linked, registered and ambiguous destinations.
+        if expected.is_some() || !fs::symlink_metadata(&destination).is_ok_and(|m| m.is_dir()) ||
+            storage::exists(&format!("{destination}/.git"))? ||
+            storage::exists(&format!("{base}/.git/worktrees"))? {
+            return Err(REFUSE.to_string());
+        }
+        storage::exclusive("projects", &marker, &relative)?;
+    }
+    if regular::text(&config_file, 262144)? != contents { return Err(REFUSE.to_string()); }
+    Ok(expected.is_none())
+}

@@ -1,0 +1,616 @@
+use super::{Accounts, Json, child, http, kill, label, receipts, report, runtime};
+mod connect;
+
+pub struct Work {
+    pub id: String,
+    request: String,
+    kind: String,
+    profile: String,
+    runtime: String,
+    subscription: String,
+    revision: u64,
+    owner: usize,
+    generation: u64,
+    stage: &'static str,
+    until: u64,
+    retry: u64,
+    result: Json,
+    usage_read: Option<crate::hub::Call>,
+    account: Json,
+    verified: bool,
+    committed: bool,
+    confirmed: bool,
+    removal: Option<super::removal::Removal>,
+    unavailable: bool,
+    progress: super::progress::Progress,
+    connect: Option<connect::Connect>,
+    workspace: Option<super::profile::Profile>,
+    received: u64,
+    models: bool,
+    version: Option<String>,
+    names: bool,
+    scope: bool,
+}
+
+impl Work {
+    fn login(&self) -> bool { !matches!(self.kind.as_str(), "refresh" | "usage" | "recheck") }
+    pub fn live(&self) -> bool { matches!(self.stage, "running" | "cancel" | "cancelling" | "kill") }
+    pub fn finished(&self) -> bool { self.stage == "done" }
+
+    fn answer(&mut self, event: &Json, now: u64, epoch: u64) {
+        if event.get("op").text() == "answer" && event.get("tag").text() == "progress" {
+            if self.progress.answer(event, now) && !self.confirmed {
+                self.stage = if self.live() { "cancel" } else { "done" };
+            }
+            return;
+        }
+        match event.get("op").text() {
+            "in" if self.stage == "running" => {
+                let line = event.get("line").text();
+                if line.len() > 65_536 { return; }
+                let Some(frame) = Json::parse(line) else { return };
+                if !frame.get("synthetic").flag() { return; }
+                if let Some(connect) = &mut self.connect {
+                    if connect.checking() {
+                        connect.read(&frame);
+                        return;
+                    }
+                }
+                if self.login() && self.progress.observe(&frame, now.saturating_sub(self.received)) {
+                    if self.progress.blocked() {
+                        self.verified = false;
+                        self.until = now;
+                        return;
+                    }
+                    if !frame.has("verified") { return; }
+                }
+                if let Some(connect) = &mut self.connect {
+                    connect.read(&frame);
+                    return;
+                }
+                self.verified = frame.get("verified").flag();
+                if self.kind == "recheck" {
+                    self.verified &= frame.get("rotated").flag();
+                    return;
+                }
+                if self.kind == "refresh" && !self.subscription.is_empty() {
+                    self.result = report::plan_week(&frame);
+                    return;
+                }
+                self.account = report::account(&self.runtime, &frame);
+                let clock = epoch.saturating_add(now / 1000);
+                self.result = report::windows(&frame, clock);
+                if self.kind == "refresh" && !matches!(self.account, Json::Null) {
+                    if let Some(time) = report::stamp(clock) { self.account.set("checked_at", Json::Text(time)); }
+                }
+                self.version = None;
+                if self.kind == "usage" && self.verified && self.models {
+                    self.version = super::catalog::Catalog::prepare(&mut self.result, &frame, &self.runtime, self.names);
+                }
+            }
+            "exit" if self.live() => {
+                let ok = self.stage == "running" && now < self.until && event.get("code").stringify() == "0";
+                if let Some(connect) = &mut self.connect {
+                    if self.stage == "running" && now < self.until {
+                        match connect.exited(&event.get("code").stringify()) {
+                            Some(verdict) => self.verified = verdict,
+                            None => {
+                                if connect.checking() {
+                                    self.until = self.until.min(now.saturating_add(30_000));
+                                }
+                                self.stage = "new";
+                                return;
+                            }
+                        }
+                    }
+                    self.connect = None;
+                }
+                self.verified &= ok;
+                self.stage = if matches!(self.stage, "cancel" | "cancelling") { "done" } else if self.verified && self.kind == "switch" {
+                    self.until = now.saturating_add(30_000);
+                    "confirm"
+                } else { "report" };
+            }
+            "answer" if self.stage == "sending" || self.stage == "confirming" => {
+                let status = event.get("status").number();
+                let verdict = event.get("body").get("state").text();
+                let confirm = self.stage == "confirming";
+                if status == 422 && self.kind == "connect" && !self.verified && self.progress.trace().is_some() {
+                    self.progress.omit = true;
+                    self.stage = "report";
+                    return;
+                }
+                let retry_refresh = self.kind == "refresh" &&
+                    !(200..300).contains(&status) && !matches!(status, 404 | 409 | 422);
+                if status == 0 || status == 429 || status >= 500 || retry_refresh {
+                    self.stage = if confirm { "confirm" } else { "report" };
+                    self.retry = now.saturating_add(2000);
+                } else if confirm {
+                    if (200..300).contains(&status) && verdict == "finishing" && now < self.until {
+                        self.confirmed = true;
+                        self.stage = if self.kind == "remove" { "new" } else { "report" };
+                    } else {
+                        self.stage = "done";
+                        self.verified = false;
+                    }
+                } else { self.stage = "done"; }
+            }
+            _ => {}
+        }
+    }
+
+    fn receipt(&self) -> Json {
+        let mut row = Json::new();
+        row.set("synthetic", Json::Flag(true));
+        row.set("provider", Json::string(&self.runtime));
+        row.set("subscription", Json::string(&self.subscription));
+        row.set("lease", Json::string(&self.request));
+        row.set("revision", Json::uint(self.revision));
+        row.set("state", Json::string(if self.verified { "succeeded" } else { "failed" }));
+        row
+    }
+
+    fn message(&self, confirmation: bool) -> Json {
+        let mut body = Json::new();
+        let path;
+        if self.login() {
+            let state = if confirmation { "finishing" } else if !self.verified { "failed" } else {
+                match self.kind.as_str() {
+                    "sign_in" | "switch" => "signed_in",
+                    "sign_out" => "signed_out",
+                    _ => "done",
+                }
+            };
+            body.set("state", Json::string(state));
+            body.set("message", Json::string(if confirmation || self.verified { "" } else { self.progress.message() }));
+            if self.kind == "connect" && !self.verified {
+                if let Some(trace) = self.progress.trace() { body.set("trace", trace); }
+            }
+            body.set("url", Json::string(""));
+            body.set("code", Json::string(""));
+            body.set("lines", Json::List(Vec::new()));
+            path = format!("runner-logins/{}/report", self.request);
+        } else if self.kind == "recheck" {
+            body = self.receipt();
+            body.remove("provider");
+            body.remove("subscription");
+            body.remove("synthetic");
+            path = format!("runner-claude-logins/{}/refreshed", self.subscription);
+        } else {
+            if self.unavailable {
+                body.set("state", Json::string("unavailable"));
+            } else if self.verified && self.result.has("state") {
+                body = self.result.clone();
+            } else { body.set("state", Json::string("failed")); }
+            if self.kind == "refresh" {
+                body.remove("five_hour");
+                body.set("runtime", Json::string(&self.runtime));
+                body.set("profile", Json::string(&self.profile));
+                if !self.subscription.is_empty() { body.set("subscription", Json::string(&self.subscription)); }
+                path = format!("runner-subscription-refreshes/{}/report", self.request);
+            } else {
+                if body.has("weekly") {
+                    body.set("seven_day", body.get("weekly").clone());
+                    body.remove("weekly");
+                }
+                if self.kind == "usage" {
+                    if !self.scope { body.remove("scoped_model"); }
+                    if body.get("state").text() == "unavailable" { body.set("state", Json::string("failed")); }
+                    if body.get("state").text() == "succeeded" {
+                        for key in ["seven_day", "five_hour"] {
+                            let mut window = body.get(key).clone();
+                            window.remove("reported_at");
+                            window.remove("status");
+                            body.set(key, window);
+                        }
+                    }
+                }
+                body.set("id", Json::string(&self.request));
+                path = format!("runner-claude-logins/{}/usage", self.subscription);
+            }
+        }
+        http(&self.id, "result", &path, body)
+    }
+}
+
+impl Accounts {
+    pub(super) fn resume(&mut self) {
+        for row in self.receipts.open(self.marks.directory()) {
+            let index = self.jobs.len();
+            self.offer(&row, "recheck");
+            if let Some(job) = self.jobs.get_mut(index) {
+                job.stage = "report";
+                job.committed = true;
+                job.verified = row.get("state").text() == "succeeded";
+            }
+        }
+    }
+
+    fn offer(&mut self, row: &Json, kind: &str) {
+        if kind == "refresh" && self.jobs.iter().any(|j| j.kind == "refresh" && !j.finished()) { return; }
+        let request = row.get(if kind == "recheck" { "lease" } else { "id" }).text();
+        let name = row.get("profile").text();
+        let sub = row.get("subscription").text();
+        let rt = if kind == "usage" || kind == "recheck" {
+            if row.get("provider").text() == "codex" { "codex" } else { "claude" }
+        } else { row.get("runtime").text() };
+        if !row.get("synthetic").flag() || !label(request) || !runtime(rt) ||
+            (!name.is_empty() && !label(name)) || (!sub.is_empty() && !label(sub)) ||
+            (matches!(kind, "usage" | "recheck") && sub.is_empty()) ||
+            (kind == "recheck" && (!name.is_empty() || !receipts::valid(row))) ||
+            !matches!(kind, "sign_in" | "sign_out" | "use_shared_key" | "switch" | "remove" |
+                "connect" | "refresh" | "usage" | "recheck") ||
+            self.jobs.iter().any(|job| job.request == request && (job.kind == kind ||
+                (matches!(job.kind.as_str(), "usage" | "recheck") && matches!(kind, "usage" | "recheck")))) { return; }
+        let present = self.rows.iter().any(|r| r.profile == name && !r.removed);
+        let owner = self.ensure(rt, name);
+        let login = !matches!(kind, "usage" | "recheck" | "refresh");
+        let conflict = self.jobs.iter().any(|j| j.login() && !j.finished() && !j.committed &&
+            (j.owner == owner || (!name.is_empty() && j.profile == name &&
+                (kind == "remove" || j.kind == "remove"))));
+        if conflict && !login { return; }
+        self.serial += 1;
+        let generation = self.rows[owner].generation;
+        let unavailable = kind == "refresh" && if sub.is_empty() {
+            name.is_empty() || !present || rt != "codex"
+        } else { rt != "claude" };
+        let denied = conflict || unavailable ||
+            (login && self.shared.iter().any(|item| item == name)) ||
+            (self.computer_login && !name.is_empty() && matches!(kind, "sign_in" | "switch" | "connect")) ||
+            (kind == "sign_out" && !name.is_empty() && !present) ||
+            (kind == "use_shared_key" && !name.is_empty()) ||
+            (kind == "switch" && rt == "antigravity") ||
+            (kind == "remove" && (name.is_empty() || self.primary == name || !present || rt == "antigravity"));
+        if !present && !name.is_empty() { self.rows[owner].removed = true; }
+        self.jobs.push(Work {
+            id: format!("svc-auth-{}", self.serial), request: request.to_string(), kind: kind.to_string(),
+            profile: name.to_string(), runtime: rt.to_string(), subscription: sub.to_string(),
+            revision: row.get("revision").number(),
+            owner, generation,
+            stage: if denied { "report" } else if kind == "remove" { "confirm" } else { "new" },
+            until: self.now.saturating_add(30_000), retry: 0, result: Json::Null, account: Json::Null,
+            verified: false, committed: false, confirmed: false, unavailable, removal: None, usage_read: None,
+            progress: super::progress::Progress::default(),
+            connect: if kind == "connect" && rt == "antigravity" {
+                Some(connect::Connect::default())
+            } else { None },
+            workspace: None,
+            received: self.now,
+            models: row.get("models").flag(), names: row.get("display_names").flag(),
+            version: None,
+            scope: row.get("scoped_model").flag(),
+        });
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        if !self.enabled { return; }
+        self.now = now;
+        let id = event.get("id").text();
+        if id == "svc-auth-agy-usage" {
+            for window in self.after_usage.event(event, self.epoch.saturating_add(now / 1000)) {
+                self.remember(window, now);
+            }
+            return;
+        }
+        if id.starts_with("svc-auth-profile-") {
+            if let Some(named) = &mut self.named { named.event(event, now); }
+            return;
+        }
+        if id == "svc-auth-poll" {
+            let continued = event.get("tag").text() == "claude-page";
+            let index = match event.get("tag").text() {
+                "logins" => 0,
+                "refresh" => 1,
+                "claude" | "claude-page" => 2,
+                _ => return,
+            };
+            self.pending[index] = false;
+            let status = event.get("status").number();
+            if !(200..300).contains(&status) {
+                if index == 2 {
+                    self.more_live.clear();
+                    if !continued && matches!(status, 404 | 405 | 422) {
+                        self.missing_live_until = now.saturating_add(600_000);
+                    }
+                }
+                return;
+            }
+            let body = event.get("body");
+            if index == 0 {
+                let wanted = body.get("logins").list();
+                for job in &mut self.jobs {
+                    if job.login() && job.stage != "cancelling" && !job.committed && !job.confirmed &&
+                        !wanted.iter().any(|j| j.get("id").text() == job.request) {
+                        job.stage = if job.live() { "cancel" } else { "done" };
+                    }
+                }
+                for item in wanted.iter().take(32) {
+                    let kind = item.get("kind").text();
+                    self.offer(item, if kind.is_empty() { "sign_in" } else { kind });
+                }
+            } else if index == 1 {
+                if let Some(item) = body.get("refreshes").list().first() { self.offer(item, "refresh"); }
+            } else {
+                for item in body.get("revisions").list() {
+                    if item.get("synthetic").flag() {
+                        if self.plans.rotate(item.get("subscription").text(), item.get("revision").number()) {
+                            self.due[2] = 0;
+                        }
+                    }
+                }
+                if !continued {
+                    for item in body.get("refreshes").list().iter().take(4) { self.offer(item, "recheck"); }
+                    for item in body.get("usage").list().iter().take(4) { self.offer(item, "usage"); }
+                }
+            }
+        } else if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            let recheck = job.kind == "recheck" && job.stage == "sending";
+            job.answer(event, now, self.epoch);
+            if recheck && job.finished() {
+                if job.verified {
+                    let status = event.get("status").number();
+                    let body = event.get("body");
+                    let revision = if (200..300).contains(&status) && body.get("stored").flag() {
+                        receipts::revision(body.get("revision"))
+                    } else { None };
+                    self.plans.acknowledged(&job.subscription, job.revision, revision);
+                }
+                job.stage = "ack";
+                self.due[2] = 0;
+            }
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
+        self.initialize(config);
+        if !self.enabled { return; }
+        self.now = now;
+        self.expire(now);
+        self.plans.sweep(now);
+        self.after_usage.tick(config, now, closed, actions);
+        self.jobs.retain(|job| !job.finished() || now.saturating_sub(job.received) <
+            if matches!(job.kind.as_str(), "usage" | "recheck") { 1_800_000 } else { 3_600_000 });
+        for (i, tag, path, every) in [
+            (0, "logins", "runner-logins", 2000),
+            (1, "refresh", "runner-subscription-refreshes", 15_000),
+            (2, "claude", "runner-claude-logins", 60_000),
+        ] {
+            let continued = i == 2 && !self.more_live.is_empty();
+            if closed || self.pending[i] || (!continued && now < self.due[i]) ||
+                (i == 1 && self.jobs.iter().any(|j| j.kind == "refresh" && !j.finished())) ||
+                (i == 2 && (now < self.missing_live_until || (!continued &&
+                    self.jobs.iter().any(|j| j.kind == "recheck" && !j.finished())))) { continue; }
+            let mut body = Json::Null;
+            if i == 2 {
+                body = Json::new();
+                if !continued {
+                    self.more_live = self.plans.report().list().chunks(50)
+                        .map(|page| Json::List(page.to_vec())).collect();
+                }
+                let page = if self.more_live.is_empty() { Json::List(Vec::new()) } else { self.more_live.remove(0) };
+                body.set("live", page);
+            }
+            actions.push(http("svc-auth-poll", if continued { "claude-page" } else { tag }, path, body));
+            self.pending[i] = true;
+            if !continued { self.due[i] = now.saturating_add(every); }
+        }
+        let mut available = 4usize.saturating_sub(self.jobs.iter()
+            .filter(|j| j.live() || j.usage_read.is_some()).count());
+        let mut uploads = 4usize.saturating_sub(self.jobs.iter()
+            .filter(|j| j.kind == "recheck" && j.stage == "sending").count());
+        for job in &mut self.jobs {
+            if job.finished() || now < job.retry { continue; }
+            if job.stage == "reading" {
+                if closed {
+                    job.usage_read = None;
+                    job.stage = "done";
+                    continue;
+                }
+                if let Some(call) = &mut job.usage_read {
+                    let Some(reply) = call.poll() else { continue };
+                    if reply.status == 429 {
+                        job.result = Json::new();
+                        job.result.set("state", Json::string("limited"));
+                        job.result.set("retry_after", call.retry_seconds().map(Json::uint).unwrap_or(Json::Null));
+                        job.verified = true;
+                    } else if reply.ok() {
+                        job.result = super::credits::usage(&reply.body, self.epoch.saturating_add(now / 1000));
+                        job.verified = true;
+                    }
+                }
+                job.usage_read = None;
+                job.stage = "report";
+            }
+            if job.stage == "ack" {
+                if self.receipts.update(&job.request, None) { job.stage = "done"; }
+                else { job.retry = now.saturating_add(2000); }
+                continue;
+            }
+            if job.stage == "new" && job.kind == "use_shared_key" {
+                if closed { job.stage = "done"; continue; }
+                job.verified = super::key_label(config.get("runtimes").get(&job.runtime))
+                    .is_some_and(|hint| hint.get("source").text() == "shared");
+                job.stage = "report";
+            }
+            if job.stage == "new" {
+                if closed { job.stage = "done"; continue; }
+                if available == 0 { continue; }
+                if job.kind == "recheck" && !self.receipts.update(&job.request, Some(job.receipt())) {
+                    job.stage = "done";
+                    continue;
+                }
+                if job.kind == "sign_out" && job.profile.is_empty() {
+                    if !self.marks.set(&job.runtime, true) {
+                        job.stage = "report";
+                        continue;
+                    }
+                    // An old refresh cannot undo a sign-out, even when the
+                    // child has not yet acknowledged it.
+                    let row = &mut self.rows[job.owner];
+                    row.generation += 1;
+                    job.generation = row.generation;
+                    row.signed = false;
+                    row.signed_out = true;
+                    row.account = Json::Null;
+                    row.usage = Json::Null;
+                    row.rejected_until = 0;
+                    self.changed = true;
+                }
+                available -= 1;
+                if job.kind == "usage" && job.runtime == "claude" && config.has("synthetic_usage_port") {
+                    job.usage_read = crate::hub::Hub::plan_usage(config.get("synthetic_usage_port").number(),
+                        config.get("synthetic_usage_version").text());
+                    job.stage = "reading";
+                    continue;
+                }
+                let limit = match job.kind.as_str() {
+                    "sign_out" | "remove" | "recheck" => 60_000,
+                    "refresh" if !job.subscription.is_empty() => 90_000,
+                    "usage" => 20_000,
+                    _ if job.login() => 900_000,
+                    _ => 15_000,
+                };
+                if let Some(connect) = &mut job.connect {
+                    if !connect.checking() { job.until = job.received.saturating_add(limit); }
+                    let command = if now < job.until { connect.launch(config, &job.id) } else { None };
+                    let Some(launch) = command else {
+                        job.connect = None;
+                        job.stage = "report";
+                        continue;
+                    };
+                    actions.push(launch);
+                } else {
+                    job.until = now.saturating_add(limit);
+                    let Ok(workspace) = super::profile::Profile::for_job(
+                        config, &job.profile, &job.runtime, &job.kind) else {
+                        job.stage = "report";
+                        continue;
+                    };
+                    let mut launch = child(&job.id, &job.kind, &job.runtime, &job.profile);
+                    if let Some(profile) = &workspace { launch.set("cwd", Json::string(&profile.directory)); }
+                    job.workspace = workspace;
+                    actions.push(launch);
+                }
+                job.stage = "running";
+            }
+            if job.stage == "cancel" || (job.stage == "running" && now >= job.until) {
+                actions.push(kill(&job.id));
+                // Keep the check home and scratch lock through the exit receipt.
+                job.stage = if job.stage != "cancel" { "kill" }
+                    else if job.connect.is_some() { "cancelling" } else { "done" };
+            }
+            if job.stage == "running" {
+                if let Some(connect) = &mut job.connect { connect.flush(&job.id, actions); }
+                if let Some(action) = job.progress.report(&job.id, &job.request, now) { actions.push(action); }
+            }
+            if job.progress.pending { continue; }
+            if job.stage == "confirm" && job.kind == "remove" && job.removal.is_none() {
+                job.removal = super::removal::prepare(config, &job.profile);
+                if job.removal.is_none() { job.stage = "report"; }
+            }
+            if job.stage == "confirm" {
+                if now >= job.until { job.stage = "done"; continue; }
+                actions.push(job.message(true));
+                job.stage = "confirming";
+            }
+            if job.stage == "report" {
+                if !job.committed {
+                    if let Some(workspace) = job.workspace.take() {
+                        job.verified &= workspace.current(config);
+                    }
+                }
+                if !job.committed && job.login() {
+                    self.probe_requested = true;
+                    self.changed = true;
+                }
+                if !job.committed && job.kind == "recheck" {
+                    if job.verified && !self.receipts.update(&job.request, Some(job.receipt())) {
+                        job.retry = now.saturating_add(2000);
+                        continue;
+                    }
+                } else if !job.committed && job.verified && job.kind != "connect" {
+                    if self.rows[job.owner].generation != job.generation {
+                        job.verified = false;
+                    } else if let Some(version) = &job.version {
+                        self.catalog.commit(&mut job.result, &job.subscription, version, now);
+                    } else if job.kind == "remove" {
+                        // A sibling whose status could not be checked keeps the
+                        // profile, just as a sibling known to be signed in does.
+                        let keep = self.rows.iter().any(|entry| entry.profile == job.profile &&
+                            !entry.removed && entry.runtime != job.runtime && !entry.signed_out);
+                        job.verified = job.removal.take()
+                            .and_then(|r| r.apply(&job.profile, &job.runtime, keep)).is_some();
+                        if job.verified {
+                            for entry in &mut self.rows {
+                                if entry.profile != job.profile || (keep && entry.runtime != job.runtime) { continue; }
+                                entry.generation += 1;
+                                entry.unknown = false;
+                                entry.signed = false;
+                                entry.signed_out = true;
+                                entry.removed = !keep;
+                                entry.account = Json::Null;
+                                entry.usage = Json::Null;
+                            }
+                            self.changed = true;
+                        }
+                    } else if job.kind == "use_shared_key" && !self.marks.allow_shared(&job.runtime) {
+                        job.verified = false;
+                    } else if job.login() && job.profile.is_empty() && job.kind != "sign_out" &&
+                        !self.marks.set(&job.runtime, false) {
+                        job.verified = false;
+                    } else if job.login() {
+                        let entry = &mut self.rows[job.owner];
+                        entry.generation += 1;
+                        entry.unknown = false;
+                        entry.signed = job.kind != "sign_out";
+                        entry.signed_out = !entry.signed;
+                        entry.removed = false;
+                        entry.account = if entry.signed { job.account.clone() } else { Json::Null };
+                        entry.usage = Json::Null;
+                        entry.rejected_until = 0;
+                        if entry.signed && entry.runtime == "pi" && entry.profile.is_empty() {
+                            self.rejected.clear();
+                        }
+                        self.changed = true;
+                    } else if job.kind == "refresh" && job.subscription.is_empty() &&
+                        job.result.get("state").text() == "succeeded" {
+                        let owner = &mut self.rows[job.owner];
+                        if !matches!(job.account, Json::Null) {
+                            if owner.account.has("email") && job.account.has("email") &&
+                                owner.account.get("email").text() != job.account.get("email").text() {
+                                owner.generation += 1;
+                            }
+                            owner.account = job.account.clone();
+                        }
+                        owner.usage = Json::new();
+                        for key in ["weekly", "five_hour"] {
+                            if !job.result.has(key) { continue; }
+                            let mut value = job.result.get(key).clone();
+                            value.set("origin", Json::string("login"));
+                            owner.usage.set(key, value);
+                        }
+                        self.changed = true;
+                    }
+                }
+                job.committed = true;
+                if job.kind == "recheck" {
+                    if uploads == 0 { continue; }
+                    uploads -= 1;
+                }
+                actions.push(job.message(false));
+                job.stage = "sending";
+            }
+        }
+        for job in &mut self.jobs {
+            if job.finished() {
+                job.connect = None;
+                job.workspace = None;
+            }
+        }
+        if let Some(named) = &mut self.named {
+            let blocked = self.probe_requested || self.jobs.iter().any(|job|
+                job.login() && !job.profile.is_empty() && !job.finished() && !job.committed);
+            self.changed |= named.tick(config, &mut self.rows, now, self.epoch, blocked, closed, actions);
+        }
+    }
+}

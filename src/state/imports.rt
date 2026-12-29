@@ -1,0 +1,55 @@
+use super::{Json, statement, transaction, query};
+
+pub fn import_cursor(directory: &str, source: &str, cursor: Option<&str>) -> Result<Option<String>, String> {
+    let mut ops = Vec::new();
+    if let Some(value) = cursor {
+        ops.push(statement("set-cursor", vec![Json::string(source), Json::string(value)]));
+    }
+    ops.push(statement("cursor", vec![Json::string(source)]));
+    let rows = transaction(directory, ops)?;
+    Ok(rows.first().map(|row| row.get("cursor").text().to_string()))
+}
+
+pub fn import_phase(directory: &str, source: &str, external_id: &str,
+    phase: Option<&str>, meeting_id: Option<&str>) -> Result<Option<String>, String> {
+    let key = vec![Json::string(source), Json::string(external_id)];
+    let mut ops = Vec::new();
+    if let Some(phase) = phase {
+        if !phase.is_empty() {
+            let mut args = key.clone();
+            args.push(Json::string(phase));
+            if let Some(meeting) = meeting_id {
+                args.push(Json::string(meeting));
+                ops.push(statement("set-import", args));
+            } else {
+                ops.push(statement("set-import-phase", args));
+            }
+        }
+    }
+    ops.push(statement("import", key));
+    let rows = transaction(directory, ops)?;
+    Ok(rows.first().map(|row| row.get("phase").text().to_string()))
+}
+
+pub fn close_pending(directory: &str, args: &Json) -> Result<Json, String> {
+    let resource = args.get("resource_type").text();
+    let external = args.get("external_id").text();
+    if resource.is_empty() || external.is_empty() {
+        let limit = if args.has("limit") { args.get("limit").number() } else { 100 };
+        return Ok(Json::List(query(directory, "page", vec![Json::uint(limit)])?));
+    }
+    let key = vec![Json::string(resource), Json::string(external)];
+    let mut ops = Vec::new();
+    if args.get("remove").flag() {
+        ops.push(statement("drop-close", key.clone()));
+    } else if let Json::Text(created) = args.get("created") {
+        let mut checked = args.get("checked").text();
+        if checked.is_empty() { checked = created; }
+        let mut params = key.clone();
+        params.push(Json::string(created));
+        params.push(Json::string(checked));
+        ops.push(statement("set-close", params));
+    }
+    ops.push(statement("close", key));
+    Ok(transaction(directory, ops)?.pop().unwrap_or(Json::Null))
+}

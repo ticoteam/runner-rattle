@@ -1,0 +1,59 @@
+// Update targets accept a numeric triple and optional dot-separated pre-release.
+// A missing or malformed local version can move to any valid release.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Number(u64),
+    Word(String),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Release {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    stable: bool,
+    labels: Vec<Part>,
+}
+
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse(raw: &str) -> Option<Release> {
+    let bare = raw.trim().trim_start_matches('v');
+    let mut pieces = bare.splitn(2, '-');
+    let mut fields = pieces.next()?.split('.');
+    let major = number(fields.next()?)?;
+    let minor = number(fields.next()?)?;
+    let patch = number(fields.next()?)?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    if let Some(suffix) = pieces.next() {
+        if suffix.is_empty() {
+            return None;
+        }
+        for part in suffix.split('.') {
+            if !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            labels.push(match number(part) {
+                Some(value) => Part::Number(value),
+                None => Part::Word(part.to_string()),
+            });
+        }
+    }
+    Some(Release { major, minor, patch, stable: labels.is_empty(), labels })
+}
+
+pub fn behind(installed: &str, desired: &str) -> bool {
+    match (parse(installed), parse(desired)) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a < b,
+    }
+}

@@ -1,0 +1,183 @@
+-- What holds of a turn and of a kept session after any events in any order.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.runner.specs.Lifecycle use
+    Change, Event, Newer, Place, Sound, Turn, Unconfirmed, change, changes, evict, finish, fresh,
+    hand_back, keep, keep_elsewhere, lose, park, parks, retract, run, settle, start, starts, step, stop,
+    unconfirmed
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- A session with a running turn is never parked.
+
+pub step_sound : (t : Turn) (event : Event) → Sound t → Sound (step t event)
+step_sound t (start known in_time) sound = grind_qf
+step_sound t finish sound = grind_qf
+step_sound t lose sound = grind_qf
+step_sound t stop sound = grind_qf
+step_sound t hand_back sound = grind_qf
+step_sound t (park reusable) sound = grind_qf
+step_sound t settle sound = grind_qf
+
+pub run_sound : (t : Turn) (events : List Event) → Sound t → Sound (run t events)
+run_sound t [] sound = sound
+run_sound t (event ∷ rest) sound = run_sound (step t event) rest (step_sound t event sound)
+
+fresh_sound : Sound fresh
+fresh_sound = (refl, refl)
+
+parked_idle : (t : Turn) → Sound t → t.parked ≡ true → t.busy ≡ false
+parked_idle t sound is_parked = grind_qf
+
+-- Tico's NeverParkWhileTurnStillRunning, for event lists of any length.
+pub never_parked_while_running : (events : List Event) →
+    (run fresh events).parked ≡ true → (run fresh events).busy ≡ false
+never_parked_while_running events is_parked =
+  parked_idle (run fresh events) (run_sound fresh events fresh_sound) is_parked
+
+pub busy_never_parks : (t : Turn) (reusable : Bool) → t.busy ≡ true → parks t reusable ≡ false
+busy_never_parks t reusable is_busy = grind_qf
+
+-- Once the lease is lost, the keeper has nothing of this turn after it settles.
+pub lost_settles_unparked : (t : Turn) → t.lost ≡ true → (step t settle).parked ≡ false
+lost_settles_unparked t is_lost = grind_qf
+
+-- ---- What a turn cannot do before it starts.
+
+lost_step : (t : Turn) (event : Event) → t.lost ≡ true → (step t event).lost ≡ true
+lost_step t (start known in_time) is_lost = is_lost
+lost_step t finish is_lost = is_lost
+lost_step t lose is_lost = refl
+lost_step t stop is_lost = is_lost
+lost_step t hand_back is_lost = is_lost
+lost_step t (park reusable) is_lost = is_lost
+lost_step t settle is_lost = is_lost
+
+waits_step : (t : Turn) (event : Event) → t.lost ≡ true → t.started ≡ false → (step t event).started ≡ false
+waits_step t (start known in_time) is_lost waits = grind_qf
+waits_step t finish is_lost waits = waits
+waits_step t lose is_lost waits = waits
+waits_step t stop is_lost waits = waits
+waits_step t hand_back is_lost waits = waits
+waits_step t (park reusable) is_lost waits = waits
+waits_step t settle is_lost waits = waits
+
+-- A lease that is lost before the start is lost for good. Not even a late
+-- confirmation from the server starts the turn.
+pub lost_never_starts : (t : Turn) (events : List Event) → t.lost ≡ true → t.started ≡ false →
+    (run t events).started ≡ false
+lost_never_starts t [] is_lost waits = waits
+lost_never_starts t (event ∷ rest) is_lost waits =
+  lost_never_starts (step t event) rest (lost_step t event is_lost) (waits_step t event is_lost waits)
+
+stopped_step : (t : Turn) (event : Event) → t.stopped ≡ true → (step t event).stopped ≡ true
+stopped_step t (start known in_time) is_stopped = is_stopped
+stopped_step t finish is_stopped = is_stopped
+stopped_step t lose is_stopped = is_stopped
+stopped_step t stop is_stopped = refl
+stopped_step t hand_back is_stopped = is_stopped
+stopped_step t (park reusable) is_stopped = is_stopped
+stopped_step t settle is_stopped = is_stopped
+
+halts_step : (t : Turn) (event : Event) → t.stopped ≡ true → t.started ≡ false → (step t event).started ≡ false
+halts_step t (start known in_time) is_stopped waits = grind_qf
+halts_step t finish is_stopped waits = waits
+halts_step t lose is_stopped waits = waits
+halts_step t stop is_stopped waits = waits
+halts_step t hand_back is_stopped waits = waits
+halts_step t (park reusable) is_stopped waits = waits
+halts_step t settle is_stopped waits = waits
+
+pub stopped_never_starts : (t : Turn) (events : List Event) → t.stopped ≡ true → t.started ≡ false →
+    (run t events).started ≡ false
+stopped_never_starts t [] is_stopped waits = waits
+stopped_never_starts t (event ∷ rest) is_stopped waits =
+  stopped_never_starts (step t event) rest (stopped_step t event is_stopped) (halts_step t event is_stopped waits)
+
+returned_step : (t : Turn) (event : Event) → t.returned ≡ true → unconfirmed event ≡ true →
+    (step t event).returned ≡ true
+returned_step t (start known in_time) is_returned is = grind_qf
+returned_step t finish is_returned is = is_returned
+returned_step t lose is_returned is = is_returned
+returned_step t stop is_returned is = is_returned
+returned_step t hand_back is_returned is = refl
+returned_step t (park reusable) is_returned is = is_returned
+returned_step t settle is_returned is = is_returned
+
+holds_step : (t : Turn) (event : Event) → t.returned ≡ true → t.started ≡ false → unconfirmed event ≡ true →
+    (step t event).started ≡ false
+holds_step t (start known in_time) is_returned waits is = grind_qf
+holds_step t finish is_returned waits is = waits
+holds_step t lose is_returned waits is = waits
+holds_step t stop is_returned waits is = waits
+holds_step t hand_back is_returned waits is = waits
+holds_step t (park reusable) is_returned waits is = waits
+holds_step t settle is_returned waits is = waits
+
+-- A drain that hands back a waiting turn gives it up. Only the server's own
+-- confirmation, which says that no other runner has it, can start it here.
+pub returned_needs_confirmation : (t : Turn) (events : List Event) → t.returned ≡ true → t.started ≡ false →
+    Unconfirmed events → (run t events).started ≡ false
+returned_needs_confirmation t [] is_returned waits nothing_left = waits
+returned_needs_confirmation t (event ∷ rest) is_returned waits (now, later) =
+  returned_needs_confirmation (step t event) rest
+    (returned_step t event is_returned now) (holds_step t event is_returned waits now) later
+
+-- An unconfirmed start needs a lease that is still in time.
+pub late_start_refused : (t : Turn) → starts t false false ≡ false
+late_start_refused t = grind_qf
+
+started_step : (t : Turn) (event : Event) → t.started ≡ true → (step t event).started ≡ true
+started_step t (start known in_time) is = grind_qf
+started_step t finish is = is
+started_step t lose is = is
+started_step t stop is = is
+started_step t hand_back is = is
+started_step t (park reusable) is = is
+started_step t settle is = is
+
+pub started_stays : (t : Turn) (events : List Event) → t.started ≡ true → (run t events).started ≡ true
+started_stays t [] is = is
+started_stays t (event ∷ rest) is = started_stays (step t event) rest (started_step t event is)
+
+never_twice : (t : Turn) (known in_time : Bool) → t.started ≡ true → starts t known in_time ≡ false
+never_twice t known in_time is = grind_qf
+
+-- One claim runs at most once, whatever starts are repeated.
+pub one_start : (t : Turn) (events : List Event) (known in_time : Bool) → t.started ≡ true →
+    starts (run t events) known in_time ≡ false
+one_start t events known in_time is = never_twice (run t events) known in_time (started_stays t events is)
+
+-- ---- Generations.
+
+pub issued_grows : (k : Place) (one : Change) → k.issued ≤ (change k one).issued
+issued_grows k keep = omega
+issued_grows k keep_elsewhere = omega
+issued_grows k (retract generation) = omega
+issued_grows k evict = omega
+
+newer_step : (generation : ℕ) (k : Place) (one : Change) → Newer generation k → Newer generation (change k one)
+newer_step generation k keep newer = grind_qf
+newer_step generation k keep_elsewhere newer = grind_qf
+newer_step generation k (retract other) newer = grind_qf
+newer_step generation k evict newer = grind_qf
+
+newer_run : (generation : ℕ) (k : Place) (list : List Change) → Newer generation k →
+    Newer generation (changes k list)
+newer_run generation k [] newer = newer
+newer_run generation k (one ∷ rest) newer =
+  newer_run generation (change k one) rest (newer_step generation k one newer)
+
+newer_after_keep : (generation : ℕ) (k : Place) → generation ≤ k.issued → Newer generation (change k keep)
+newer_after_keep generation k given = grind_qf
+
+newer_ignores : (generation : ℕ) (k : Place) → Newer generation k → (change k (retract generation)).live ≡ k.live
+newer_ignores generation k newer = grind_qf
+
+-- A release that was in flight while the thread was parked again cannot take
+-- the new session, however late it lands and whatever else happened.
+pub stale_release_ignored : (generation : ℕ) (k : Place) (list : List Change) → generation ≤ k.issued →
+    (change (changes (change k keep) list) (retract generation)).live ≡ (changes (change k keep) list).live
+stale_release_ignored generation k list given =
+  newer_ignores generation (changes (change k keep) list)
+    (newer_run generation (change k keep) list (newer_after_keep generation k given))

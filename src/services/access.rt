@@ -1,0 +1,309 @@
+use crate::{json::Json, manifest};
+
+fn line(s: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        if !out.is_empty() { out.push(' '); }
+        if word.contains("://") && word.contains('@') {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+        }
+    }
+    out.chars().take(limit).collect()
+}
+
+fn list_or_text(value: &Json) -> Vec<String> {
+    if let Json::Text(s) = value { return vec![s.clone()]; }
+    value.list().iter().map(manifest::py_str).collect()
+}
+
+pub(super) fn env_name(entry: &Json) -> String {
+    let env = entry.get("env").text().trim();
+    let db = entry.get("database").text().trim();
+    if env.is_empty() && !db.is_empty() && matches!(entry.get("service").text(),
+        "postgres" | "postgresql" | "sqlite" | "mysql" | "mariadb" | "mongodb") {
+        return format!("DB_{}_URL", db.to_uppercase().replace("-", "_"));
+    }
+    env.to_string()
+}
+
+fn scope(entry: &Json) -> Json {
+    let mut out = Json::new();
+    for (key, val) in entry.fields() {
+        if out.fields().len() == 20 { break; }
+        if !matches!(key.as_str(), "database" | "channels" | "channel" | "project" | "projects" |
+            "mailbox" | "mailboxes" | "sites" | "site" | "repos" | "repo" | "repositories" |
+            "org" | "organization" | "workspace" | "account" | "region" | "domain" | "domains" |
+            "calendars" | "folders" | "drive" | "drives" | "bucket" | "buckets" | "table" |
+            "tables" | "dataset" | "datasets" | "collections" | "read_only" | "org_read" |
+            "max_rows" | "timeout_seconds" | "read_preference" | "page") { continue; }
+        let clean = match val {
+            Json::Flag(flag) => Json::string(if *flag { "yes" } else { "no" }),
+            Json::List(values) => {
+                let mut names = Vec::new();
+                for field in values.iter().take(20) {
+                    if matches!(field, Json::Text(_) | Json::Num(_)) {
+                        names.push(Json::Text(line(&manifest::py_str(field), 100)));
+                    }
+                }
+                Json::List(names)
+            }
+            Json::Text(_) | Json::Num(_) => Json::Text(line(&manifest::py_str(val), 200)),
+            _ => continue,
+        };
+        out.set(key, clean);
+    }
+    out
+}
+
+// Validate placeholders without resolving them. No variable value is read.
+pub(super) fn mcp(block: &Json, env: &str) -> Option<Json> {
+    for (field, _) in block.fields() {
+        if !matches!(field.as_str(), "url" | "transport" | "headers") { return None; }
+    }
+    let url = block.get("url").text().trim();
+    if url.len() > 500 || url.chars().any(|c| c.is_whitespace()) || url.contains('@') ||
+        url.contains('$') || url.contains('#') || url.contains('?') || url.contains('\\') {
+        return None;
+    }
+    let secure = url.starts_with("https://");
+    if !secure && !url.starts_with("http://") { return None; }
+    let origin = url[if secure { 8 } else { 7 }..].split('/').next()?;
+    let host = origin.split(':').next()?;
+    if host.is_empty() || (!secure && host != "127.0.0.1" && host != "localhost") { return None; }
+    let mode = block.get("transport").text().trim().to_lowercase();
+    let transport = if mode.is_empty() { "http" } else { mode.as_str() };
+    if !matches!(transport, "http" | "sse") { return None; }
+    let mut clean = Json::new();
+    clean.set("url", Json::string(url));
+    clean.set("transport", Json::string(transport));
+    let mut headers = Json::new();
+    if block.get("headers").fields().len() > 10 { return None; }
+    for (name, value) in block.get("headers").fields() {
+        if name.is_empty() || name.len() > 64 || name.starts_with('-') ||
+            !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
+        if matches!(name.to_lowercase().as_str(), "host" | "content-length" |
+            "connection" | "transfer-encoding" | "proxy-authorization" | "cookie") { return None; }
+        let marker = format!("${{{}}}", env);
+        let s = value.text();
+        if env.is_empty() || s.len() > 500 || !(s == marker.as_str() || s == format!("Bearer {}", marker)) {
+            return None;
+        }
+        headers.set(name, value.clone());
+    }
+    if !headers.fields().is_empty() { clean.set("headers", headers); }
+    Some(clean)
+}
+
+fn supported(runtime: &str, mode: &str) -> bool {
+    runtime == "claude" || (mode == "http" && (runtime == "codex" || runtime == "pi"))
+}
+
+pub fn decorate(row: &mut Json, doc: &Json, grants: &Json, warnings: &mut Vec<Json>,
+    config: &Json, bot: &str) {
+    let mut targets = Vec::new();
+    for raw in list_or_text(doc.get("forward_to")) {
+        for addr in raw.replace(";", ",").split(',') {
+            let addr = line(addr, 320).trim().to_lowercase();
+            if targets.len() < 20 && !targets.contains(&addr) && addr.contains('@') && !addr.contains(' ') {
+                targets.push(addr);
+            }
+        }
+    }
+    if !targets.is_empty() || doc.get("outbound_send").flag() {
+        let mut mail = Json::new();
+        mail.set("outbound_send", Json::Flag(doc.get("outbound_send").flag()));
+        mail.set("forward_to", Json::List(targets.into_iter().map(Json::Text).collect()));
+        row.set("mail_request", mail);
+    }
+    let mut tools = Vec::new();
+    for entry in manifest::tools_of(doc).list() {
+        let service = entry.get("service").text().trim();
+        if service.is_empty() { continue; }
+        if tools.len() >= 30 { break; }
+        let env = env_name(entry);
+        let mut item = Json::new();
+        for (field, limit) in [("service", 100), ("identity", 300), ("note", 500)] {
+            item.set(field, Json::Text(line(entry.get(field).text(), limit)));
+        }
+        let mut verbs = Vec::new();
+        for value in list_or_text(entry.get("can")).iter().take(20) {
+            let cleaned = line(value, 40);
+            if !cleaned.is_empty() { verbs.push(Json::Text(cleaned)); }
+        }
+        item.set("can", Json::List(verbs));
+        item.set("scope", scope(entry));
+        item.set("env", Json::Text(line(&env, 100)));
+        let status = if entry.get("vault").text() == "hub" {
+            "hub-vault"
+        } else if env.is_empty() {
+            "not-declared"
+        } else if grants.list().iter().any(|v| v.text() == env.as_str()) {
+            item.set("held", Json::Flag(true));
+            "present"
+        } else {
+            "missing"
+        };
+        item.set("credential", Json::string(status));
+        if entry.has("mcp") {
+            if let Some(mut spec) = mcp(entry.get("mcp"), &env) {
+                if !supported(row.get("runtime").text(), spec.get("transport").text()) {
+                    warnings.push(Json::Text(format!("{}: unsupported MCP transport", service)));
+                }
+                let state = super::reach::status(config, bot, service, &spec, status == "hub-vault");
+                spec.set("status", Json::string(state));
+                item.set("mcp", spec);
+            } else {
+                item.set("problem", Json::string("The MCP block is not valid"));
+            }
+        }
+        if entry.get("identity").text().contains("{{") {
+            item.set("problem", Json::string("The identity is still the template placeholder"));
+        }
+        tools.push(item);
+    }
+    if !tools.is_empty() { row.set("tools", Json::List(tools)); }
+}
+
+fn unique(label: &str, used: &mut Vec<String>) -> String {
+    let mut base = String::new();
+    for c in label.to_lowercase().chars() {
+        base.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+    }
+    if base.is_empty() { base.push_str("mcp"); }
+    let mut name = base.clone();
+    let mut n = 1;
+    while used.contains(&name) {
+        n += 1;
+        name = format!("{}_{}", base, n);
+    }
+    used.push(name.clone());
+    name
+}
+
+fn candidate(entry: &Json, granted: bool) -> Option<Json> {
+    let env = entry.get("env").text().trim();
+    let mut block = entry.get("mcp").clone();
+    if granted {
+        block = Json::new();
+        for key in ["url", "transport", "headers"] {
+            if entry.has(key) { block.set(key, entry.get(key).clone()); }
+        }
+    }
+    let mut server = mcp(&block, env)?;
+    if !server.has("headers") { server.set("headers", Json::new()); }
+    let mut label = entry.get("service").text();
+    if label.is_empty() { label = entry.get("tool").text(); }
+    if label.is_empty() { label = entry.get("name").text(); }
+    server.set("service", Json::Text(label.trim().to_lowercase()));
+    server.set("env", Json::string(env));
+    Some(server)
+}
+
+// Route projection only. The fake provider receives a loopback label and
+// the unexpanded header placeholders. No proxy or network client runs here.
+fn local_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let port = rest.split('/').next()?;
+    if !port.bytes().all(|c| c.is_ascii_digit()) || port.parse::<u16>().ok()? < 1024 { return None; }
+    let at = url.len() - rest.len() + port.len();
+    let path = &url[at..];
+    if path.len() > 450 || path.contains("//") || path.split('/').any(|p| matches!(p, "." | "..")) ||
+        !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c)) { return None; }
+    Some((&url[..at], path))
+}
+
+fn route(hub: &str, proxy: &str, suffix: &str) -> Option<String> {
+    let (origin, base) = local_path(hub)?;
+    if !matches!(base, "" | "/") { return None; }
+    let (_, path) = local_path(proxy)?;
+    let tool = path.strip_prefix("/api/v2/tool-proxy/")?.split('/').next()?;
+    if tool.is_empty() { return None; }
+    let dest = if suffix.is_empty() { format!("{origin}{path}") }
+        else { format!("{origin}{}{suffix}", path.trim_end_matches('/')) };
+    local_path(&dest)?;
+    Some(dest)
+}
+
+fn redirect(hub: &str, source: &str, proxy: &Json) -> Option<String> {
+    let (origin, path) = local_path(source)?;
+    let (expected, base) = local_path(proxy.get("base").text())?;
+    if origin != expected { return None; }
+    let rest = path.strip_prefix(base.trim_end_matches('/'))?;
+    if !rest.is_empty() && !rest.starts_with('/') { return None; }
+    route(hub, proxy.get("url").text(), rest)
+}
+
+// Declared entries take precedence among supported, granted connections.
+// Reserve the built-in's name and deduplicate after filtering by transport.
+pub fn mcp_for_run(config: &Json, assignment: &Json) -> Json {
+    let bot = assignment.get("bot").text().trim_start_matches("bot:");
+    let runtime = assignment.get("config").get("runtime").text();
+    let root = super::files::repo(config, bot);
+    let doc = super::files::document(&root).unwrap_or(Json::Null);
+    let tools = manifest::tools_of(&doc);
+    let grants = config.get("grants").get(bot);
+    let supplied = config.get("mcp_grants").get(bot);
+    let proxies = config.get("mcp_proxies").get(bot);
+    let hub = config.get("url").text();
+    let mut names = vec!["tico".to_string()];
+    let mut seen = Vec::new();
+    let mut skipped = Vec::new();
+    let mut servers = Vec::new();
+    for granted in [false, true] {
+        let entries = if granted { supplied } else { &tools };
+        for entry in entries.list() {
+            let Some(mut server) = candidate(entry, granted) else { continue };
+            let label = server.get("service").text().to_string();
+            let env = server.get("env").text().to_string();
+            let url = server.get("url").text();
+            let remote = granted && entry.get("proxied").flag();
+            let upstream = entry.get("upstream").text();
+            let source = if remote && !upstream.is_empty() { upstream } else { url };
+            let key = (source.to_string(), env.clone());
+            if seen.contains(&key) { continue; }
+            let needs = !server.get("headers").fields().is_empty();
+            let managed = entry.get("vault").text() == "hub" || !env.is_empty() && (
+                supplied.list().iter().any(|v| v.get("proxied").flag() && v.get("env").text() == env) ||
+                proxies.list().iter().any(|v| v.get("env").text() == env));
+            if !supported(runtime, server.get("transport").text()) {
+                skipped.push((key, format!("{}: unsupported MCP transport", label)));
+                continue;
+            }
+            if (remote || (!granted && (needs || managed))) &&
+                (env.is_empty() || !grants.list().iter().any(|g| g.text() == env)) {
+                skipped.push((key, format!("{}: MCP variable {} is not granted", label, env)));
+                continue;
+            }
+            if remote || (!granted && managed) {
+                let dest = if remote {
+                    local_path(source).and_then(|_| route(hub, url, ""))
+                } else {
+                    proxies.list().iter().filter(|p| p.get("env").text() == env)
+                        .find_map(|p| redirect(hub, source, p))
+                };
+                let Some(url) = dest else {
+                    skipped.push((key, format!("{}: no matching loopback MCP proxy", label)));
+                    continue;
+                };
+                server.set("url", Json::Text(url));
+            }
+            seen.push(key);
+            let name = unique(&label, &mut names);
+            server.set("name", Json::Text(name));
+            servers.push(server);
+        }
+    }
+    let mut problems = Vec::new();
+    for (key, message) in skipped {
+        if !seen.contains(&key) {
+            seen.push(key);
+            problems.push(Json::Text(message));
+        }
+    }
+    let mut result = Json::new();
+    result.set("servers", Json::List(servers));
+    result.set("problems", Json::List(problems));
+    result
+}

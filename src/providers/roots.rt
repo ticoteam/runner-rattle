@@ -1,0 +1,138 @@
+//! One synthetic Codex worker can serve consecutive assignments. Refresh
+//! its skill roots before submitting another prompt on the loaded thread.
+use super::{Host, Json, codex, failure, finish, obj, s};
+
+#[derive(Default)]
+pub(super) struct Roots {
+    loaded: String,
+    changed: bool,
+    since: Option<u64>,
+}
+
+impl Roots {
+    pub(super) fn pending(&self) -> bool { self.since.is_some() }
+}
+
+impl Host {
+    // Called only by the worker that has acquired the retained host.
+    // The path comes from the verified bundle staging operation.
+    pub(crate) fn next_skills(&mut self, path: &str) {
+        if self.provider != "codex" { return; }
+        self.roots.changed = self.roots.loaded.as_str() != path;
+        self.config.set("skills_dir", s(path));
+    }
+}
+
+pub(super) fn send(h: &mut Host, out: &mut Vec<Json>) {
+    let dir = h.config.get("skills_dir").text();
+    let mut roots = Vec::new();
+    if !dir.is_empty() { roots.push(s(&format!("{dir}/.claude/skills"))); }
+    h.call(out, "skills/extraRoots/set", obj(vec![("extraRoots", Json::List(roots))]));
+}
+
+pub(super) fn refresh(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    if !h.roots.changed { return false; }
+    h.roots.changed = false;
+    h.roots.since = Some(h.elapsed_ms);
+    send(h, out);
+    true
+}
+
+fn stop(h: &mut Host, out: &mut Vec<Json>) {
+    h.roots.since = None;
+    h.waiting.clear();
+    h.stop(out, true);
+    finish(h, out, failure("Could not confirm removal of the earlier turn's skills"));
+}
+
+pub(super) fn settle(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    if h.roots.since.is_some_and(|at| at != 0 && h.elapsed_ms.saturating_sub(at) >= 60_000) {
+        stop(h, out);
+        return;
+    }
+    let warm = h.roots.since.take().is_some();
+    let accepted = matches!(frame.get("error"), Json::Null) && matches!(frame.get("result"), Json::Object(_));
+    if warm && !accepted && !matches!(frame.get("error"), Json::Object(_)) {
+        stop(h, out);
+        return;
+    }
+    if accepted { h.roots.loaded = h.config.get("skills_dir").text().to_string(); }
+    if !warm { codex::select_thread(h, out); return; }
+    if !accepted && !h.roots.loaded.is_empty() {
+        // Older servers can decline the optional update. If this worker
+        // still knows earlier roots, first require a successful removal.
+        if h.config.get("skills_dir").text().is_empty() { stop(h, out); return; }
+        h.config.remove("skills_dir");
+        h.roots.since = Some(h.elapsed_ms);
+        send(h, out);
+        return;
+    }
+    h.waiting.clear();
+    codex::prompt(h, out);
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    let Some(since) = h.roots.since else { return false };
+    if since == 0 { h.roots.since = Some(h.elapsed_ms); }
+    else if h.elapsed_ms.saturating_sub(since) >= 60_000 { stop(h, out); }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker() -> Host {
+        let mut h = Host::new();
+        h.provider = "codex".to_string();
+        h.running = true;
+        h.active = true;
+        h.config = Json::new();
+        h.roots.loaded = "old".to_string();
+        h.next_skills("new");
+        h.elapsed_ms = 50;
+        assert!(refresh(&mut h, &mut Vec::new()));
+        h
+    }
+
+    #[test]
+    fn malformed_or_delayed_replies_never_authorize_prompts() {
+        for late in [false, true] {
+            let mut h = worker();
+            let mut ack = Json::new();
+            ack.set("id", Json::uint(h.rpc));
+            if late {
+                ack.set("result", Json::new());
+                h.elapsed_ms = 60050;
+            }
+            let mut actions = Vec::new();
+            codex::receive(&mut h, &mut actions, &ack);
+            assert!(!h.active && h.closing);
+            assert!(!actions.iter().any(|row| row.get("op").text() == "out"));
+        }
+    }
+
+    #[test]
+    fn no_prompt_when_cancelled_or_late() {
+        for cancel in [false, true] {
+            let mut h = worker();
+            let mut actions = Vec::new();
+            if cancel {
+                h.interrupted = true;
+                codex::control(&mut h, &mut actions, &Json::Null);
+            } else {
+                h.elapsed_ms = 60049;
+                codex::tick(&mut h, &mut actions);
+                assert!(actions.is_empty());
+                h.elapsed_ms = 60050;
+                codex::tick(&mut h, &mut actions);
+            }
+            assert!(!h.active && h.closing);
+            let mut ack = Json::new();
+            ack.set("id", Json::uint(h.rpc));
+            ack.set("result", Json::new());
+            codex::receive(&mut h, &mut actions, &ack);
+            assert!(!actions.iter().any(|row| row.get("op").text() == "out"));
+        }
+    }
+}

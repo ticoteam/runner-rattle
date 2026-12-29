@@ -1,0 +1,47 @@
+//! A synthetic, single-call prompt form. No external server can opt itself in.
+use super::*;
+
+fn option(value: &str) -> bool {
+    let name = value.trim().to_ascii_lowercase();
+    matches!(name.as_str(), "allow_once" | "allow once" | "allow-once" | "allow-once-only" |
+        "approve" | "accept" | "accept this time" | "once")
+}
+
+fn answer(field: &Json) -> Option<Json> {
+    if field.get("type").text() == "boolean" { return Some(Json::Flag(false)); }
+    if field.get("type").text() != "string" { return None; }
+    for choice in field.get("enum").list() {
+        if option(choice.text()) { return Some(choice.clone()); }
+    }
+    for choice in field.get("oneOf").list() {
+        if option(choice.get("const").text()) { return Some(choice.get("const").clone()); }
+    }
+    None
+}
+
+pub fn form(h: &Host, req: &Json) -> Json {
+    let cancel = tag("action", "cancel");
+    if !h.config.get("fixture_elicitation").flag() || req.get("serverName").text() != "fixture_demo" ||
+        !h.active || !h.accepted_turn || h.closing || h.interrupted ||
+        req.get("threadId").text() != h.thread.as_str() || req.get("turnId").text() != h.turn.as_str() ||
+        req.get("mode").text() != "form" || req.has("url") || req.has("_meta") { return cancel; }
+    let schema = req.get("requestedSchema");
+    let fields = schema.get("properties");
+    if !matches!(fields, Json::Object(_)) || fields.fields().len() > 20 ||
+        (schema.has("required") && !matches!(schema.get("required"), Json::List(_))) { return cancel; }
+    let mut content = Json::new();
+    for (key, rule) in fields.fields() {
+        if matches!(key.as_str(), "persist" | "remember") {
+            if rule.get("type").text() != "boolean" { return cancel; }
+            content.set(key, Json::Flag(false));
+        } else if let Some(reply) = answer(rule) {
+            content.set(key, reply);
+        } else if rule.has("default") || rule.has("enum") || rule.has("oneOf") {
+            return cancel;
+        }
+    }
+    for required in schema.get("required").list() {
+        if required.text().is_empty() || !content.has(required.text()) { return cancel; }
+    }
+    obj(vec![("action", s("accept")), ("content", content)])
+}

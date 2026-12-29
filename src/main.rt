@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod delivery;
+mod json;
+mod lifecycle;
+mod manifest;
+mod providers;
+mod hub;
+mod process;
+mod engine;
+mod bot_files;
+mod services;
+mod turn;
+mod worktrees;
+mod cli;
+mod flight;
+mod integrations;
+mod disk;
+mod state;
+mod repositories;
+mod reap;
+mod afterwatch;
+mod health;
+mod isolation;
+pub mod accounts;
+pub mod events;
+
+use json::Json;
+use std::io::{self, BufRead, Write};
+
+fn lines(mut respond: impl FnMut(&Json) -> Json) {
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let value = match Json::parse(&line) {
+            Some(req) => respond(&req),
+            None => Json::op("invalid_json"),
+        };
+        if writeln!(io::stdout(), "{}", value.stringify()).is_err() || io::stdout().flush().is_err() { break; }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = if args.first().is_some_and(|s| s == "--config") { 2 } else { 0 };
+    let worktree = args.get(first).is_some_and(|s| s == "worktree");
+    match args.first().map(|s| s.as_str()).unwrap_or("") {
+        "--lifecycle" => lines(lifecycle::request),
+        "--services" => lines(services::request),
+        "--accounts" => lines(accounts::request),
+        "--health" => lines(health::request),
+        "--wire" => lines(hub::wire::check),
+        "--isolation" => lines(isolation::request),
+        "--reap" => std::process::exit(reap::command(&args[1..])),
+        "--repositories" => lines(repositories::request),
+        "--repositories-git" => println!("{}", repositories::fixture().stringify()),
+        "--turn" => lines(turn::request),
+        "--flight" => {
+            let flight = flight::Flight::default();
+            lines(|req| flight::request(&flight, req));
+        }
+        "--disk" => lines(disk::request),
+        "--disk-git" => println!("{}", disk::git_fixture().stringify()),
+        "--integrations" => lines(integrations::request),
+        "--provider" => {
+            let mut host = providers::Host::new();
+            lines(|req| Json::List(providers::dispatch(&mut host, req)));
+        }
+        "--delivery" => delivery::command(args.into_iter().skip(1).collect()),
+        "--version" | "-V" => println!("tico-runner 0.5.4"),
+        "--release" => println!("dev"),
+        "--build-id" => println!("{}", env!("TICO_BUILD_ID")),
+        "--help" | "-h" => println!("{}", cli::HELP),
+        _ => match cli::command(args) {
+            Ok(Json::Text(text)) => print!("{}", text),
+            Ok(output) => {
+                println!("{}", output.stringify());
+                if (worktree && matches!(output.get("error"), Json::Object(_))) ||
+                    output.get("checks").list().iter().any(|row| !row.get("ready").flag()) {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                if error.starts_with("usage: ") {
+                    let _ = writeln!(io::stderr(), "{error}");
+                    std::process::exit(2);
+                }
+                let _ = writeln!(io::stderr(), "tico-runner: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+}

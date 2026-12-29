@@ -1,0 +1,129 @@
+//! The fixture gets an opaque name and a transport only. No addresses,
+//! headers or credentials are ever supplied to a probe child.
+use crate::json::Json;
+use super::{files, signal, spawn};
+
+struct Probe {
+    identity: String,
+    fixture: String,
+    transport: String,
+    vault: bool,
+    child: String,
+    status: &'static str,
+    reply: Option<u64>,
+    due: u64,
+    stopping: bool,
+    wanted: bool,
+}
+
+#[derive(Default)]
+pub struct Reach {
+    probes: Vec<Probe>,
+    serial: u64,
+    pub changed: bool,
+}
+
+fn identity(bot: &str, service: &str, server: &Json) -> String {
+    Json::List(vec![Json::string(bot), Json::string(service), server.get("url").clone(),
+        server.get("transport").clone()]).stringify()
+}
+
+pub fn status(config: &Json, bot: &str, service: &str, server: &Json, vault: bool) -> &'static str {
+    if !server.get("headers").fields().is_empty() && !vault { return "unchecked"; }
+    match config.get("mcp_reports").get(&identity(bot, service, server)).text() {
+        "reachable" => "reachable",
+        "unreachable" => "unreachable",
+        "auth_failed" => "auth_failed",
+        _ => "unchecked",
+    }
+}
+
+impl Reach {
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json) {
+        config.remove("mcp_reports");
+        let fixtures = config.get("synthetic_integrations").get("mcp_probes");
+        if fixtures.fields().is_empty() { return; }
+        for probe in &mut self.probes { probe.wanted = false; }
+        let mut reports = Json::new();
+        for row in assignments.list() {
+            let bot = row.get("bot").text();
+            if row.get("state").text() == "archived" ||
+                row.get("runner_id").text() != config.get("runner_id").text() { continue; }
+            let Some(doc) = files::document(&files::repo(config, bot)) else { continue };
+            for entry in crate::manifest::tools_of(&doc).list().iter().take(30) {
+                let service = entry.get("service").text().trim();
+                let fixture = fixtures.get(service).text();
+                if !crate::engine::safe(fixture) || fixture.len() > 64 { continue; }
+                let Some(server) = super::access::mcp(entry.get("mcp"), &super::access::env_name(entry))
+                    else { continue };
+                let needs = !server.get("headers").fields().is_empty();
+                if needs && entry.get("vault").text() != "hub" { continue; }
+                let key = identity(bot, service, &server);
+                if let Some(p) = self.probes.iter_mut().find(|p| p.identity == key &&
+                    p.fixture == fixture && p.vault == needs) {
+                    p.wanted = true;
+                    reports.set(&key, Json::string(p.status));
+                } else if self.probes.len() < 256 {
+                    self.probes.push(Probe { identity: key, fixture: fixture.to_string(),
+                        transport: server.get("transport").text().to_string(), vault: needs,
+                        child: String::new(), status: "unchecked", reply: None, due: 0,
+                        stopping: false, wanted: true });
+                }
+            }
+        }
+        self.probes.retain(|p| p.wanted || !p.child.is_empty());
+        config.set("mcp_reports", reports);
+    }
+
+    pub fn tick(&mut self, closing: bool, now: u64, actions: &mut Vec<Json>) {
+        let mut active = self.probes.iter().filter(|p| !p.child.is_empty()).count();
+        for p in &mut self.probes {
+            if !p.child.is_empty() {
+                if !p.stopping && (now >= p.due || !p.wanted) {
+                    p.stopping = true;
+                    actions.push(signal(&p.child, "KILL"));
+                }
+            } else if p.wanted && !closing && now >= p.due && active < 4 {
+                self.serial += 1;
+                active += 1;
+                p.child = format!("svc-mcp-{}", self.serial);
+                p.stopping = false;
+                p.reply = None;
+                p.due = now.saturating_add(4000);
+                actions.push(spawn(&p.child, "mcp", ".", vec![Json::string(&p.fixture),
+                    Json::string(&p.transport)]));
+            }
+        }
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        let Some(p) = self.probes.iter_mut().find(|p| p.child == event.get("id").text()) else { return };
+        if event.get("op").text() == "in" {
+            let line = Json::parse(event.get("line").text()).unwrap_or(Json::Null);
+            p.reply = Some(if p.reply.is_none() && line.get("synthetic").flag() {
+                line.get("status").number()
+            } else { 0 });
+        } else if event.get("op").text() == "exit" {
+            let code = if p.stopping || event.get("code").stringify() != "0" { 0 } else {
+                p.reply.unwrap_or(0)
+            };
+            let verdict = match code {
+                401 | 403 if p.vault => "reachable",
+                401 | 403 => "auth_failed",
+                404 | 410 => "unreachable",
+                100..=499 => "reachable",
+                _ => "unreachable",
+            };
+            self.changed |= p.status != verdict;
+            p.status = verdict;
+            p.child.clear();
+            p.due = now.saturating_add(300_000);
+        }
+    }
+
+    pub fn shutdown(&self, actions: &mut Vec<Json>) {
+        for p in &self.probes {
+            if !p.child.is_empty() { actions.push(signal(&p.child, "KILL")); }
+        }
+    }
+}

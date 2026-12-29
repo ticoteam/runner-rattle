@@ -1,0 +1,50 @@
+name: Dialect diagnostics (no proof)
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['src/**', 'tests/**', 'ci/**', 'supervisor.py', 'child_reaper.c', 'sqlite_bridge.py', '.github/workflows/diagnostics.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [core, admission, storage, services, wire]
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - name: Exercise common syntax and synthetic tests
+        env:
+          DIALECT_LANE: ${{ matrix.lane }}
+          PACE_CONTROL: ${{ contains(github.event.head_commit.message, '[pace-check]') }}
+        run: bash ci/dialect.sh
+      - name: Verify phase accounting and expected failure capture
+        if: always()
+        env:
+          DIALECT_LANE: ${{ matrix.lane }}
+        run: python3 ci/check_resources.py
+      - name: Reject skipped, incomplete, failed or duplicate study rounds
+        if: always() && matrix.lane == 'core'
+        run: python3 ci/check_report.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resources-diagnostics-${{ matrix.lane }}
+          path: measurements/
+          if-no-files-found: warn

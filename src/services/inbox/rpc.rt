@@ -1,0 +1,161 @@
+//! One generated rewrite workspace and at most one outstanding RPC.
+//! The fake login step exchanges a constant label only.
+use super::Json;
+mod acp;
+mod codex;
+
+fn object(entries: Vec<(&str, Json)>) -> Json {
+    let mut row = Json::new();
+    for (key, value) in entries { row.set(key, value); }
+    row
+}
+
+fn packet(method: &str, params: Json) -> Json {
+    object(vec![("jsonrpc", Json::string("2.0")), ("method", Json::string(method)), ("params", params)])
+}
+
+fn append(to: &mut String, piece: &str) -> Result<(), ()> {
+    if piece.len() + to.len() > 262_144 { return Err(()); }
+    to.push_str(piece);
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Step {
+    Init, Login, Start, Select, Effort, Prompt, Wait,
+}
+
+pub(super) struct Session {
+    acp: bool,
+    job: Json,
+    cwd: String,
+    broken: Json,
+    id: u64,
+    step: Step,
+    pub(super) pending: Vec<Json>,
+    bytes: usize,
+    lines: usize,
+    skipped: usize,
+    session: String,
+    selected: String,
+    effort: String,
+    turn: String,
+    completed: bool,
+    message: String,
+    text: String,
+    alternate: String,
+}
+
+impl Session {
+    pub(super) fn new(job: Json, cwd: &str, config: &Json) -> Self {
+        let runtime = job.get("runtime").text();
+        let acp = runtime == "antigravity";
+        let broken = config.get("harness_versions").get(runtime).get("broken").clone();
+        let mut me = Self {
+            acp, job, cwd: cwd.to_string(), broken, id: 0, step: Step::Init,
+            pending: Vec::new(), bytes: 0, lines: 0, skipped: 0, session: String::new(),
+            selected: String::new(), effort: String::new(), turn: String::new(), completed: false,
+            message: String::new(), text: String::new(), alternate: String::new(),
+        };
+        let mut init = object(vec![("clientInfo", object(vec![
+            ("name", Json::string("tico-rewrite")), ("version", Json::string("0.0.0")),
+        ]))]);
+        if acp {
+            init.set("protocolVersion", Json::uint(1));
+            init.set("clientCapabilities", Json::new());
+        } else {
+            init.set("capabilities", object(vec![("experimentalApi", Json::Flag(true))]));
+        }
+        me.request(Step::Init, "initialize", init);
+        me
+    }
+
+    fn request(&mut self, step: Step, method: &str, params: Json) {
+        self.id += 1;
+        self.step = step;
+        let mut row = packet(method, params);
+        row.set("id", Json::uint(self.id));
+        self.pending.push(row);
+    }
+
+    fn refuse(&mut self, id: &Json, method: &str) {
+        self.pending.clear();
+        let mut row = object(vec![("jsonrpc", Json::string("2.0")), ("id", id.clone())]);
+        if self.acp && method == "session/request_permission" {
+            let answer = object(vec![("outcome", Json::string("cancelled"))]);
+            row.set("result", object(vec![("outcome", answer)]));
+        } else if !self.acp && matches!(method,
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval") {
+            row.set("result", object(vec![("decision", Json::string("decline"))]));
+        } else {
+            row.set("error", object(vec![("code", Json::Num("-32601".to_string())),
+                ("message", Json::string("Tools unavailable"))]));
+        }
+        self.pending.push(row);
+    }
+
+    pub(super) fn receive(&mut self, line: &str) -> Result<Option<String>, ()> {
+        let len = line.len() + 1;
+        self.bytes += len;
+        if len > 262_144 || self.bytes > 2_097_152 { return Err(()); }
+        if line.trim().is_empty() { return Ok(None); }
+        self.lines += 1;
+        if self.lines > 4096 { return Err(()); }
+        let Some(msg) = Json::parse(line) else {
+            self.skipped += 1;
+            if !self.acp || self.skipped > 100 ||
+                line.starts_with("Open the following link to authenticate the ACP server:") { return Err(()); }
+            return Ok(None);
+        };
+        if msg.has("jsonrpc") && msg.get("jsonrpc").text() != "2.0" { return Err(()); }
+        let method = msg.get("method").text();
+        let id = msg.get("id");
+        if !matches!(id, Json::Null) && !method.is_empty() {
+            if matches!(id, Json::Num(_) | Json::Text(_)) && id.stringify().len() <= 128 {
+                self.refuse(id, method);
+            }
+            if self.acp { self.cancel(); }
+            return Err(());
+        }
+        if !method.is_empty() {
+            if self.acp {
+                if method == "session/update" && self.update(msg.get("params")).is_err() {
+                    self.cancel();
+                    return Err(());
+                }
+            } else {
+                self.notify(method, msg.get("params"))?;
+            }
+        } else {
+            if !self.pending.is_empty() || id.number() != self.id ||
+                !matches!(msg.get("error"), Json::Null) || !matches!(msg.get("result"), Json::Object(_)) {
+                return Err(());
+            }
+            if self.acp { self.acp_reply(msg.get("result"))?; }
+            else { self.codex_reply(msg.get("result"))?; }
+        }
+        if self.completed && self.step == Step::Wait {
+            let body = if !self.acp && self.text.trim().is_empty() { &self.alternate } else { &self.text };
+            if body.trim().is_empty() || body.len() > 4096 { return Err(()); }
+            return Ok(Some(body.clone()));
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn protocol_limits() {
+    let mut job = Json::new();
+    job.set("runtime", Json::string("antigravity"));
+    let mut s = Session::new(job.clone(), "work", &Json::Null);
+    for _ in 0..100 { assert!(s.receive("startup").is_ok()); }
+    assert!(s.receive("extra").is_err());
+    let mut s = Session::new(job.clone(), "work", &Json::Null);
+    for _ in 0..4096 { assert!(s.receive(r#"{"method":"noop"}"#).is_ok()); }
+    assert!(s.receive(r#"{"method":"noop"}"#).is_err());
+    let mut s = Session::new(job.clone(), "work", &Json::Null);
+    let line = " ".repeat(262_143);
+    for _ in 0..8 { assert!(s.receive(&line).is_ok()); }
+    assert!(s.receive("").is_err());
+    assert!(Session::new(job, "work", &Json::Null).receive(&" ".repeat(262_144)).is_err());
+}

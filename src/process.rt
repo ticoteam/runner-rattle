@@ -1,0 +1,48 @@
+//! Synchronous process commands. Only the runner loop consumes these replies.
+use crate::json::Json;
+use std::io::{self, Write};
+
+pub fn exchange(request: &Json) -> Result<Json, String> {
+    if request.get("op").text() != "git" { return transact(request); }
+    let start = std::time::Instant::now();
+    let result = transact(request);
+    let ms = start.elapsed().as_millis() as u64;
+    if ms >= 2000 || result.is_err() {
+        crate::flight::git_call(request.get("args").list(), ms, result.is_ok());
+    }
+    result
+}
+
+fn transact(request: &Json) -> Result<Json, String> {
+    let mut frame = String::from("@");
+    request.encode_into(&mut frame);
+    frame.push('\n');
+    let mut stream = io::stdout();
+    stream.write_all(frame.as_bytes()).and_then(|_| stream.flush())
+        .map_err(|_| "cannot contact supervisor".to_string())?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|_| "supervisor read failed".to_string())?;
+    let response = Json::parse(&line).ok_or("invalid supervisor response".to_string())?;
+    if response.has("error") {
+        return Err(response.get("error").text().to_string());
+    }
+    Ok(response)
+}
+
+pub fn git(cwd: &str, args: Vec<String>) -> Result<String, String> {
+    let mut cmd = Json::op("git");
+    cmd.set("cwd", Json::string(cwd));
+    cmd.set("args", Json::List(args.into_iter().map(Json::Text).collect()));
+    Ok(exchange(&cmd)?.get("text").text().to_string())
+}
+
+pub fn poll(ms: u64) -> Result<Json, String> {
+    poll_streams(ms, false)
+}
+
+pub(crate) fn poll_streams(ms: u64, coalesce: bool) -> Result<Json, String> {
+    let mut cmd = Json::op("poll");
+    cmd.set("ms", Json::uint(ms));
+    if coalesce { cmd.set("coalesce", Json::Flag(true)); }
+    exchange(&cmd)
+}

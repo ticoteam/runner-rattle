@@ -1,0 +1,91 @@
+name: Compiler stage
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      previous:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  RATTLE: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+jobs:
+  build:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: ${{ env.RATTLE }}
+          path: toolchain
+          persist-credentials: false
+      - name: Read exact stage cache
+        id: cached
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-${{ env.RATTLE }}-${{ inputs.stage }}
+          lookup-only: true
+      - name: Restore previous stage
+        if: steps.cached.outputs.cache-hit != 'true' && inputs.previous != 'empty'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-${{ env.RATTLE }}-${{ inputs.previous }}
+          fail-on-cache-miss: true
+      - name: Resume interrupted AnTT evaluation
+        if: steps.cached.outputs.cache-hit != 'true' && inputs.stage == 'reference'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: partial-v1-${{ env.RATTLE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: partial-v1-${{ env.RATTLE }}-
+      - name: Run bootstrap stage
+        if: steps.cached.outputs.cache-hit != 'true'
+        id: bootstrap
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+          uname -sm
+          nproc
+          grep MemTotal /proc/meminfo
+          grep -qw avx2 /proc/cpuinfo
+          df -h --output=avail /
+          sudo fallocate -l 24G /swap-rattle
+          sudo chmod 600 /swap-rattle
+          sudo mkswap /swap-rattle
+          sudo swapon /swap-rattle
+          status=0
+          /usr/bin/time -f 'elapsed=%e user=%U sys=%S peak_kib=%M' timeout -k 1m 315m bash ci/bootstrap.sh "$STAGE" 2>&1 |
+            sed -u "s|$GITHUB_WORKSPACE|WORK|g;s|$HOME|HOME|g" || status=$?
+          if [[ $status == 124 && $STAGE == reference ]]; then
+            echo partial=true >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+      - name: Save interrupted reference build
+        if: steps.bootstrap.outputs.partial == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: partial-v1-${{ env.RATTLE }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Require a completed stage
+        if: steps.bootstrap.outputs.partial == 'true'
+        run: |
+          echo "::error::Reference stage checkpointed at the hosted job limit. Re-run failed jobs to resume."
+          exit 1
+      - name: Save completed stage
+        if: steps.cached.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-${{ env.RATTLE }}-${{ inputs.stage }}

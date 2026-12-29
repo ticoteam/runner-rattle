@@ -1,0 +1,114 @@
+//! Single-writer Linux fixture under a private temporary root. No chown,
+//! user changes, arbitrary checkout names, or cleanup of external paths.
+use super::Json;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+const ROOT: &str = "isolation-fixture";
+
+struct Walk {
+    owner: u32,
+    device: u64,
+    left: u64,
+    changed: u64,
+    skipped: u64,
+}
+
+impl Walk {
+    fn new() -> Result<Walk, ()> {
+        let path = std::env::current_dir().map_err(|_| ())?;
+        if path.parent() != Some(Path::new("/tmp")) ||
+            !path.to_string_lossy().starts_with("/tmp/runner-rattle-") ||
+            std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" { return Err(()); }
+        let outer = fs::symlink_metadata(".").map_err(|_| ())?;
+        let root = fs::symlink_metadata(ROOT).map_err(|_| ())?;
+        if !root.is_dir() || root.dev() != outer.dev() || outer.uid() != root.uid() ||
+            root.mode() & 0o077 != 0 || outer.mode() & 0o077 != 0 { return Err(()); }
+        Ok(Walk { owner: root.uid(), device: root.dev(), left: 50_000, changed: 0, skipped: 0 })
+    }
+
+    fn visit(&mut self, path: &Path, depth: u64, cleanup: bool, keep: bool) -> Result<(), ()> {
+        if self.left == 0 || depth > 48 { return Err(()); }
+        self.left -= 1;
+        let before = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(()),
+        };
+        let dir = before.is_dir();
+        if before.dev() != self.device || before.uid() != self.owner ||
+            (!dir && (!before.is_file() || before.nlink() != 1)) ||
+            before.mode() & 0o7000 != 0 || before.mode() & 0o400 == 0 {
+            if cleanup { return Err(()); }
+            self.skipped += 1;
+            return Ok(());
+        }
+        // Linux O_NOFOLLOW | O_NONBLOCK. Refuse a changed leaf before and
+        // after traversal. set_permissions affects only the opened inode.
+        let file = match OpenOptions::new().read(true).custom_flags(0x20800).open(path) {
+            Ok(file) => file,
+            Err(e) if !cleanup && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                self.skipped += 1;
+                return Ok(());
+            }
+            Err(_) => return Err(()),
+        };
+        let info = file.metadata().map_err(|_| ())?;
+        if info.ino() != before.ino() || info.dev() != self.device ||
+            info.mode() != before.mode() || info.uid() != self.owner || (!dir && info.nlink() != 1) {
+            return Err(());
+        }
+        if !cleanup {
+            let mode = info.mode() & 0o777;
+            let wanted = mode | if mode & 0o111 != 0 { 0o070 } else { 0o060 };
+            if mode != wanted {
+                file.set_permissions(Permissions::from_mode(wanted)).map_err(|_| ())?;
+                self.changed += 1;
+            }
+        }
+        if dir {
+            for child in fs::read_dir(path).map_err(|_| ())? {
+                self.visit(&child.map_err(|_| ())?.path(), depth + 1, cleanup, false)?;
+            }
+        }
+        let after = fs::symlink_metadata(path).map_err(|_| ())?;
+        if after.ino() != info.ino() || after.dev() != info.dev() { return Err(()); }
+        if cleanup && !keep {
+            if dir { fs::remove_dir(path).map_err(|_| ())?; }
+            else { fs::remove_file(path).map_err(|_| ())?; }
+            self.changed += 1;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, input: &Json) -> Result<Json, ()> {
+        let mut roots: Vec<String> = Vec::new();
+        if input.get("op").text() == "share" {
+            for value in input.get("roots").list() {
+                let name = value.text();
+                if !matches!(name, "checkout" | "checkout/." | "execution" | "execution/.") { return Err(()); }
+                if !roots.iter().any(|n| n == name) { roots.push(name.to_string()); }
+            }
+            for name in &roots {
+                let path = Path::new(ROOT).join(name.trim_end_matches("/."));
+                self.visit(&path, 0, false, false)?;
+            }
+        } else {
+            let startup = input.get("startup").flag();
+            if startup || (matches!(input.get("uid"), Json::Num(_)) && input.get("uid").number() == self.owner as u64) {
+                self.visit(&Path::new(ROOT).join("relationship-runs"), 0, true, !startup)?;
+            }
+        }
+        let mut result = Json::new();
+        result.set("roots", Json::List(roots.into_iter().map(Json::Text).collect()));
+        result.set("changed", Json::uint(self.changed));
+        result.set("skipped", Json::uint(self.skipped));
+        Ok(result)
+    }
+}
+
+pub fn request(input: &Json) -> Json {
+    Walk::new().and_then(|mut walk| walk.run(input)).unwrap_or_else(|_| Json::op("refused"))
+}

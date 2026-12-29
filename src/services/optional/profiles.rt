@@ -1,0 +1,97 @@
+// Scheduled synthetic browser process ownership. The existing tool fixture
+// carries only launch metadata. Page contents remain in the Rattle model.
+use super::{integrations::Browser, signal, spawn, Json};
+
+struct Child {
+    profile: String,
+    id: String,
+    ready: bool,
+    stopping: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Profiles {
+    serial: u64,
+    children: Vec<Child>,
+}
+
+fn lost() -> Json {
+    let mut reply = Json::new();
+    reply.set("ok", Json::Flag(false));
+    reply.set("code", Json::string("session_lost"));
+    reply
+}
+
+impl Profiles {
+    pub(super) fn active(&self) -> u64 {
+        self.children.iter().filter(|child| child.ready && !child.stopping).count() as u64
+    }
+
+    pub(super) fn event(&mut self, event: &Json, browser: &mut Browser) {
+        let key = event.get("id").text();
+        let Some(index) = self.children.iter().position(|child| child.id == key) else { return };
+        match event.get("op").text() {
+            "in" if event.get("line").text() == "ready" => self.children[index].ready = true,
+            "exit" => {
+                let child = self.children.remove(index);
+                browser.forget(&child.profile);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn retire(&mut self, browser: &Browser, actions: &mut Vec<Json>) {
+        for child in &mut self.children {
+            if !child.stopping && !browser.contains(&child.profile) {
+                actions.push(signal(&child.id, "KILL"));
+                child.stopping = true;
+            }
+        }
+    }
+
+    pub(super) fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        for child in self.children.drain(..) { actions.push(signal(&child.id, "KILL")); }
+    }
+
+    pub(super) fn apply(&mut self, browser: &mut Browser, cmd: &Json,
+            waiting: &mut Option<(String, Json)>, pages: &[Json], now: u64,
+            actions: &mut Vec<Json>) -> Option<Json> {
+        let profile = cmd.get("profile").text();
+        let verb = cmd.get("verb").text();
+        if let Some((id, reply)) = waiting.as_ref() {
+            let child = self.children.iter().find(|c| &c.id == id);
+            // A close report is a receipt for the entire supervised tree.
+            // A pending open must never replay navigation or reset downloads.
+            if verb == "close" { return child.is_none().then(|| reply.clone()); }
+            return match child {
+                Some(c) if c.ready && !c.stopping => Some(reply.clone()),
+                Some(_) => None,
+                None => Some(lost()),
+            };
+        }
+        if let Some(child) = self.children.iter().find(|c| c.profile == profile) {
+            if child.stopping { return None; }
+            if verb == "close" {
+                let reply = browser.apply(cmd, pages, now);
+                if !reply.get("ok").flag() { return Some(reply); }
+                *waiting = Some((child.id.clone(), reply));
+                self.retire(browser, actions);
+                return None;
+            }
+            return Some(browser.apply(cmd, pages, now));
+        }
+        // Limit outstanding launches, including children awaiting a reap.
+        if verb == "open" && self.children.len() >= 9 { return None; }
+        let reply = browser.apply(cmd, pages, now);
+        if verb != "open" || !reply.get("ok").flag() { return Some(reply); }
+        self.retire(browser, actions);
+        self.serial += 1;
+        let id = format!("svc-optional-page-{}", self.serial);
+        let mut args = vec![Json::string("browser"), Json::string(profile)];
+        args.extend(reply.get("launch").get("args").list().iter().cloned());
+        actions.push(spawn(&id, "tool", ".", args));
+        self.children.push(Child { profile: profile.to_string(), id: id.clone(), ready: false, stopping: false });
+        *waiting = Some((id, reply));
+        None
+    }
+}

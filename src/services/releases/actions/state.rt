@@ -1,0 +1,111 @@
+//! Persist only bounded numeric version labels and synthetic timing data.
+use super::{Change, Json, Row, defaults, release};
+use crate::bot_files::regular;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+pub(super) struct Store {
+    base: u64,
+    file: String,
+    receipts: super::receipts::Receipts,
+    pub dirty: bool,
+    pub blocked: bool,
+}
+
+fn version(value: &str) -> bool {
+    value.is_empty() || (value.len() <= 60 && release(value).is_some())
+}
+
+fn record(row: &Row) -> Option<Json> {
+    if !version(&row.baseline) || !version(&row.version) || !version(&row.pin) { return None; }
+    let mut out = Json::new();
+    out.set("baseline", Json::string(&row.baseline));
+    out.set("version", Json::string(&row.version));
+    out.set("pin", Json::string(if row.pinned { &row.pin } else { "" }));
+    out.set("managed", Json::Flag(row.managed));
+    out.set("warm", row.warm.map(Json::uint).unwrap_or(Json::Null));
+    out.set("busy", Json::Flag(row.busy));
+    out.set("failures", Json::uint(row.failures));
+    out.set("retry", Json::uint(row.retry));
+    row.checks.save(&mut out);
+    if let Some(job) = &row.staged {
+        if job.owner.is_empty() && version(&job.target) {
+            out.set("target", Json::string(&job.target));
+            out.set("since", Json::uint(job.since));
+        }
+    }
+    Some(out)
+}
+
+fn restore(rows: &mut [Row], config: &Json, data: &str, now: u64) -> Option<()> {
+    let Json::Object(items) = Json::parse(data)? else { return None };
+    if items.len() > 4 { return None; }
+    for (kind, value) in items {
+        if defaults(&kind).0.is_empty() { return None; }
+        for key in ["version", "baseline", "pin"] {
+            if !matches!(value.get(key), Json::Text(_)) || !version(value.get(key).text()) { return None; }
+        }
+        let Some(row) = rows.iter_mut().find(|r| r.kind == kind) else { continue };
+        let policy = config.get("harness_versions").get(&kind);
+        if value.get("baseline").text() != row.baseline ||
+            (!row.managed && policy.get("fixture_probes").list().is_empty()) { continue; }
+        row.version = value.get("version").text().to_string();
+        row.pin = value.get("pin").text().to_string();
+        row.pinned = !row.pin.is_empty();
+        row.managed = value.get("managed").flag();
+        // A process can stop before a long turn records its end. Count
+        // the restart as its last use when the live registry is empty.
+        row.busy = value.get("busy").flag();
+        row.warm = match value.get("warm") {
+            Json::Num(_) => Some(value.get("warm").number().min(now)),
+            _ => None,
+        };
+        row.retry = value.get("retry").number().min(now.saturating_add(1_800_000));
+        row.failures = value.get("failures").number().min(1000);
+        row.checks.restore(policy, &value, now);
+        let target = value.get("target").text();
+        let mut effective = policy.clone();
+        row.checks.project(&mut effective);
+        if !row.pinned && !target.is_empty() && row.target(&effective).as_deref() == Some(target) {
+            row.staged = Some(Change {
+                target: target.to_string(), owner: String::new(), since: value.get("since").number().min(now),
+            });
+        }
+    }
+    Some(())
+}
+
+impl Store {
+    pub fn clock(&self, now: u64) -> u64 { self.base.saturating_add(now) }
+
+    pub fn open(&mut self, config: &Json, rows: &mut [Row], now: u64) {
+        let id = config.get("runner_id").text();
+        if !crate::engine::safe(id) || crate::cli::running_path().is_none() { return; }
+        self.base = if config.has("fixture_epoch_s") {
+            config.get("fixture_epoch_s").number().saturating_mul(1000)
+        } else {
+            let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0);
+            epoch.saturating_sub(now)
+        };
+        self.file = format!("state-{id}/_harness_labels.json");
+        if !matches!(std::fs::symlink_metadata(&self.file), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            self.blocked = regular::text(&self.file, regular::SMALL).ok()
+                .and_then(|s| restore(rows, config, &s, self.clock(now))).is_none();
+        }
+        if !self.blocked {
+            self.blocked = self.receipts.open(id, config, rows).is_none();
+        }
+    }
+
+    pub fn save(&mut self, rows: &[Row]) -> bool {
+        if !std::mem::take(&mut self.dirty) || self.file.is_empty() || self.blocked { return true; }
+        let mut out = Json::new();
+        for row in rows {
+            if let Some(data) = record(row) { out.set(&row.kind, data); }
+        }
+        self.blocked = self.receipts.prepare(rows).is_none() ||
+            regular::write(&self.file, out.stringify().as_bytes(), regular::SMALL, false).is_err() ||
+            self.receipts.retire(rows).is_none();
+        !self.blocked
+    }
+}

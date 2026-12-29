@@ -1,0 +1,155 @@
+//! The synthetic clock counts closed intervals from a single fixture
+//! issuance. Only duration labels are supplied, never an actual gateway key.
+// SPDX-License-Identifier: Apache-2.0
+// Deadline notices adapted from runner-rs/src/execute.rs and
+// runner-rs/src/execute/turn.rs at ticoteam/tico c4cf6bd113. See LICENSE.
+use super::{Json, Worker};
+
+const LIFETIME: u64 = (24 * 60 * 60 - 90) * 1000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+const EXPIRED: &str = "Tico Gateway run time limit reached";
+
+#[derive(Default)]
+pub struct Gate {
+    warned: bool,
+    announced: String,
+}
+
+fn window(minutes: &Json) -> (u64, String) {
+    if let Json::Num(text) | Json::Text(text) = minutes {
+        if let Ok(n) = text.parse::<f64>() {
+            if n.is_finite() && n >= 0.0 {
+                return ((n * 60000.0) as u64, format!("{n}"));
+            }
+        }
+    }
+    (DAY, "1440".to_string())
+}
+
+fn expired(claim_age: u64, elapsed: u64, extra: u64, requested: u64) -> bool {
+    let age = elapsed.saturating_add(extra);
+    age >= requested.min(LIFETIME.saturating_sub(claim_age))
+}
+
+fn notice(field: &str, text: &str) -> (String, Json) {
+    let mut payload = Json::new();
+    payload.set(field, Json::string(text));
+    ("diagnostic".to_string(), payload)
+}
+
+impl Worker {
+    pub fn check_gateway(&mut self, now: u64) -> Result<(), String> {
+        let a = &self.attempt;
+        let held = a.get("_held_login").flag();
+        let fallback = a.get("fallback_side").flag();
+        let enabled = a.get("integrations").get("gateway").flag() ||
+            a.has("synthetic_gateway_age_ms") || a.has("synthetic_gateway_fallback_elapsed_ms");
+        let gate = &mut self.material.gateway;
+        let runtime = a.get("config").get("runtime").text();
+        let announce = fallback && gate.announced != runtime &&
+            matches!(runtime, "pi" | "codex" | "claude" | "antigravity");
+        let elapsed = now.saturating_sub(self.claimed);
+        if !held && !enabled && !announce && !a.get("config").has("max_run_minutes") &&
+            elapsed < DAY { return Ok(()); }
+        let mut batch = Vec::new();
+        let (requested, minutes) = window(a.get("config").get("max_run_minutes"));
+        // The ordinary run budget also applies without a relay. Gateway
+        // credential age only clamps turns which actually use the gateway.
+        if !enabled && elapsed >= requested {
+            let why = format!("Timeout: max_run_minutes ({minutes} minutes)");
+            if !self.outbox.append_batch(&[notice("end_reason", &why)], now.saturating_mul(1000)) {
+                return Err("cannot record turn timeout".to_string());
+            }
+            return Err(why);
+        }
+        let clamped = enabled && requested > DAY;
+        if clamped && !gate.warned {
+            batch.push(notice("text", "Tico Gateway limits this attempt to just under 24 hours from when it received its key, including any fallback."));
+            gate.warned = true;
+        }
+        let age = a.get("synthetic_gateway_age_ms").number();
+        let mut error = "";
+        if enabled && expired(age, elapsed, 0, requested) {
+            error = EXPIRED;
+        } else if held && !fallback {
+            error = "Primary login held. No available fallback.";
+        } else if fallback {
+            if announce {
+                let mut event = notice("fallback", runtime);
+                let reason = if held { "Primary login held" } else { "Provider unavailable" };
+                event.1.set("text", Json::Text(format!("{reason}, running this turn on {runtime}.")));
+                batch.push(event);
+                gate.announced = runtime.to_string();
+            }
+            let extra = a.get("synthetic_gateway_fallback_elapsed_ms").number();
+            if enabled && expired(age, elapsed, extra, requested) { error = EXPIRED; }
+        }
+        if error == EXPIRED {
+            let reason = if clamped { "Timeout: Gateway credential lifetime (24 hours)".to_string() }
+                else { format!("Timeout: max_run_minutes ({minutes} minutes)") };
+            batch.push(notice("end_reason", &reason));
+            batch.push(notice("text", if fallback && !self.started {
+                "runtime: fallback harness interrupted; inspect local runner"
+            } else { EXPIRED }));
+        }
+        if held && !error.is_empty() && !self.started {
+            let mut payload = Json::new();
+            payload.set("error", Json::string("Primary login held. No fallback started."));
+            payload.set("limit", Json::Flag(true));
+            batch.push(("error".to_string(), payload));
+        }
+        if !batch.is_empty() && !self.outbox.append_batch(&batch, now.saturating_mul(1000)) {
+            return Err("cannot journal gateway status".to_string());
+        }
+        if error.is_empty() { Ok(()) } else { Err(error.to_string()) }
+    }
+
+    pub fn finish_hold(&mut self) {
+        // A failed pre-start switch preserves the original refusal unless
+        // the new host itself reported a refused sign-in.
+        if !self.started && !self.recovery.refused_login && self.completion.get("outcome").text() == "failed" {
+            if let Some(original) = self.recovery.before_fallback.take() {
+                self.completion = original;
+            }
+        }
+        if !self.attempt.get("_held_login").flag() { return; }
+        self.completion.set("primary_held", Json::Flag(true));
+        let policy = self.completion.get("outcome").text() == "failed" &&
+            self.attempt.get("config").get("runtime").text() == "codex" &&
+            self.completion.get("error").text() == self.completion.get("text").text() &&
+            self.completion.get("text").text().starts_with("Codex managed requirements prohibit the ");
+        if (self.started && !policy) || self.recovery.refused_login {
+            self.completion.set("fallback", self.attempt.get("config").get("runtime").clone());
+        } else {
+            self.completion.remove("fallback");
+            self.completion.remove("subscription_unavailable");
+            if policy {
+                let detail = self.completion.get("text").text();
+                let reason = format!("Primary login held (usage limit). Its fallback did not start: {detail}");
+                self.completion.set("text", Json::Text(reason));
+            }
+            if self.completion.get("outcome").text() == "failed" {
+                self.completion.set("limited", Json::Flag(true));
+            } else {
+                // A start the hub refused for good must be skipped. A
+                // quota indication here could send it back to the queue.
+                self.completion.remove("limited");
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_grace_and_requested_run_limit_are_independent() {
+    assert_eq!(window(&Json::Null).0, DAY);
+    assert_eq!(window(&Json::string("unavailable")).0, DAY);
+    assert_eq!(window(&Json::uint(0)).0, 0);
+    assert_eq!(window(&Json::string("2880")).0, 2 * DAY);
+    assert!(!expired(0, 86309999, 0, DAY));
+    assert!(expired(0, 86309999, 1, DAY));
+    assert!(expired(86310000, 0, 0, DAY));
+    assert!(expired(1, 0, u64::MAX, DAY));
+    let (requested, _) = window(&Json::string("0.5"));
+    assert!(!expired(0, 29000, 999, requested));
+    assert!(expired(0, 29000, 1000, requested));
+}

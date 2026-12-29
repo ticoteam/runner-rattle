@@ -1,0 +1,286 @@
+//! Bounded JSON parser for the line protocol. Preserve exact number spellings,
+//! including provider counters larger than IEEE double precision.
+#[derive(Clone, Debug)]
+pub enum Json {
+    Null,
+    Flag(bool),
+    Num(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+static ABSENT: Json = Json::Null;
+
+impl Json {
+    pub fn new() -> Json { Json::Object(Vec::new()) }
+    pub fn string(s: &str) -> Json { Json::Text(s.to_string()) }
+    pub fn uint(n: u64) -> Json { Json::Num(n.to_string()) }
+    pub fn op(name: &str) -> Json {
+        let mut obj = Json::new();
+        obj.set("op", Json::string(name));
+        obj
+    }
+    pub fn text(&self) -> &str {
+        match self { Json::Text(s) => s.as_str(), _ => "" }
+    }
+    pub fn number(&self) -> u64 {
+        match self { Json::Num(s) => s.parse::<u64>().unwrap_or(0), _ => 0 }
+    }
+    pub fn flag(&self) -> bool { matches!(self, Json::Flag(true)) }
+    pub fn list(&self) -> &[Json] {
+        match self { Json::List(items) => items.as_slice(), _ => &[] }
+    }
+    pub fn fields(&self) -> &[(String, Json)] {
+        match self { Json::Object(items) => items.as_slice(), _ => &[] }
+    }
+    pub fn get(&self, key: &str) -> &Json {
+        for (k, v) in self.fields() {
+            if k.as_str() == key { return v; }
+        }
+        &ABSENT
+    }
+    pub fn has(&self, key: &str) -> bool {
+        self.fields().iter().any(|(k, _)| k.as_str() == key)
+    }
+    pub fn set(&mut self, key: &str, value: Json) {
+        if let Json::Object(items) = self {
+            for (k, v) in items.iter_mut() {
+                if k.as_str() == key { *v = value; return; }
+            }
+            items.push((key.to_string(), value));
+        }
+    }
+    pub fn set_owned(&mut self, key: String, value: Json) {
+        if let Json::Object(items) = self {
+            for (k, v) in items.iter_mut() {
+                if k.as_str() == key.as_str() { *v = value; return; }
+            }
+            items.push((key, value));
+        }
+    }
+    pub fn remove(&mut self, key: &str) {
+        if let Json::Object(items) = self {
+            items.retain(|(k, _)| k.as_str() != key);
+        }
+    }
+    /// Consume an envelope member, retaining the order of the other fields.
+    pub(crate) fn take(&mut self, key: &str) -> Json {
+        if let Json::Object(items) = self {
+            if let Some(i) = items.iter().position(|(k, _)| k.as_str() == key) {
+                return items.remove(i).1;
+            }
+        }
+        Json::Null
+    }
+    pub fn parse(input: &str) -> Option<Json> {
+        let mut p = Parser { input: input.as_bytes(), pos: 0 };
+        let value = p.value(0)?;
+        p.space();
+        if p.pos == input.len() { Some(value) } else { None }
+    }
+    pub fn stringify(&self) -> String {
+        let mut out = String::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn encode_into(&self, out: &mut String) {
+        self.encode(out);
+    }
+    fn encode(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Flag(v) => out.push_str(if *v { "true" } else { "false" }),
+            Json::Num(v) => out.push_str(v),
+            Json::Text(v) => quote(v, out),
+            Json::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    item.encode(out);
+                }
+                out.push(']');
+            }
+            Json::Object(items) => {
+                out.push('{');
+                for (i, (key, value)) in items.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    quote(key, out);
+                    out.push(':');
+                    value.encode(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn quote(value: &str, out: &mut String) {
+    out.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 32 {
+            if i > start { out.push_str(&value[start..i]); }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {
+                    let hex = b"0123456789abcdef";
+                    out.push_str("\\u00");
+                    out.push(hex[(b >> 4) as usize] as char);
+                    out.push(hex[(b & 15) as usize] as char);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() { out.push_str(&value[start..]); }
+    out.push('"');
+}
+
+struct Parser<'a> { input: &'a [u8], pos: usize }
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> u8 { self.input.get(self.pos).copied().unwrap_or(0) }
+    fn take(&mut self, c: u8) -> bool {
+        if self.peek() != c { return false; }
+        self.pos += 1;
+        true
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), b' ' | b'\n' | b'\r' | b'\t') { self.pos += 1; }
+    }
+    fn literal(&mut self, name: &str, result: Json) -> Option<Json> {
+        for c in name.bytes() {
+            if !self.take(c) { return None; }
+        }
+        Some(result)
+    }
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        while self.peek().is_ascii_digit() { self.pos += 1; }
+        self.pos > start
+    }
+    fn numeric(&mut self) -> Option<Json> {
+        let start = self.pos;
+        self.take(b'-');
+        if !self.take(b'0') && !self.digits() { return None; }
+        if self.take(b'.') && !self.digits() { return None; }
+        if self.take(b'e') || self.take(b'E') {
+            if !self.take(b'-') { self.take(b'+'); }
+            if !self.digits() { return None; }
+        }
+        Some(Json::Num(std::str::from_utf8(&self.input[start..self.pos]).ok()?.to_string()))
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let mut n = 0;
+        for _ in 0..4 {
+            n = n * 16 + (self.peek() as char).to_digit(16)?;
+            self.pos += 1;
+        }
+        Some(n)
+    }
+    fn unicode(&mut self) -> Option<char> {
+        let mut n = self.hex4()?;
+        if n >= 0xd800 && n <= 0xdbff {
+            if !self.take(b'\\') || !self.take(b'u') { return None; }
+            let low = self.hex4()?;
+            if low < 0xdc00 || low > 0xdfff { return None; }
+            n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
+        }
+        char::from_u32(n)
+    }
+    fn string(&mut self) -> Option<String> {
+        if !self.take(b'"') { return None; }
+        let first = self.pos;
+        while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' {
+            self.pos += 1;
+        }
+        if self.take(b'"') {
+            return Some(std::str::from_utf8(&self.input[first..self.pos - 1]).ok()?.to_string());
+        }
+        let mut s = std::str::from_utf8(&self.input[first..self.pos]).ok()?.to_string();
+        loop {
+            if !self.take(b'\\') { return None; }
+            let escape = self.peek();
+            self.pos += 1;
+            s.push(match escape {
+                b'"' | b'\\' | b'/' => escape as char,
+                b'n' => '\n', b'r' => '\r', b't' => '\t',
+                b'b' => '\x08', b'f' => '\x0c',
+                b'u' => self.unicode()?,
+                _ => return None,
+            });
+            let start = self.pos;
+            while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' {
+                self.pos += 1;
+            }
+            s.push_str(std::str::from_utf8(&self.input[start..self.pos]).ok()?);
+            if self.take(b'"') { return Some(s); }
+        }
+    }
+    fn value(&mut self, depth: u32) -> Option<Json> {
+        if depth > 128 { return None; }
+        self.space();
+        match self.peek() {
+            b'n' => self.literal("null", Json::Null),
+            b't' => self.literal("true", Json::Flag(true)),
+            b'f' => self.literal("false", Json::Flag(false)),
+            b'"' => Some(Json::Text(self.string()?)),
+            b'{' => {
+                self.pos += 1;
+                let mut obj = Json::new();
+                self.space();
+                if self.take(b'}') { return Some(obj); }
+                loop {
+                    self.space();
+                    let k = self.string()?;
+                    self.space();
+                    if !self.take(b':') { return None; }
+                    obj.set_owned(k, self.value(depth + 1)?);
+                    self.space();
+                    if self.take(b'}') { return Some(obj); }
+                    if !self.take(b',') { return None; }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.take(b']') { return Some(Json::List(items)); }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.take(b']') { return Some(Json::List(items)); }
+                    if !self.take(b',') { return None; }
+                }
+            }
+            _ => self.numeric(),
+        }
+    }
+}
+
+#[test]
+fn wire_round_trip() {
+    let data = r#"{"i":18446744073709551616,"n":-0.1e-7,"f":[true,null,"a\n\\\"","\ud834\udd1e"]}"#;
+    let decoded = Json::parse(data).unwrap();
+    assert_eq!(decoded.get("f").list()[3].text(), "𝄞");
+    assert_eq!(decoded.get("i").stringify(), "18446744073709551616");
+    assert_eq!(decoded.get("n").stringify(), "-0.1e-7");
+    assert_eq!(Json::parse(&decoded.stringify()).unwrap().stringify(), decoded.stringify());
+}
+
+#[test]
+fn wire_rejects_truncation_and_bad_escapes() {
+    for s in ["", "[", "01", "1.", "1e+", "true false", "[0,]", "{:1}", "\"\n\"", r#""\ud800""#, r#""\udc00""#] {
+        assert!(Json::parse(s).is_none());
+    }
+    assert!(Json::parse(&"[".repeat(130)).is_none());
+}

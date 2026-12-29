@@ -1,0 +1,120 @@
+//! Wire facts are captured before sealing. Retries always use the same snapshot.
+use crate::json::Json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) fn words(kind: &str, payload: &Json) -> bool {
+    if payload.get("text").text().trim().is_empty() { return false; }
+    match kind {
+        "message" => true,
+        "delta" => payload.get("delta_kind").text() != "thought",
+        _ => false,
+    }
+}
+
+pub struct Timings {
+    wall: Option<Json>,
+    phases: Json,
+    pub(super) output_seen: bool,
+    pub(super) text_seen: bool,
+    pub(super) facts: crate::flight::Facts,
+}
+
+impl Timings {
+    pub fn new() -> Timings {
+        Timings { wall: None, phases: Json::new(), output_seen: false, text_seen: false,
+            facts: crate::flight::Facts::default() }
+    }
+
+    pub fn mark(&mut self, phase: &str, elapsed_ms: u64) {
+        let key = match phase {
+            "claimed" => {
+                if self.wall.is_none() {
+                    if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        self.wall = Some(Json::Num(format!("{}.{:03}", epoch.as_secs(), epoch.subsec_millis())));
+                    }
+                }
+                "claimed"
+            }
+            "started" => "acknowledged",
+            "completed" => "model_done",
+            "first_output" | "first_text" | "harness_spawned" | "first_delta_posted" |
+            "claude_init" | "claude_spawned" | "claude_result" => phase,
+            _ => return,
+        };
+        if key == "claude_result" || !self.phases.has(key) {
+            self.phases.set(key, Json::uint(elapsed_ms.min(1_000_000_000)));
+        }
+    }
+
+    pub fn harness(&mut self, warm: bool) {
+        if self.facts.warm.is_none() { self.facts.warm = Some(warm); }
+    }
+
+    pub fn tokens(&mut self, event: &Json) {
+        if let Json::List(rows) = event.get("usage").get("requests") {
+            let prior = self.facts.calls.unwrap_or(0);
+            self.facts.calls = Some(prior.saturating_add(rows.len() as u64).min(1_000_000));
+        }
+    }
+
+    pub fn project(&self, attempt: &Json, completion: &mut Json) {
+        if !attempt.get("run_timings").flag() { return; }
+        let Some(wall) = &self.wall else { return };
+        let mut row = Json::new();
+        row.set("claimed_at", wall.clone());
+        row.set("phases", self.phases.clone());
+        self.facts.write(&mut row, attempt.get("run_timings_turn").flag());
+        completion.set("timings", row);
+    }
+}
+
+#[test]
+fn first_words_and_listed_calls() {
+    let mut row = Json::new();
+    row.set("text", Json::string(" \t"));
+    assert!(!words("message", &row) && !words("delta", &row));
+    row.set("text", Json::string("Ready"));
+    assert!(words("message", &row) && words("delta", &row) && !words("tool", &row));
+    row.set("delta_kind", Json::string("thought"));
+    assert!(!words("delta", &row));
+    let mut record = Timings::new();
+    row.set("input", Json::uint(18));
+    record.tokens(&row);
+    assert!(record.facts.calls.is_none());
+    let mut usage = Json::new();
+    usage.set("requests", Json::List(vec![Json::new(), Json::new(), Json::new()]));
+    row.set("usage", usage);
+    record.tokens(&row);
+    assert_eq!(record.facts.calls, Some(3));
+}
+
+#[test]
+fn claude_uses_the_last_result_and_first_launch() {
+    let mut record = Timings::new();
+    record.mark("claimed", 0);
+    record.mark("claude_spawned", 20);
+    record.mark("claude_init", 25);
+    record.mark("claude_result", 80);
+    record.mark("claude_spawned", 85);
+    record.mark("claude_init", 95);
+    record.mark("claude_result", 130);
+    record.harness(false);
+    record.harness(true);
+    record.facts.transcript = Some(1234);
+    let mut attempt = Json::new();
+    let mut done = Json::new();
+    record.project(&attempt, &mut done);
+    assert!(!done.has("timings"));
+    attempt.set("run_timings", Json::Flag(true));
+    record.project(&attempt, &mut done);
+    let timings = done.get("timings");
+    let phases = timings.get("phases");
+    assert_eq!(phases.get("claude_spawned").number(), 20);
+    assert_eq!(phases.get("claude_init").number(), 25);
+    assert_eq!(phases.get("claude_result").number(), 130);
+    assert_eq!(timings.get("transcript_bytes").number(), 1234);
+    assert!(!timings.has("warm"));
+    attempt.set("run_timings_turn", Json::Flag(true));
+    record.project(&attempt, &mut done);
+    assert!(matches!(done.get("timings").get("warm"), Json::Flag(false)));
+}

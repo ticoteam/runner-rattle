@@ -1,0 +1,149 @@
+//! A protected name inside a generated cache qualifies for an exception only
+//! through local package metadata. Sign-in names, and keys or token names that
+//! are not source code, need a listed checksum matching the current content.
+//! Token-named source and folders need the manifest of the package holding
+//! them. No package is run.
+use super::{Json, Scope, full, loose, reserved};
+use crate::{services, bot_files::regular};
+
+fn record_value(hex: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    for pair in hex.as_bytes().chunks(2) {
+        let digits = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+    }
+    Some(services::encode(&bytes).trim_end_matches('=').replace('+', "-").replace('/', "_"))
+}
+
+// Whether a wheel installed in this directory has a record line with the prefix.
+fn wheel(scope: &Scope, site: &str, prefix: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(full(site)) else { return false };
+    for entry in entries.take(4096) {
+        let Ok(entry) = entry else { return false };
+        let file = entry.file_name();
+        let Some(folder) = file.to_str() else { continue };
+        if !folder.ends_with(".dist-info") { continue; }
+        let path = format!("{site}/{folder}/RECORD");
+        if !scope.regular(&path) { continue; }
+        let Ok(table) = regular::text(&full(&path), regular::CONTENT) else { continue };
+        if table.lines().any(|line| line.starts_with(prefix)) { return true; }
+    }
+    false
+}
+
+fn cargo(scope: &Scope, package: &str, name: &str, digest: &str) -> bool {
+    let path = format!("{package}/.cargo-checksum.json");
+    if !scope.regular(&path) { return false; }
+    let Ok(data) = regular::text(&full(&path), regular::CONTENT) else { return false };
+    let Some(table) = Json::parse(&data) else { return false };
+    table.get("files").get(name).text() == digest
+}
+
+// The closest node_modules must be in the candidate, and the package folder
+// directly inside it must carry its own name. Hidden folders are never source.
+fn npm(scope: &Scope, root: &str, path: &str) -> bool {
+    let mut modules = path;
+    loop {
+        let Some((parent, _)) = modules.rsplit_once('/') else { return false };
+        modules = parent;
+        if modules != root && !modules.starts_with(format!("{root}/").as_str()) { return false; }
+        if modules.ends_with("/node_modules") { break; }
+    }
+    let inner = &path[modules.len() + 1..];
+    if inner.split('/').any(|part| part.starts_with('.')) { return false; }
+    let mut parts = inner.split('/');
+    let Some(first) = parts.next() else { return false };
+    let name = if first.starts_with('@') {
+        let Some(second) = parts.next() else { return false };
+        format!("{first}/{second}")
+    } else { first.to_string() };
+    let manifest = format!("{modules}/{name}/package.json");
+    if !scope.regular(&manifest) { return false; }
+    let Ok(data) = regular::text(&full(&manifest), regular::CONTENT) else { return false };
+    let Some(info) = Json::parse(&data) else { return false };
+    info.get("name").text() == name
+}
+
+// Cargo unpacks registry sources as index/name-version. They have no file
+// checksums, so the folder has to match the manifest's name and version.
+fn registry(scope: &Scope, root: &str, path: &str) -> bool {
+    if root != "home/.cargo/registry/src" { return false; }
+    let Some(inner) = path.strip_prefix("home/.cargo/registry/src/") else { return false };
+    let mut parts = inner.split('/');
+    let Some(index) = parts.next() else { return false };
+    let Some(package) = parts.next() else { return false };
+    if parts.any(|part| part.starts_with('.')) { return false; }
+    let manifest = format!("{root}/{index}/{package}/Cargo.toml");
+    if !scope.regular(&manifest) { return false; }
+    let Ok(data) = regular::text(&full(&manifest), regular::CONTENT) else { return false };
+    let mut section = "";
+    let mut name = "";
+    let mut version = "";
+    for line in data.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[package]" {
+            if let Some(value) = line.strip_prefix("name = ") { name = value.trim_matches('"'); }
+            if let Some(value) = line.strip_prefix("version = ") { version = value.trim_matches('"'); }
+        }
+    }
+    !name.is_empty() && !version.is_empty() && package == format!("{name}-{version}").as_str()
+}
+
+fn source(leaf: &str) -> bool {
+    [".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".js.map", ".rs"]
+        .iter().any(|extension| leaf.ends_with(*extension))
+}
+
+pub(super) fn verified(scope: &Scope, class: &str, root: &str, path: &str, sensitive_parent: bool) -> bool {
+    if !matches!(class, "home_cache" | "finished_task_cache" | "migrated_cache") ||
+        path.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\')) { return false; }
+    let Some((mut parent, leaf)) = path.rsplit_once('/') else { return false };
+    let lower = leaf.to_ascii_lowercase();
+    let hint = (sensitive_parent || loose(leaf)) && !reserved(leaf);
+    let prefix = format!("{root}/");
+    if hint {
+        let Some(info) = scope.safe(path) else { return false };
+        if sensitive_parent && scope.regular(path) {
+            if leaf == "package.json" && npm(scope, root, path) { return true; }
+            if leaf == "Cargo.toml" && registry(scope, root, path) { return true; }
+            if leaf == "RECORD" && parent.ends_with(".dist-info") {
+                let Ok(table) = regular::text(&full(path), regular::CONTENT) else { return false };
+                let Some((_, folder)) = parent.rsplit_once('/') else { return false };
+                let entry = format!("{folder}/RECORD,,");
+                return table.lines().any(|row| row == entry);
+            }
+        }
+        if (info.is_dir() || (scope.regular(path) && source(&lower))) &&
+            (npm(scope, root, path) || registry(scope, root, path)) { return true; }
+        if info.is_dir() {
+            // Descendants must also be explained, even ordinary file names.
+            while parent == root || parent.starts_with(prefix.as_str()) {
+                let name = &path[parent.len() + 1..];
+                if wheel(scope, parent, &format!("{name}/")) { return true; }
+                let Some((next, _)) = parent.rsplit_once('/') else { break };
+                parent = next;
+            }
+            return false;
+        }
+    }
+    // --disk owns stdin itself, so only a supervised fixture can use
+    // the same SHA-256 operation that checks publication integrity.
+    if !scope.git_enabled || std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" { return false; }
+    if !hint && !lower.starts_with("credentials") && !matches!(lower.as_str(), "auth.json" | "hosts.yml") {
+        return false;
+    }
+    if !scope.regular(path) { return false; }
+    let Ok(data) = regular::read(&full(path), regular::CONTENT) else { return false };
+    let Some(digest) = services::digest(&data) else { return false };
+    let Some(encoded) = record_value(&digest) else { return false };
+    while parent == root || parent.starts_with(prefix.as_str()) {
+        let name = &path[parent.len() + 1..];
+        if cargo(scope, parent, name, &digest) ||
+            wheel(scope, parent, &format!("{name},sha256={encoded},")) { return true; }
+        let Some((next, _)) = parent.rsplit_once('/') else { break };
+        parent = next;
+    }
+    false
+}

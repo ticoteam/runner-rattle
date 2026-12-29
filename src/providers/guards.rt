@@ -1,0 +1,31 @@
+#![dialect(Rattle)]
+
+// No ACP allowance can escape the running prompt, and a lasting
+// authorization cannot be substituted for a single tool invocation.
+#[total]
+pub fn selectable(ours: bool, one_shot: bool, interactive: bool) -> bool
+    ensures session { result ≡ true → ours ≡ true }
+    ensures lifetime { result ≡ true → one_shot ≡ true }
+    ensures question { result ≡ true → interactive ≡ false }
+{
+    ours && one_shot && !interactive
+}
+
+// A fallback shutdown can request a signal only once per child.
+#[total]
+pub fn can_stop(running: bool, closing: bool) -> bool
+    ensures alive { result ≡ true → running ≡ true }
+    ensures fresh { result ≡ true → closing ≡ false }
+{
+    running && !closing
+}
+
+// A pause from an unattended turn must land or expire before a new
+// attempt sets the thread's goal again.
+#[total]
+pub fn reusable(pausing: bool, closing: bool) -> bool
+    ensures ordered { result ≡ true → pausing ≡ false }
+    ensures available { result ≡ true → closing ≡ false }
+{
+    !pausing && !closing
+}

@@ -1,0 +1,126 @@
+//! Identify stale routine copies before preparing a provider prompt.
+//! Compare the first 4,000 Unicode scalar values with Python SequenceMatcher
+//! tie breaking. Popular symbols may extend a match but cannot start one.
+use super::{Json, yes};
+use crate::services::files;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const HEAD: &str = "Your instructions for this task (from its routine or setup, not from a person):";
+
+fn instructions(a: &Json) -> &str {
+    let task = a.get("task");
+    let saved = task.get("instructions").text();
+    if !saved.is_empty() { return saved; }
+    match a.get("message").get("body").text().split_once(HEAD) {
+        Some((_, body)) => body.trim(),
+        None => task.get("body").text(),
+    }
+}
+
+fn pointer(text: &str) -> bool {
+    text.chars().take(600).count() < 600 && text.split("playbooks/").skip(1).any(|tail| {
+        let name = tail.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+            .next().unwrap_or("");
+        name.match_indices(".md").any(|(index, _)| index > 0)
+    })
+}
+
+fn matches(left: &[char], right: &[char]) -> usize {
+    let mut index: Vec<(char, usize)> = right.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+    index.sort();
+    // Descending columns preserve the previous row's diagonal. Row numbers
+    // invalidate old entries without clearing the full table each time.
+    let mut chain = vec![(0usize, 0usize); right.len() + 1];
+    let mut work = vec![(0, left.len(), 0, right.len())];
+    let mut score = 0;
+    let mut stamp = 0;
+    while let Some((x, x_end, y, y_end)) = work.pop() {
+        let (mut a, mut b, mut len) = (x, y, 0usize);
+        stamp += 1;
+        for i in x..x_end {
+            stamp += 1;
+            let first = index.partition_point(|p| p.0 < left[i]);
+            let end = index.partition_point(|p| p.0 <= left[i]);
+            if right.len() >= 200 && end - first > 1 + right.len() / 100 { continue; }
+            for &(_, j) in index[first..end].iter().rev() {
+                if j < y || j >= y_end { continue; }
+                let n = if chain[j].0 + 1 == stamp { chain[j].1 + 1 } else { 1 };
+                chain[j+1] = (stamp, n);
+                if n > len || (n == len && a + n == i + 1 && j + 1 < b + n) {
+                    (a, b, len) = (i + 1 - n, j + 1 - n, n);
+                }
+            }
+        }
+        while a > x && b > y && left[a-1] == right[b-1] {
+            a -= 1;
+            b -= 1;
+            len += 1;
+        }
+        while a+len < x_end && b+len < y_end && left[a+len] == right[b+len] { len += 1; }
+        if len == 0 { continue; }
+        score += len;
+        if a > x && b > y { work.push((x, a, y, b)); }
+        if a+len < x_end && b+len < y_end { work.push((a+len, x_end, b+len, y_end)); }
+    }
+    score
+}
+
+pub(super) fn score(a: &str, b: &str) -> (usize, usize) {
+    let left: Vec<char> = a.chars().take(4000).collect();
+    let right: Vec<char> = b.chars().take(4000).collect();
+    if left.is_empty() && right.is_empty() { return (1, 1); }
+    (matches(&left, &right)*2, left.len()+right.len())
+}
+
+fn heading(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
+}
+
+fn older(repo: &str, text: &str) -> Option<String> {
+    let folder = format!("{repo}/playbooks");
+    if text.trim().is_empty() || pointer(text) || !files::safe(&folder, false) { return None; }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&folder).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if name.ends_with(".md") && !name.contains(['\r', '\n', '`']) && entry.file_type().ok()?.is_file() {
+            paths.push(name);
+        }
+    }
+    paths.sort();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = heading(text);
+    let mut selected = None;
+    let mut high = (0, 1);
+    for name in paths {
+        let mut file = OpenOptions::new().read(true).custom_flags(0x20800)
+            .open(format!("{folder}/{name}")).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 { continue; }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let body = String::from_utf8_lossy(&bytes);
+        let current = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !current.is_empty() && flat.contains(current.as_str()) { return None; }
+        let (num, den) = score(&flat, &current);
+        let same_title = title.starts_with('#') && title == heading(&body);
+        if (same_title || num*5 >= den*3) && (selected.is_none() || num*high.1 > high.0*den) {
+            high = (num, den);
+            selected = Some(format!("playbooks/{name}"));
+        }
+    }
+    selected
+}
+
+pub fn annotate(a: &mut Json, repo: &str) {
+    a.remove("_stale_playbook");
+    let routine = a.get("routine");
+    if !yes(routine) { return; }
+    let Some(path) = older(repo, instructions(a)) else { return };
+    let id = ["automation", "id"].iter().map(|k| routine.get(k).text())
+        .find(|s| !s.is_empty()).unwrap_or("<id>");
+    let note = format!("This routine's text is an older copy of `{path}`, which has changed since the routine was saved. Follow the current `{path}` in your repository, not the routine's text. Then point the routine at the file so it cannot go stale again: read it with `tico automation show {id}`, set its bot_turn step's prompt to `Run {path}`, and save the steps with `tico automation update {id} --file <flow.json>`.");
+    a.set("_stale_playbook", Json::Text(note));
+}

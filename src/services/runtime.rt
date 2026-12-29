@@ -1,0 +1,554 @@
+//! Synthetic runtime probes use a fake tool with a fixture label. Only
+//! typed status fields and normalized model rows reach readiness.
+pub(super) mod models;
+pub(super) mod stamps;
+mod versions;
+use crate::json::Json;
+use super::{signal, spawn};
+
+const INTERVAL: u64 = 600_000;
+const CACHE: u64 = 3_600_000;
+const DEADLINE: u64 = 20_000;
+
+#[derive(Default)]
+struct Probe {
+    runtime: String,
+    label: String,
+    scope: String,
+    id: String,
+    listing: bool,
+    kill: bool,
+    wanted: bool,
+    obsolete: bool,
+    keyed: bool,
+    requested: bool,
+    notify: bool,
+    due: u64,
+    deadline: u64,
+    next_list: u64,
+    frame: Option<Json>,
+    generation: u64,
+    installed: bool,
+    version: String,
+    status: &'static str,
+    listed: Vec<Json>,
+    need_list: bool,
+}
+
+#[derive(Default)]
+pub struct Probes {
+    entries: Vec<Probe>,
+    serial: u64,
+    pub changed: bool,
+}
+
+fn inputs(config: &Json, assignments: &Json, kind: &str, probe: &Json) -> String {
+    let mut data = vec![config.get("default_profile").clone(), probe.get("_login_generation").clone(),
+        probe.get("signed_out").clone(), Json::Flag(probe.get("authenticated").text() == "rejected"),
+        Json::Flag(hold_listing(probe))];
+    if kind == "claude" { data.push(crate::engine::claude_program().unwrap_or(Json::Null)); }
+    for (name, row) in config.get("profiles").fields() {
+        data.push(Json::string(name));
+        data.push(row.get("dir").clone());
+        data.push(row.get("share_operator").clone());
+    }
+    for bot in assignments.list() {
+        if bot.get("config").get("runtime").text() != kind || bot.get("state").text() == "archived" { continue; }
+        data.push(bot.get("bot").clone());
+        data.push(bot.get("profile").clone());
+        data.push(config.get("bot_profiles").get(bot.get("bot").text()).clone());
+    }
+    Json::List(data).stringify()
+}
+
+fn hold_listing(row: &Json) -> bool {
+    row.get("managed_settings").flag() || !row.get("key").get("source").text().is_empty() ||
+        row.get("signed_out").flag() || row.get("authenticated").text() == "rejected"
+}
+
+fn codex_signed_out(frame: &Json) -> bool {
+    let result = frame.get("account_read").get("result");
+    result.get("requiresOpenaiAuth").flag() && result.has("account") && matches!(result.get("account"), Json::Null)
+}
+
+impl Probe {
+    fn apply(&self, row: &Json) -> Json {
+        let mut updated = row.clone();
+        updated.remove("_probe_models");
+        if self.runtime == "claude" && self.status.is_empty() { updated.remove("version"); }
+        if !self.status.is_empty() {
+            updated.set("installed", Json::Flag(self.installed));
+            updated.set("version", Json::string(&self.version));
+            if !row.get("signed_out").flag() && row.get("authenticated").text() != "rejected" {
+                updated.set("authenticated", Json::string(self.status));
+                if !self.listed.is_empty() { updated.set("_probe_models", Json::List(self.listed.clone())); }
+            }
+        }
+        updated
+    }
+
+    fn projection(&self) -> String {
+        Json::List(vec![Json::Flag(self.installed), Json::string(&self.version),
+            Json::string(self.status), Json::List(self.listed.clone())]).stringify()
+    }
+
+    fn answer(&mut self, frame: &Json, now: u64) {
+        if self.listing {
+            let rows = models::claude(frame);
+            if !rows.is_empty() { self.listed = rows; }
+            return;
+        }
+        self.installed = frame.get("installed").flag();
+        let version = versions::reported(&self.runtime, frame.get("version").text());
+        if self.version != version {
+            self.next_list = 0;
+            self.listed.clear();
+        }
+        self.version = version;
+        self.status = match frame.get("authenticated").text() {
+            "ready" => "ready",
+            "missing" => "missing",
+            "failed" => "failed",
+            _ => "unknown",
+        };
+        if self.runtime == "codex" && codex_signed_out(frame) { self.status = "missing"; }
+        if self.runtime == "antigravity" {
+            if let Json::Text(text) = frame.get("models_output") {
+                self.status = if text.to_ascii_lowercase().contains("please sign in") { "missing" }
+                    else if text.trim().is_empty() { "unknown" } else { "ready" };
+                self.listed = models::agy(text);
+            } else { self.listed.clear(); }
+        }
+        if !self.installed || self.status != "ready" || self.keyed {
+            self.listed.clear();
+            self.next_list = 0;
+            self.need_list = false;
+        } else if self.runtime == "claude" && now >= self.next_list {
+            self.need_list = true;
+        }
+    }
+}
+
+impl Probes {
+    pub fn configured(&self) -> bool { self.entries.iter().any(|p| p.wanted) }
+
+    pub fn request(&mut self) {
+        for p in &mut self.entries {
+            p.due = 0;
+            p.requested = true;
+        }
+    }
+
+    pub fn prepare(&mut self, config: &mut Json, assignments: &Json) {
+        for p in &mut self.entries { p.wanted = false; }
+        let mut runtimes = config.get("runtimes").clone();
+        for kind in ["codex", "claude", "antigravity", "pi"] {
+            let row = runtimes.get(kind);
+            let label = row.get("probe").text();
+            if !crate::engine::safe(label) || label.len() > 64 { continue; }
+            let scope = inputs(config, assignments, kind, row);
+            let owner = self.entries.iter().position(|p| !p.obsolete && p.runtime == kind &&
+                p.label == label && p.scope == scope);
+            let index = match owner {
+                Some(i) => i,
+                None => {
+                    self.entries.push(Probe {
+                        runtime: kind.to_string(), label: label.to_string(), scope,
+                        keyed: hold_listing(row), requested: true,
+                        generation: row.get("_login_generation").number(),
+                        ..Probe::default()
+                    });
+                    self.entries.len() - 1
+                }
+            };
+            let p = &mut self.entries[index];
+            p.wanted = true;
+            let updated = p.apply(row);
+            runtimes.set(kind, updated);
+        }
+        // Never revive a retired probe, even if its inputs change back
+        // before the supervisor confirms that the old child exited.
+        for p in &mut self.entries { p.obsolete |= !p.wanted; }
+        self.entries.retain(|p| p.wanted || !p.id.is_empty());
+        if self.configured() { config.set("runtimes", runtimes); }
+    }
+
+    pub fn tick(&mut self, closing: bool, now: u64, actions: &mut Vec<Json>) {
+        // Several runtimes may participate in one batch. Only its listing
+        // phase can run before the next batch. A kill request is not an exit.
+        let running = self.entries.iter().any(|p| !p.id.is_empty());
+        let listing = self.entries.iter().any(|p| p.wanted && p.need_list);
+        for p in &mut self.entries {
+            if !p.id.is_empty() {
+                if !p.kill && (!p.wanted || now >= p.deadline) {
+                    actions.push(signal(&p.id, "KILL"));
+                    p.kill = true;
+                }
+                continue;
+            }
+            if closing || !p.wanted || running || listing != p.need_list ||
+                (!p.need_list && now < p.due) { continue; }
+            self.serial += 1;
+            p.id = format!("svc-runtime-{}", self.serial);
+            p.deadline = now.saturating_add(DEADLINE);
+            p.listing = std::mem::take(&mut p.need_list);
+            p.frame = None;
+            p.kill = false;
+            if p.listing { p.next_list = now.saturating_add(CACHE); }
+            else {
+                p.notify = std::mem::take(&mut p.requested);
+                p.due = now.saturating_add(INTERVAL);
+            }
+            let op = if p.listing { "initialize" } else { "probe" };
+            let mut action = spawn(&p.id, "tool", ".", vec![Json::string(op),
+                Json::string(&p.runtime), Json::string(&p.label)]);
+            if !p.listing && p.runtime == "antigravity" {
+                let mut env = Json::new();
+                env.set(super::releases::NO_AGY_UPDATE, Json::string("true"));
+                action.set("env", env);
+            }
+            actions.push(action);
+        }
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) -> Option<(String, u64, Json, bool)> {
+        let id = event.get("id").text();
+        if id.is_empty() { return None; }
+        let p = self.entries.iter_mut().find(|p| p.id == id)?;
+        match event.get("op").text() {
+            "in" => {
+                let line = event.get("line").text();
+                p.frame = Some(if !p.kill && now < p.deadline && p.frame.is_none() && line.len() <= 65_536 {
+                    Json::parse(line).unwrap_or(Json::Null)
+                } else { Json::Null });
+            }
+            "exit" => {
+                p.id.clear();
+                let frame = p.frame.take().unwrap_or(Json::Null);
+                if !p.wanted { return None; }
+                let before = p.projection();
+                // Receipt of a timely signed-out answer settles the check.
+                // The child may then need extra time to close.
+                let missing = p.runtime == "codex" && !p.listing && codex_signed_out(&frame);
+                let success = !p.kill && now < p.deadline && event.get("code").stringify() == "0";
+                let accepted = frame.get("synthetic").flag() && (success || missing);
+                if accepted {
+                    p.answer(&frame, now);
+                } else if !p.listing {
+                    p.status = "unknown";
+                    p.installed = false;
+                    p.listed.clear();
+                    p.version.clear();
+                }
+                p.kill = false;
+                let mut account = None;
+                if accepted && !p.listing && p.installed && !p.keyed &&
+                    matches!(p.runtime.as_str(), "codex" | "claude") {
+                    if missing || (p.runtime == "claude" && matches!(frame.get("loggedIn"), Json::Flag(false))) {
+                        p.status = "missing";
+                        p.need_list = false;
+                        p.listed.clear();
+                        account = Some(Json::Null);
+                    } else if p.status == "ready" { account = Some(frame); }
+                }
+                self.changed |= p.notify && p.projection() != before;
+                return account.map(|value| (p.runtime.clone(), p.generation, value, p.notify));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn shutdown(&self, actions: &mut Vec<Json>) {
+        for p in &self.entries {
+            if !p.id.is_empty() { actions.push(signal(&p.id, "KILL")); }
+        }
+    }
+}
+
+// A one-off diagnostic owns exactly one batch. It doesn't enter the
+// scheduler, perform configuration writes, or follow up with initialize.
+impl super::Services {
+    pub(crate) fn doctor(config: &mut Json, assignments: &Json, hub: &crate::hub::Hub) -> Result<Json, String> {
+        let mut service = Self::new();
+        service.accounts.inspect(config);
+        service.runtime.prepare(config, assignments);
+        if service.runtime.configured() || config.get("synthetic_harness").flag() {
+            service.harness.observe(assignments);
+            let company = hub.request("config", "").unwrap_or(Json::Null);
+            service.harness.company(&company);
+        }
+        let start = std::time::Instant::now();
+        let mut actions = Vec::new();
+        service.runtime.tick(false, 0, &mut actions);
+        service.execute(hub, actions);
+        while service.runtime.entries.iter().any(|p| !p.id.is_empty()) {
+            let response = crate::process::poll(50)?;
+            service.now = start.elapsed().as_millis() as u64;
+            for event in response.get("events").list() { service.event(event); }
+            if response.get("stopping").flag() || service.now >= DEADLINE {
+                let mut cancel = Vec::new();
+                service.runtime.shutdown(&mut cancel);
+                service.execute(hub, cancel);
+                if response.get("stopping").flag() { return Err("doctor stopped".to_string()); }
+                for probe in &mut service.runtime.entries {
+                    if !probe.id.is_empty() { probe.status = "unknown"; }
+                }
+                break;
+            }
+        }
+        service.accounts.project(config, service.now);
+        let mut rows = config.get("runtimes").clone();
+        for probe in &service.runtime.entries {
+            let row = probe.apply(rows.get(&probe.runtime));
+            rows.set(&probe.runtime, row);
+        }
+        if service.runtime.configured() { config.set("runtimes", rows); }
+        if service.runtime.configured() || config.get("synthetic_harness").flag() {
+            service.harness.project(config, service.now);
+        }
+        Ok(super::readiness(config, assignments))
+    }
+}
+
+// Only a configured fixture label enables the startup gate. Re-evaluate
+// the probe's scope at admission as the program may have been replaced
+// after the last heartbeat. Unknown or late replies permit baseline flags.
+impl super::Services {
+    pub(crate) fn claude_pending(&mut self, config: &mut Json, assignments: &Json,
+        attempt: &mut Json, elapsed: u64) -> bool {
+        let runtime = attempt.get("config").get("runtime").text();
+        if !matches!(runtime, "claude" | "claude-code" | "claude_code") { return false; }
+        let label = config.get("runtimes").get("claude").get("probe").text();
+        if !crate::engine::safe(label) || label.len() > 64 { return false; }
+        self.runtime.prepare(config, assignments);
+        let probe = self.runtime.entries.iter().find(|p| p.runtime == "claude" && p.wanted);
+        if elapsed < DEADLINE && probe.is_some_and(|p| p.status.is_empty()) { return true; }
+        let version = probe.filter(|p| p.installed && !p.status.is_empty())
+            .map_or("", |p| p.version.as_str());
+        let mut cfg = attempt.get("config").clone();
+        cfg.set("synthetic_claude_version", Json::string(version));
+        attempt.set("config", cfg);
+        false
+    }
+}
+
+pub fn project(config: &Json, probe: &Json, report: &mut Json) {
+    let listed = probe.get("_probe_models").list();
+    if report.get("authenticated").text() == "ready" && models::allowed(listed,
+        config.get("_listed_models").flag(), config.get("_listed_legacy").flag()) {
+        report.set("listed_models", Json::List(listed.to_vec()));
+    }
+}
+
+#[test]
+fn inputs_change_while_a_batch_is_running() {
+    let mut config = Json::parse(r#"{"runtimes":{"codex":{"probe":"a"},"pi":{"probe":"b"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    let mut actions = Vec::new();
+    probes.prepare(&mut config, &Json::Null);
+    probes.tick(false, 0, &mut actions);
+    assert_eq!(actions.len(), 2);
+    let first = actions[0].get("id").clone();
+    let second = actions[1].get("id").clone();
+    actions.clear();
+    // A new assignment affects Codex only. Keep the gate held even
+    // when the matching assignments revert before the old child exits.
+    let next = Json::parse(r#"[{"bot":"later","config":{"runtime":"codex"}}]"#).unwrap();
+    probes.prepare(&mut config, &next);
+    probes.tick(false, 1, &mut actions);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("signal").text(), "KILL");
+    assert_eq!(actions[0].get("id").text(), first.text());
+    actions.clear();
+    probes.prepare(&mut config, &Json::Null);
+    let mut frame = Json::op("in");
+    frame.set("id", first.clone());
+    frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready"}"#));
+    let _ = probes.event(&frame, 2);
+    let mut exit = Json::op("exit");
+    exit.set("id", first.clone());
+    exit.set("code", Json::uint(0));
+    assert!(probes.event(&exit, 3).is_none());
+    assert!(!probes.changed);
+    probes.tick(false, 4, &mut actions);
+    assert!(actions.is_empty());
+    probes.prepare(&mut config, &next);
+    exit.set("id", second);
+    let _ = probes.event(&exit, 5);
+    probes.tick(false, 6, &mut actions);
+    assert_eq!(actions.len(), 1);
+    assert_ne!(actions[0].get("id").text(), first.text());
+    let current = probes.entries.iter().find(|p| p.wanted && p.runtime == "codex").unwrap();
+    assert!(current.scope.contains("later"));
+    assert!(current.status.is_empty());
+    assert_eq!(actions[0].get("id").text(), current.id.as_str());
+}
+
+#[test]
+fn timer_and_event_wake_only_on_changed_event_rows() {
+    let mut config = Json::parse(r#"{"runtimes":{"pi":{"probe":"demo"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    for (n, when, version, wake) in [(0, 0, "1", true), (1, INTERVAL, "2", false),
+        (2, INTERVAL + 1, "2", false), (3, INTERVAL + 2, "3", true)] {
+        if n >= 2 { probes.request(); }
+        let mut actions = Vec::new();
+        probes.tick(false, when, &mut actions);
+        assert_eq!(actions.len(), 1);
+        let id = actions[0].get("id");
+        let mut frame = Json::op("in");
+        let mut answer = Json::parse(r#"{"synthetic":true,"installed":true,"authenticated":"ready"}"#).unwrap();
+        answer.set("version", Json::string(version));
+        frame.set("line", Json::Text(answer.stringify()));
+        frame.set("id", id.clone());
+        let _ = probes.event(&frame, when);
+        let mut exit = Json::op("exit");
+        exit.set("id", id.clone());
+        exit.set("code", Json::uint(0));
+        let _ = probes.event(&exit, when);
+        assert_eq!(std::mem::take(&mut probes.changed), wake);
+        probes.prepare(&mut config, &Json::Null);
+        assert_eq!(config.get("runtimes").get("pi").get("version").text(), version);
+    }
+}
+
+#[test]
+fn timer_requests_and_profile_changes() {
+    let mut config = Json::parse(r#"{"runtimes":{"claude":{"probe":"fixture"}},"profiles":{"a":{"dir":"profiles/a"}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    let mut actions = Vec::new();
+    for pass in 0..=240 {
+        let now = pass * 15_000u64;
+        probes.tick(false, now, &mut actions);
+        if pass % 40 == 0 {
+            assert_eq!(actions.len(), 1);
+            let mut exit = Json::op("exit");
+            exit.set("id", actions[0].get("id").clone());
+            exit.set("code", Json::uint(1));
+            let _ = probes.event(&exit, now);
+            actions.clear();
+        } else { assert!(actions.is_empty()); }
+    }
+    probes.request();
+    probes.request();
+    probes.tick(false, CACHE + 15_000, &mut actions);
+    assert_eq!(actions.len(), 1);
+    probes.tick(false, CACHE + 34_999, &mut actions);
+    assert_eq!(actions.len(), 1);
+    probes.tick(false, CACHE + 35_000, &mut actions);
+    assert_eq!(actions.last().unwrap().get("signal").text(), "KILL");
+    let before = inputs(&config, &Json::Null, "claude", &Json::Null);
+    config.set("profiles", Json::parse(r#"{"a":{"dir":"profiles/a","share_operator":true}}"#).unwrap());
+    let shared = inputs(&config, &Json::Null, "claude", &Json::Null);
+    assert_ne!(before, shared);
+    config.set("profiles", Json::parse(r#"{"a":{"dir":"profiles/b","share_operator":true}}"#).unwrap());
+    assert_ne!(shared, inputs(&config, &Json::Null, "claude", &Json::Null));
+}
+
+#[test]
+fn timely_signed_out_result_survives_slow_exit() {
+    for (received, expected) in [(DEADLINE - 1, "missing"), (DEADLINE, "unknown")] {
+        let mut config = Json::parse(r#"{"runtimes":{"codex":{"probe":"sample","_login_generation":5}}}"#).unwrap();
+        let mut probes = Probes::default();
+        probes.prepare(&mut config, &Json::Null);
+        let mut actions = Vec::new();
+        probes.tick(false, 0, &mut actions);
+        let id = actions[0].get("id").clone();
+        let mut frame = Json::op("in");
+        frame.set("id", id.clone());
+        frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready","account_read":{"result":{"account":null,"requiresOpenaiAuth":true}}}"#));
+        assert!(probes.event(&frame, received).is_none());
+        probes.tick(false, DEADLINE, &mut actions);
+        assert_eq!(actions[1].get("signal").text(), "KILL");
+        probes.prepare(&mut config, &Json::Null);
+        let mut exit = Json::op("exit");
+        exit.set("id", id);
+        exit.set("code", Json::uint(137));
+        let result = probes.event(&exit, DEADLINE + 1);
+        if received < DEADLINE {
+            let (kind, generation, value, notify) = result.unwrap();
+            assert!(notify);
+            assert_eq!(kind, "codex");
+            assert_eq!(generation, 5);
+            assert!(matches!(value, Json::Null));
+        } else { assert!(result.is_none()); }
+        probes.prepare(&mut config, &Json::Null);
+        assert_eq!(config.get("runtimes").get("codex").get("authenticated").text(), expected);
+        probes.tick(false, DEADLINE + 2, &mut actions);
+        assert_eq!(actions.len(), 2);
+    }
+}
+
+#[test]
+fn codex_status_and_claude_listing() {
+    let mut probe = Probe { runtime: "codex".to_string(), ..Probe::default() };
+    let mut frame = Json::parse(r#"{"installed":true,"authenticated":"ready","account_read":{"result":{"account":null,"requiresOpenaiAuth":true}}}"#).unwrap();
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "missing");
+    frame.set("account_read", Json::parse(r#"{"error":{"code":-32601}}"#).unwrap());
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "ready");
+    probe.runtime = "claude".to_string();
+    probe.answer(&frame, 0);
+    assert!(probe.need_list);
+    probe.need_list = false;
+    probe.next_list = CACHE;
+    probe.answer(&frame, INTERVAL);
+    assert!(!probe.need_list);
+    probe.answer(&frame, CACHE);
+    assert!(probe.need_list);
+    probe.keyed = true;
+    probe.answer(&frame, CACHE);
+    assert!(!probe.need_list);
+    probe.runtime = "antigravity".to_string();
+    frame.set("models_output", Json::string("Please sign in to view available models."));
+    probe.answer(&frame, 0);
+    assert_eq!(probe.status, "missing");
+}
+
+#[test]
+fn only_an_own_version_change_drops_listed_models() {
+    let mut probe = Probe { runtime: "claude".to_string(), ..Probe::default() };
+    let mut frame = Json::parse(r#"{"installed":true,"authenticated":"ready"}"#).unwrap();
+    for (now, output, version, kept) in [
+        (0, "op 2.30.0\n2.1.300 (Claude Code)", "2.1.300 (Claude Code)", false),
+        (1, "op 2.31.0\n2.1.300 (Claude Code)", "2.1.300 (Claude Code)", true),
+        (2, "2.1.300 (Claude Code)", "2.1.300 (Claude Code)", true),
+        (3, "op 2.31.0\n2.1.301 (Claude Code)", "2.1.301 (Claude Code)", false),
+        (4, "op 2.31.0\nnpx 10.9.2", "", false),
+    ] {
+        frame.set("version", Json::string(output));
+        probe.answer(&frame, now);
+        assert_eq!(probe.version, version);
+        assert_eq!(!probe.listed.is_empty(), kept);
+        assert_eq!(probe.need_list, !kept);
+        // Stand in for the listing that this answer asked for.
+        probe.need_list = false;
+        probe.next_list = CACHE;
+        probe.listed = vec![Json::Null];
+    }
+}
+
+#[test]
+fn version_wait_and_managed_probe() {
+    let mut config = Json::parse(r#"{"runtimes":{"claude":{"probe":"sample","managed_settings":true}}}"#).unwrap();
+    let mut probes = Probes::default();
+    probes.prepare(&mut config, &Json::Null);
+    let mut actions = Vec::new();
+    probes.tick(false, 0, &mut actions);
+    let id = actions[0].get("id").clone();
+    let mut frame = Json::op("in");
+    frame.set("id", id.clone());
+    frame.set("line", Json::string(r#"{"synthetic":true,"installed":true,"authenticated":"ready","version":"2.1.332 (Claude Code)"}"#));
+    let _ = probes.event(&frame, 6000);
+    let mut exit = Json::op("exit");
+    exit.set("id", id);
+    exit.set("code", Json::uint(0));
+    let _ = probes.event(&exit, 6001);
+    probes.prepare(&mut config, &Json::Null);
+    probes.tick(false, 6002, &mut actions);
+    assert_eq!(config.get("runtimes").get("claude").get("version").text(), "2.1.332 (Claude Code)");
+    assert_eq!(actions.len(), 1);
+}

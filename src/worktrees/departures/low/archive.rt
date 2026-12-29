@@ -1,0 +1,120 @@
+//! Preserve both versions of tracked edits without applying a snapshot or
+//! changing the task's working tree, index content or branch reference.
+use super::{Json, git, regular, storage};
+use crate::process;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+fn call(path: &str, args: &[&str]) -> Option<String> {
+    let mut command = Vec::new();
+    for arg in args { command.push((*arg).to_string()); }
+    process::git(path, command).ok()
+}
+
+fn valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 50 && name.as_bytes()[0].is_ascii_lowercase() &&
+        name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn files(path: &str, marker: &str) -> Option<Vec<(String, String, String)>> {
+    let mut result = Vec::new();
+    let mut request = vec![Json::string("hash-object"), Json::string("--no-filters"), Json::string("--")];
+    let flags = call(path, &["ls-files", "-v", "-z"])?;
+    if flags.split('\0').any(|entry| !entry.is_empty() && !entry.starts_with("H ")) {
+        return None;
+    }
+    let status = call(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    if status.is_empty() || status.split('\0').any(|entry| !entry.is_empty() &&
+        !(entry.starts_with(" M ") || entry.starts_with("M  ") || entry.starts_with("MM "))) {
+        return None;
+    }
+    let index = call(path, &["ls-files", "--stage", "-z"])?;
+    for entry in index.split('\0') {
+        if entry.is_empty() { continue; }
+        let (meta, leaf) = entry.split_once('\t')?;
+        let blob = meta.strip_prefix("100644 ")?.strip_suffix(" 0")?;
+        if result.len() >= 16 || blob.len() != 40 || !blob.bytes().all(|b| b.is_ascii_hexdigit()) ||
+            leaf.is_empty() || leaf.len() > 80 || !leaf.as_bytes()[0].is_ascii_lowercase() ||
+            !leaf.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')) {
+            return None;
+        }
+        let file = fs::symlink_metadata(format!("{path}/{leaf}")).ok()?;
+        if !file.is_file() || file.nlink() != 1 || file.mode() & 0o111 != 0 { return None; }
+        result.push((leaf.to_string(), blob.to_string(), String::new()));
+        request.push(Json::string(leaf));
+    }
+    if result.is_empty() { return None; }
+    let output = git::registered_command(path, marker, request).ok()?;
+    let mut rows = output.lines();
+    for (_, _, data) in &mut result { *data = rows.next()?.to_string(); }
+    if rows.next().is_some() { return None; }
+    Some(result)
+}
+
+// Caller owns the workspace lock and the repository gate.
+pub(super) fn save(config: &Json, bot: &str, task: &str, path: &str, marker: &str, head: &str) -> Option<()> {
+    let runner = config.get("runner_id").text();
+    let base = config.get("repos").get(bot).text();
+    if !valid(bot) || !valid(task) || !valid(runner) || base != format!("projects/bot-{bot}") ||
+        path != format!("projects/sessions/bot-{bot}/{task}") || !config.get("closed_tasks").get(task).flag() ||
+        head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    storage::exclusive("projects", marker, &format!("sessions/bot-{bot}/{task}")).ok()?;
+    let permit = storage::read(&format!("{base}/.git/rattle-archive")).ok()??;
+    if permit.get("tasks").get(task).text() != head || permit.get("admin").text() != storage::identity(base).ok()? ||
+        permit.get("runner").text() != runner || permit.get("bot").text() != bot { return None; }
+    let settings = Json::parse(&regular::text("runner.json", 65536).ok()?)?;
+    if settings.get("synthetic_session_departures").stringify() != config.get("synthetic_session_departures").stringify() ||
+        settings.get("runner_id").text() != runner || settings.get("repos").get(bot).text() != base ||
+        !settings.get("synthetic_session_archives").flag() || !settings.get("closed_tasks").get(task).flag() {
+        return None;
+    }
+    let reference = format!("refs/rattle/session-wip/{runner}/{bot}/{task}");
+    let receipt = format!("state-{runner}/session-archive-{}-{bot}-{task}.json", bot.len());
+    let previous = storage::read(&receipt).ok()?;
+    let existing = git::optional(base, &reference).ok()?;
+    if existing.is_some() && previous.is_none() { return None; }
+    let before = files(path, marker)?;
+    let location = fs::symlink_metadata(path).ok()?;
+    let mut record = Json::new();
+    record.set("reference", Json::string(&reference));
+    record.set("admin", permit.get("admin").clone());
+    record.set("directory", Json::Text(format!("{}-{}", location.dev(), location.ino())));
+    record.set("head", Json::string(head));
+    record.set("files", Json::uint(before.len() as u64));
+    let saved = if let Some(item) = &previous {
+        if item.get("phase").text() != "pending" { return None; }
+        item.get("object").text().to_string()
+    } else {
+        call(path, &["stash", "create"])?
+    };
+    let sha = saved.trim();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        existing.as_deref().is_some_and(|old| old != sha) ||
+        git::head(path, &format!("{sha}^1")).ok()? != head { return None; }
+    record.set("object", Json::string(sha));
+    record.set("phase", Json::string("pending"));
+    let pending = record.stringify();
+    if previous.as_ref().is_some_and(|item| item.stringify() != pending) { return None; }
+    for (name, staged, working) in &before {
+        let index = call(path, &["rev-parse", "--verify", &format!("{sha}^2:{name}")])?;
+        let data = call(path, &["rev-parse", "--verify", &format!("{sha}:{name}")])?;
+        if index.trim() != staged.as_str() || data.trim() != working.as_str() { return None; }
+    }
+    if before != files(path, marker)? || git::head(path, "HEAD").ok()? != head ||
+        git::named(path).ok()? != format!("rattle-session/{bot}/{task}") { return None; }
+    // Persist the verified object and ownership before changing any ref.
+    // A lost Git reply can be confirmed without creating a second object.
+    if previous.is_none() {
+        regular::write(&receipt, pending.as_bytes(), 4096, true).ok()?;
+    }
+    if regular::text(&receipt, 4096).ok()? != pending { return None; }
+    if existing.is_none() {
+        call(path, &["update-ref", &reference, sha, &"0".repeat(40)])?;
+    }
+    if git::head(base, &reference).ok()? != sha || regular::text(&receipt, 4096).ok()? != pending {
+        return None;
+    }
+    record.set("phase", Json::string("confirmed"));
+    regular::write(&receipt, record.stringify().as_bytes(), 4096, false).ok()?;
+    Some(())
+}

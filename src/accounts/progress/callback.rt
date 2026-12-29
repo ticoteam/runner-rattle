@@ -1,0 +1,55 @@
+//! Only fabricated callback examples on reserved test hosts. This classifier
+//! emits a boolean. It never opens, forwards or records a link.
+fn decoded(word: &str) -> Option<String> {
+    let mut bytes = word.bytes();
+    let mut text = String::new();
+    while let Some(b) = bytes.next() {
+        let byte = if b == b'%' {
+            let a = (bytes.next()? as char).to_digit(16)?;
+            let b = (bytes.next()? as char).to_digit(16)?;
+            (16 * a + b) as u8
+        } else { b };
+        if !(33..=126).contains(&byte) { return None; }
+        text.push(byte as char);
+    }
+    Some(text)
+}
+
+pub(super) fn manual(example: &str) -> bool {
+    if example.len() > 4096 || example.contains('#') || !example.bytes().all(|c| c.is_ascii_graphic()) {
+        return false;
+    }
+    let Some((base, query)) = example.split_once('?') else { return false };
+    let short_endpoint = base == "https://claude.invalid/oauth/authorize";
+    if !short_endpoint && base != "https://claude.invalid/cai/oauth/authorize" { return false; }
+    let mut callback = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(key) = decoded(key) else { return false };
+        if key != "redirect_uri" { continue; }
+        if callback { return false; }
+        let Some(target) = decoded(value) else { return false };
+        if !matches!(target.as_str(), "https://platform.claude.invalid/oauth/code/callback" |
+            "https://claude.invalid/oauth/code/callback") { return false; }
+        callback = true;
+    }
+    if callback { return true; }
+    let first = query.split('&').next().unwrap_or("");
+    short_endpoint && first.len() >= 44 &&
+        first.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+#[test]
+fn manual_callback_uses_one_redirect() {
+    let base = "https://claude.invalid/cai/oauth/authorize";
+    let callback = "https%3A%2F%2Fplatform.claude.invalid%2Foauth%2Fcode%2Fcallback";
+    assert!(manual(&format!("{base}?state=demo&redirect%5Furi={callback}")));
+    assert!(!manual(&format!("{base}?state={callback}")));
+    assert!(!manual(&format!("{base}?redirect_uri={callback}&redirect%5furi={callback}")));
+    let short = format!("https://claude.invalid/oauth/authorize?{}", "a".repeat(44));
+    assert!(manual(&short));
+    assert!(!manual(&short[..short.len() - 1]));
+    assert!(!manual(&format!("{short}&redirect%5Furi=disabled")));
+    assert!(!manual(&format!("{short}&redirect%=disabled")));
+    assert!(!manual(&format!("{short}#more")));
+}

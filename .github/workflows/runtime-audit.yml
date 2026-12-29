@@ -1,0 +1,29 @@
+name: Audit frozen runtime samples separately
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/runtime-audit.yml', 'ci/runtime_audit.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Read the original runtime job as data only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api repos/ticoteam/runner-rattle/actions/runs/52359842170 --jq '[.head_branch,.head_sha,.run_attempt]|@tsv')" = "$(printf 'mchusma/runner-rattle\t1b85743d02f61b818797fda40c50857a6e84a1c0\t1')"
+          gh run download 52359842170 -n study-runtime-1-1 -D sample
+      - run: python3 ci/runtime_audit.py sample
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runtime-a1-audited
+          path: a1-runtime.json
+          if-no-files-found: error

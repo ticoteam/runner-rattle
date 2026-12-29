@@ -1,0 +1,219 @@
+name: Checked measurement worker
+on:
+  workflow_call:
+    inputs:
+      kind:
+        required: true
+        type: string
+      sample:
+        required: true
+        type: number
+      original:
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: ${{ inputs.kind }}-${{ inputs.sample }}
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CACHE_STATE: ${{ inputs.kind }}
+      STUDY_ROUND: ${{ inputs.sample }}
+      MEASURE_FLAVOR: checked-study
+      APP_REVISION: 5b4aea18445531a5493dec32e2b2fc0fa044c623
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.APP_REVISION }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Bind the measurement driver to the frozen executable and fixtures
+        run: |
+          test "$(git rev-parse HEAD)" = "$APP_REVISION"
+          test "$(cat driver/ci/study.baseline)" = "$APP_REVISION"
+          test "$(git -C driver rev-parse HEAD)" = "$GITHUB_SHA"
+          cp driver/ci/{study,resources,overlap,paced,adapter,watch_unit}.py ci/
+          git diff --exit-code -- src proofs supervisor.py sqlite_bridge.py child_reaper.c tests ci/test.sh ci/reaper.sh ci/stamp.py
+          echo "Application $APP_REVISION and measurement driver $GITHUB_SHA"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ticoteam/tico
+          ref: c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          path: reference
+          sparse-checkout: |
+            contracts/runner
+            formal
+            runner-rs
+            runner_support
+            docker
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: toolchain
+          persist-credentials: false
+      - name: Restore pinned compiler
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: toolchain/rattle/build
+          key: rattle-v1-x64-3237c1496bb7566637d2bacf51c67d8c984d4e56-fixedpoint
+          fail-on-cache-miss: true
+      - name: Restore matching baseline
+        if: inputs.kind == 'warm'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v2-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.APP_REVISION }}
+          fail-on-cache-miss: true
+      - name: Record machine and provision swap
+        run: |
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  toolchain/rattle/build/rattle' | sha256sum --check
+          grep -qw avx2 /proc/cpuinfo
+          grep MemTotal /proc/meminfo
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\):'
+          sudo fallocate -l 16G /swap-rattle
+          sudo chmod 600 /swap-rattle
+          sudo mkswap /swap-rattle
+          sudo swapon /swap-rattle
+      - name: Fetch and verify Bazel
+        id: launcher
+        run: python3 ci/resources.py launcher bash ci/bazel.sh
+      - name: Measure runtime
+        if: inputs.kind == 'runtime'
+        run: python3 ci/study.py
+      - name: Measure debug with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: debug
+        run: python3 ci/watch_unit.py debug
+      - name: Checkpoint debug
+        if: ${{ !cancelled() && (steps.debug.outcome == 'success' || steps.debug.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-debug
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/debug-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure unit with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: unit
+        run: python3 ci/watch_unit.py unit
+      - name: Checkpoint unit
+        if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-unit
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/unit-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure tests with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: tests
+        run: python3 ci/watch_unit.py tests
+      - name: Checkpoint tests
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-tests
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/tests-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure edit with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: edit
+        run: python3 ci/watch_unit.py edit
+      - name: Checkpoint edit
+        if: ${{ !cancelled() && (steps.edit.outcome == 'success' || steps.edit.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-edit
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/edit-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure proof with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: proof
+        run: python3 ci/watch_unit.py proof
+      - name: Checkpoint proof
+        if: ${{ !cancelled() && (steps.proof.outcome == 'success' || steps.proof.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-proof
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/proof-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure optimized with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: optimized
+        run: python3 ci/watch_unit.py optimized
+      - name: Checkpoint optimized
+        if: ${{ !cancelled() && (steps.optimized.outcome == 'success' || steps.optimized.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-optimized
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/optimized-pressure.jsonl
+          if-no-files-found: error
+      - name: Measure validation with pressure sampling
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' && inputs.kind != 'runtime' }}
+        id: validation
+        run: python3 ci/watch_unit.py validation
+      - name: Checkpoint validation
+        if: ${{ !cancelled() && (steps.validation.outcome == 'success' || steps.validation.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checkpoint-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}-validation
+          path: |
+            measurements/phases.jsonl
+            measurements/summary.json
+            measurements/validation-pressure.jsonl
+          if-no-files-found: error
+      - name: Check for the original study seed before reserving another
+        if: success() && inputs.kind == 'cold' && inputs.original != ''
+        id: original
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v2-${{ inputs.original }}-1-${{ env.APP_REVISION }}
+          lookup-only: true
+      - name: Check for an already saved cold sample
+        if: success() && inputs.kind == 'cold'
+        id: seed
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v2-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.APP_REVISION }}
+          lookup-only: true
+      - name: Save first successful cold worker outputs
+        if: success() && inputs.kind == 'cold' && steps.seed.outputs.cache-hit != 'true' && steps.original.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/study-cache
+          key: app-v2-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.APP_REVISION }}
+      - name: Retain observations including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: study-${{ inputs.kind }}-${{ inputs.sample }}-${{ github.run_attempt }}
+          path: measurements/
+          if-no-files-found: error

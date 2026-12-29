@@ -1,0 +1,646 @@
+//! Antigravity over the Agent Client Protocol.
+use super::*;
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    h.acp_history.cursor = None;
+    h.acp_history.continued = false;
+    h.acp_history.paragraph = false;
+    if h.effort.len() > 20 || !h.effort.bytes().all(|n| n.is_ascii_lowercase() || n.is_ascii_digit()) {
+        failed(h, out, "Unsupported Antigravity effort");
+        return;
+    }
+    if let Err(reason) = acp_store::load(h) {
+        failed(h, out, &reason);
+        return;
+    }
+    if h.acp_history.detached && h.acp_history.required {
+        failed(h, out, "ACP session not found");
+        return;
+    }
+    if h.running {
+        acp_late::give(h, out);
+        if changed { h.acp_step = 0; }
+        configure(h, out);
+        return;
+    }
+    let Some(dir) = acp_store::plan_home(h) else {
+        failed(h, out, "Synthetic Antigravity plan directory unavailable");
+        return;
+    };
+    let args = vec![s("acp"), s("--gemini-dir"), s(&dir),
+        s("--app-data-dir"), s("antigravity-cli")];
+    h.start(out, args);
+    let fs = obj(vec![("readTextFile", Json::Flag(false)), ("writeTextFile", Json::Flag(false))]);
+    let caps = obj(vec![("fs", fs), ("terminal", Json::Flag(false))]);
+    let info = obj(vec![("name", s("tico")), ("title", s("Tico")), ("version", s("0.5.4"))]);
+    let params = obj(vec![("protocolVersion", n(1)), ("clientCapabilities", caps), ("clientInfo", info)]);
+    h.call(out, "initialize", params);
+}
+
+fn connect(h: &mut Host, out: &mut Vec<Json>) {
+    let mut params = obj(vec![("cwd", s(h.config.get("cwd").text())), ("mcpServers", mcp::acp(h))]);
+    let caps = h.acp_init.get("agentCapabilities");
+    if !h.config.get("skills_dir").text().is_empty() &&
+        matches!(caps.get("sessionCapabilities").get("additionalDirectories"), Json::Object(_)) {
+        params.set("additionalDirectories", Json::List(vec![h.config.get("skills_dir").clone()]));
+    }
+    if h.session.is_empty() {
+        h.call(out, "session/new", params);
+        return;
+    }
+    params.set("sessionId", s(&h.session));
+    if matches!(caps.get("sessionCapabilities").get("resume"), Json::Object(_)) {
+        h.call(out, "session/resume", params);
+    } else if caps.get("loadSession").flag() {
+        h.call(out, "session/load", params);
+    } else if replace_missing(h, out) {
+        return;
+    } else {
+        finish(h, out, failure("Antigravity cannot resume this session"));
+        h.stop(out, true);
+    }
+}
+
+fn replace_missing(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    if !h.config.get("supervised").flag() || h.acp_history.replaced || h.interrupted || h.closing {
+        return false;
+    }
+    if h.acp_history.required {
+        failed(h, out, "No conversation found: the required ACP session could not be resumed");
+        return true;
+    }
+    if h.config.get("session_id").text().is_empty() { return false; }
+    h.acp_history.replaced = true;
+    h.session.clear();
+    if !h.acp_history.prompt.is_empty() { h.prompt = h.acp_history.prompt.clone(); }
+    connect(h, out);
+    true
+}
+
+pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.running || h.interrupted || h.closing { return; }
+    if h.acp_history.work.holding {
+        if acp_work::expired(h) { release(h, out); }
+        return;
+    }
+    let Some(started) = h.acp_history.since else {
+        h.acp_history.since = Some(h.elapsed_ms);
+        return;
+    };
+    let limit = match h.waiting.as_str() {
+        "initialize" => 120000,
+        "session/new" | "session/load" | "session/resume" => 90000,
+        "session/prompt" if !h.acp_history.busy.is_empty() || h.acp_history.work.launched() => return,
+        "session/prompt" => 900000,
+        _ => 60000,
+    };
+    if h.elapsed_ms.saturating_sub(started) < limit { return; }
+    if h.resume_rpc() && replace_missing(h, out) { return; }
+    if h.waiting == "session/prompt" {
+        if native_error(h, out, "timeout") { return; }
+        failed(h, out, "Antigravity sent nothing for 15 minutes");
+    } else { failed(h, out, "Antigravity did not confirm setup in time"); }
+}
+
+fn target(h: &Host) -> String {
+    let name = h.config.get("model").text();
+    if name.is_empty() { return "gemini-4-neon".to_string(); }
+    if let Some((base, level)) = name.rsplit_once('-') {
+        if matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh" | "max") ||
+            level == h.effort.as_str() { return base.to_string(); }
+    }
+    name.to_string()
+}
+
+fn selection(option: &Json, model: bool) -> bool {
+    option.get("type").text() == "select" &&
+        if model { option.get("id").text() == "model" }
+        else { option.get("category").text() == "thought_level" }
+}
+
+fn offered(option: &Json, name: &str) -> bool {
+    option.get("options").list().iter().any(|row| {
+        if matches!(row.get("options"), Json::List(_)) {
+            row.get("options").list().iter().any(|entry| entry.get("value").text() == name)
+        } else { row.get("value").text() == name }
+    })
+}
+
+const UNCONFIRMED: &str = "Antigravity resumed without its model list and could not confirm the selected model and effort";
+
+fn configure(h: &mut Host, out: &mut Vec<Json>) {
+    let model_name = target(h);
+    let legacy = format!("{}-{}", model_name, h.effort);
+    while h.acp_step < 2 {
+        let model = h.acp_step == 0;
+        h.acp_step += 1;
+        let desired = if model { model_name.as_str() } else { h.effort.as_str() };
+        let option = h.acp_options.list().iter().find(|o| selection(o, model));
+        let (key, value) = if let Some(opt) = option {
+            let choice = if offered(opt, desired) { desired }
+                else if model && offered(opt, &legacy) { legacy.as_str() }
+                else if model {
+                    let reason = format!("Antigravity model '{}' is unavailable for this Google account. Select an available model.", desired);
+                    failed(h, out, &reason);
+                    return;
+                } else { continue };
+            if choice == opt.get("currentValue").text() { continue; }
+            (opt.get("id").text(), choice)
+        } else if h.acp_bare && model { ("model", desired) } else { continue };
+        h.acp_key = key.to_string();
+        h.acp_choice = value.to_string();
+        let args = obj(vec![("configId", s(key)), ("sessionId", s(&h.session)), ("value", s(value))]);
+        h.call(out, "session/set_config_option", args);
+        return;
+    }
+    if h.acp_bare {
+        let options = h.acp_options.list();
+        let held = |model: bool, wanted: &str| options.iter().any(|o|
+            selection(o, model) && o.get("currentValue").text() == wanted);
+        if !held(true, &legacy) && !(held(true, &model_name) && held(false, &h.effort)) {
+            failed(h, out, UNCONFIRMED);
+            return;
+        }
+        h.acp_bare = false;
+    }
+    emit(out, status("active"));
+    acp_steps::before(h);
+    let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input(&h.prompt))]);
+    h.call(out, "session/prompt", params);
+    h.acp_wait.push(h.rpc);
+    acp_late::carry(h, out);
+}
+
+pub fn steerable(h: &Host) -> bool {
+    if h.waiting != "session/prompt" || h.acp_wait.is_empty() { return false; }
+    let raw = h.acp_init.get("agentInfo").get("version").text().trim();
+    let version = raw.strip_prefix("agy_acp_server_").or_else(|| raw.strip_prefix('v')).unwrap_or(raw);
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let Some(patch) = parts.next() else { return false };
+    patch.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && (major > 1 || (major == 1 && minor >= 5))
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    if h.waiting != "session/prompt" {
+        if h.interrupted { h.stop(out, true); } else { reject(out, "session is opening"); }
+        return;
+    }
+    let mut params = tag("sessionId", &h.session);
+    if h.interrupted {
+        send(out, rpc("session/cancel", params, 0));
+        if h.acp_history.work.holding { release(h, out); }
+    } else if steerable(h) {
+        params.set("prompt", input(req.get("prompt").text()));
+        h.call(out, "session/prompt", params);
+        h.acp_wait.push(h.rpc);
+    } else { reject(out, "ACP session does not accept another prompt"); }
+}
+
+fn question(h: &mut Host, out: &mut Vec<Json>, params: &Json) {
+    let title = params.get("toolCall").get("title").text().trim();
+    let mut asked = if title.is_empty() { params.get("message").text().to_string() } else { title.to_string() };
+    if asked.is_empty() { asked.push_str("Choose an option."); }
+    let mut choices = String::new();
+    for opt in params.get("options").list() {
+        let name = opt.get("name").text().trim();
+        let choice = if name.is_empty() { opt.get("optionId").text() } else { name };
+        if !choice.is_empty() {
+            if !choices.is_empty() { choices.push_str(", "); }
+            choices.push_str(choice);
+        }
+    }
+    if !choices.is_empty() { asked.push_str(&format!(" (choices: {})", choices)); }
+    let safe = scrub(h, &asked, 500);
+    let mut text = String::new();
+    // A tool clears the answer buffer, while earlier text remains visible
+    // in the stream. Both this question and the next answer start paragraphs.
+    if h.acp_history.boundary || !h.answer.is_empty() || !h.questions.is_empty() { text.push_str("\n\n"); }
+    text.push_str("Antigravity asked a question during the run that no one could answer, so it was cancelled: ");
+    text.push_str(safe.trim_end().trim_end_matches('.'));
+    text.push_str(". Ask it on the task to get an answer.");
+    delta(out, "text", &text);
+    if !h.questions.is_empty() { h.questions.push_str("\n\n"); }
+    h.questions.push_str(text.trim());
+}
+
+pub(super) fn respond(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let params = f.get("params");
+    let prompting = h.active && !h.closing && !h.interrupted && h.waiting == "session/prompt";
+    let ours = prompting && !h.session.is_empty() && params.get("sessionId").text() == h.session.as_str();
+    // A client request means the agent is responsive, even if we cannot
+    // grant it. Session ownership still controls the answer.
+    if prompting {
+        h.acp_history.work.hear(h.elapsed_ms);
+        h.acp_history.since = if h.elapsed_ms == 0 { None } else { Some(h.elapsed_ms) };
+    }
+    let mut reply = obj(vec![("jsonrpc", s("2.0")), ("id", f.get("id").clone())]);
+    match f.get("method").text() {
+        "session/request_permission" => {
+            let mut outcome = tag("outcome", "cancelled");
+            let interactive = params.get("toolCall").get("toolCallId").text().starts_with("interaction_");
+            if ours && interactive {
+                question(h, out, params);
+            } else {
+                for option in params.get("options").list() {
+                    let id = option.get("optionId").text();
+                    let once = option.get("kind").text() == "allow_once";
+                    if guards::selectable(ours, once, interactive) && !id.trim().is_empty() {
+                        outcome = obj(vec![("outcome", s("selected")), ("optionId", s(id))]);
+                        break;
+                    }
+                }
+            }
+            reply.set("result", obj(vec![("outcome", outcome)]));
+        }
+        "elicitation/create" | "session/elicitation" => {
+            if ours { question(h, out, params); }
+            reply.set("result", tag("action", "cancel"));
+        }
+        _ => reply.set("error", obj(vec![("code", Json::Num("-32601".to_string())),
+            ("message", s("unsupported client request"))])),
+    }
+    send(out, reply);
+}
+
+fn confirm(h: &mut Host, out: &mut Vec<Json>) -> bool {
+    h.accepted_turn = true;
+    if !acp_store::save(h) {
+        failed(h, out, "ACP conversation receipt unavailable");
+        return false;
+    }
+    h.confirmed = true;
+    true
+}
+
+fn update(h: &mut Host, out: &mut Vec<Json>, p: &Json) {
+    if h.waiting != "session/prompt" || p.get("sessionId").text() != h.session.as_str() { return; }
+    let u = p.get("update");
+    let text = u.get("content").get("text").text();
+    let kind = u.get("sessionUpdate").text();
+    if h.acp_history.work.update(h.elapsed_ms, u) {
+        release(h, out);
+        return;
+    }
+    if matches!(kind, "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk" |
+        "tool_call" | "tool_call_update" | "tool_call_content_chunk" | "terminal_output_chunk" |
+        "terminal_update" | "plan" | "plan_update" | "plan_removed" | "compaction_update" |
+        "compaction_summary_chunk") {
+        h.acp_history.since = if h.elapsed_ms == 0 { None } else { Some(h.elapsed_ms) };
+    }
+    if matches!(kind, "tool_call" | "tool_call_update") {
+        let id = u.get("toolCallId").text();
+        let busy = &mut h.acp_history.busy;
+        if matches!(u.get("status").text(), "completed" | "failed" | "cancelled") {
+            busy.retain(|value| value.as_str() != id);
+        } else if (kind == "tool_call" || matches!(u.get("status").text(), "pending" | "in_progress")) &&
+            !id.is_empty() && !busy.iter().any(|value| value.as_str() == id) {
+            busy.push(id.to_string());
+        }
+    }
+    match kind {
+        "agent_thought_chunk" | "plan" => {
+            if !confirm(h, out) { return; }
+            if kind == "agent_thought_chunk" && !text.is_empty() { delta(out, "thought", text); }
+        }
+        "agent_message_chunk" if !text.is_empty() => {
+            if acp_limit::notice(text) {
+                h.acp_history.notice = text.to_string();
+                return;
+            }
+            if !h.acp_history.notice.is_empty() && text.trim().is_empty() {
+                if h.acp_history.notice.len() + text.len() <= 4096 { h.acp_history.notice.push_str(text); }
+                return;
+            }
+            if !confirm(h, out) { return; }
+            let id = u.get("messageId").text();
+            let paragraph = h.acp_history.paragraph && !h.answer.is_empty();
+            h.acp_history.paragraph = false;
+            let split = !paragraph && !h.answer.is_empty() && !id.is_empty() &&
+                !h.message_id.is_empty() && h.message_id.as_str() != id;
+            if paragraph { h.answer.push_str("\n\n"); }
+            if split { h.answer.clear(); }
+            if !id.is_empty() { h.message_id = id.to_string(); }
+            let quoted = std::mem::take(&mut h.acp_history.notice);
+            let mut separate = paragraph || split || h.acp_history.boundary;
+            h.acp_history.boundary = false;
+            for piece in [quoted.as_str(), text] {
+                if piece.is_empty() { continue; }
+                h.answer.push_str(piece);
+                if separate { delta(out, "text", &format!("\n\n{}", piece)); }
+                else { delta(out, "text", piece); }
+                separate = false;
+            }
+        }
+        "tool_call" | "tool_call_update" => {
+            if !confirm(h, out) { return; }
+            let id = u.get("toolCallId").text();
+            if id.is_empty() || h.first(id.to_string()) {
+                if !h.answer.is_empty() { h.acp_history.boundary = true; }
+                h.answer.clear();
+                let tool = u.get("kind").text();
+                let tool = if tool.is_empty() { "tool" } else { tool };
+                emit(out, obj(vec![("kind", s("tool")), ("tool", s(tool)),
+                    ("status", s("started")), ("item_id", s(id))]));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count(value: &Json) -> u64 {
+    let total = match value {
+        Json::Num(raw) => raw.parse::<u64>().unwrap_or_else(|_| raw.parse::<f64>().unwrap_or(0.0) as u64),
+        Json::Flag(true) => 1,
+        Json::Text(raw) => raw.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    };
+    if total > 1000000000000000 { 0 } else { total }
+}
+
+pub(super) fn spent(h: &Host, out: &mut Vec<Json>) {
+    let u = &h.acp_usage;
+    let cached = usage::count(u, &["cachedReadTokens"]);
+    let input = usage::count(u, &["inputTokens"]) + cached;
+    let output = usage::count(u, &["outputTokens"]);
+    if input + output > 0 {
+        let mut counts = usage::tokens(input, output, input + output);
+        counts.set("cached", n(cached));
+        counts.set("usage", usage::increment(input, cached, output));
+        emit(out, counts);
+    }
+}
+
+fn native_error(h: &mut Host, out: &mut Vec<Json>, stop: &str) -> bool {
+    if h.interrupted || !matches!(stop, "" | "end_turn" | "refusal" | "timeout") { return false; }
+    let Some(step) = acp_steps::after(h) else { return false };
+    if !h.acp_history.continued && matches!(stop, "" | "end_turn") && step.lost() {
+        h.acp_history.continued = true;
+        h.acp_history.paragraph = true;
+        h.acp_answer = Json::Null;
+        acp_steps::before(h);
+        let params = obj(vec![("sessionId", s(&h.session)), ("prompt", input("continue"))]);
+        h.call(out, "session/prompt", params);
+        h.acp_wait.push(h.rpc);
+        return true;
+    }
+    spent(h, out);
+    if broken_transcript(&step.text) {
+        failed(h, out, &step.text);
+    } else if let Some(link) = step.verification(acp_steps::sign_in_domain(h)) {
+        signed_out(h, out, "Authentication required: Antigravity needs account verification before it can continue",
+            Some(link));
+    } else {
+        let reason = step.reason(h.acp_history.continued, stop == "refusal");
+        h.acp_history.notice = step.text;
+        failed(h, out, &reason);
+    }
+    true
+}
+
+fn release(h: &mut Host, out: &mut Vec<Json>) {
+    h.acp_history.work.holding = false;
+    let result = h.acp_answer.get("result").clone();
+    settle(h, out, &result);
+}
+
+fn settle(h: &mut Host, out: &mut Vec<Json>, result: &Json) {
+    if !matches!(result, Json::Object(_)) { failed(h, out, "Missing ACP prompt result"); return; }
+    if native_error(h, out, result.get("stopReason").text()) { return; }
+    spent(h, out);
+    let error = match result.get("stopReason").text() {
+        "cancelled" => { h.interrupted = true; "" }
+        "max_tokens" => "Antigravity stopped: the answer reached the model's output token limit",
+        "max_turn_requests" => "Antigravity stopped: the turn reached its limit of model requests",
+        "error" => "Antigravity stopped: error",
+        "refusal" => "Quota exhausted",
+        _ => "",
+    };
+    if !h.interrupted && !h.acp_history.notice.is_empty() {
+        failed(h, out, "Quota exhausted");
+        return;
+    }
+    if !error.is_empty() { failed(h, out, error); return; }
+    if !h.interrupted && !confirm(h, out) { return; }
+    if !h.interrupted { acp_store::told(h); }
+    if !h.questions.is_empty() {
+        if !h.answer.is_empty() { h.answer.push_str("\n\n"); }
+        h.answer.push_str(&h.questions);
+    }
+    if !h.answer.is_empty() && !h.interrupted { emit(out, message(h.answer.trim(), true)); }
+    complete(h, out);
+}
+
+fn broken_transcript(text: &str) -> bool {
+    for part in text.split("messages.").skip(1) {
+        let Some((message, rest)) = part.split_once(".content.") else { continue };
+        if message.is_empty() || !message.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let index = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if index == 0 { continue; }
+        let detail = &rest[index..];
+        if detail.starts_with(".thinking.signature: Field required") ||
+            detail.starts_with(": Invalid `signature` in `thinking` block") { return true; }
+    }
+    false
+}
+
+fn failed(h: &mut Host, out: &mut Vec<Json>, text: &str) {
+    if h.waiting == "session/prompt" && broken_transcript(text) {
+        let reason = if acp_store::forget(h) {
+            "Antigravity cannot use this conversation. The next turn starts a new one with the thread history."
+        } else { "ACP conversation receipt unavailable" };
+        finish(h, out, failure(reason));
+        h.stop(out, true);
+        return;
+    }
+    let mut event = failure(text);
+    if limit(text) || text.contains("RESOURCE_EXHAUSTED") {
+        let capacity = text.to_lowercase().contains("capacity");
+        let now = h.config.get("now").number();
+        let raw = if h.acp_history.notice.is_empty() { text } else { h.acp_history.notice.as_str() };
+        acp_limit::quota(&mut event, capacity, raw, now);
+    } else if text.contains("401") || text.contains("UNAUTHENTICATED") {
+        event.set("class", s("permission_error"));
+        event.set("code", s("api_error_401"));
+        event.set("retryable", Json::Flag(false));
+    }
+    finish(h, out, event);
+    h.stop(out, true);
+}
+
+// The account has no usable sign-in. When a person must verify it, the link
+// has its own field, empty without a trusted link. The engine holds the login
+// on that field. The error text never repeats the link.
+fn signed_out(h: &mut Host, out: &mut Vec<Json>, text: &str, verify: Option<String>) {
+    let mut event = failure(text);
+    event.set("limit", Json::Flag(false));
+    event.set("class", s("permission_error"));
+    event.set("code", s("authentication_failed"));
+    event.set("retryable", Json::Flag(false));
+    event.set("auth_rejected", Json::Flag(true));
+    if let Some(link) = verify { event.set("verify_url", Json::Text(link)); }
+    finish(h, out, event);
+    h.stop(out, true);
+}
+
+fn scrub(h: &Host, text: &str, limit: usize) -> String {
+    crate::flight::diagnostics::clean(text, &h.masks).chars().take(limit).collect()
+}
+
+fn transport(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let identity = ["oauth", "googleapis", "accounts.google", "token refresh", "token exchange"];
+    let errors = ["no such host", "dns", "connection refused", "connection reset", "dial tcp",
+        "timeout", "timed out", "temporary failure", "network is unreachable", "service unavailable",
+        "bad gateway", "status 502", "status 503", "status 504", "500 internal server error"];
+    identity.iter().any(|marker| lower.contains(*marker)) &&
+        errors.iter().any(|marker| lower.contains(*marker))
+}
+
+// Provider error data may explain an innocuous-looking RPC message.
+// Inspect it only for classification. It never becomes event text.
+fn refused(h: &mut Host, out: &mut Vec<Json>, error: &Json) {
+    let message = error.get("message").text();
+    let code = match error.get("code") { Json::Num(value) => value.as_str(), _ => "" };
+    let data = error.get("data");
+    let raw = match data {
+        Json::Text(value) => format!("{} {}", message, value),
+        _ => format!("{} {}", message, data.stringify()),
+    };
+    if transport(&raw) {
+        let mut event = failure("Antigravity could not reach Google (network error)");
+        event.set("class", s("transport_error"));
+        event.set("retryable", Json::Flag(true));
+        finish(h, out, event);
+        h.stop(out, true);
+        return;
+    }
+    if code == "-32000" || (code == "-32603" && message.starts_with("No browser is available here")) {
+        signed_out(h, out, "Antigravity requires authentication", None);
+        return;
+    }
+    if !null(data) && (raw.contains("QUOTA_EXHAUSTED") || raw.contains("RESOURCE_EXHAUSTED") || limit(&raw)) {
+        h.acp_history.notice = raw;
+        failed(h, out, "Quota exhausted");
+        return;
+    }
+    if !null(data) && raw.contains("UNAUTHENTICATED") {
+        failed(h, out, "Antigravity HTTP 401. Authentication required");
+        return;
+    }
+    if h.resume_rpc() && crate::turn::continuity::refusal(message) == "not_found" && !limit(message) &&
+        !message.contains("401") && !message.contains("UNAUTHENTICATED") && replace_missing(h, out) { return; }
+    if broken_transcript(message) && h.waiting == "session/prompt" {
+        failed(h, out, message);
+        return;
+    }
+    let public = scrub(h, message.trim(), 1000);
+    failed(h, out, if public.is_empty() { "Antigravity rejected a request" } else { &public });
+}
+
+pub(crate) const SIGN_IN: &str = "Open the following link to authenticate the ACP server: ";
+
+// A plan always uses its Google account, whatever method the config names.
+fn method(h: &Host) -> &str {
+    let named = h.config.get("auth_method").text();
+    if named.is_empty() || h.config.get("synthetic_acp_plan").flag() { "oauth-personal" } else { named }
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json, line: &str) {
+    if null(f) && line.starts_with(SIGN_IN) {
+        // Nobody is here to open the link. Drop it before it can reach an
+        // error. A key or cloud sign-in does not depend on it.
+        if method(h) == "oauth-personal" && h.active && !h.interrupted && !h.closing {
+            spent(h, out);
+            signed_out(h, out, "Authentication required: Antigravity asked for a sign-in in a browser", None);
+        }
+        return;
+    }
+    if null(f) && !line.trim().is_empty() && h.error.len() < 4096 {
+        if !h.error.is_empty() { h.error.push('\n'); }
+        h.error.push_str(line);
+    }
+    if !f.get("method").text().is_empty() {
+        if !null(f.get("id")) { respond(h, out, f); }
+        else if f.get("method").text() == "session/update" { update(h, out, f.get("params")); }
+        return;
+    }
+    let id = f.get("id").number();
+    if h.waiting == "session/prompt" {
+        if !h.acp_wait.contains(&id) { return; }
+        h.acp_wait.retain(|held| *held != id);
+        if id == h.rpc { h.acp_answer = f.clone(); }
+        let counts = f.get("result").get("usage");
+        for key in ["inputTokens", "outputTokens", "cachedReadTokens"] {
+            let amount = count(counts.get(key));
+            if amount > 0 { h.acp_usage.set(key, n(h.acp_usage.get(key).number().saturating_add(amount))); }
+        }
+        if !h.acp_wait.is_empty() { return; }
+        let last = h.acp_answer.clone();
+        if !null(last.get("error")) {
+            spent(h, out);
+            refused(h, out, last.get("error"));
+            return;
+        }
+        let result = last.get("result");
+        if !h.interrupted && matches!(result, Json::Object(_)) &&
+            matches!(result.get("stopReason").text(), "" | "end_turn") && acp_work::hold(h) { return; }
+        settle(h, out, result);
+        return;
+    }
+    if id != h.rpc { return; }
+    if !null(f.get("error")) {
+        if h.waiting == "authenticate" && !h.config.get("synthetic_acp_plan").flag() {
+            connect(h, out);
+        } else { refused(h, out, f.get("error")); }
+        return;
+    }
+    let result = f.get("result");
+    match h.waiting.as_str() {
+        "initialize" => {
+            h.acp_init = result.clone();
+            let params = tag("methodId", method(h));
+            h.call(out, "authenticate", params);
+        }
+        "authenticate" => connect(h, out),
+        "session/new" | "session/resume" | "session/load" => {
+            let offered = result.get("sessionId").text();
+            if h.waiting != "session/new" && !offered.is_empty() && offered != h.session.as_str() {
+                let mut refused = failure("Provider returned the wrong session");
+                refused.set("mismatch", Json::Flag(true));
+                finish(h, out, refused);
+                h.stop(out, true);
+                return;
+            }
+            if !result.get("sessionId").text().is_empty() { h.session = result.get("sessionId").text().to_string(); }
+            if h.session.is_empty() { failed(h, out, "Missing ACP session identifier"); return; }
+            if h.config.get("supervised").flag() && !acp_store::conversation(&h.session) {
+                failed(h, out, "Invalid ACP session identifier");
+                return;
+            }
+            h.acp_options = result.get("configOptions").clone();
+            h.acp_bare = h.waiting != "session/new" && !h.acp_options.list().iter().any(|o| selection(o, true));
+            h.acp_step = 0;
+            configure(h, out);
+        }
+        "session/set_config_option" => {
+            if h.acp_bare {
+                let options = result.get("configOptions").list();
+                let legacy = format!("{}-{}", target(h), h.effort);
+                let confirmed = options.iter().any(|option| {
+                    option.get("id").text() == h.acp_key.as_str() &&
+                        (option.get("currentValue").text() == h.acp_choice.as_str() ||
+                            (h.acp_key == "model" && option.get("currentValue").text() == legacy.as_str()))
+                });
+                if !confirmed {
+                    failed(h, out, UNCONFIRMED);
+                    return;
+                }
+            }
+            if !null(result.get("configOptions")) { h.acp_options = result.get("configOptions").clone(); }
+            configure(h, out);
+        }
+        _ => {}
+    }
+}

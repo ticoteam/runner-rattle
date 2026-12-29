@@ -1,0 +1,217 @@
+use super::*;
+
+// The fixtures use UTC calendar dates, with a numeric offset and no
+// fractional seconds. Reject invalid timestamps before the year loop.
+fn two(x: u64) -> String {
+    if x < 10 { format!("0{}", x) } else { x.to_string() }
+}
+
+pub fn date(timestamp: &Json) -> Json {
+    let t = timestamp.number();
+    if t == 0 || t > 253402300799 { return Json::Null; }
+    let mut days = t / 86400;
+    let mut year = 1970u64;
+    let mut month = 1u64;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if days < length { break; }
+        days -= length;
+        month += 1;
+        if month > 12 { year += 1; month = 1; }
+    }
+    s(&format!("{}-{}-{}T{}:{}:{}+00:00", year, two(month), two(days + 1),
+        two(t / 3600 % 24), two(t / 60 % 60), two(t % 60)))
+}
+
+// Round to two decimal places. Only a fully spent window may reach 100.
+pub fn percent(v: &Json) -> Json {
+    let Json::Num(raw) = v else { return Json::Null };
+    let Ok(fraction) = raw.parse::<f64>() else { return Json::Null };
+    if !(0.0..=1.0).contains(&fraction) { return Json::Null; }
+    if fraction == 1.0 { return Json::Num("100.0".to_string()); }
+    let scaled = ((fraction * 10_000.0 + 0.5) as u64).min(9999);
+    if scaled % 10 == 0 { return Json::Num(format!("{}.{}", scaled / 100, scaled % 100 / 10)); }
+    Json::Num(format!("{}.{:02}", scaled / 100, scaled % 100))
+}
+
+pub fn count(v: &Json, names: &[&str]) -> u64 {
+    for key in names {
+        let value = v.get(key).number();
+        // Accept counters up to a quadrillion tokens per message.
+        if value > 0 && value <= 1000000000000000 { return value; }
+    }
+    0
+}
+
+pub fn tokens(input: u64, output: u64, total: u64) -> Json {
+    obj(vec![("kind", s("tokens")), ("input", n(input)), ("output", n(output)), ("total", n(total))])
+}
+
+pub fn increment(input: u64, cached: u64, output: u64) -> Json {
+    obj(vec![("input", n(input)), ("cached", n(cached)), ("output", n(output))])
+}
+
+pub struct Charge {
+    id: String,
+    uncached: u64,
+    cached: u64,
+    written: u64,
+    output: u64,
+    main: bool,
+}
+
+fn charge(id: &str, u: &Json, main: bool) -> Charge {
+    let written = count(u, &["cache_creation_input_tokens"]);
+    Charge {
+        id: id.to_string(),
+        uncached: count(u, &["input_tokens"]) + written,
+        cached: count(u, &["cache_read_input_tokens"]),
+        written, output: count(u, &["output_tokens"]), main,
+    }
+}
+
+impl Charge {
+    fn merge(&mut self, other: &Charge) {
+        self.uncached = self.uncached.max(other.uncached);
+        self.cached = self.cached.max(other.cached);
+        self.written = self.written.max(other.written);
+        self.output = self.output.max(other.output);
+    }
+
+    fn add(&mut self, other: &Charge) {
+        self.uncached = self.uncached.saturating_add(other.uncached);
+        self.cached = self.cached.saturating_add(other.cached);
+        self.written = self.written.saturating_add(other.written);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+// Assistant blocks, message start and message delta may report the same
+// request. Deltas without an id belong to the latest request in that stream.
+pub fn record(h: &mut Host, parent: &str, msg: &Json) {
+    let id = msg.get("id").text();
+    if !id.is_empty() { h.streams.set(parent, s(id)); }
+    let current = h.streams.get(parent).text();
+    if current.is_empty() { return; }
+    let next = charge(current, msg.get("usage"), parent.is_empty());
+    if next.uncached + next.cached + next.output == 0 { return; }
+    for had in &mut h.requests {
+        if had.id == next.id { had.merge(&next); return; }
+    }
+    h.requests.push(next);
+}
+
+fn amount(raw: &Json) -> Option<f64> {
+    if let Json::Num(value) = raw {
+        let price = value.parse::<f64>().ok()?;
+        if price.is_finite() && price >= 0.0 { return Some(price); }
+    }
+    None
+}
+
+// An unconfirmed starting balance cannot be charged to this turn.
+fn change(before: &Json, after: &Json, total: u64) -> Option<(Json, Charge)> {
+    let prior = amount(before.get("totalCostUSD"))?;
+    let latest = amount(after.get("totalCostUSD"))?;
+    if latest + 0.000000001 < prior { return None; }
+    let previous = before.get("modelUsage");
+    let models = after.get("modelUsage");
+    if previous.fields().iter().any(|(name, _)| !models.has(name)) { return None; }
+    let mut sum = [0u64; 4];
+    for (name, values) in models.fields() {
+        let old = previous.get(name);
+        for (i, key) in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"]
+            .iter().enumerate() {
+            let growth = values.get(key).number().checked_sub(old.get(key).number())?;
+            sum[i] = sum[i].checked_add(growth)?;
+        }
+    }
+    let mut usage = charge("", &Json::Null, true);
+    usage.uncached = sum[0].checked_add(sum[2])?;
+    usage.written = sum[2];
+    usage.cached = sum[1];
+    usage.output = sum[3];
+    let tokens = usage.uncached.checked_add(usage.cached)?.checked_add(usage.output)?;
+    if !models.fields().is_empty() && tokens < total { return None; }
+    let cost = if prior == 0.0 { after.get("totalCostUSD").clone() }
+        else { Json::Num((latest - prior).max(0.0).to_string()) };
+    Some((cost, usage))
+}
+
+pub fn settle(h: &mut Host, out: &mut Vec<Json>) {
+    let mut totals = charge("", &Json::Null, true);
+    let mut cost = Json::Null;
+    let mut hourly = 0u64;
+    let mut split = false;
+    let mut missing = false;
+    let mut boundary = 0;
+    let mut latest = Json::Null;
+    for result in &h.pending {
+        let u = result.get("usage");
+        let part = charge("", u, true);
+        let through = (result.get("meter_boundary").number() as usize).min(h.requests.len());
+        if part.uncached == 0 && part.cached == 0 && part.output == 0 {
+            for step in &h.requests[boundary..through] {
+                totals.add(step);
+                if step.written > 0 { missing = true; }
+            }
+        } else { totals.add(&part); }
+        boundary = through;
+        let hour = u.get("cache_creation").get("ephemeral_1h_input_tokens");
+        if !null(hour) {
+            split = true;
+            hourly = hourly.saturating_add(hour.number());
+        } else if part.written > 0 { missing = true; }
+        latest = obj(vec![("totalCostUSD", result.get("total_cost_usd").clone()),
+            ("modelUsage", result.get("modelUsage").clone())]);
+    }
+    let mut requests = Vec::new();
+    for (index, req) in h.requests.iter().enumerate() {
+        if index >= boundary {
+            totals.add(req);
+            if req.written > 0 { missing = true; }
+        }
+        let main = if req.main { 1 } else { 0 };
+        requests.push(Json::List(vec![n(req.uncached), n(req.cached), n(req.output), n(main)]));
+    }
+    let used = totals.uncached.saturating_add(totals.cached).saturating_add(totals.output);
+    if boundary == h.requests.len() {
+        if let Some((price, added)) = change(&h.cost_state, &latest, used) {
+            cost = price;
+            if used == 0 && h.prompt == "/compact" { totals = added; }
+        }
+        h.cost_state = latest;
+    } else { h.cost_state = Json::Null; }
+    let input = totals.uncached.saturating_add(totals.cached);
+    let total = input.saturating_add(totals.output);
+    if total == 0 { return; }
+    let mut event = tokens(input, totals.output, total);
+    let mut usage = increment(input, totals.cached, totals.output);
+    usage.set("requests", Json::List(requests));
+    usage.set("cache_write", n(totals.written));
+    if split && !missing { usage.set("cache_write_1h", n(hourly)); }
+    event.set("usage", usage);
+    event.set("cost_usd", cost);
+    emit(out, event);
+}
+
+#[test]
+fn utc_on_leap_day() {
+    assert_eq!(date(&n(1709164800)).text(), "2024-02-29T00:00:00+00:00");
+    assert_eq!(percent(&Json::Num("0.019".to_string())).stringify(), "1.9");
+}
+
+#[test]
+fn canonical_bounded_percentages() {
+    for (fraction, expected) in [("0", "0.0"), ("0.5", "50.0"), ("1", "100.0"),
+        ("0.019", "1.9"), ("0.0002", "0.02"), ("0.12346", "12.35"),
+        ("0.99999", "99.99"), ("-1", "null"), ("1.0001", "null")] {
+        assert_eq!(percent(&Json::Num(fraction.to_string())).stringify(), expected);
+    }
+}

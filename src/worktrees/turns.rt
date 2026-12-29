@@ -1,0 +1,196 @@
+//! Resolve local placement for a turn. Only private generated repositories
+//! configured by the fixture may supply a new task checkout.
+use super::{Answer, Json, assigned, command, git, storage};
+
+fn plain(name: &str) -> bool {
+    storage::component(name) && name.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn lane(attempt: &Json) -> String {
+    let given = attempt.get("lane").text();
+    if !given.is_empty() { return given.to_string(); }
+    let scope = crate::turn::key(attempt);
+    if scope.starts_with("task:") { scope } else { "main".to_string() }
+}
+
+fn safe(path: &str) -> Answer<bool> {
+    storage::relative(path)?;
+    if path == "repository-fixture/protected" || path.starts_with("repository-fixture/protected/") {
+        return Err("Protected checkout refused".to_string());
+    }
+    storage::exists(path)
+}
+
+fn leaf<'a>(settings: &'a Json, shared: bool) -> &'a str {
+    if shared {
+        let item = settings.get("repo").text().trim().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        return item.strip_suffix(".git").unwrap_or(item);
+    }
+    let name = settings.get("folder").text();
+    if plain(name) { name } else { "" }
+}
+
+fn retry_empty(root: &str, base: &str, owner: &str, task: &str, spec: &Json) -> Answer<bool> {
+    let _lock = storage::lock(root)?;
+    let Some(previous) = storage::read(&storage::marker(root, task, owner)?)? else { return Ok(false) };
+    if previous.get("checkout_state").text() != "initializing" ||
+        previous.get("path").text() != spec.get("path").text() ||
+        previous.get("branch").text() != spec.get("branch").text() ||
+        previous.get("link_id").text() != spec.get("link_id").text() ||
+        previous.get("checkout_target").text() != previous.get("expected_head").text() {
+        return Ok(false);
+    }
+    let path = storage::place(root, base, spec.get("path").text())?;
+    if storage::exists(&path)? { return Ok(false); }
+    let _gate = crate::repositories::guard(base)?;
+    super::verify(&previous, task, owner, base)?;
+    if previous.get("existing_branch").flag() {
+        let reference = format!("refs/heads/{}", spec.get("branch").text());
+        return Ok(git::head(base, &reference)? == previous.get("expected_head").text());
+    }
+    Ok(git::head(base, "HEAD")? == previous.get("expected_head").text())
+}
+
+fn bind(local: &mut Json, bot: &str, base: &str) -> Answer<()> {
+    let mut repos = local.get("repos").clone();
+    if !matches!(repos, Json::Object(_)) { repos = Json::new(); }
+    if repos.has(bot) && repos.get(bot).text() != base {
+        return Err("Shared checkout conflicts with the bot's registered repository".to_string());
+    }
+    repos.set(bot, Json::string(base));
+    local.set("repos", repos);
+    Ok(())
+}
+
+pub fn personal_for_turn(config: &Json, attempt: &Json) -> Answer<String> {
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let room = super::room(attempt);
+    let aid = attempt.get("id").text();
+    if attempt.get("config").get("shared_from").text().is_empty() {
+        return super::personal(config, bot, room, aid);
+    }
+    // Resolve only the original base. The private copy must not open one
+    // of the branch's sessions or follow any worktree listed on the claim.
+    let mut request = attempt.clone();
+    request.set("lane", Json::string("main"));
+    request.remove("task");
+    request.remove("worktrees");
+    let main = for_turn(config, &request)?;
+    let mut local = config.clone();
+    bind(&mut local, bot, &main)?;
+    super::personal(&local, bot, room, aid)
+}
+
+pub fn for_turn(config: &Json, attempt: &Json) -> Answer<String> {
+    for_attempt(config, attempt, false)
+}
+
+pub fn for_attempt(config: &Json, attempt: &Json, idle: bool) -> Answer<String> {
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let root = storage::workspace(config)?;
+    let settings = attempt.get("config");
+    let enabled = config.get("synthetic_session_checkouts").flag();
+    let source = settings.get("shared_from").text().trim_start_matches("bot:");
+    if !settings.get("shared_from").text().is_empty() && !plain(source) {
+        return Err("Invalid shared source".to_string());
+    }
+    let owner = if source.is_empty() { bot } else { source };
+    if owner != bot && config.get("synthetic_repository_bots").has(bot) {
+        return Err("A managed bot cannot substitute a different checkout".to_string());
+    }
+    crate::repositories::Manager::require(config, owner)?;
+    let explicit = config.get("repos").get(owner).text();
+    let folder = leaf(settings, !source.is_empty());
+    for link in attempt.get("worktrees").list() {
+        let path = link.get("path").text();
+        if !path.is_empty() { safe(&format!("{root}/{path}"))?; }
+    }
+    let lane = lane(attempt);
+    let task = lane.strip_prefix("task:").unwrap_or("");
+    if lane.starts_with("task:") && (!plain(task) || task.contains("..")) {
+        return Err("Invalid task lane".to_string());
+    }
+    if !task.is_empty() { safe(&format!("{root}/sessions/bot-{bot}/{task}"))?; }
+    if explicit.is_empty() && folder.is_empty() && source.is_empty() && !enabled {
+        if settings.get("memory_pass").flag() {
+            return Err("A memory pass needs a separate task checkout".to_string());
+        }
+        return assigned(config, bot, task);
+    }
+    if !plain(owner) || !plain(bot) || (!folder.is_empty() && !plain(folder)) {
+        return Err("Invalid checkout name".to_string());
+    }
+    let base = if !explicit.is_empty() { explicit.to_string() }
+        else if folder.is_empty() { format!("{root}/bot-{owner}") }
+        else { format!("{root}/{folder}") };
+    if !safe(&base)? {
+        return Err("Requested fixture checkout unavailable".to_string());
+    }
+    if enabled && owner == bot && !task.is_empty() && super::fallback::ordinary(config, bot, task, &base)? {
+        if settings.get("memory_pass").flag() {
+            return Err("A memory pass has no checkout of its own".to_string());
+        }
+        return Ok(base);
+    }
+    let mut local = config.clone();
+    if explicit.is_empty() { bind(&mut local, owner, &base)?; }
+    // A shared main checkout does not make two bots the owner of the
+    // same session branch. Keep their task registrations independent.
+    let registration = if enabled && !task.is_empty() && owner != bot {
+        bind(&mut local, bot, &base)?;
+        bot
+    } else { owner };
+    let mut spec = Json::new();
+    spec.set("path", Json::Text(format!("sessions/bot-{bot}/{task}")));
+    spec.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    spec.set("link_id", Json::Text(format!("session-{bot}-{task}")));
+    match assigned(&local, registration, task) {
+        Ok(checkout) => {
+            if !enabled || task.is_empty() || checkout != base {
+                if checkout == base && settings.get("memory_pass").flag() {
+                    return Err("A memory pass needs a separate task checkout".to_string());
+                }
+                if idle && enabled && checkout != base && !task.is_empty() && source.is_empty() &&
+                    !settings.get("memory_pass").flag() && !attempt.get("personal").flag() &&
+                    !attempt.has("burst_repository") && !attempt.has("make_page") &&
+                    attempt.get("worktrees").list().is_empty() && config.get("synthetic_branch_catchup").flag() {
+                    super::movement::apply(config, bot, task, &base, &checkout)?;
+                }
+                return Ok(checkout);
+            }
+        }
+        Err(reason) => {
+            if !enabled || task.is_empty() || !retry_empty(&root, &base, registration, task, &spec)? {
+                return Err(reason);
+            }
+        }
+    }
+    let mut worktrees = Json::new();
+    worktrees.set(registration, spec);
+    local.set("worktrees", worktrees);
+    local.set("task", Json::string(task));
+    local.set("bot", Json::string(bot));
+    if idle && owner == bot && !settings.get("memory_pass").flag() && !attempt.get("personal").flag() &&
+        !attempt.has("burst_repository") {
+        super::capacity::prepare(config, bot, task)?;
+    }
+    // Never run in the main checkout when creation or verification failed.
+    command(&local, &["add".to_string(), registration.to_string()])?;
+    let path = assigned(&local, registration, task)?;
+    if path == base { return Err("Task checkout unavailable after setup".to_string()); }
+    Ok(path)
+}
+
+#[test]
+fn session_lane_precedence() {
+    let mut attempt = Json::new();
+    let mut task = Json::new();
+    task.set("id", Json::string("nested"));
+    task.set("session_task_id", Json::string("root"));
+    attempt.set("task", task);
+    assert_eq!(lane(&attempt), "task:root");
+    attempt.set("lane", Json::string("main"));
+    assert_eq!(lane(&attempt), "main");
+    assert!(!plain("a/b") && !plain("..") && plain("bot-first-12345678"));
+}

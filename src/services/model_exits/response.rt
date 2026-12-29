@@ -1,0 +1,70 @@
+//! Optional open frames and response metadata for the local model fixture.
+use super::Json;
+
+// The ordinary fixture omits the transport. With a transcript, only the
+// leading control frames and the acknowledgment belong to the open step.
+fn confirmed(frames: &[Json]) -> Option<usize> {
+    for (i, frame) in frames.iter().take(33).enumerate() {
+        if matches!(frame.text(), "ping" | "pong") { continue; }
+        return if matches!(frame.get("ok"), Json::Flag(true)) { Some(i + 1) } else { None };
+    }
+    None
+}
+
+pub(super) fn matches_route(body: &Json, generation: u64, sequence: u64) -> bool {
+    body.get("synthetic").flag() && body.get("generation").number() == generation &&
+        body.get("sequence").number() == sequence &&
+        (!body.has("open_frames") || confirmed(body.get("open_frames").list()).is_some())
+}
+
+fn allowed(name: &str, value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 || !value.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) { return false; }
+    match name {
+        "retry-after" => value.bytes().all(|b| b.is_ascii_digit()),
+        "x-should-retry" => matches!(value, "true" | "false"),
+        "anthropic-ratelimit-unified-status" => matches!(value, "allowed" | "allowed_warning" | "rejected"),
+        "x-codex-primary-used-percent" => value.parse::<u8>().is_ok_and(|v| v <= 100),
+        "x-codex-turn-state" => value == "turn-state",
+        "request-id" | "x-request-id" | "openai-request-id" | "x-openai-request-id" =>
+            value.starts_with("req-"),
+        _ => false,
+    }
+}
+
+pub(super) fn headers(body: &Json) -> String {
+    let fields = body.get("response_headers").fields();
+    let mut text = String::new();
+    if fields.len() > 32 { return text; }
+    for (name, raw) in fields {
+        let key = name.to_ascii_lowercase();
+        if !allowed(&key, raw.text()) ||
+            fields.iter().filter(|(other, _)| other.eq_ignore_ascii_case(&key)).count() != 1 {
+            continue;
+        }
+        text.push_str(&format!("{}: {}\r\n", key, raw.text()));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_leaves_the_first_payload_alone() {
+        let frames = Json::parse(r#"["ping","pong",{"ok":true},"payload"]"#).unwrap();
+        let used = confirmed(frames.list()).unwrap();
+        assert_eq!(frames.list()[used].text(), "payload");
+        for raw in [r#"["ping","pong"]"#, r#"[{"ok":false},{"ok":true}]"#,
+                    r#"["payload",{"ok":true}]"#, r#"[{"ok":"true"}]"#] {
+            assert!(confirmed(Json::parse(raw).unwrap().list()).is_none());
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_unframed_values_do_not_leave_the_runner() {
+        let row = Json::parse(r#"{"response_headers":{"Request-Id":"req-one","request-id":"req-two","X-Request-ID":"req-x\r\nextra","content-length":"9","Retry-After":"60"}}"#).unwrap();
+        assert_eq!(headers(&row), "retry-after: 60\r\n");
+    }
+}

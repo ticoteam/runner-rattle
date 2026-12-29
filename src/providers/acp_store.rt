@@ -1,0 +1,176 @@
+//! Local ACP thread receipts. The hub and runner refer to the local UUID.
+//! Only an admitted provider receives its separate conversation identifier.
+use super::{Host, Json, tag};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use crate::accounts::slot as fixture;
+
+#[derive(Default)]
+pub(super) struct History {
+    pub prompt: String,
+    pub required: bool,
+    pub replaced: bool,
+    pub owed: bool,
+    pub detached: bool,
+    pub since: Option<u64>,
+    pub busy: Vec<String>,
+    pub work: super::acp_work::Work,
+    pub late: super::acp_late::Late,
+    pub boundary: bool,
+    pub notice: String,
+    pub cursor: Option<u64>,
+    pub continued: bool,
+    pub paragraph: bool,
+    receipt: String,
+    home: Option<fixture::Home>,
+}
+
+impl Host {
+    pub(crate) fn plan_intact(&self) -> bool {
+        if let Some(home) = &self.codex_home { return home.intact("attempt"); }
+        if !self.config.has("_acp_plan_encoding") { return true; }
+        self.acp_history.home.as_ref().is_some_and(|home|
+            home.intact(self.config.get("_acp_plan_encoding").text()))
+    }
+}
+
+pub(super) fn plan_home(h: &mut Host) -> Option<String> {
+    let root = h.config.get("home").text();
+    if !h.config.has("_acp_plan_encoding") { return Some(root.to_string()); }
+    if !h.config.get("synthetic_acp_plan").flag() || !h.config.get("supervised").flag() {
+        return None;
+    }
+    let encoding = h.config.get("_acp_plan_encoding").text();
+    if !matches!(encoding, "legacy" | "unified") { return None; }
+    let home = fixture::create(root, encoding)?;
+    let path = format!("{root}/{}", home.name);
+    h.acp_history.home = Some(home);
+    Some(path)
+}
+
+fn local(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+    })
+}
+
+pub fn conversation(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn location(h: &Host) -> Option<(File, String)> {
+    if !local(&h.thread) { return None; }
+    let home = h.config.get("home").text();
+    // Both the line driver and the supervisor use a disposable working root.
+    let root = fs::canonicalize(".").ok()?;
+    let dir = fs::canonicalize(home).ok()?;
+    if !dir.starts_with(&root) { return None; }
+    let folder = format!("{home}/acp-threads");
+    let new = fs::create_dir(folder.as_str()).is_ok();
+    let file = OpenOptions::new().read(true).custom_flags(0x30000).open(folder.as_str()).ok()?;
+    if new {
+        file.set_permissions(fs::Permissions::from_mode(0o700)).ok()?;
+        File::open(home).ok()?.sync_all().ok()?;
+    }
+    if file.metadata().ok()?.mode() & 0o077 != 0 { return None; }
+    let path = format!("{folder}/{}.json", h.thread);
+    Some((file, path))
+}
+
+pub fn load(h: &mut Host) -> Result<(), String> {
+    if !h.config.get("supervised").flag() || h.acp_loaded { return Ok(()); }
+    let fresh = h.config.get("session_id").text().is_empty();
+    if fresh && !local(&h.thread) { h.thread = crate::engine::id()?; }
+    let Some((_, path)) = location(h) else { return Err("ACP thread directory unavailable".to_string()); };
+    if fresh {
+        if fs::symlink_metadata(path.as_str()).is_ok() { return Err("ACP thread already exists".to_string()); }
+    } else {
+        let mut file = match OpenOptions::new().read(true).custom_flags(0x20800).open(path.as_str()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("ACP session not found".to_string()),
+            Err(_) => return Err("ACP receipt unavailable".to_string()),
+        };
+        let meta = file.metadata().map_err(|_| "ACP receipt unavailable".to_string())?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 4096 {
+            return Err("Invalid ACP receipt".to_string());
+        }
+        let mut body = String::new();
+        file.read_to_string(&mut body).map_err(|_| "Invalid ACP receipt".to_string())?;
+        let data = Json::parse(&body).ok_or("Invalid ACP receipt".to_string())?;
+        let remote = data.get("conversation_id").text();
+        if !conversation(remote) {
+            if data.has("conversation_id") || !data.get("needs_history").flag() {
+                return Err("Invalid ACP conversation".to_string());
+            }
+            if h.config.get("require_existing").flag() || h.acp_history.required {
+                return Err("ACP session not found".to_string());
+            }
+            h.acp_history.detached = true;
+        }
+        h.session = remote.to_string();
+        h.acp_history.owed = data.get("needs_history").flag();
+        h.acp_history.receipt = body;
+    }
+    h.acp_loaded = true;
+    Ok(())
+}
+
+// Compare the receipt read at prepare against the one at commit. Two
+// concurrent replacements must not overwrite each other's confirmation.
+fn replace(h: &mut Host, owed: bool, detach: bool) -> bool {
+    let Some((directory, path)) = location(h) else { return false };
+    if directory.try_lock().is_err() { return false; }
+    let Ok(mut prior) = OpenOptions::new().read(true).custom_flags(0x20800).open(path.as_str())
+        else { return false };
+    let Ok(meta) = prior.metadata() else { return false };
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 4096 { return false; }
+    let mut old = String::new();
+    if prior.read_to_string(&mut old).is_err() || old != h.acp_history.receipt { return false; }
+    let mut record = if detach { Json::new() } else { tag("conversation_id", &h.session) };
+    if owed { record.set("needs_history", Json::Flag(true)); }
+    let body = record.stringify();
+    let Ok(nonce) = crate::engine::id() else { return false };
+    let temp = format!("{path}.{nonce}.part");
+    let Ok(mut file) = OpenOptions::new().write(true).mode(0o600).create_new(true).open(temp.as_str())
+        else { return false };
+    if file.write_all(body.as_bytes()).is_err() || file.sync_all().is_err() ||
+        fs::rename(temp.as_str(), path.as_str()).is_err() {
+        let _ = fs::remove_file(temp.as_str());
+        return false;
+    }
+    h.acp_history.receipt = body;
+    h.acp_history.owed = owed;
+    h.acp_history.detached = detach;
+    directory.sync_all().is_ok()
+}
+
+pub fn told(h: &mut Host) {
+    if h.acp_history.owed && !h.acp_history.prompt.is_empty() && h.confirmed {
+        // Retaining the marker is conservative after a failed metadata write.
+        let _ = replace(h, false, false);
+    }
+}
+
+pub fn forget(h: &mut Host) -> bool {
+    if !h.config.get("supervised").flag() || h.acp_history.receipt.is_empty() { return true; }
+    if h.acp_history.replaced && !h.confirmed { return true; }
+    replace(h, true, true)
+}
+
+pub fn save(h: &mut Host) -> bool {
+    if !h.config.get("supervised").flag() || h.confirmed {
+        return true;
+    }
+    if !conversation(&h.session) { return false; }
+    if h.acp_history.replaced || h.acp_history.detached { return replace(h, true, false); }
+    if !h.config.get("session_id").text().is_empty() { return true; }
+    let Some((directory, path)) = location(h) else { return false };
+    let Ok(mut file) = OpenOptions::new().write(true).mode(0o600).create_new(true).open(path.as_str())
+        else { return false };
+    let record = tag("conversation_id", &h.session).stringify();
+    if file.write_all(record.as_bytes()).is_err() || file.sync_all().is_err() ||
+        directory.sync_all().is_err() { return false; }
+    h.acp_history.receipt = record;
+    true
+}

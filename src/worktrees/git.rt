@@ -1,0 +1,487 @@
+use super::{Answer, Json, storage};
+use crate::process;
+use std::fs;
+
+fn git(cwd: &str, args: &[&str]) -> Answer<String> {
+    let mut argv = Vec::new();
+    for arg in args {
+        argv.push((*arg).to_string());
+    }
+    process::git(cwd, argv)
+}
+
+fn from_base(base: &str, path: &str) -> String {
+    // Both arguments are validated paths relative to the sandbox root.
+    format!("{}{}", "../".repeat(base.split('/').count()), path)
+}
+
+pub fn clone_room(base: &str, path: &str) -> Answer<()> {
+    let _held = crate::repositories::guard(base)?;
+    let destination = from_base(base, path);
+    git(base, &["clone", "-q", "--no-local", "--", ".", &destination])?;
+    git(path, &["remote", "remove", "origin"])?;
+    if !git(path, &["remote"])?.trim().is_empty() {
+        return Err("Room copy unexpectedly retained a remote".to_string());
+    }
+    Ok(())
+}
+
+pub fn backup_ref(task: &str) -> Answer<String> {
+    if task.is_empty() || task.len() > 100 ||
+        !task.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("Unsupported backup task identifier".to_string());
+    }
+    Ok(format!("refs/rattle/wip/{task}"))
+}
+
+// Called with the base repository gate held. Compare-and-swap leaves a
+// different writer's checkpoint unchanged, even on a stale local marker.
+pub fn backup(base: &str, task: &str, revision: &str, prior: &str) -> Answer<()> {
+    let target = backup_ref(task)?;
+    if head(base, &target).is_ok_and(|old| old == revision) { return Ok(()); }
+    let first = "0".repeat(revision.len());
+    let old = if prior.is_empty() { first.as_str() } else { prior };
+    git(base, &["update-ref", &target, revision, old])?;
+    if head(base, &target)? != revision { return Err("Backup was replaced".to_string()); }
+    Ok(())
+}
+
+pub fn branch(base: &str, name: &str) -> Answer<()> {
+    if name.is_empty() || name.len() > 200 || name.starts_with('-') || name.starts_with('@')
+        || name.chars().any(|c| c.is_control()) {
+        return Err("Invalid or oversized worktree branch".to_string());
+    }
+    if git(base, &["check-ref-format", "--branch", name])?.trim() != name {
+        return Err("Worktree branch expansion refused".to_string());
+    }
+    Ok(())
+}
+
+pub fn head(base: &str, target: &str) -> Answer<String> {
+    let commit = format!("{}^{{commit}}", target);
+    let text = git(base, &["rev-parse", "--verify", &commit])?;
+    let sha = text.trim();
+    if (sha.len() != 40 && sha.len() != 64) || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Expected an exact Git commit".to_string());
+    }
+    Ok(sha.to_string())
+}
+
+pub(super) fn optional(base: &str, reference: &str) -> Answer<Option<String>> {
+    let pattern = format!("--glob={reference}*");
+    let refs = git(base, &["rev-parse", "--symbolic-full-name", &pattern])?;
+    if refs.lines().any(|item| item == reference) {
+        return Ok(Some(head(base, reference)?));
+    }
+    Ok(None)
+}
+
+pub(super) fn includes(base: &str, tip: &str, earlier: &str) -> Answer<bool> {
+    if tip == earlier { return Ok(true); }
+    let count = git(base, &["rev-list", "--count", earlier, "--not", tip])?;
+    let count = count.trim().parse::<u64>().map_err(|_| "Cannot verify saved history".to_string())?;
+    Ok(count == 0)
+}
+
+pub fn named(path: &str) -> Answer<String> {
+    let name = git(path, &["symbolic-ref", "--short", "HEAD"])?;
+    Ok(name.trim().to_string())
+}
+
+// Initial publication asks whether the branch already tracks an upstream.
+// This does not prove HEAD is reachable from it. Never use this observation
+// to authorize removing a worktree, replacing a ref or skipping a backup.
+pub(crate) fn initial_history(path: &str) -> &'static str {
+    let Ok(_gate) = crate::repositories::guard(path) else { return "history_unavailable"; };
+    if named(path).is_err() || head(path, "HEAD").is_err() {
+        return "history_skipped";
+    }
+    match git(path, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
+        Ok(upstream) if !upstream.trim().is_empty() => "history_current",
+        _ => "history_local",
+    }
+}
+
+pub fn registered(base: &str, path: &str) -> Answer<bool> {
+    if !storage::exists(path)? {
+        return Ok(false);
+    }
+    let full = storage::canonical(path)?;
+    let listed = git(base, &["worktree", "list", "--porcelain"])?;
+    for line in listed.lines() {
+        if let Some(place) = line.strip_prefix("worktree ") {
+            if place == full.as_str() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A stale worktree registration can own this path even without a .git file.
+// Likewise a different worktree may already own the branch.
+pub(super) fn available(base: &str, path: &str, branch: &str) -> Answer<()> {
+    let path = storage::canonical(path)?;
+    let branch = format!("branch refs/heads/{branch}");
+    let list = git(base, &["worktree", "list", "--porcelain"])?;
+    let mut found = false;
+    for line in list.lines() {
+        if line == branch { return Err("Restore branch in use".to_string()); }
+        if let Some(existing) = line.strip_prefix("worktree ") {
+            if !existing.starts_with('/') || existing == path ||
+                existing.starts_with(&format!("{path}/")) || path.starts_with(&format!("{existing}/")) {
+                return Err("Restore path in use".to_string());
+            }
+            found = true;
+        }
+    }
+    if !found { return Err("Cannot verify worktree list".to_string()); }
+    Ok(())
+}
+
+// Never run git in a checkout until both sides of its link to the configured
+// base have been inspected. No absolute path is retained in the result.
+pub fn metadata(base: &str, path: &str) -> Answer<String> {
+    let dot = format!("{}/.git", path);
+    if !storage::exists(&dot)? || !crate::bot_files::checkout(path) {
+        return Err("Expected a linked Git worktree".to_string());
+    }
+    let data = crate::bot_files::regular::text(&dot, crate::bot_files::regular::SMALL)
+        .map_err(|_| "Cannot read worktree pointer".to_string())?;
+    let expected = format!("{}/.git/worktrees/", storage::canonical(base)?);
+    let pointer = data.trim().strip_prefix("gitdir: ").unwrap_or("");
+    let name = pointer.strip_prefix(expected.as_str()).unwrap_or("");
+    if !storage::component(name) || !registered(base, path)? {
+        return Err("Worktree is attached to a different base".to_string());
+    }
+    let state = format!("{}/.git/worktrees/{}", base, name);
+    if !storage::exists(&state)? {
+        return Err("Worktree registration missing".to_string());
+    }
+    let common = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    if common.trim() != storage::canonical(&format!("{}/.git", base))?.as_str() {
+        return Err("Worktree base does not match the task".to_string());
+    }
+    Ok(state)
+}
+
+pub fn inspect(base: &str, path: &str, branch_name: &str) -> Answer<Json> {
+    let admin = metadata(base, path)?;
+    super::initialization::index(&admin)?;
+    let current = named(path)?;
+    if current != branch_name {
+        return Err("Worktree branch differs from the task".to_string());
+    }
+    let mut info = Json::new();
+    info.set("head", Json::Text(head(path, "HEAD")?));
+    let mut changing = false;
+    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "rebase-apply", "rebase-merge"] {
+        if storage::exists(&format!("{}/{}", admin, file))? {
+            changing = true;
+        }
+    }
+    info.set("operation_in_progress", Json::Flag(changing));
+    let mut dirty = false;
+    for file in git(path, &["ls-files", "-v", "-z"])?.split('\0') {
+        if !file.is_empty() && !file.starts_with("H ") { dirty = true; }
+    }
+    let mut kept = false;
+    let mut dirty_files = 0u64;
+    let mut rename_source = false;
+    let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    for change in status.split('\0') {
+        if rename_source { rename_source = false; continue; }
+        if change.is_empty() {
+            continue;
+        }
+        if let Some(name) = change.strip_prefix("!! ") {
+            kept |= !rebuildable(name);
+        } else {
+            dirty = true;
+            dirty_files += 1;
+            // In -z mode a rename/copy has a second path but one status.
+            rename_source = change.bytes().take(2).any(|b| matches!(b, b'R' | b'C'));
+        }
+    }
+    info.set("dirty", Json::Flag(dirty));
+    info.set("dirty_files", Json::uint(dirty_files));
+    info.set("kept_ignored", Json::Flag(kept));
+    let default = head(base, "HEAD")?;
+    let unique = git(path, &["rev-list", "--count", "HEAD", "--not", &default])?;
+    let ahead = unique.trim().parse::<u64>().map_err(|_| "Cannot count unsaved commits".to_string())?;
+    info.set("unpushed", Json::uint(ahead));
+    Ok(info)
+}
+
+// Only a new branch of the exact generated session can be rolled back. Git
+// removes its unfinished worktree on TERM. If it leaves any registration,
+// a moved ref or ambiguous history, leave the branch for review too.
+fn rollback(base: &str, path: &str, branch: &str, target: &str, nonce: &str) -> Answer<()> {
+    if storage::exists(path)? { return Ok(()); }
+    let reference = format!("refs/heads/{branch}");
+    let list = git(base, &["worktree", "list", "--porcelain"])?;
+    let place = format!("worktree {}/{}", storage::canonical(".")?, path);
+    let owner = format!("branch {reference}");
+    if !list.starts_with("worktree /") || list.lines().any(|s| s == place || s == owner) {
+        return Ok(());
+    }
+    let log = format!("{base}/.git/logs/{reference}");
+    let file = format!("{base}/.git/{reference}");
+    if !storage::exists(&log)? || !storage::exists(&file)? { return Ok(()); }
+    let entry = crate::bot_files::regular::text(&log, 1024)?;
+    let stamp = format!("{} {target} Session <{nonce}@example.invalid> ", "0".repeat(target.len()));
+    if entry.lines().count() != 1 || !entry.starts_with(&stamp) ||
+        crate::bot_files::regular::text(&file, 80)?.trim() != target { return Ok(()); }
+    let mut request = Json::op("git");
+    request.set("cwd", Json::string(base));
+    request.set("rollback_add", Json::string(nonce));
+    request.set("args", Json::List(vec![Json::string("update-ref"), Json::string("--no-deref"),
+        Json::string("-d"), Json::Text(reference), Json::string(target)]));
+    process::exchange(&request)?;
+    Ok(())
+}
+
+pub fn add(base: &str, path: &str, branch_name: &str, target: &str, existing: bool) -> Answer<()> {
+    let destination = from_base(base, path);
+    if existing {
+        let current = head(base, &format!("refs/heads/{}", branch_name))?;
+        if current != target {
+            return Err("Worktree branch moved during initialization".to_string());
+        }
+        git(base, &["worktree", "add", "--", &destination, branch_name])?;
+    } else if let Some(bot) = base.strip_prefix("projects/bot-") {
+        let task = path.strip_prefix(&format!("projects/sessions/bot-{bot}/")).unwrap_or("");
+        if !storage::component(bot) || !storage::component(task) ||
+            branch_name != format!("rattle-session/{bot}/{task}") {
+            git(base, &["worktree", "add", "-b", branch_name, "--", &destination, target])?;
+            return Ok(());
+        }
+        let nonce = crate::engine::id()?;
+        let mut request = Json::op("git");
+        request.set("cwd", Json::string(base));
+        request.set("session_add", Json::string(&nonce));
+        request.set("args", Json::List(vec![Json::string("worktree"), Json::string("add"),
+            Json::string("-b"), Json::string(branch_name), Json::string("--"), Json::Text(destination),
+            Json::string(target)]));
+        if let Err(error) = process::exchange(&request) {
+            if error == "TimeoutExpired" {
+                let _ = rollback(base, path, branch_name, target, &nonce);
+            }
+            return Err(error);
+        }
+    } else {
+        git(base, &["worktree", "add", "-b", branch_name, "--", &destination, target])?;
+    }
+    Ok(())
+}
+
+pub(super) fn registered_command(cwd: &str, marker: &str, args: Vec<Json>) -> Answer<String> {
+    let mut command = Json::op("git");
+    command.set("worktree_marker", Json::string(marker));
+    command.set("cwd", Json::string(cwd));
+    command.set("args", Json::List(args));
+    Ok(process::exchange(&command)?.get("text").text().to_string())
+}
+
+pub(super) fn relocate(base: &str, marker: &str, source: &str, destination: &str) -> Answer<()> {
+    if !storage::exists(source)? || storage::exists(destination)? {
+        return Err("Release location changed".to_string());
+    }
+    registered_command(base, marker, vec![Json::string("worktree"), Json::string("move"), Json::string("--"),
+        Json::Text(from_base(base, source)), Json::Text(from_base(base, destination))])?;
+    Ok(())
+}
+
+// Check tracked bytes directly. Git status can trust cached size and time.
+// Refuse special modes, unmerged entries or oversized synthetic checkouts.
+pub(crate) fn verify_tracked(path: &str, marker: &str) -> Answer<()> {
+    tracked(path, marker, false).map(|_| ())
+}
+
+pub(super) fn verified_size(path: &str, marker: &str) -> Answer<u64> {
+    removable(path)?;
+    tracked(path, marker, true)
+}
+
+fn tracked(path: &str, marker: &str, measure: bool) -> Answer<u64> {
+    let err = "Cannot confirm all tracked worktree contents";
+    let listing = git(path, &["ls-files", "--stage", "-z"])?;
+    let mut expected = String::new();
+    let mut bytes = 0u64;
+    let mut args = vec![Json::string("hash-object"), Json::string("--no-filters"), Json::string("--")];
+    for entry in listing.split('\0') {
+        if entry.is_empty() { continue; }
+        let (metadata, file) = entry.split_once('\t').ok_or_else(|| err.to_string())?;
+        let fields: Vec<&str> = metadata.split(' ').collect();
+        if fields.len() != 3 || fields[2] != "0" ||
+            !matches!(fields[1].len(), 40 | 64) || !fields[1].bytes().all(|b| b.is_ascii_hexdigit()) ||
+            args.len() >= 67 || storage::relative(file).is_err() {
+            return Err(err.to_string());
+        }
+        // Managed bases may have the root instruction alias repaired by
+        // the instruction guard. Compare that link's text, never its target.
+        if marker.is_empty() && fields[0] == "120000" && matches!(file, "AGENTS.md" | "CLAUDE.md") {
+            let target = git(path, &["cat-file", "blob", &format!("HEAD:{file}")])?;
+            let link = fs::read_link(format!("{path}/{file}")).map_err(|_| err.to_string())?;
+            if !matches!(target.as_str(), "AGENTS.md" | "CLAUDE.md") || target == file ||
+                link.to_str() != Some(target.as_str()) {
+                return Err(err.to_string());
+            }
+            continue;
+        }
+        if !matches!(fields[0], "100644" | "100755") { return Err(err.to_string()); }
+        if measure {
+            let live = format!("{path}/{file}");
+            if !storage::exists(&live)? { return Err(err.to_string()); }
+            let info = fs::symlink_metadata(&live).map_err(|_| err.to_string())?;
+            if !info.is_file() { return Err(err.to_string()); }
+            bytes = bytes.saturating_add(info.len());
+        }
+        expected.push_str(fields[1]);
+        expected.push('\n');
+        args.push(Json::string(file));
+    }
+    if args.len() > 3 && registered_command(path, marker, args)? != expected {
+        return Err("Worktree has modified tracked files".to_string());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn verify_files(path: &str, marker: &str) -> Answer<()> {
+    removable(path)?;
+    verify_tracked(path, marker)
+}
+
+pub(super) fn removable(path: &str) -> Answer<()> {
+    // Git ignores whole generated directories. An unrelated checkout inside
+    // one must survive. A scan failure is enough reason to defer removal.
+    let mut todo = vec![path.to_string()];
+    let mut inspected = 0;
+    let err = "Could not verify checkout contents for removal";
+    while let Some(folder) = todo.pop() {
+        let entries = fs::read_dir(folder.as_str()).map_err(|_| err.to_string())?;
+        for entry in entries {
+            inspected += 1;
+            if inspected > 100_000 {
+                return Err(err.to_string());
+            }
+            let entry = entry.map_err(|_| err.to_string())?;
+            let file = entry.file_name();
+            let name = file.to_str().ok_or_else(|| err.to_string())?;
+            if name.eq_ignore_ascii_case(".git") {
+                if folder.as_str() != path {
+                    return Err("Kept a nested Git checkout".to_string());
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case(".rattle-preserve") {
+                return Err("Kept an explicitly protected worktree".to_string());
+            }
+            let kind = entry.file_type().map_err(|_| err.to_string())?;
+            if kind.is_dir() {
+                todo.push(format!("{}/{}", folder, name));
+            } else if !kind.is_file() && !kind.is_symlink() {
+                return Err(err.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn memory_changes(path: &str, expected: &str) -> Answer<bool> {
+    let listed = git(path, &["worktree", "list", "--porcelain"])?;
+    let expected_path = format!("worktree {}", storage::canonical(path)?);
+    if listed.lines().filter(|line| line.starts_with("worktree ")).count() != 1 ||
+        !listed.lines().any(|line| line == expected_path) ||
+        !git(path, &["remote"])?.trim().is_empty() {
+        return Err("Memory copy has external relationships".to_string());
+    }
+    let dirty = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    Ok(!dirty.is_empty() || head(path, "HEAD")? != expected)
+}
+
+pub fn remove(base: &str, path: &str, marker: &str) -> Answer<()> {
+    verify_files(path, marker)?;
+    let destination = from_base(base, path);
+    git(base, &["worktree", "remove", "--", &destination])?;
+    Ok(())
+}
+
+pub(super) fn no_ignored(path: &str) -> Answer<()> {
+    // Even ignored generated files must be absent before repairing a
+    // checkout whose completion was uncertain.
+    let status = git(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])?;
+    if !status.is_empty() {
+        return Err("Worktree lock retained because there are local files".to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn unlock(base: &str, path: &str) -> Answer<()> {
+    git(base, &["worktree", "unlock", "--", &from_base(base, path)])?;
+    Ok(())
+}
+
+pub fn setup(path: &str, mode: &str) -> Answer<()> {
+    if !mode.is_empty() && mode != "verify-index" {
+        return Err("Only the synthetic verify-index setup is supported".to_string());
+    }
+    if !git(path, &["ls-files", "--deleted", "-z"])?.is_empty() {
+        return Err("Missing tracked files prevent setup".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn rebuildable(name: &str) -> bool {
+    if name.split('/').any(|segment| segment.eq_ignore_ascii_case(".git")) {
+        return false;
+    }
+    let mut parent = "";
+    for segment in name.split('/') {
+        if matches!(segment, "node_modules" | ".venv" | "venv" | "dist" | "build" | "target"
+            | ".next" | "__pycache__" | ".cache" | "coverage" | ".pytest_cache" | ".mypy_cache"
+            | ".ruff_cache" | ".tox" | ".gradle" | ".turbo" | ".parcel-cache" | ".DS_Store"
+            | ".idea" | ".vscode" | "out" | ".build" | ".swiftpm" | "DerivedData"
+            | "ruff-baseline.toml" | "api.d.ts" | ".basedpyright" | "ci-results")
+            || segment.ends_with(".pyc") || segment.ends_with(".egg-info")
+            || (parent == ".terraform" && matches!(segment, "providers" | "plugin-cache"))
+            || (parent == "gen" && segment == "schemas") {
+            return true;
+        }
+        parent = segment;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{backup_ref, from_base, rebuildable};
+
+    #[test]
+    fn rebuildable_never_marks_nested_git_directories() {
+        assert!(!rebuildable("node_modules/pkg/.git/HEAD"));
+        assert!(!rebuildable("target/.git"));
+        assert!(!rebuildable("target/.GIT/config"));
+        assert!(!rebuildable(".git/index"));
+        assert!(rebuildable("node_modules/pkg/index.js"));
+        assert!(rebuildable("target/debug/app"));
+        assert!(rebuildable(".terraform/providers/demo"));
+        assert!(rebuildable(".terraform/plugin-cache/demo"));
+        assert!(rebuildable("gen/schemas/wire.json"));
+        assert!(rebuildable("pkg/mod.pyc"));
+        assert!(rebuildable("pkg/demo.egg-info/PKG-INFO"));
+        assert!(!rebuildable(".terraform/terraform.tfstate"));
+        assert!(!rebuildable("src/main.rt"));
+    }
+
+    #[test]
+    fn backup_ref_and_relative_base_validation() {
+        assert_eq!(backup_ref("task_1-a").unwrap(), "refs/rattle/wip/task_1-a");
+        let long_task = "a".repeat(101);
+        for bad in ["", "../escape", "a/b", "task with space", long_task.as_str()] {
+            assert!(backup_ref(bad).is_err());
+        }
+        assert_eq!(from_base("projects/repos/app", "projects/sessions/bot-a/t1"),
+            "../../../projects/sessions/bot-a/t1");
+    }
+}

@@ -1,0 +1,153 @@
+//! Host load from explicit synthetic fixtures. No process table or remote Docker access.
+mod idle;
+mod sample;
+use crate::hub::{Call, Hub};
+use crate::json::Json;
+
+fn finite(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn label(path: &str, plus: bool) -> String {
+    let value: String = path.rsplit('/').next().unwrap_or("").chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (plus && *c == '+'))
+        .take(40).collect();
+    if value.is_empty() && !plus { "unknown".to_string() } else { value }
+}
+
+fn decimal(value: f64) -> Json {
+    let result = (value * 10.0).round() / 10.0;
+    if result.is_finite() { Json::Num(result.to_string()) } else { Json::Null }
+}
+
+#[derive(Default)]
+struct Gate {
+    memory: bool,
+    pressure: bool,
+}
+
+impl Gate {
+    fn examine(&mut self, input: &Json) -> Option<u64> {
+        if input.get("platform").text() == "macos" { return None; }
+        let (total, used, _) = sample::ram(input);
+        let mut held = false;
+        let mut level = None;
+        if total > 0 {
+            let pct = used as f64 * 100.0 / total as f64;
+            self.memory = pct >= if self.memory { 80.0 } else { 85.0 };
+            held = self.memory;
+            level = Some(pct);
+        }
+        if let Some(psi) = sample::pressure(input.get("mem_psi"), false) {
+            self.pressure = psi >= if self.pressure { 5.0 } else { 10.0 };
+            held |= self.pressure;
+            if level.is_none() { level = Some(psi); }
+        }
+        if held { level.map(|v| v.round() as u64) } else { None }
+    }
+}
+
+#[derive(Default)]
+pub struct Health {
+    hour: idle::Hourly,
+    sampler: sample::Sampler,
+    idle: Option<Call>,
+    perf: Option<Call>,
+    batch: Vec<Json>,
+    due: u64,
+    idle_due: u64,
+    missing: u64,
+    last: Option<Json>,
+    epoch: u64,
+    gate: Gate,
+    pub held: Option<u64>,
+    pub enabled: bool,
+}
+
+impl Health {
+    fn answer(&mut self, status: u64, now: u64) {
+        if matches!(status, 404 | 405) {
+            self.missing = now.saturating_add(600000);
+            self.sampler = sample::Sampler::default();
+            self.batch.clear();
+        } else if matches!(status, 409 | 422) || (200..300).contains(&status) {
+            self.batch.clear();
+        }
+    }
+
+    fn read(&mut self, fixture: &Json, now: u64, active: u64, epoch: u64) -> Json {
+        let mut posts = Json::new();
+        self.held = self.gate.examine(fixture);
+        if let Some(level) = self.held { posts.set("held", Json::uint(level)); }
+        self.epoch = epoch;
+        self.last = Some(fixture.clone());
+        if now >= self.idle_due.max(60000) && self.idle.is_none() {
+            self.idle_due = now.saturating_add(3600000);
+            posts.set("idle", self.hour.sample(fixture, epoch));
+        }
+        if !self.enabled || now < self.missing {
+            self.batch.clear();
+            self.sampler = sample::Sampler::default();
+        } else if now >= self.due && self.perf.is_none() {
+            self.due = now.saturating_add(60000);
+            if let Some(data) = self.sampler.measure(fixture, now, active, epoch) {
+                self.batch.push(data);
+                if self.batch.len() > 10 { self.batch.remove(0); }
+                let mut body = Json::new();
+                body.set("samples", Json::List(self.batch.clone()));
+                posts.set("performance", body);
+            }
+        }
+        posts
+    }
+
+    pub fn snapshot(&self, allowed: bool, active: u64) -> Option<Json> {
+        if !self.enabled || !allowed { return None; }
+        Some(sample::snapshot(self.last.as_ref()?, active, self.epoch))
+    }
+
+    pub fn tick(&mut self, config: &Json, hub: &Hub, elapsed: u64, active: u64) {
+        let source = config.get("synthetic_health");
+        if !source.has("samples") { return; }
+        let now = elapsed.saturating_mul(source.get("clock_scale").number().clamp(1, 3600));
+        if let Some(call) = &mut self.idle {
+            if call.poll().is_some() { self.idle = None; }
+        }
+        if let Some(call) = &mut self.perf {
+            if let Some(reply) = call.poll() {
+                self.perf = None;
+                self.answer(reply.status, now);
+            }
+        }
+        if !self.enabled { self.batch.clear(); self.sampler = sample::Sampler::default(); }
+        let Some(fixture) = source.get("samples").list().iter().rev()
+            .find(|r| r.get("at_ms").number() <= now) else { return };
+        if self.last.as_ref().is_some_and(|r| r.get("at_ms").number() == fixture.get("at_ms").number()) &&
+            (now < self.due || !self.enabled) && now < self.idle_due.max(60000) { return; }
+        let time = source.get("epoch").number().saturating_add(now/1000);
+        let out = self.read(fixture, now, active, time);
+        if out.has("idle") {
+            self.idle = Some(hub.send("runners/idle-load", "", &out.get("idle").stringify()));
+        }
+        if out.has("performance") {
+            self.perf = Some(hub.send("runners/performance", "", &out.get("performance").stringify()));
+        }
+    }
+}
+
+pub fn request(input: &Json) -> Json {
+    let mut controller = Health::default();
+    let mut results = Vec::new();
+    for row in input.get("samples").list() {
+        let now = row.get("at_ms").number();
+        let active = row.get("active").number();
+        if row.has("previous_status") { controller.answer(row.get("previous_status").number(), now); }
+        controller.enabled = row.get("enabled").flag();
+        let mut out = controller.read(row, now, active, input.get("epoch").number().saturating_add(now/1000));
+        if let Some(snapshot) = controller.snapshot(row.get("supported").flag(), active) {
+            out.set("load_snapshot", snapshot);
+        }
+        results.push(out);
+    }
+    Json::List(results)
+}

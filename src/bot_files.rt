@@ -1,0 +1,62 @@
+//! Bot checkout files in an owned, single-user test fixture.
+pub mod regular;
+pub(crate) mod standing;
+use crate::json::Json;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+
+pub fn read(path: &str) -> Result<Option<String>, String> {
+    regular::parents(path, false)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(info) if info.is_symlink() => Ok(None),
+        Ok(_) => regular::text(path, regular::CONTENT).map(Some),
+        _ => Err("cannot read instruction file".to_string()),
+    }
+}
+
+fn write(path: &str, text: &str) -> Result<(), String> {
+    regular::replace(path, text.as_bytes(), regular::CONTENT, false, true)
+}
+
+fn remove(path: &str) -> Result<(), String> {
+    let folder = regular::parents(path, false)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(info) if info.is_symlink() || (info.is_file() && info.nlink() == 1) => {
+            fs::remove_file(path).map_err(|_| "cannot remove instruction file".to_string())?;
+            regular::sync(&folder)
+        }
+        _ => Err("invalid instruction file".to_string()),
+    }
+}
+
+pub fn checkout(folder: &str) -> bool {
+    let marker = format!("{folder}/.git");
+    regular::parents(&marker, false).is_ok() && fs::symlink_metadata(marker)
+        .is_ok_and(|m| m.is_dir() || (m.is_file() && m.nlink() == 1 && m.len() <= regular::SMALL))
+}
+
+// Only the private --repositories-git fixture can exercise instruction
+// replacement. The caller cannot supply an arbitrary file path.
+pub fn fixture(input: &Json) -> Result<Json, String> {
+    const LEAF: &str = "repository-fixture/bot/AGENTS.md";
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !fs::symlink_metadata(".").is_ok_and(|m| m.is_dir() && m.mode() & 0o077 == 0) {
+        return Err("expected private file fixture".to_string());
+    }
+    let mut reply = Json::new();
+    let text = input.get("text").text();
+    match input.get("action").text() {
+        "checkout" => reply.set("checkout", Json::Flag(checkout("repository-fixture/bot"))),
+        "bot-read" => reply.set("text", read(LEAF)?.map(Json::Text).unwrap_or(Json::Null)),
+        "bot-write" => write(LEAF, text)?,
+        "bot-remove" => remove(LEAF)?,
+        "read" => reply.set("text", Json::Text(regular::text(LEAF, regular::SMALL)?)),
+        "fresh" | "write" => regular::write(LEAF, text.as_bytes(), regular::SMALL,
+            input.get("action").text() == "fresh")?,
+        _ => return Err("unknown file fixture operation".to_string()),
+    }
+    Ok(reply)
+}

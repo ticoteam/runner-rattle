@@ -1,0 +1,326 @@
+// Deterministic event clock or real elapsed time with disk commits. Both modes
+// use the same outbox, request builder, scheduler and single-writer test hub.
+use super::{Json, Load, Outbox, SECOND, checks};
+use std::time::{Duration, Instant};
+mod http;
+
+const NEVER: u64 = u64::MAX;
+const EVENTS: usize = 2012;
+
+// The reference has one status, five runs of 400 deltas separated by four
+// pairs of tool records, then a final message, usage and status at one instant.
+fn sample(i: usize) -> (String, Json) {
+    let mut data = Json::new();
+    let kind = if i == 0 {
+        data.set("waiting", Json::string(""));
+        "status"
+    } else if i == 2009 {
+        data.set("text", Json::string("Acme's renewal summary is ready."));
+        data.set("final", Json::Flag(true));
+        "message"
+    } else if i == 2010 {
+        data.set("input", Json::uint(1200));
+        data.set("output", Json::uint(3400));
+        "tokens"
+    } else if i == 2011 {
+        data.set("done", Json::Flag(true));
+        "status"
+    } else {
+        let group = (i + 1) / 402;
+        let offset = (i + 1) % 402;
+        if offset < 2 {
+            data.set("item_id", Json::Text(format!("call_{}", group * 400)));
+            data.set("name", Json::string("shell"));
+            data.set("phase", Json::string(if offset == 0 { "started" } else { "completed" }));
+            "tool"
+        } else {
+            let n = group * 400 + offset - 2;
+            data.set("text", Json::Text(format!("Acme renewal line {:05} is on track. ", n)));
+            "delta"
+        }
+    };
+    (kind.to_string(), data)
+}
+
+fn percentile(values: &mut Vec<u64>, p: usize) -> u64 {
+    assert!(!values.is_empty());
+    values.sort();
+    values[(values.len() * p + 99) / 100 - 1]
+}
+
+struct Hub {
+    free: u64,
+    uploads: Vec<u64>,
+    polls: Vec<u64>,
+    first: Vec<u64>,
+    control: Vec<u64>,
+    first_commit: Vec<u64>,
+    control_commit: Vec<u64>,
+}
+
+impl Hub {
+    fn new() -> Hub {
+        Hub {
+            free: 0, uploads: Vec::new(), polls: Vec::new(), first: Vec::new(),
+            control: Vec::new(), first_commit: Vec::new(), control_commit: Vec::new(),
+        }
+    }
+
+    fn post(&mut self, now: u64, count: usize) -> u64 {
+        self.free = now.max(self.free) + 3000 + 15 * count as u64;
+        self.uploads.push(self.free - now);
+        self.free
+    }
+
+    fn poll(&mut self, now: u64) -> u64 {
+        self.free = now.max(self.free) + 1500;
+        self.polls.push(self.free - now);
+        self.free
+    }
+
+    fn report(&mut self, size: usize, policy: &str, mode: &str, duration: u64) {
+        assert_eq!(self.first.len(), size);
+        assert_eq!(self.control.len(), 10 * size);
+        let mut result = Json::new();
+        result.set("turns", Json::uint(size as u64));
+        result.set("mode", Json::string(mode));
+        result.set("policy", Json::string(policy));
+        result.set("rows", Json::uint((EVENTS * size) as u64));
+        result.set("deltas", Json::uint(2000 * size as u64));
+        result.set("clock_us", Json::uint(duration));
+        result.set("uploads", Json::uint(self.uploads.len() as u64));
+        result.set("polls", Json::uint(self.polls.len() as u64));
+        result.set("first_samples", Json::uint(self.first.len() as u64));
+        result.set("control_samples", Json::uint(self.control.len() as u64));
+        result.set("upload_p95_us", Json::uint(percentile(&mut self.uploads, 95)));
+        result.set("input_p95_us", Json::uint(percentile(&mut self.polls, 95)));
+        result.set("first_p50_us", Json::uint(percentile(&mut self.first, 50)));
+        result.set("first_p95_us", Json::uint(percentile(&mut self.first, 95)));
+        result.set("control_p95_us", Json::uint(percentile(&mut self.control, 95)));
+        result.set("first_commit_p95_us", Json::uint(percentile(&mut self.first_commit, 95)));
+        result.set("control_commit_p95_us", Json::uint(percentile(&mut self.control_commit, 95)));
+        println!("{}", result.stringify());
+    }
+}
+
+struct Clock {
+    wall: bool,
+    origin: Instant,
+}
+
+impl Clock {
+    fn read(&self, simulated: u64) -> u64 {
+        if self.wall { self.origin.elapsed().as_micros() as u64 } else { simulated }
+    }
+
+    fn wait(&self, at: u64) -> u64 {
+        let now = self.read(at);
+        if now < at {
+            std::thread::sleep(Duration::from_micros(at - now));
+        }
+        self.read(at)
+    }
+}
+
+fn release(start: u64, i: usize) -> u64 {
+    if i == EVENTS { NEVER } else { start + i.min(2009) as u64 * 10_000 }
+}
+
+struct Turn {
+    queue: Outbox,
+    start: u64,
+    writes: Vec<u64>,
+    delivered: usize,
+    pass_at: u64,
+    flush_pass: bool,
+    answer_at: u64,
+    timer: u64,
+    fixed: bool,
+}
+
+impl Turn {
+    fn new(directory: &str, n: usize, fixed: bool) -> Turn {
+        let aid = format!("a-bench-{:02}", n);
+        let queue = if directory.is_empty() {
+            Outbox::fresh(&aid)
+        } else {
+            Outbox::open(directory, &aid).unwrap()
+        };
+        assert_eq!(queue.last_seq(), 0);
+        let start = 7000 * n as u64;
+        Turn {
+            queue, start, writes: Vec::new(), delivered: 0, pass_at: start + SECOND,
+            flush_pass: false, answer_at: NEVER, timer: NEVER, fixed,
+        }
+    }
+
+    fn emitted(&self, i: usize) -> u64 {
+        release(self.start, i)
+    }
+
+    fn wake(&self) -> u64 {
+        if self.delivered == EVENTS && self.queue.idle() {
+            return NEVER;
+        }
+        self.emitted(self.writes.len()).min(self.answer_at).min(self.pass_at).min(self.timer)
+    }
+
+    fn write(&mut self, now: u64, clock: &Clock) {
+        let mut batch = Vec::new();
+        let base = self.writes.len();
+        while self.emitted(base + batch.len()) <= now {
+            batch.push(sample(base + batch.len()));
+        }
+        self.commit(&batch, now, clock);
+    }
+
+    fn commit(&mut self, batch: &[(String, Json)], now: u64, clock: &Clock) {
+        if batch.is_empty() {
+            return;
+        }
+        assert!(self.queue.append_batch(batch, now));
+        let committed = clock.read(now);
+        for _ in 0..batch.len() {
+            self.writes.push(committed);
+        }
+        // A journal write can take time in wall mode. Age starts at commit.
+        for row in self.queue.rows.iter_mut().rev().take(batch.len()) {
+            row.at = committed;
+        }
+    }
+
+    fn answer(&mut self, load: &mut Load, now: u64) {
+        if self.answer_at > now {
+            return;
+        }
+        self.answer_at = NEVER;
+        let mut result = Json::new();
+        result.set("ack_seq", Json::uint(self.delivered as u64));
+        assert!(self.queue.reply(now, load, 200, &result));
+        // The benchmark-only original flush drained through any new writes.
+        if self.fixed && !self.queue.idle() {
+            self.queue.through = self.queue.last_seq();
+        }
+    }
+
+    fn deadline(&self, now: u64, load: &Load) -> u64 {
+        if self.queue.idle() || self.queue.flight.is_some() {
+            return NEVER;
+        }
+        if self.flush_pass || self.queue.through > self.queue.ack {
+            return now;
+        }
+        if self.fixed {
+            return match self.queue.last_post {
+                Some(last) => now.max(last + 50_000),
+                None => now,
+            };
+        }
+        self.queue.due(now, load, false).unwrap_or(NEVER)
+    }
+
+    fn schedule(&mut self, hub: &mut Hub, load: &Load, now: u64, clock: &Clock) {
+        if self.pass_at <= now {
+            self.pass_at = NEVER;
+            self.flush_pass = true;
+        }
+        if self.flush_pass && self.queue.idle() {
+            self.pass_at = hub.poll(now) + SECOND;
+            self.flush_pass = false;
+        }
+        self.timer = self.deadline(now, load);
+        if self.timer > now {
+            return;
+        }
+        self.timer = NEVER;
+        let request = self.queue.next(now, load, true).unwrap();
+        let envelope = Json::parse(&request.body).unwrap();
+        let rows = envelope.get("events").list();
+        assert!(!rows.is_empty() && rows.len() <= 100);
+        // Include preparation and durable range reservation before ingress.
+        let arrived = clock.read(now);
+        self.answer_at = hub.post(arrived, rows.len());
+        for row in rows {
+            let i = self.delivered;
+            let (kind, data) = sample(i);
+            assert_eq!(row.get("seq").number(), i as u64 + 1);
+            assert_eq!(row.get("kind").text(), kind.as_str());
+            assert_eq!(row.get("payload").stringify(), data.stringify());
+            let latency = arrived - self.emitted(i);
+            let from_write = arrived - self.writes[i];
+            if i == 1 {
+                hub.first.push(latency);
+                hub.first_commit.push(from_write);
+            } else if i > 0 && kind.as_str() != "delta" && kind.as_str() != "tokens" {
+                hub.control.push(latency);
+                hub.control_commit.push(from_write);
+            }
+            self.delivered += 1;
+        }
+    }
+}
+
+fn bench(size: usize, policy: &str, directory: &str) {
+    assert!(size == 1 || size == 10 || size == 30);
+    assert!(policy == "fixed" || policy == "adaptive");
+    let mut lanes = Vec::new();
+    for n in 0..size {
+        lanes.push(Turn::new(directory, n, policy == "fixed"));
+    }
+    let mut hub = Hub::new();
+    let mut load = Load::new();
+    let wall = !directory.is_empty();
+    let clock = Clock { wall, origin: Instant::now() };
+    let mut at = 0;
+    loop {
+        let mut wake = NEVER;
+        for lane in &lanes {
+            wake = wake.min(lane.wake());
+        }
+        if wake == NEVER {
+            break;
+        }
+        assert!(wake >= at || wall);
+        at = clock.wait(wake);
+        for lane in &mut lanes {
+            if lane.wake() <= at {
+                lane.answer(&mut load, at);
+                lane.write(at, &clock);
+                lane.timer = at;
+            }
+        }
+        load.turns = 0;
+        for lane in &lanes {
+            if lane.queue.active(at) {
+                load.turns += 1;
+            }
+        }
+        for lane in &mut lanes {
+            if lane.timer <= at {
+                lane.schedule(&mut hub, &load, clock.read(at), &clock);
+            }
+        }
+    }
+    for lane in &lanes {
+        assert!(lane.queue.idle());
+        assert_eq!(lane.queue.ack, EVENTS as u64);
+    }
+    hub.report(size, policy, if wall { "wall" } else { "sim" }, clock.read(at));
+}
+
+pub fn command(args: Vec<String>) {
+    assert!(!args.is_empty());
+    match args[0].as_str() {
+        "startup" => println!("delivery"),
+        "selftest" => checks::run(&args[1]),
+        "crash" => checks::crash(&args[1], false),
+        "restart" => checks::crash(&args[1], true),
+        "http" => http::run(args[1].parse::<usize>().unwrap(), &args[2], &args[3]),
+        "bench" => {
+            let size = args[1].parse::<usize>().unwrap();
+            let directory: &str = if args.len() > 3 { args[3].as_str() } else { "" };
+            bench(size, &args[2], directory);
+        }
+        _ => panic!("unknown synthetic delivery command"),
+    }
+}

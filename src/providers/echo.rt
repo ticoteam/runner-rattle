@@ -1,0 +1,167 @@
+//! Attribute Claude output after a parked child changes hands. Replay
+//! from a subagent, another prompt or a bare UUID cannot open this gate.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Echo {
+    id: String,
+    parked: bool,
+    waiting: bool,
+    read: bool,
+    matched: bool,
+    stale: bool,
+    since: Option<u64>,
+    followups: Vec<(String, bool)>,
+    awaiting: Option<u64>,
+    answered: bool,
+    pub(super) flight_phase: Option<&'static str>,
+    pub(super) transcript_bytes: u64,
+    pub(super) stop_id: String,
+}
+
+impl Host {
+    pub(crate) fn take_claude_phase(&mut self) -> Option<&'static str> {
+        self.echo.flight_phase.take()
+    }
+
+    pub(crate) fn claude_transcript_bytes(&self) -> Option<u64> {
+        if self.provider == "claude" { Some(self.echo.transcript_bytes) } else { None }
+    }
+
+    // A generated helper left behind by one turn must not receive a later
+    // turn's label. Unknown child ownership is a reason to resume cold.
+    pub(crate) fn quiet_child(&self, child: &str) -> bool {
+        if self.provider != "claude" { return true; }
+        if !self.config.get("supervised").flag() || !child.starts_with("turn-") { return false; }
+        let mut check = Json::op("fixture_claude_quiet");
+        check.set("id", s(child));
+        crate::process::exchange(&check).is_ok_and(|row| row.get("quiet").flag())
+    }
+
+    pub fn parkable(&self) -> bool {
+        if self.provider == "codex" {
+            // A slash command is acknowledged as soon as Codex accepts it.
+            // Automatic compaction waits for the actual end and then runs
+            // another turn. That normal turn may still return the worker.
+            if self.command && self.prompt.split_whitespace().next() == Some("/compact") {
+                return false;
+            }
+            return !mcp::turn_scoped(self);
+        }
+        self.provider != "claude" ||
+            (self.echo.matched && !self.echo.stale && self.running && !self.closing && !self.interrupted &&
+                claude::scoped(self).is_none())
+    }
+}
+
+impl Echo {
+    pub(super) fn park(&mut self) {
+        self.parked = true;
+    }
+
+    pub(super) fn begin(&mut self, id: &str) {
+        let kept = self.parked;
+        *self = Echo::default();
+        self.waiting = kept;
+        self.id = id.to_string();
+    }
+
+    pub(super) fn waiting(&self) -> bool { self.waiting || self.awaiting.is_some() }
+
+    pub(super) fn sent(&mut self, id: &str) {
+        self.followups.push((id.to_string(), false));
+        self.answered = false;
+    }
+
+    pub(super) fn unread(&self) -> bool { self.followups.iter().any(|(_, read)| !read) }
+
+    fn replay(&mut self, id: &str) {
+        // Only the original prompt can authorize reuse. Within this turn
+        // older CLI versions may echo messages without the original ID.
+        if id == self.id.as_str() {
+            self.read = true;
+            self.matched = true;
+        } else if let Some((_, seen)) = self.followups.iter_mut().find(|(sent, _)| sent == id) {
+            *seen = true;
+        } else if !self.read {
+            self.read = true;
+        } else if let Some((_, seen)) = self.followups.iter_mut().find(|(_, read)| !*read) {
+            *seen = true;
+        }
+        if !self.unread() { self.awaiting = None; }
+    }
+
+    pub(super) fn result(&mut self, now: u64, failed: bool) {
+        self.read = true;
+        self.answered = failed || !self.unread();
+        self.awaiting = if self.answered { None } else { Some(now) };
+    }
+
+    pub(super) fn answered(&self) -> bool { self.answered }
+}
+
+fn fail(h: &mut Host, out: &mut Vec<Json>, why: &str) {
+    h.echo.waiting = false;
+    h.stop(out, true);
+    if h.interrupted { complete(h, out); }
+    else { finish(h, out, failure(why)); }
+}
+
+pub(super) fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if h.interrupted { return; }
+    if let Some(started) = h.echo.awaiting {
+        if started == 0 { h.echo.awaiting = Some(h.elapsed_ms); }
+        else if h.elapsed_ms.saturating_sub(started) >= 120000 {
+            h.echo.awaiting = None;
+            h.error = "Claude did not read a follow-up message within 120 s. It was not applied".to_string();
+            h.stop(out, true);
+            claude::exited(h, out, None);
+            return;
+        }
+    }
+    if !h.echo.waiting { return; }
+    if let Some(started) = h.echo.since {
+        if h.elapsed_ms.saturating_sub(started) >= 120000 {
+            fail(h, out, "Claude's kept process did not take the message within 120 s and was stopped");
+        }
+    } else {
+        h.echo.since = Some(h.elapsed_ms);
+    }
+}
+
+pub(super) fn accepts(h: &mut Host, out: &mut Vec<Json>, frame: &Json) -> bool {
+    let kind = frame.get("type").text();
+    let subtype = frame.get("subtype").text();
+    let init = kind == "system" && subtype == "init";
+    let sid = frame.get("session_id").text();
+    let replay = kind == "user" && frame.get("isReplay").flag() && frame.get("parent_tool_use_id").text().is_empty();
+    let own = replay && !h.echo.id.is_empty() && frame.get("uuid").text() == h.echo.id.as_str();
+    let session = if h.session.is_empty() { h.thread.as_str() } else { h.session.as_str() };
+    if h.echo.waiting {
+        if (own || init) && matches!(frame.get("session_id"), Json::Text(_)) && sid != session {
+            fail(h, out, "Claude's kept process went on in another session and was stopped");
+            return false;
+        }
+        if !own {
+            if init || kind == "rate_limit_event" { return true; }
+            if !(kind == "command_lifecycle" || (kind == "system" &&
+                !matches!(subtype, "compact_boundary" | "background_tasks_changed"))) {
+                h.echo.stale = true;
+            }
+            return false;
+        }
+        h.echo.waiting = false;
+    }
+    if h.turns > 1 && !sid.is_empty() && !h.session.is_empty() && sid != h.session.as_str() { return false; }
+    transcript::remember(h, frame);
+    if replay {
+        h.echo.replay(frame.get("uuid").text());
+        h.accepted_turn = true;
+        return false;
+    }
+    // A restored shell can report its own empty success before Claude reads
+    // the first prompt. An error in the same position is still actionable.
+    !(kind == "result" && subtype == "success" && !frame.get("is_error").flag() &&
+        matches!(frame.get("num_turns"), Json::Num(value) if value == "0") &&
+        frame.get("result").text().is_empty() && !h.echo.read)
+}

@@ -1,0 +1,179 @@
+//! Secondary continuity index for development databases. A local receipt
+//! (including a refused session) always wins over an older database row.
+use super::{query, statement, transaction, Json};
+use crate::turn::sessions;
+
+fn s(text: &str) -> Json { Json::string(text) }
+
+pub fn input_phase(dir: &str, aid: &str, mid: &str, phase: &str) -> Result<(), String> {
+    query(dir, "input-set", vec![s(aid), s(mid), s(phase)])?;
+    Ok(())
+}
+
+pub fn input_rows(dir: &str, aid: &str) -> Result<Vec<Json>, String> {
+    query(dir, "input-get", vec![s(aid)])
+}
+
+struct Address {
+    bot: Json,
+    conversation: Json,
+    provider: Json,
+    room: Json,
+    epoch: u64,
+    fence: u64,
+    has_fence: bool,
+}
+
+impl Address {
+    fn new(a: &Json) -> Address {
+        let key = sessions::key(a);
+        let c = a.get("conversation");
+        let cfg = a.get("config");
+        let room = if matches!(key.as_str(), "bot" | "public") { "" }
+            else if key.starts_with("root:") { c.get("root_id").text() }
+            else { c.get("id").text() };
+        let protected = !a.get("profile").text().is_empty() || c.get("scope").text() == "personal" ||
+            cfg.get("task_model_fallback").flag() || a.get("personal").flag() ||
+            !sessions::binding(a).is_empty();
+        let name = if protected { format!("scoped:{}", sessions::scope(a, &key)) } else { key.clone() };
+        let runtime = cfg.get("runtime").text();
+        Address {
+            bot: a.get("bot").clone(), conversation: s(&name),
+            provider: s(if runtime.is_empty() { "codex" } else { runtime }),
+            room: s(room), epoch: sessions::epoch(a, &key), fence: a.get("session_fence").number(),
+            has_fence: matches!(a.get("session_fence"), Json::Num(_)),
+        }
+    }
+
+    fn epoch_key(&self, fence: bool) -> Vec<Json> {
+        let room = if fence { s("\0computer") } else { self.room.clone() };
+        vec![self.bot.clone(), room, self.conversation.clone()]
+    }
+
+    fn session_key(&self) -> Vec<Json> {
+        vec![self.bot.clone(), self.conversation.clone(), self.provider.clone()]
+    }
+}
+
+fn first(dir: &str, name: &str, args: Vec<Json>, key: &str) -> Result<Json, String> {
+    let rows = query(dir, name, args)?;
+    Ok(match rows.first() { Some(row) => row.get(key).clone(), None => Json::Null })
+}
+
+// The registration lease excludes a second runner writer. Record movement
+// and delete every stale runtime in the same transaction, even when a turn
+// fails before a replacement thread is assigned.
+fn advance(a: &Json, dir: &str, address: &Address) -> Result<(), String> {
+    let mut moved = false;
+    let mut commands = Vec::new();
+    for fence in [false, true] {
+        if fence && !address.has_fence { continue; }
+        let expected = if fence { address.fence } else { address.epoch };
+        let mut key = address.epoch_key(fence);
+        let old = first(dir, "epoch-get", key.clone(), "epoch")?;
+        if !matches!(old, Json::Null) && old.number() == expected { continue; }
+        if old.number() > expected { return Err("session generation regressed".to_string()); }
+        moved |= expected > 0;
+        key.push(Json::uint(expected));
+        commands.push(statement("epoch-set", key));
+    }
+    if moved {
+        let mut targets = vec![address.conversation.clone()];
+        // A synthetic scoped key encodes bot, runtime, profile, room,
+        // logical name and optional side model. Clear across runtimes and
+        // models only within the exact same profile and room.
+        let scope = sessions::scope(a, &sessions::key(a));
+        let current = Json::parse(&scope).ok_or("invalid session scope".to_string())?;
+        let target = current.list();
+        if target.len() < 6 { return Err("incomplete session scope".to_string()); }
+        for row in query(dir, "session-scopes", vec![address.bot.clone()])? {
+            let name = row.get("conversation").text();
+            if name == address.conversation.text() { continue; }
+            let Some(encoded) = name.strip_prefix("scoped:") else { continue };
+            let Some(entry) = Json::parse(encoded) else { continue };
+            let parts = entry.list();
+            if parts.len() >= 6 && parts.get(6).map(|v| v.text()) == target.get(6).map(|v| v.text()) &&
+                parts[2].stringify() == target[2].stringify() &&
+                [0usize, 3, 4].iter().all(|&i|
+                matches!(&parts[i], Json::Text(_)) && parts[i].text() == target[i].text()) {
+                targets.push(s(name));
+            }
+        }
+        for name in targets {
+            let side = s(&format!("{}#side:", name.text()));
+            commands.push(statement("session-clear", vec![address.bot.clone(), name, side]));
+        }
+    }
+    if !commands.is_empty() { transaction(dir, commands)?; }
+    Ok(())
+}
+
+pub fn restore(a: &Json, dir: &str) -> Result<(), String> {
+    if !sessions::reusable(a) { return Ok(()); }
+    let address = Address::new(a);
+    advance(a, dir, &address)?;
+    if !sessions::can_import(a, dir)? { return Ok(()); }
+    let thread = first(dir, "session-get", address.session_key(), "thread")?;
+    let id = thread.text();
+    if id.is_empty() || id.len() > 1024 { return Ok(()); }
+    let mut metadata = Json::new();
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision"), ("side", "side_ran")] {
+        let tag = s(&format!("{name}:{id}"));
+        let saved = first(dir, "rules-get", vec![tag], "digest")?;
+        if saved.text().is_empty() { continue; }
+        if name == "interrupted" || name == "side" { metadata.set(key, Json::Flag(saved.text() == "1")); }
+        else if name == "refused" {
+            metadata.set(key, s(if saved.text() == "not_found" { "not_found" } else { "resume_failed" }));
+        } else { metadata.set(key, saved); }
+    }
+    let cursor = first(dir, "cursor-get", vec![thread.clone()], "message")?;
+    for (tag, field) in [("standing", "standing"), ("standing-task", "task"), ("context", "context")] {
+        let saved = first(dir, "rules-get", vec![s(&format!("{tag}:{id}"))], "digest")?;
+        if field == "context" {
+            metadata.set(field, Json::uint(saved.text().parse::<u64>().unwrap_or(0)));
+        } else if saved.text().len() == 64 { metadata.set(field, saved); }
+    }
+    let notes = first(dir, "rules-get", vec![s(&format!("standing-notes:{id}"))], "digest")?;
+    if let Some((pipeline, stage)) = notes.text().split_once('\n') {
+        if pipeline.len() == 64 { metadata.set("pipeline", s(pipeline)); }
+        if stage.len() == 64 { metadata.set("stage", s(stage)); }
+    }
+    if !cursor.text().is_empty() { metadata.set("cursor", cursor); }
+    // Insert id and marker together so a crash cannot revive a refused transcript.
+    if !sessions::import(a, dir, id, &metadata) { return Err("session import failed".to_string()); }
+    Ok(())
+}
+
+pub fn save(a: &Json, dir: &str) -> Result<(), String> {
+    if !sessions::reusable(a) { return Ok(()); }
+    let row = sessions::record(a, dir);
+    let thread = row.get("session");
+    if thread.text().is_empty() { return Err("missing session receipt".to_string()); }
+    let address = Address::new(a);
+    let mut args = address.session_key();
+    args.push(thread.clone());
+    let mut commands = vec![statement("session-set", args)];
+    for fence in [false, true] {
+        if fence && !address.has_fence { continue; }
+        let mut key = address.epoch_key(fence);
+        key.push(Json::uint(if fence { address.fence } else { address.epoch }));
+        commands.push(statement("epoch-set", key));
+    }
+    for (name, key) in [("interrupted", "interrupted"), ("refused", "refused"), ("goal", "revision"), ("side", "side_ran")] {
+        let tag = s(&format!("{}:{}", name, thread.text()));
+        let text = if row.get(key).flag() { "1" } else { row.get(key).text() };
+        commands.push(statement("rules-set", vec![tag, s(text)]));
+    }
+    if row.has("cursor") { commands.push(statement("cursor-set", vec![thread.clone(), row.get("cursor").clone()])); }
+    for (name, digest) in [
+        ("standing", row.get("standing").text().to_string()),
+        ("standing-task", row.get("task").text().to_string()),
+        ("standing-notes", format!("{}\n{}", row.get("pipeline").text(), row.get("stage").text())),
+        ("context", row.get("context").number().to_string()),
+    ] {
+        let tag = s(&format!("{}:{}", name, thread.text()));
+        commands.push(statement("rules-set", vec![tag, s(&digest)]));
+    }
+    transaction(dir, commands)?;
+    Ok(())
+}

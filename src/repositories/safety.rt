@@ -1,0 +1,274 @@
+use super::{R, fs, git};
+use crate::bot_files::regular;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const INSPECT: &str = "cannot verify repository metadata";
+const GATE: &str = "repository gate busy or unavailable";
+const NOFOLLOW_NONBLOCK: i32 = 0x20800;
+
+fn inaccessible(_: std::io::Error) -> String { INSPECT.to_string() }
+
+// This test-only probe never searches PATH, executes a tool, or resolves a
+// link outside the generated directory. A second runner can have a different
+// path to the one represented by the current supervisor.
+pub(super) fn shims() -> R<super::Json> {
+    let home = "repository-fixture/tools";
+    if !exists(home)? { return Err(INSPECT.to_string()); }
+    let mut answers = super::Json::new();
+    for (index, entry) in fs::read_dir(home).map_err(inaccessible)?.enumerate() {
+        if index >= 32 { return Err(INSPECT.to_string()); }
+        let entry = entry.map_err(inaccessible)?;
+        let raw = entry.file_name();
+        let kind = raw.to_str().ok_or(INSPECT.to_string())?;
+        if !super::names::component(kind) || !entry.file_type().map_err(inaccessible)?.is_dir() {
+            return Err(INSPECT.to_string());
+        }
+        let folder = format!("{home}/{kind}");
+        let mut linked = false;
+        if let Ok(target) = fs::read_link(format!("{folder}/gh")) {
+            let leaf = target.to_str().unwrap_or("");
+            if matches!(leaf, "runner-rattle" | "tico-runner") {
+                let file = format!("{folder}/{leaf}");
+                linked = exists(&file)? && fs::symlink_metadata(&file).is_ok_and(|info| info.is_file())
+                    && (leaf == "tico-runner" || file == "repository-fixture/tools/current/runner-rattle");
+            }
+        }
+        answers.set(kind, super::Json::Flag(linked));
+    }
+    Ok(answers)
+}
+
+pub(super) fn exists(relative: &str) -> R<bool> {
+    let mut part = PathBuf::new();
+    for name in relative.split('/') {
+        if name.is_empty() || name == "." || name == ".." { return Err(INSPECT.to_string()); }
+        part.push(name);
+        match fs::symlink_metadata(&part) {
+            Ok(info) if info.is_symlink() => return Err("symlink in repository path".to_string()),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(inaccessible(err)),
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn read(name: &str) -> R<String> {
+    if !exists(name)? { return Err(INSPECT.to_string()); }
+    regular::text(name, 262144).map_err(|_| INSPECT.to_string())
+}
+
+pub(super) fn write(name: &str, text: &str) -> R<()> {
+    if exists(name)? { read(name)?; }
+    regular::write(name, text.as_bytes(), 262144, false).map_err(|_| INSPECT.to_string())
+}
+
+pub(super) fn lock(name: &str) -> R<File> {
+    if exists(name)? {
+        let info = fs::symlink_metadata(name).map_err(inaccessible)?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > 65536 { return Err(GATE.to_string()); }
+    }
+    let file = OpenOptions::new().write(true).create(true).mode(0o600)
+        .custom_flags(NOFOLLOW_NONBLOCK).open(name).map_err(|_| GATE.to_string())?;
+    let info = file.metadata().map_err(inaccessible)?;
+    if !info.is_file() || info.nlink() != 1 { return Err(GATE.to_string()); }
+    file.try_lock().map_err(|_| GATE.to_string())?;
+    Ok(file)
+}
+
+fn confine(path: &Path) -> R<String> {
+    let cwd = fs::canonicalize(".").map_err(inaccessible)?;
+    let rel = path.strip_prefix(&cwd).map_err(|_| INSPECT.to_string())?;
+    let text = rel.to_str().ok_or(INSPECT.to_string())?;
+    if !exists(text)? { return Err(INSPECT.to_string()); }
+    Ok(text.to_string())
+}
+
+fn metadata(root: &str) -> R<String> {
+    if !exists(root)? { return Err(INSPECT.to_string()); }
+    let dot = format!("{root}/.git");
+    if !exists(&dot)? {
+        if exists(&format!("{root}/HEAD"))? && exists(&format!("{root}/objects"))? {
+            return Ok(root.to_string());
+        }
+        return Err(INSPECT.to_string());
+    }
+    if fs::metadata(&dot).map_err(inaccessible)?.is_dir() {
+        if exists(&format!("{dot}/commondir"))? { return Err(INSPECT.to_string()); }
+        return Ok(dot);
+    }
+    let content = read(&dot)?;
+    let path = content.trim().strip_prefix("gitdir: ").ok_or(INSPECT.to_string())?;
+    let admin = confine(Path::new(path))?;
+    let back = read(&format!("{admin}/gitdir"))?;
+    if confine(Path::new(back.trim()))? != dot || read(&format!("{admin}/commondir"))?.trim() != "../.." {
+        return Err(INSPECT.to_string());
+    }
+    let (worktrees, _) = admin.rsplit_once('/').ok_or(INSPECT.to_string())?;
+    let common = worktrees.strip_suffix("/worktrees").ok_or(INSPECT.to_string())?;
+    if !common.ends_with("/.git") { return Err(INSPECT.to_string()); }
+    Ok(common.to_string())
+}
+
+// Re-resolve linked metadata each time. A checkout can keep its inode
+// while the selected branch, pointer or repository configuration changes.
+pub(crate) fn turn_stamp(root: &str) -> R<String> {
+    let common = metadata(root)?;
+    let dot = format!("{root}/.git");
+    let admin = if common == dot {
+        dot
+    } else {
+        let pointer = regular::text(&dot, regular::SMALL)?;
+        let path = pointer.trim().strip_prefix("gitdir: ").ok_or(INSPECT.to_string())?;
+        confine(Path::new(path))?
+    };
+    let registration = fs::symlink_metadata(&admin).map_err(inaccessible)?;
+    let base = fs::symlink_metadata(&common).map_err(inaccessible)?;
+    let config = fs::symlink_metadata(format!("{common}/config")).map_err(inaccessible)?;
+    if !registration.is_dir() || !base.is_dir() || !config.is_file() || config.nlink() != 1 ||
+        config.mode() & 0o002 != 0 || config.len() > 262144 {
+        return Err(INSPECT.to_string());
+    }
+    let head = regular::text(&format!("{admin}/HEAD"), regular::SMALL)?;
+    if head.trim().is_empty() { return Err(INSPECT.to_string()); }
+    Ok(format!("{}:{}:{}:{}:{}:{}:{}:{}:{}", registration.dev(), registration.ino(),
+        base.dev(), base.ino(), config.dev(), config.ino(), config.ctime(), config.ctime_nsec(), head))
+}
+
+// The generated checkouts need a small subset of git-config. Reject other
+// syntax before invoking Git, including includes and local execution settings.
+pub(super) fn fixture_config(config: &str) -> bool {
+    let mut allowed: &[&str] = &[];
+    let mut version = None;
+    let mut hash = false;
+    let mut refs = false;
+    for line in config.lines() {
+        let item = line.trim().to_ascii_lowercase();
+        if item.is_empty() || item.starts_with('#') || item.starts_with(';') { continue; }
+        if item.ends_with('\\') { return false; }
+        if item.starts_with('[') {
+            if !item.ends_with(']') || item.matches(']').count() != 1 { return false; }
+            allowed = match item.as_str() {
+                "[core]" => &["repositoryformatversion", "filemode", "bare", "logallrefupdates",
+                              "ignorecase", "precomposeunicode", "symlinks"],
+                "[extensions]" => &["objectformat", "refstorage"],
+                "[user]" => &["name", "email"],
+                _ if item.starts_with("[remote \"") => &["url", "fetch", "mirror", "tagopt"],
+                _ if item.starts_with("[branch \"") => &["remote", "merge"],
+                _ => return false,
+            };
+        } else {
+            let Some((key, value)) = item.split_once('=') else { return false };
+            if !allowed.contains(&key.trim()) { return false; }
+            match key.trim() {
+                "repositoryformatversion" => {
+                    if version.is_some() || !matches!(value.trim(), "0" | "1") { return false; }
+                    version = Some(value.trim() == "1");
+                }
+                "objectformat" => {
+                    if hash || !matches!(value.trim(), "sha1" | "sha256") { return false; }
+                    hash = true;
+                }
+                "refstorage" => {
+                    if refs || !matches!(value.trim(), "files" | "reftable") { return false; }
+                    refs = true;
+                }
+                _ => {}
+            }
+            // Git mirror clones can record the no-tags fetch policy.
+            if key.trim() == "tagopt" &&
+                !line.split_once('=').is_some_and(|(_, value)| value.trim() == "--no-tags") { return false; }
+        }
+    }
+    (!hash && !refs) || version == Some(true)
+}
+
+fn inspect(common: &str) -> R<()> {
+    let name = format!("{common}/config");
+    let config = read(&name)?;
+    if fs::symlink_metadata(&name).map_err(inaccessible)?.mode() & 0o002 != 0 ||
+        !fixture_config(&config) {
+        return Err("unsupported synthetic Git configuration".to_string());
+    }
+    let mut pending = vec![PathBuf::from(common)];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path).map_err(inaccessible)? {
+            let path = entry.map_err(inaccessible)?.path();
+            let info = path.symlink_metadata().map_err(inaccessible)?;
+            if info.is_dir() { pending.push(path); continue; }
+            if !info.is_file() { return Err(INSPECT.to_string()); }
+            let leaf = path.file_name().and_then(|n| n.to_str()).ok_or(INSPECT.to_string())?;
+            if leaf.ends_with(".lock") {
+                let age = info.modified().ok().and_then(|at| at.elapsed().ok())
+                    .map(|span| span.as_secs() / 60).unwrap_or(0);
+                return Err(if age >= 30 { format!("Git lock is {age} minutes old") }
+                           else { "Git lock present".to_string() });
+            }
+            if path.parent().is_some_and(|dir| dir.ends_with("hooks"))
+                && !leaf.ends_with(".sample") && info.mode() & 0o111 != 0 {
+                return Err("active Git hook".to_string());
+            }
+            if path.ends_with("objects/info/alternates") || leaf == "config.worktree" {
+                return Err("unsafe shared metadata".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+// The file is retained across runs. A stale Git lock is never removed.
+pub struct Gate(Arc<File>);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // A retained open file description must not extend this lease.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn guard(root: &str) -> R<Gate> {
+    let common = metadata(root)?;
+    let held = Gate(Arc::new(lock(&format!("{common}/tico-lock-recovery"))?));
+    inspect(&common)?;
+    Ok(held)
+}
+
+pub(super) fn release_fixture(root: &str) -> R<()> {
+    let held = guard(root)?;
+    let retained = held.0.clone();
+    if guard(root).is_ok() { return Err("repository gate not exclusive".to_string()); }
+    drop(held);
+    let _second = guard(root)?;
+    drop(retained);
+    Ok(())
+}
+
+fn identity(repo: &str) -> R<String> {
+    let common = metadata(repo)?;
+    inspect(&common)?;
+    let reply = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])?;
+    let mut lines = reply.lines();
+    if confine(Path::new(lines.next().unwrap_or("")))? != common ||
+        confine(Path::new(lines.next().unwrap_or("")))? != repo || lines.next().is_some() {
+        return Err(INSPECT.to_string());
+    }
+    Ok(common)
+}
+
+pub(super) fn outside(candidate: &str, protected: &str) -> R<()> {
+    let one = Path::new(candidate);
+    let other = Path::new(protected);
+    if one.starts_with(other) || other.starts_with(one) { return Err("protected repository".to_string()); }
+    let candidate_id = identity(candidate)?;
+    if exists(protected)? {
+        let protected_id = identity(protected)?;
+        if candidate_id == protected_id || one.starts_with(&protected_id) || other.starts_with(&candidate_id) {
+            return Err("shared repository identity".to_string());
+        }
+    }
+    Ok(())
+}

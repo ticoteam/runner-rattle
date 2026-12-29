@@ -1,0 +1,214 @@
+//! Loopback-only synthetic HTTP/1.1 transport. A pending upload never owns
+//! the execution loop. A complete framed reply can precede peer shutdown.
+mod framing;
+pub(crate) mod fixture;
+pub mod wire;
+use crate::json::Json;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+pub struct Hub { port: u16 }
+pub struct Reply { pub status: u64, pub body: Json }
+pub struct Call {
+    socket: Option<TcpStream>,
+    bytes: Vec<u8>,
+    written: usize,
+    response: Vec<u8>,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Reply {
+    fn failed() -> Reply { Reply { status: 0, body: Json::Null } }
+    pub fn ok(&self) -> bool { self.status >= 200 && self.status < 300 }
+    pub fn retry(&self) -> bool {
+        wire::retry(self.status)
+    }
+}
+
+impl Hub {
+    pub fn new(url: &str) -> Result<Hub, String> {
+        if let Some(s) = url.strip_prefix("http://127.0.0.1:") {
+            if let Ok(port) = s.trim_end_matches('/').parse::<u16>() {
+                if port >= 1024 { return Ok(Hub { port }); }
+            }
+        }
+        Err("only a synthetic loopback hub on an unprivileged port is supported".to_string())
+    }
+
+    pub fn send(&self, path: &str, key: &str, body: &str) -> Call {
+        self.begin(path, key, body.as_bytes(), "/api/v2/", false)
+    }
+
+    pub(crate) fn fixture_model(&self) -> Call {
+        self.begin("chat/completions", "", b"{}", "/v1/gateway/", false)
+    }
+
+    pub fn raw(&self, path: &str, key: &str, body: &[u8]) -> Call {
+        let approved = path.starts_with("files/uploads?") && key.starts_with("file:");
+        self.begin(if approved { path } else { "" }, key, body, "/api/v2/", true)
+    }
+
+    pub fn sidecar(&self, path: &str, body: &str) -> Call {
+        let name = match path {
+            "/status" if body.is_empty() => "status",
+            "/update" if !body.is_empty() => "update",
+            _ => "",
+        };
+        self.begin(name, "", body.as_bytes(), "/", false)
+    }
+
+    pub(crate) fn plan_usage(port: u64, version: &str) -> Option<Call> {
+        if !(1024..=65535).contains(&port) { return None; }
+        if !version.is_empty() && (version.len() > 40 || version.split('.').count() != 3 ||
+            !version.split('.').all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))) {
+            return None;
+        }
+        let hub = Hub { port: port as u16 };
+        Some(hub.begin("usage?cedar_ember=1&skip_spend=1", version, &[], "/api/oauth/", false))
+    }
+
+    fn begin(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool) -> Call {
+        self.transfer(path, key, body, prefix, raw, false)
+    }
+
+    pub(crate) fn patch_link(&self, task: &str, link: &str, key: &str, body: &str) -> Call {
+        let path = if crate::engine::safe(task) && crate::engine::safe(link) && !key.is_empty() && !body.is_empty() {
+            format!("tasks/{task}/links/{link}")
+        } else { String::new() };
+        self.transfer(&path, key, body.as_bytes(), "/api/v2/", false, true)
+    }
+
+    fn transfer(&self, path: &str, key: &str, body: &[u8], prefix: &str, raw: bool, patch: bool) -> Call {
+        let mut call = Call {
+            socket: None, bytes: Vec::new(), written: 0, response: Vec::new(), started: Instant::now(),
+            timeout: Duration::from_secs(if path == "runner-browser-commands?wait=25" && body.is_empty() {
+                40
+            } else { 10 }),
+        };
+        if path.is_empty() || path.starts_with('/') || path.contains("..") ||
+            !path.bytes().chain(key.bytes()).all(|c| c.is_ascii_graphic()) {
+            return call;
+        }
+        let post = raw || !body.is_empty();
+        let method = if patch { "PATCH" } else if post { "POST" } else { "GET" };
+        let path = path.replace('#', "%23");
+        let mut api = String::new();
+        if prefix == "/api/oauth/" {
+            let suffix = if key.is_empty() { String::new() } else { format!("/{key}") };
+            api.push_str(&format!("User-Agent: claude-cli{suffix} (external, cli)\r\n"));
+            api.push_str("Authorization: Bearer synthetic-fixture\r\nanthropic-beta: oauth-2025-04-20\r\n");
+        }
+        if prefix == "/v1/gateway/" {
+            api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic-fixture\r\nX-Tico-Bot: synthetic-bot\r\n");
+        }
+        if prefix == "/api/v2/" {
+            api.push_str("User-Agent: Tico-Client/0.2.1\r\nAuthorization: Bearer synthetic\r\n");
+            if post {
+                let key = if key.is_empty() {
+                    let Ok(fresh) = crate::engine::id() else { return call };
+                    fresh
+                } else { key.to_string() };
+                api.push_str(&format!("Idempotency-Key: {key}\r\n"));
+            }
+        }
+        if raw { api.push_str("Content-Type: application/octet-stream\r\n"); }
+        else if post { api.push_str("Content-Type: application/json\r\n"); }
+        let port = self.port;
+        let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n{api}Content-Length: {}\r\n\r\n", body.len());
+        call.bytes = head.into_bytes();
+        call.bytes.extend_from_slice(body);
+        if let Ok(socket) = TcpStream::connect(format!("127.0.0.1:{port}").as_str()) {
+            if socket.set_nonblocking(true).is_ok() {
+                call.socket = Some(socket);
+                call.flush_write();
+            }
+        }
+        call
+    }
+
+    pub fn blocking(&self, path: &str, body: &str) -> Reply {
+        let mut req = self.send(path, "", body);
+        loop {
+            if let Some(r) = req.poll() { return r; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn request(&self, path: &str, body: &str) -> Result<Json, String> {
+        let r = self.blocking(path, body);
+        if r.ok() { Ok(r.body) }
+        else { Err(format!("hub {path} failed (HTTP {})", r.status)) }
+    }
+}
+
+impl Call {
+    fn flush_write(&mut self) {
+        let Some(socket) = self.socket.as_mut() else { return };
+        while self.written < self.bytes.len() {
+            match socket.write(&self.bytes[self.written..]) {
+                Ok(0) => { self.socket = None; return; }
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => { self.socket = None; return; }
+            }
+        }
+    }
+
+    pub(crate) fn sent(&self) -> bool {
+        self.socket.is_some() && self.written == self.bytes.len()
+    }
+
+    pub(crate) fn retry_seconds(&self) -> Option<u64> {
+        let end = self.response.windows(4).position(|v| v == b"\r\n\r\n")?;
+        let header = std::str::from_utf8(&self.response[..end]).ok()?;
+        for line in header.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("retry-after") { return value.trim().parse().ok(); }
+            }
+        }
+        None
+    }
+
+    pub fn poll(&mut self) -> Option<Reply> {
+        if self.started.elapsed() > self.timeout { return Some(Reply::failed()); }
+        let Some(socket) = self.socket.as_mut() else { return Some(Reply::failed()) };
+        while self.written < self.bytes.len() {
+            match socket.write(&self.bytes[self.written..]) {
+                Ok(0) => return Some(Reply::failed()),
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(_) => return Some(Reply::failed()),
+            }
+        }
+        let before = self.response.len();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => return Some(decode(&self.response).unwrap_or_else(Reply::failed)),
+                Ok(n) => self.response.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if self.response.len() == before { return None; }
+                    return framing::parse(&self.response, false);
+                }
+                Err(_) => return Some(Reply::failed()),
+            }
+            if self.response.len() > 8_388_608 { return Some(Reply::failed()); }
+        }
+    }
+}
+
+fn decode(bytes: &[u8]) -> Option<Reply> {
+    framing::parse(bytes, true)
+}
+
+#[test]
+fn synthetic_network_boundary() {
+    assert!(Hub::new("http://127.0.0.1:12345").is_ok());
+    for url in ["https://example.invalid", "http://127.0.0.1:12345/path", "http://localhost:4567", "http://127.0.0.1:80"] {
+        assert!(Hub::new(url).is_err());
+    }
+    assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n{}").is_none());
+    assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap().ok());
+}

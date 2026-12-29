@@ -1,0 +1,475 @@
+//! Retain the exact outgoing heartbeat until acceptance. A rollback removes
+//! only the indicated optional data. A size refusal splits the current page.
+use super::Json;
+
+const HOLD_MS: u64 = 600_000;
+const MAX_POSTS: u64 = 20;
+const OPTIONAL: &[&str] = &["worktrees", "profiles", "repositories", "restart",
+    "device_id", "kept_sessions", "compute_running"];
+const READINESS: &[&str] = &["engine", "worktree_recovery", "worktree_waits", "worktrees",
+    "harnesses", "shared_env", "recent_errors", "container_exec", "github_auth",
+    "browser_launch", "disk", "disk_cleanup", "session_worktrees", "screen", "isolated",
+    "browser", "relationship_lanes", "compute", "trust"];
+// Newest optional wire contracts first for a server that gives no index.
+const ORDER: &[&str] = &[
+    "burst_lease_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",
+    "inbox_rewrites_v1", "antigravity_acp_v1", "burst_preparation_v1", "model_exit_codex_v1",
+    "model_exit_claude_v1", "antigravity_plan_v1", "model_exit_v1", "attempt_credentials_v1",
+    "relay_hints_v1", "voice_inputs_v1", "voice_session_resume_v1", "push_hints_v1",
+    "voice_sessions_v1", "plan_switch_resume_v1", "claude_login_v1", "plan_usage_v1",
+    "fresh_session_v1", "fork_session_v1", "browser_v1", "make_page", "harness_allocation_v1",
+    "threads_v1", "model_subscription_activation_v1", "browser_exit_v1",
+    "model_subscriptions_v1", "private_lanes_v1", "turns_at_once_v1", "capacity_continue_v1",
+    "source_continue_v1", "model_connect_v1", "model_remove_v1", "model_sign_out_v1",
+    "computer_logins_v1", "screen_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2",
+];
+
+// This is the pin's offer order, including conditional suffixes. ORDER
+// above is only for an older hub which rejected the list without indices.
+// A recognized name alone never enables an implementation.
+const WIRE: &[&str] = &[
+    "task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1",
+    "source_continue_v1", "model_sign_out_v1", "model_remove_v1", "model_connect_v1",
+    "claude_login_v1", "turns_at_once_v1", "private_lanes_v1", "model_subscriptions_v1",
+    "inbox_rewrites_v1", "inbox_rewrites_v2", "attempt_credentials_v1",
+    "model_subscription_activation_v1", "browser_exit_v1", "threads_v1",
+    "harness_allocation_v1", "make_page", "fork_session_v1", "fresh_session_v1",
+    "plan_switch_resume_v1", "voice_sessions_v1", "push_hints_v1", "voice_session_resume_v1",
+    "voice_inputs_v1", "relay_hints_v1", "model_exit_v1", "antigravity_plan_v1",
+    "model_exit_claude_v1", "model_exit_codex_v1", "burst_preparation_v1",
+    "antigravity_acp_v1", "compute_jobs_v1", "screen_v1", "browser_v1", "plan_usage_v1",
+    "computer_logins_v1", "compute_jobs_v2", "burst_lease_v1",
+];
+
+/// The server must say it reads plain compute before the runner offers it.
+/// A kept config answer replaces the heartbeat's feature flag.
+pub(super) fn takes_compute(config: &Json) -> bool {
+    if config.has("_server_compute_jobs") { return config.get("_server_compute_jobs").flag(); }
+    config.get("features").get("readiness_compute_jobs").flag()
+}
+
+pub fn capabilities(config: &Json, assignments: &Json) -> Json {
+    let mut send = Vec::new();
+    let accounts = config.get("synthetic_accounts").flag();
+    let stream = config.get("synthetic_events").flag();
+    for &name in WIRE {
+        let advertised = match name {
+            "task_lanes_v2" | "private_lanes_v1" | "turns_at_once_v1" | "threads_v1" |
+            "session_roots_v1" | "fresh_session_v1" | "fork_session_v1" |
+            "antigravity_acp_v1" | "task_goals_v1" | "harness_allocation_v1" |
+            "capacity_continue_v1" | "source_continue_v1" | "voice_sessions_v1" |
+            "voice_session_resume_v1" | "make_page" => true,
+            "model_sign_out_v1" | "model_remove_v1" | "model_connect_v1" |
+            "claude_login_v1" | "plan_usage_v1" => accounts,
+            "model_subscriptions_v1" | "model_subscription_activation_v1" | "plan_switch_resume_v1" =>
+                accounts && config.get("synthetic_plans").flag(),
+            "antigravity_plan_v1" => accounts && config.get("synthetic_plans").flag() &&
+                config.get("synthetic_acp_plans").flag(),
+            "attempt_credentials_v1" => accounts && config.get("synthetic_plans").flag() &&
+                config.get("synthetic_attempt_plans").flag(),
+            "computer_logins_v1" => crate::services::computer_logins(config, assignments),
+            "compute_jobs_v1" => config.get("fake_docker").flag() &&
+                (!config.has("job_probe") || config.get("compute").get("docker").flag()),
+            "compute_jobs_v2" => takes_compute(config) && config.has("job_probe") && config.get("compute").get("plain").flag(),
+            "inbox_rewrites_v1" | "inbox_rewrites_v2" => config.get("synthetic_inbox").flag(),
+            "screen_v1" => config.get("screen_report").get("available").flag(),
+            "browser_v1" => config.get("browser_report").get("chrome").flag(),
+            "burst_preparation_v1" => !config.get("synthetic_burst_checkouts").fields().is_empty(),
+            "burst_lease_v1" => config.get("burst_managed").flag(),
+            "relay_hints_v1" | "voice_inputs_v1" => stream,
+            "push_hints_v1" => config.get("sync_bots").flag() && stream,
+            _ => false,
+        };
+        if advertised { send.push(Json::string(name)); }
+    }
+    Json::List(send)
+}
+
+fn remove(row: &mut Json, key: &str) -> bool {
+    let had = row.has(key);
+    row.remove(key);
+    had
+}
+
+fn strip(body: &mut Json, key: &str) -> bool {
+    let mut changed = false;
+    if key == "usage.model_weekly" {
+        return strip(body, "readiness.model_weekly") | strip(body, "profiles.model_weekly");
+    }
+    if key == "accounts" {
+        return strip(body, "readiness.runtime_usage") | strip(body, "readiness.account") |
+            strip(body, "profiles.account") | strip(body, "profiles.five_hour");
+    }
+    if OPTIONAL.contains(&key) { return remove(body, key); }
+    if let Json::Object(fields) = body {
+        for (name, value) in fields {
+            if name == "capabilities" {
+                if let Json::List(caps) = value {
+                    let old = caps.len();
+                    caps.retain(|v| v.text() != key);
+                    changed |= old != caps.len();
+                }
+            } else if name == "readiness" {
+                let Some(field) = key.strip_prefix("readiness.") else { continue };
+                if READINESS.contains(&field) { return remove(value, field); }
+                if let Json::Object(groups) = value {
+                    for (group, items) in groups {
+                        if !matches!(group.as_str(), "runtimes" | "bots" | "harnesses") { continue; }
+                        if let Json::Object(rows) = items {
+                            for (_, row) in rows {
+                                if field == "goals" {
+                                    changed |= remove(row, "goals") | remove(row, "commands");
+                                } else if group == "runtimes" && field == "runtime_usage" {
+                                    changed |= remove(row, "weekly") | remove(row, "five_hour");
+                                } else if group == "runtimes" && matches!(field, "key" | "model_weekly" | "account" | "credential_source") {
+                                    changed |= remove(row, field);
+                                } else if group == "bots" && field == "bot_profiles" {
+                                    changed |= remove(row, "profile") | remove(row, "sign_in");
+                                } else if group == "bots" && matches!(field, "mail_request" | "tools" | "repository") {
+                                    changed |= remove(row, field);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if name == "worktrees" {
+                if let Some(field) = key.strip_prefix("worktrees.") {
+                    if let Json::List(rows) = value {
+                        for row in rows { changed |= remove(row, field); }
+                    }
+                }
+            } else if name == "profiles" {
+                if let Some(field) = key.strip_prefix("profiles.") {
+                    if let Json::List(rows) = value {
+                        for row in rows {
+                            if let Json::Object(report) = row {
+                                for (section, data) in report {
+                                    if section == "runtimes" {
+                                        if let Json::Object(runtimes) = data {
+                                            for (_, runtime) in runtimes { changed |= remove(runtime, field); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The account usage field a profile path names, at any depth below it.
+fn usage(path: &str) -> Option<&'static str> {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts[0] != "profiles" { return None; }
+    let at = parts.iter().position(|part| *part == "runtimes")?;
+    ["account", "five_hour"].into_iter().find(|name| parts.get(at + 2) == Some(name))
+}
+
+fn mentions(detail: &str, field: &str) -> bool {
+    detail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == field)
+}
+
+fn split(body: &mut Json, page: &mut Json) -> bool {
+    for key in ["agent_instructions", "mail_agent_instructions"] {
+        let fields = body.get(key).fields();
+        if fields.is_empty() { continue; }
+        let keep = if key == "agent_instructions" { fields.len() / 2 } else { 0 };
+        let reduced = Json::Object(fields[..keep].to_vec());
+        body.set(key, reduced.clone());
+        page.set(key, reduced);
+        page.set("more", Json::Flag(true));
+        return true;
+    }
+    false
+}
+
+pub struct Negotiation {
+    pub body: Json,
+    held: Vec<(String, u64)>,
+    posts: u64,
+    accounts: bool,
+    source: bool,
+    models: bool,
+}
+
+impl Negotiation {
+    pub fn new() -> Self {
+        Self { body: Json::new(), held: Vec::new(), posts: 0, accounts: false, source: false, models: false }
+    }
+
+    pub fn accepted(&mut self, answer: &Json) {
+        self.accounts = answer.get("subscription_accounts").flag();
+        self.source = answer.get("runtime_credential_source").flag();
+        self.models = answer.get("subscription_usage_models").flag();
+    }
+
+    pub fn begin(&mut self, mut body: Json, now: u64) {
+        if !self.accounts { strip(&mut body, "accounts"); }
+        if !self.source { strip(&mut body, "readiness.credential_source"); }
+        if !self.models { strip(&mut body, "usage.model_weekly"); }
+        self.held.retain(|(_, end)| *end > now);
+        for (field, _) in &self.held { strip(&mut body, field); }
+        self.posts = 1;
+        self.body = body;
+    }
+
+    fn hold(&mut self, name: &str, now: u64) -> bool {
+        if !strip(&mut self.body, name) { return false; }
+        self.held.push((name.to_string(), now.saturating_add(HOLD_MS)));
+        true
+    }
+
+    pub fn retry(&mut self, status: u64, detail: &str, now: u64, page: &mut Json) -> bool {
+        if self.posts >= MAX_POSTS { return false; }
+        self.posts += 1;
+        if status == 413 { return split(&mut self.body, page); }
+        if status != 422 { return false; }
+        let extra = detail.to_lowercase().contains("extra");
+        let mut refused = Vec::new();
+        let mut any_cap = false;
+        let mut paths = Vec::new();
+        for error in detail.split(';') {
+            let Some((field, _)) = error.trim().split_once(':') else { continue };
+            let path = field.strip_prefix("body.").unwrap_or(field);
+            paths.push(path);
+            if path == "capabilities" { any_cap = true; }
+            let Some(index) = path.strip_prefix("capabilities.").or_else(||
+                path.strip_prefix("capabilities[").and_then(|v| v.strip_suffix(']'))) else { continue };
+            if let Ok(i) = index.parse::<usize>() {
+                any_cap = true;
+                if let Some(cap) = self.body.get("capabilities").list().get(i) {
+                    refused.push(cap.text().to_string());
+                }
+            }
+        }
+        // Resolve every position against the unmodified list first.
+        if !refused.is_empty() {
+            let mut changed = false;
+            for name in refused { changed |= self.hold(&name, now); }
+            return changed;
+        }
+        // Match the pinned server compatibility order independently of
+        // which validation error happened to be printed first.
+        if extra {
+            for path in &paths {
+                if let Some(field) = usage(path) {
+                    if self.hold(&format!("profiles.{field}"), now) { return true; }
+                }
+            }
+            if detail.contains("weekly") && self.hold("profiles.weekly", now) { return true; }
+            for field in ["record_updated", "backed_up", "backup_error"] {
+                if detail.contains(field) && self.hold(&format!("worktrees.{field}"), now) {
+                    return true;
+                }
+            }
+        }
+        if any_cap {
+            for &name in ORDER { if self.hold(name, now) { return true; } }
+        }
+        for &field in OPTIONAL {
+            if paths.iter().any(|path| *path == field ||
+                path.strip_prefix(field).is_some_and(|tail| tail.starts_with('.'))) &&
+                self.hold(field, now) { return true; }
+        }
+        if !detail.contains("body.") && !detail.contains("readiness.") {
+            // Prose without a path can still name the field. Only an
+            // anonymous refusal may cost the first one present.
+            for &field in OPTIONAL {
+                if mentions(detail, field) && self.hold(field, now) { return true; }
+            }
+            if extra {
+                for &field in OPTIONAL { if self.hold(field, now) { return true; } }
+            }
+        }
+        if paths.contains(&"capacity") && self.body.get("capacity").number() > 32 {
+            // This limit applies to this retry only. The next heartbeat
+            // starts with the machine capacity again.
+            self.body.set("capacity", Json::uint(32));
+            return true;
+        }
+        if detail.contains("model_weekly") && strip(&mut self.body, "usage.model_weekly") {
+            self.models = false;
+            return true;
+        }
+        for path in paths {
+            if extra {
+                if let Some(rest) = path.strip_prefix("readiness.") {
+                    let field = rest.strip_prefix("StructuredReadiness.").unwrap_or(rest);
+                    let tail = field.rsplit('.').next().unwrap_or("");
+                    let key = match tail {
+                        "goals" | "commands" => "goals",
+                        "weekly" | "five_hour" if field.starts_with("runtimes.") => "runtime_usage",
+                        "key" if field.starts_with("runtimes.") => "key",
+                        "profile" | "sign_in" if field.starts_with("bots.") => "bot_profiles",
+                        "mail_request" | "tools" | "repository" if field.starts_with("bots.") => tail,
+                        _ if READINESS.contains(&field) => field,
+                        _ => continue,
+                    };
+                    if self.hold(&format!("readiness.{key}"), now) { return true; }
+                }
+            }
+        }
+        if strip(&mut self.body, "readiness.credential_source") {
+            self.source = false;
+            return true;
+        }
+        if strip(&mut self.body, "accounts") {
+            self.accounts = false;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_heartbeat_sheds_mail_last() {
+        let mut n = Negotiation::new();
+        let mut page = Json::parse(r#"{"agent_instructions":{"a":"","b":""},"mail_agent_instructions":{"m":"message"}}"#).unwrap();
+        n.begin(page.clone(), 0);
+        for (ordinary, mail) in [(1, 1), (0, 1), (0, 0)] {
+            assert!(n.retry(413, "", 0, &mut page));
+            assert_eq!(n.body.get("agent_instructions").fields().len(), ordinary);
+            assert_eq!(n.body.get("mail_agent_instructions").fields().len(), mail);
+            if ordinary == 1 { assert!(n.body.get("agent_instructions").has("a")); }
+            for key in ["agent_instructions", "mail_agent_instructions"] {
+                assert_eq!(page.get(key).stringify(), n.body.get(key).stringify());
+            }
+            assert!(page.get("more").flag());
+        }
+        assert!(!n.retry(413, "", 0, &mut page));
+    }
+
+    #[test]
+    fn accounts_require_a_current_grant() {
+        let mut negotiation = Negotiation::new();
+        let mut page = Json::new();
+        let full = Json::parse(r#"{"readiness":{"runtimes":{"claude":{"installed":true,"credential_source":"computer","account":{},"weekly":{},"five_hour":{}}}},"profiles":[{"runtimes":{"codex":{"signed_in":true,"weekly":{},"account":{},"five_hour":{}}}}]}"#).unwrap();
+        let basic = r#"{"readiness":{"runtimes":{"claude":{"installed":true}}},"profiles":[{"runtimes":{"codex":{"signed_in":true,"weekly":{}}}}]}"#;
+        let grant = Json::parse(r#"{"subscription_accounts":true,"runtime_credential_source":true}"#).unwrap();
+        negotiation.begin(full.clone(), 0);
+        assert_eq!(negotiation.body.stringify(), basic);
+        negotiation.accepted(&grant);
+        negotiation.begin(full.clone(), 1);
+        assert_eq!(negotiation.body.stringify(), full.stringify());
+        assert!(negotiation.retry(422, "old server", 2, &mut page));
+        let row = negotiation.body.get("readiness").get("runtimes").get("claude");
+        assert!(!row.has("credential_source") && row.has("account") && row.has("weekly"));
+        assert!(negotiation.retry(422, "old server", 3, &mut page));
+        assert_eq!(negotiation.body.stringify(), basic);
+        assert!(!negotiation.retry(422, "old server", 4, &mut page));
+        negotiation.begin(full.clone(), 5);
+        assert_eq!(negotiation.body.stringify(), basic);
+        negotiation.accepted(&grant);
+        negotiation.begin(full.clone(), 6);
+        assert_eq!(negotiation.body.stringify(), full.stringify());
+        negotiation.accepted(&Json::new());
+        negotiation.begin(full, 7);
+        assert_eq!(negotiation.body.stringify(), basic);
+    }
+
+    #[test]
+    fn older_hub_rejects_only_model_week() {
+        let mut negotiation = Negotiation::new();
+        negotiation.accepted(&Json::parse(r#"{"subscription_accounts":true,"subscription_usage_models":true}"#).unwrap());
+        let mut page = Json::new();
+        let body = Json::parse(r#"{"readiness":{"runtimes":{"claude":{"model_weekly":{},"weekly":{}}}},"profiles":[{"runtimes":{"claude":{"model_weekly":{},"five_hour":{}}}}]}"#).unwrap();
+        negotiation.begin(body, 0);
+        assert!(negotiation.retry(422, "body.readiness.runtimes.claude.model_weekly: Extra input", 1, &mut page));
+        let data = negotiation.body.stringify();
+        assert!(!data.contains("model_weekly") && data.contains("weekly") && data.contains("five_hour"));
+    }
+
+    #[test]
+    fn expires_without_losing_other_fields() {
+        let mut n = Negotiation::new();
+        let mut page = Json::new();
+        let mut beat = Json::new();
+        beat.set("capabilities", capabilities(&Json::new(), &Json::Null));
+        beat.set("capacity", Json::uint(64));
+        n.begin(beat.clone(), 0);
+        assert!(!n.retry(422, "body.readiness.bots.capabilities.0: wrong", 0, &mut page));
+        assert!(!n.retry(422, "body.readiness.capacity: wrong", 0, &mut page));
+        assert!(n.retry(422, "body.capabilities[1]: wrong; capabilities.2: wrong", 1, &mut page));
+        let short = n.body.stringify();
+        n.begin(beat.clone(), HOLD_MS);
+        assert_eq!(n.body.stringify(), short);
+        n.begin(beat.clone(), HOLD_MS + 1);
+        assert_eq!(n.body.stringify(), beat.stringify());
+    }
+
+    fn names(body: &Json) -> Vec<&str> {
+        body.get("capabilities").list().iter().map(|name| name.text()).collect()
+    }
+
+    fn everything() -> Json {
+        Json::parse(r#"{"synthetic_accounts":true,"synthetic_plans":true,"synthetic_acp_plans":true,
+            "synthetic_attempt_plans":true,"synthetic_events":true,"sync_bots":true,"synthetic_inbox":true,
+            "burst_managed":true,"synthetic_burst_checkouts":{"demo":{}},"fake_docker":true,"job_probe":{},
+            "compute":{"docker":true,"plain":true},"screen_report":{"available":true},
+            "browser_report":{"chrome":true},
+            "features":{"computer_logins_v1":true,"readiness_compute_jobs":true}}"#).unwrap()
+    }
+
+    #[test]
+    fn each_offer_is_held_alone_for_ten_minutes() {
+        let mut beat = Json::new();
+        beat.set("capabilities", capabilities(&everything(), &Json::Null));
+        let offers = names(&beat);
+        // Every wire name except the four exit forwarders has an implementation.
+        assert_eq!(offers.len(), WIRE.len() - 4);
+        assert!(!offers.iter().any(|name| name.contains("_exit_")));
+        for (i, refused) in offers.iter().enumerate() {
+            let mut n = Negotiation::new();
+            let mut page = Json::new();
+            n.begin(beat.clone(), 0);
+            assert!(n.retry(422, &format!("body.capabilities.{i}: Input should be 'other'"), 0, &mut page));
+            let kept: Vec<&str> = offers.iter().copied().filter(|name| name != refused).collect();
+            assert_eq!(names(&n.body), kept);
+            n.begin(beat.clone(), HOLD_MS - 1);
+            assert_eq!(names(&n.body), kept);
+            n.begin(beat.clone(), HOLD_MS);
+            assert_eq!(names(&n.body), offers);
+        }
+    }
+
+    #[test]
+    fn plain_compute_waits_for_the_server() {
+        let offered = |config: &Json| capabilities(config, &Json::Null).list().iter()
+            .any(|name| name.text() == "compute_jobs_v2");
+        let mut config = everything();
+        assert!(offered(&config));
+        config.set("_server_compute_jobs", Json::Flag(false));
+        assert!(!offered(&config));
+        config.remove("features");
+        assert!(!offered(&config));
+        config.set("_server_compute_jobs", Json::Flag(true));
+        assert!(offered(&config));
+        config.remove("_server_compute_jobs");
+        assert!(!offered(&config));
+    }
+
+    #[test]
+    fn a_refusal_costs_only_the_field_it_names() {
+        let beat = Json::parse(r#"{"worktrees":[{"link_id":"a"}],"kept_sessions":["s"],
+            "profiles":[{"runtimes":{"codex":{"signed_in":true,"account":{"id":"x"},"five_hour":{}}}}]}"#).unwrap();
+        let mut page = Json::new();
+        let mut n = Negotiation::new();
+        n.accepted(&Json::parse(r#"{"subscription_accounts":true}"#).unwrap());
+        n.begin(beat.clone(), 0);
+        assert!(n.retry(422, "body.profiles.0.runtimes.codex.account.id: Extra inputs are not permitted", 0, &mut page));
+        let row = n.body.get("profiles").list()[0].get("runtimes").get("codex");
+        assert!(row.get("signed_in").flag() && row.has("five_hour") && !row.has("account"));
+        assert!(n.retry(422, "Extra inputs are not permitted: kept_sessions", 0, &mut page));
+        assert!(!n.body.has("kept_sessions") && n.body.has("worktrees") && n.body.has("profiles"));
+        // Nothing named: the first optional field present goes.
+        assert!(n.retry(422, "Extra inputs are not permitted", 0, &mut page));
+        assert!(!n.body.has("worktrees") && n.body.has("profiles"));
+    }
+}

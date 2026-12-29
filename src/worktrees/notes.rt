@@ -1,0 +1,195 @@
+//! Local note commits in marked synthetic repositories. A main lane commit
+//! can fast-forward one sealed local receiver. Never contacts a remote.
+use super::{Answer, Json, git, storage};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+mod append;
+
+const REFUSED: &str = "Cannot verify the synthetic notes checkout";
+const WITHHELD: &str = "Cannot confirm the local notes publication";
+
+fn valid(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 50 && value.as_bytes()[0].is_ascii_lowercase() &&
+        value.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
+pub fn selected(config: &Json, attempt: &Json) -> bool {
+    if !config.get("synthetic_note_commits").flag() { return false; }
+    let bot = attempt.get("bot").text();
+    valid(bot) && valid(config.get("runner_id").text()) && config.get("projects_dir").text() == "projects" &&
+        config.get("repos").get(bot).text() == format!("projects/bot-{bot}") &&
+        config.get("synthetic_session_checkouts").flag() &&
+        !attempt.get("config").get("memory_pass").flag() && !attempt.get("config").get("stateless").flag() &&
+        attempt.get("config").get("shared_from").text().is_empty() && !attempt.get("personal").flag() &&
+        !attempt.has("burst_repository") && !attempt.has("make_page") && !attempt.get("fallback_side").flag() &&
+        attempt.get("worktrees").list().is_empty() && !config.get("synthetic_files").flag()
+}
+
+fn plain_tree(folder: &str) -> Answer<Vec<String>> {
+    let mut todo = vec![folder.to_string()];
+    let mut files = Vec::new();
+    let mut count = 0;
+    let mut bytes = 0u64;
+    while let Some(path) = todo.pop() {
+        for item in fs::read_dir(path).map_err(|_| REFUSED.to_string())? {
+            count += 1;
+            let item = item.map_err(|_| REFUSED.to_string())?;
+            let name = item.file_name();
+            let leaf = name.to_str().ok_or_else(|| REFUSED.to_string())?;
+            if count > 500 || leaf.starts_with('.') || leaf.len() > 100 ||
+                !leaf.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')) {
+                return Err(REFUSED.to_string());
+            }
+            let file = item.path();
+            let info = fs::symlink_metadata(&file).map_err(|_| REFUSED.to_string())?;
+            let name = file.to_str().ok_or_else(|| REFUSED.to_string())?.to_string();
+            if info.is_dir() {
+                todo.push(name);
+            } else {
+                bytes = bytes.saturating_add(info.len());
+                if !info.is_file() || info.nlink() != 1 || info.len() > 1 << 20 || bytes > 8 << 20 {
+                    return Err(REFUSED.to_string());
+                }
+                files.push(name);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn scoped(path: &str, args: &[&str], scope: &[String]) -> Answer<String> {
+    let mut argv = Vec::new();
+    for item in args { argv.push((*item).to_string()); }
+    argv.extend_from_slice(scope);
+    crate::process::git(path, argv).map_err(|_| REFUSED.to_string())
+}
+
+pub fn save(config: &Json, attempt: &Json, path: &str) -> Answer<()> {
+    let aid = attempt.get("id").text();
+    let bot = attempt.get("bot").text();
+    let base = config.get("repos").get(bot).text();
+    if !selected(config, attempt) || !valid(aid) ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return Err(REFUSED.to_string());
+    }
+    let _workspace = storage::lock("projects")?;
+    let _repo = crate::repositories::guard(base)?;
+    let owner = storage::read(&format!("{base}/.git/rattle-notes"))?.ok_or_else(|| REFUSED.to_string())?;
+    if owner.get("runner").text() != config.get("runner_id").text() || owner.get("bot").text() != bot ||
+        owner.get("admin").text() != storage::identity(base)? ||
+        storage::exists(&format!("{base}/.git/info/attributes"))? ||
+        storage::exists(&format!("{path}/.gitattributes"))? {
+        return Err(REFUSED.to_string());
+    }
+    let lane = super::lane(attempt);
+    if let Some(task) = lane.strip_prefix("task:") {
+        if !valid(task) || path != format!("projects/sessions/bot-{bot}/{task}") {
+            return Err(REFUSED.to_string());
+        }
+        let row = storage::read(&storage::marker("projects", task, bot)?)?.ok_or_else(|| REFUSED.to_string())?;
+        super::verify(&row, task, bot, base)?;
+        let branch = format!("rattle-session/{bot}/{task}");
+        if row.get("checkout_state").text() != "ready" ||
+            row.get("path").text() != format!("sessions/bot-{bot}/{task}") ||
+            row.get("branch").text() != branch || row.get("link_id").text() != format!("session-{bot}-{task}") ||
+            git::inspect(base, path, &branch)?.get("operation_in_progress").flag() {
+            return Err(REFUSED.to_string());
+        }
+    } else if lane != "main" || path != base || git::named(path)? != "main" {
+        return Err(REFUSED.to_string());
+    }
+    let mut folders = Vec::new();
+    for name in ["memory", "knowledge"] {
+        let folder = format!("{path}/{name}");
+        if storage::exists(&folder)? {
+            plain_tree(&folder)?;
+            folders.push(name.to_string());
+        }
+    }
+    if folders.is_empty() { return Ok(()); }
+    let status = scoped(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--"], &folders)?;
+    if status.is_empty() { return Ok(()); }
+    scoped(path, &["add", "-N", "--"], &folders)?;
+    let message = format!("Memory from run {aid}\n\nTico-Run: {aid}");
+    scoped(path, &["commit", "-q", "--only", "-m", &message, "--"], &folders)?;
+    Ok(())
+}
+
+// Shared with initial publication, which takes this permit before any
+// checkout lock. Keep the same order here and never wait for the holder.
+fn permit() -> Answer<File> {
+    let file = OpenOptions::new().write(true).create(true).custom_flags(0x20800).mode(0o600)
+        .open("projects/.rattle-publish-permit").map_err(|_| WITHHELD.to_string())?;
+    let info = file.metadata().map_err(|_| WITHHELD.to_string())?;
+    if !info.is_file() || info.nlink() != 1 || info.len() > 65536 { return Err(WITHHELD.to_string()); }
+    file.try_lock().map_err(|_| WITHHELD.to_string())?;
+    Ok(file)
+}
+
+// A single commit is fully represented by the clean note folders. With more
+// than one, an earlier version could hold content that is no longer visible.
+fn publishable(attempt: &Json, path: &str, head: &str, prior: &str) -> Answer<bool> {
+    if !git::includes(path, head, prior)? { return Ok(false); }
+    let ahead = scoped(path, &["rev-list", "--count", head, "--not", prior], &[])?;
+    let other = scoped(path, &["rev-list", "--count", head, "--not", prior, "--", ".",
+        ":(exclude)memory", ":(exclude)knowledge"], &[])?;
+    if ahead.trim() != "1" || other.trim() != "0" { return Ok(false); }
+    let mut masks = crate::flight::Masks::default();
+    masks.include(attempt);
+    masks.include(attempt.get("config"));
+    let entry = scoped(path, &["rev-list", "--max-count=1", "--format=%B", head], &[])?;
+    let Some((_, message)) = entry.split_once('\n') else { return Ok(false) };
+    if masks.credentials(message) != message { return Ok(false); }
+    for name in ["memory", "knowledge"] {
+        let folder = format!("{path}/{name}");
+        if !storage::exists(&folder)? { continue; }
+        for file in plain_tree(&folder)? {
+            let text = crate::bot_files::regular::text(&file, crate::bot_files::regular::CONTENT)?;
+            if masks.credentials(&text) != text { return Ok(false); }
+        }
+    }
+    // Checked after reading, so the text above is what the commit holds.
+    let status = scoped(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--",
+        "memory", "knowledge"], &[])?;
+    Ok(status.is_empty())
+}
+
+/// Publish a completed main lane turn's notes, including a call's turn. The
+/// lane decides, never the kind of conversation. Task branches stay local.
+pub fn publish(config: &Json, attempt: &Json, path: &str) -> Answer<()> {
+    if !selected(config, attempt) || super::lane(attempt) != "main" ||
+        !config.get("synthetic_initial_publication").flag() || !config.get("synthetic_session_waits").flag() {
+        return Ok(());
+    }
+    let bot = attempt.get("bot").text();
+    let dest = format!("projects/.rattle-published/bot-{bot}");
+    if path != config.get("repos").get(bot).text() || !storage::exists(&dest)? ||
+        std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return Err(WITHHELD.to_string());
+    }
+    let _permit = permit()?;
+    let _workspace = storage::lock("projects")?;
+    let _source = crate::repositories::guard(path)?;
+    let _receiver = crate::repositories::guard(&dest)?;
+    if git::named(path)? != "main" { return Err(WITHHELD.to_string()); }
+    let head = git::head(path, "HEAD")?;
+    let prior = git::head(&dest, "refs/heads/main")?;
+    if head == prior { return Ok(()); }
+    let head = if config.get("synthetic_note_merge").flag() &&
+        append::parents(path, &head)? != vec![prior.clone()] {
+        append::reconcile(attempt, path, &dest, &head, &prior)?
+    } else {
+        if !publishable(attempt, path, &head, &prior)? { return Err(WITHHELD.to_string()); }
+        head
+    };
+    // The receiver pulls one exact commit without force. The supervisor
+    // separately verifies both seals, configurations and the revision.
+    let source = format!("../../bot-{bot}");
+    let revision = format!("{head}:refs/heads/main");
+    scoped(&dest, &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"],
+        &[source, revision])?;
+    if git::head(&dest, "refs/heads/main")? != head || git::head(path, "HEAD")? != head {
+        return Err(WITHHELD.to_string());
+    }
+    Ok(())
+}

@@ -1,0 +1,203 @@
+//! Synthetic Claude transcripts. A parked child is reusable only when its
+//! last observed message is followed by no work from another writer.
+use super::{Host, Json, acp_store};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+
+const SHORT: u64 = 2 * 1024 * 1024;
+const WIDE: u64 = 32 * 1024 * 1024;
+const STOP: &str = "[Request interrupted by user]";
+const TOOL_STOP: &str = "[Request interrupted by user for tool use]";
+
+fn enabled(h: &Host) -> bool {
+    h.provider == "claude" && h.config.get("supervised").flag() && h.config.get("synthetic_claude_transcript").flag()
+}
+
+fn open(h: &Host) -> Option<File> {
+    let sid = if h.session.is_empty() { &h.thread } else { &h.session };
+    session_file(h, sid)
+}
+
+pub(super) fn bytes(h: &Host) -> u64 {
+    if !enabled(h) { return 0; }
+    open(h).and_then(|file| file.metadata().ok()).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn session_file(h: &Host, sid: &str) -> Option<File> {
+    let home = h.config.get("home").text();
+    if !home.starts_with("state-") || !crate::engine::safe(home) || !acp_store::conversation(sid) {
+        return None;
+    }
+    // On the Linux fixture target, anchor pathname resolution at the
+    // directory handle even if the synthetic directory is later moved.
+    let dir = OpenOptions::new().read(true).custom_flags(0x30000).open(home).ok()?;
+    let name = format!("/proc/self/fd/{}/fixture-claude-{sid}.ndjson", dir.as_raw_fd());
+    let file = OpenOptions::new().read(true).custom_flags(0x20800).open(name.as_str()).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 { return None; }
+    Some(file)
+}
+
+// Read backwards so a recent receipt is cheap. Skip giant messages without
+// retaining their contents. A corrupt receipt makes the baseline unknown.
+fn cost_record(reversed: &mut [u8]) -> Option<Json> {
+    reversed.reverse();
+    if !reversed.windows(10).any(|part| part == b"cost-state") { return Some(Json::Null); }
+    let row = Json::parse(std::str::from_utf8(reversed).ok()?)?;
+    if row.get("type").text() != "cost-state" { return Some(Json::Null); }
+    Some(super::obj(vec![("totalCostUSD", row.get("totalCostUSD").clone()),
+                         ("modelUsage", row.get("modelUsage").clone())]))
+}
+
+fn cost_receipt(file: &mut File, mut end: u64) -> Option<Json> {
+    let floor = end.saturating_sub(8 << 20);
+    let mut page = vec![0u8; 65536];
+    let mut row = Vec::new();
+    let mut skip = false;
+    while end > floor {
+        let begin = end.saturating_sub(page.len() as u64).max(floor);
+        let length = (end - begin) as usize;
+        file.seek(SeekFrom::Start(begin)).ok()?;
+        file.read_exact(&mut page[..length]).ok()?;
+        for byte in page[..length].iter().rev() {
+            if *byte == b'\n' {
+                if !skip {
+                    let state = cost_record(&mut row)?;
+                    if !matches!(state, Json::Null) { return Some(state); }
+                }
+                row.clear();
+                skip = false;
+            } else if row.len() < (256 << 10) { row.push(*byte); }
+            else { skip = true; }
+        }
+        end = begin;
+    }
+    if floor != 0 { return None; }
+    if !skip {
+        let state = cost_record(&mut row)?;
+        if !matches!(state, Json::Null) { return Some(state); }
+    }
+    // A fully examined transcript without any receipt starts at zero.
+    Some(super::obj(vec![("totalCostUSD", Json::uint(0)), ("modelUsage", Json::new())]))
+}
+
+pub(super) fn restore_cost(h: &mut Host) {
+    if !enabled(h) { return; }
+    let fork = h.config.get("fork_from").text();
+    let session = if fork.is_empty() { h.session.as_str() } else { fork };
+    if session.is_empty() { return; }
+    h.cost_state = session_file(h, session).and_then(|mut file| {
+        let len = file.metadata().ok()?.len();
+        let state = cost_receipt(&mut file, len)?;
+        if len == file.metadata().ok()?.len() { Some(state) } else { None }
+    }).unwrap_or(Json::Null);
+}
+
+fn tail(file: &mut File, end: u64, limit: u64) -> Option<Vec<u8>> {
+    let start = end.saturating_sub(limit);
+    let read_from = start.saturating_sub(1);
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(read_from)).ok()?;
+    let span = end - read_from;
+    if file.take(span).read_to_end(&mut data).ok()? as u64 != span { return None; }
+    if start > 0 {
+        let cut = data.iter().position(|b| *b == b'\n')?;
+        data.drain(..=cut);
+    }
+    let last = data.iter().rposition(|b| *b == b'\n')?;
+    data.truncate(last);
+    Some(data)
+}
+
+fn message(row: &Json) -> bool {
+    if row.get("uuid").text().is_empty() { return false; }
+    let content = row.get("message").get("content");
+    match row.get("type").text() {
+        "assistant" => matches!(content, Json::List(_)),
+        "user" => matches!(content, Json::List(_) | Json::Text(_)),
+        _ => false,
+    }
+}
+
+// Only tool refusals immediately before the matching interruption can be skipped.
+fn abort(row: &Json, tool: &mut bool) -> bool {
+    if row.get("type").text() != "user" { return false; }
+    let content = row.get("message").get("content");
+    if let Json::Text(text) = content {
+        *tool |= text == TOOL_STOP;
+        return text == STOP || text == TOOL_STOP;
+    }
+    let items = content.list();
+    if items.is_empty() { return false; }
+    if items.iter().all(|b| b.get("type").text() == "text" &&
+        (b.get("text").text() == STOP || b.get("text").text() == TOOL_STOP)) {
+        *tool |= items.iter().any(|b| b.get("text").text() == TOOL_STOP);
+        return true;
+    }
+    *tool && items.iter().all(|b| b.get("type").text() == "tool_result" &&
+        b.get("is_error").flag() && b.get("content").text().starts_with("The user doesn't want to proceed with this tool use."))
+}
+
+fn last(data: &[u8], owned: &[String]) -> Option<(String, bool)> {
+    let mut tool = false;
+    let mut interrupted = false;
+    for line in data.rsplit(|b| *b == b'\n') {
+        if line.is_empty() { continue; }
+        let row = Json::parse(std::str::from_utf8(line).ok()?)?;
+        if !message(&row) { continue; }
+        let id = row.get("uuid").text();
+        if !owned.is_empty() && owned.iter().any(|key| key == id) {
+            return Some((id.to_string(), false));
+        }
+        if row.get("isSidechain").flag() || row.get("isMeta").flag() ||
+            (!owned.is_empty() && row.get("isCompactSummary").flag()) { continue; }
+        if abort(&row, &mut tool) {
+            interrupted = true;
+            continue;
+        }
+        let blocks = row.get("message").get("content").list();
+        let finished = interrupted && row.get("type").text() == "assistant" &&
+            blocks.iter().any(|b| b.get("type").text() == "text") &&
+            !blocks.iter().any(|b| b.get("type").text() == "tool_use");
+        return Some((id.to_string(), finished));
+    }
+    None
+}
+
+impl Host {
+    pub fn transcript_current(&self) -> bool {
+        if !enabled(self) || self.emitted.is_empty() { return true; }
+        let Some(mut file) = open(self) else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        for bound in [SHORT, WIDE] {
+            if let Some(bytes) = tail(&mut file, meta.len(), bound) {
+                if let Some((id, _)) = last(&bytes, &self.emitted) {
+                    return self.emitted.contains(&id) && file.metadata().is_ok_and(|m| m.len() == meta.len());
+                }
+            }
+            if meta.len() <= bound { break; }
+        }
+        false
+    }
+}
+
+pub(super) fn remember(h: &mut Host, frame: &Json) {
+    if !enabled(h) || !matches!(frame.get("type").text(), "assistant" | "user") ||
+        !frame.get("parent_tool_use_id").text().is_empty() { return; }
+    let id = frame.get("uuid").text();
+    if id.is_empty() || id.len() > 128 { return; }
+    if h.emitted.len() == 4096 { h.emitted.remove(0); }
+    h.emitted.push(id.to_string());
+}
+
+pub(super) fn resume(h: &Host) -> Option<String> {
+    if !enabled(h) || h.session.is_empty() || !h.config.get("fork_from").text().is_empty() { return None; }
+    let mut file = open(h)?;
+    let length = file.metadata().ok()?.len();
+    let (id, finished) = last(&tail(&mut file, length, SHORT)?, &[])?;
+    if finished && acp_store::conversation(&id) && file.metadata().ok()?.len() == length {
+        Some(id)
+    } else { None }
+}

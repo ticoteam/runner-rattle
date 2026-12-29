@@ -1,0 +1,254 @@
+// A bounded reader for synthetic bot.yaml and employee.yaml documents.
+// YAML scalar resolution stays separate from block/flow collection parsing.
+mod lines;
+mod scalar;
+
+use crate::json::Json;
+use lines::{Line, separator};
+
+pub fn pick<'a>(document: &'a Json, current: &str, legacy: &str) -> Option<&'a Json> {
+    if document.has(current) {
+        Some(document.get(current))
+    } else if document.has(legacy) {
+        Some(document.get(legacy))
+    } else {
+        None
+    }
+}
+
+pub fn tools_of(document: &Json) -> Json {
+    match pick(document, "tools", "access") {
+        Some(value) => value.clone(),
+        None => Json::Null,
+    }
+}
+
+pub fn py_str(value: &Json) -> String {
+    match value {
+        Json::Null => "None".to_string(),
+        Json::Flag(true) => "True".to_string(),
+        Json::Flag(false) => "False".to_string(),
+        Json::Text(s) | Json::Num(s) => s.clone(),
+        _ => value.stringify(),
+    }
+}
+
+pub fn text_or_empty(value: Option<&Json>) -> String {
+    match value {
+        None | Some(Json::Null) | Some(Json::Flag(false)) => String::new(),
+        Some(Json::Num(n)) if n.parse::<f64>().ok() == Some(0.0) => String::new(),
+        Some(Json::List(items)) if items.is_empty() => String::new(),
+        Some(Json::Object(fields)) if fields.is_empty() => String::new(),
+        Some(value) => py_str(value),
+    }
+}
+
+fn merge(target: &mut Json, map: &Json) -> Option<()> {
+    if let Json::Object(fields) = map {
+        for (k, v) in fields {
+            if !target.has(k) { target.set(k, v.clone()); }
+        }
+        return Some(());
+    }
+    None
+}
+
+fn assign(target: &mut Json, key: &str, value: Json) -> Option<()> {
+    if key == "<<" {
+        if let Json::List(maps) = &value {
+            for map in maps { merge(target, map)?; }
+        } else {
+            merge(target, &value)?;
+        }
+    } else {
+        let name = py_str(&scalar::scalar(key)?);
+        target.set(&name, value);
+    }
+    Some(())
+}
+
+struct Reader {
+    anchors: Vec<(String, Json, usize)>,
+    remaining: usize,
+}
+
+fn anchored(text: &str) -> (&str, &str) {
+    if text.starts_with('&') {
+        let stop = text.find(' ').unwrap_or(text.len());
+        return (&text[1..stop], text[stop..].trim_start());
+    }
+    ("", text)
+}
+
+impl Reader {
+    fn save(&mut self, name: &str, value: Json) -> Option<Json> {
+        if !name.is_empty() {
+            let size = value.stringify().len();
+            if size > self.remaining || self.anchors.len() >= 4096 { return None; }
+            self.remaining -= size;
+            self.anchors.push((name.to_string(), value.clone(), size));
+        }
+        Some(value)
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<Json> {
+        for (k, v, size) in self.anchors.iter().rev() {
+            if k.as_str() == name {
+                if *size > self.remaining { return None; }
+                self.remaining -= *size;
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn inline(&mut self, text: &str, depth: u64) -> Option<Json> {
+        if depth > 64 { return None; }
+        let (anchor, token) = anchored(text);
+        if text.starts_with('&') && anchor.is_empty() { return None; }
+        let value = if token.starts_with('*') {
+            self.lookup(&token[1..])?
+        } else if token.starts_with('[') || token.starts_with('{') {
+            let mapping = token.starts_with('{');
+            if !token.ends_with(if mapping { '}' } else { ']' }) { return None; }
+            let mut rest = token[1..token.len() - 1].trim();
+            let mut fields = Json::new();
+            let mut items = Vec::new();
+            while !rest.is_empty() {
+                let stop = separator(rest, b',').unwrap_or(rest.len());
+                let entry = rest[..stop].trim();
+                if entry.is_empty() { return None; }
+                if mapping {
+                    let colon = separator(entry, b':')?;
+                    let value = self.inline(entry[colon + 1..].trim(), depth + 1)?;
+                    assign(&mut fields, entry[..colon].trim(), value)?;
+                } else {
+                    items.push(self.inline(entry, depth + 1)?);
+                }
+                if stop == rest.len() { break; }
+                rest = rest[stop + 1..].trim();
+            }
+            if mapping { fields } else { Json::List(items) }
+        } else {
+            if separator(token, b':').is_some() { return None; }
+            scalar::scalar(token)?
+        };
+        self.save(anchor, value)
+    }
+
+    fn block(&mut self, lines: &[Line], index: &mut usize, depth: u64) -> Option<Json> {
+        if depth > 64 { return None; }
+        let first = lines.get(*index)?;
+        let column = first.column;
+        let sequence = first.body == "-";
+        if !sequence && separator(&first.body, b':').is_none() {
+            *index += 1;
+            return self.inline(&first.body, depth);
+        }
+        let mut fields = Json::new();
+        let mut items = Vec::new();
+        while let Some(line) = lines.get(*index) {
+            if line.column != column || sequence != (line.body == "-") { break; }
+            *index += 1;
+            let (key, value) = if sequence {
+                ("", "")
+            } else {
+                let cut = separator(&line.body, b':')?;
+                (line.body[..cut].trim(), line.body[cut + 1..].trim())
+            };
+            let (anchor, raw) = anchored(value);
+            if value.starts_with('&') && anchor.is_empty() { return None; }
+            let item = if raw.is_empty() {
+                match lines.get(*index) {
+                    Some(next) if next.column > column
+                        || (!sequence && next.column == column && next.body == "-") => {
+                        self.block(lines, index, depth + 1)?
+                    }
+                    _ => Json::Null,
+                }
+            } else {
+                self.inline(raw, depth + 1)?
+            };
+            let item = self.save(anchor, item)?;
+            if sequence {
+                items.push(item);
+            } else {
+                assign(&mut fields, key, item)?;
+            }
+        }
+        if sequence { Some(Json::List(items)) } else { Some(fields) }
+    }
+}
+
+pub fn parse(text: &str) -> Option<Json> {
+    if text.len() > 1_048_576 { return None; }
+    let lines = lines::read(text)?;
+    if lines.is_empty() { return Some(Json::new()); }
+    let mut reader = Reader { anchors: Vec::new(), remaining: 4_194_304 };
+    let mut index = 0;
+    let value = reader.block(&lines, &mut index, 0)?;
+    if index != lines.len() { return None; }
+    match value {
+        Json::Null => Some(Json::new()),
+        other => Some(other),
+    }
+}
+
+#[test]
+fn manifest_multiline_flow() {
+    let doc = parse("tools: [\n  {service: demo, # service\n    can: [read,\n          write]},\n]\nlabel: \"\\x41\\U00000042\"").unwrap();
+    assert_eq!(tools_of(&doc).list()[0].get("can").list()[1].text(), "write");
+    assert_eq!(doc.get("label").text(), "AB");
+    assert!(parse("tools: [\n  {service: demo]\n]").is_none());
+    assert!(parse("name: \"\\x0z\"").is_none());
+}
+
+#[test]
+fn manifest_legacy_tools_and_watchers() {
+    let input = "name: demo\nwatchers:\n  - name: ping\n    enabled: off\n    every: 10m\naccess:\n  - {service: queue, can: [read]}";
+    let doc = parse(input).unwrap();
+    assert_eq!(doc.get("name").text(), "demo");
+    assert_eq!(doc.get("watchers").list()[0].get("enabled").stringify(), "false");
+    assert_eq!(tools_of(&doc).list()[0].get("can").list()[0].text(), "read");
+    let override_doc = parse("access: [x]\ntools: null").unwrap();
+    assert!(matches!(tools_of(&override_doc), Json::Null));
+    assert_eq!(parse("").unwrap().stringify(), "{}");
+    assert!(parse("broken: [1,").is_none());
+}
+
+#[test]
+fn manifest_yaml_scalars() {
+    let doc = parse("001: a\nyes: m\nitems: [no, On, 'no', ~, 017, 1e5, 1.5e+3, 0x1F, 1:30, !!str yes, .inf, 1_000, 0b110]").unwrap();
+    assert_eq!(doc.get("1").text(), "a");
+    assert_eq!(doc.get("True").text(), "m");
+    let items = doc.get("items").list();
+    assert_eq!(items.len(), 13);
+    assert_eq!(items[0].stringify(), "false");
+    assert!(items[1].flag());
+    assert_eq!(items[2].text(), "no");
+    assert!(matches!(&items[3], Json::Null));
+    assert_eq!(items[4].number(), 15);
+    assert_eq!(items[5].text(), "1e5");
+    assert_eq!(py_str(&items[6]), "1500.0");
+    assert_eq!(items[7].number(), 31);
+    assert_eq!(items[8].number(), 90);
+    assert_eq!(items[9].text(), "yes");
+    assert_eq!(items[10].text(), ".inf");
+    assert_eq!(items[11].number(), 1000);
+    assert_eq!(items[12].number(), 6);
+    assert_eq!(text_or_empty(Some(&items[0])), "");
+}
+
+#[test]
+fn manifest_merge_and_multiline() {
+    let doc = parse("one: &a\n  x: 1\n  y: 2\ntwo: &b {x: 3, z: 4}\nselected:\n  y: 0\n  <<: [*a, *b]\n  z: 5\ntext: |-\n  foo # bar\n  baz\nlabels: [owner:demo, \"#test\"] # end").unwrap();
+    let merged = doc.get("selected");
+    assert_eq!(merged.get("x").number(), 1);
+    assert_eq!(merged.get("y").stringify(), "0");
+    assert_eq!(merged.get("z").number(), 5);
+    assert_eq!(doc.get("text").text(), "foo # bar\nbaz");
+    assert_eq!(doc.get("labels").list()[0].text(), "owner:demo");
+    assert_eq!(doc.get("labels").list()[1].text(), "#test");
+    assert!(parse("x: *missing").is_none());
+    assert!(parse("<<: scalar").is_none());
+}

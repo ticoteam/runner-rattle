@@ -1,0 +1,74 @@
+//! Isolated Claude-parent fixture. Process and signal primitives are executed
+//! by the Linux supervisor. Only a known synthetic entry point may be started.
+use crate::json::Json;
+use crate::process;
+use std::fs;
+
+const STATUS: &str = "fixture-reap.status";
+const CHILD: &str = "fixture-reap";
+
+fn leader_result() -> Option<i32> {
+    let text = fs::read_to_string(STATUS).ok()?;
+    let mut rows = text.lines();
+    let leader = rows.next()?.strip_prefix("claude ")?.parse::<u32>().ok()?;
+    let mut result = None;
+    for row in rows {
+        let (pid, code) = row.split_once(' ')?;
+        if pid.parse::<u32>().ok()? == leader {
+            if result.is_some() { return None; }
+            result = code.parse::<i32>().ok();
+        }
+    }
+    result
+}
+
+fn action(name: &str) -> Json {
+    let mut value = Json::op(name);
+    value.set("id", Json::string(CHILD));
+    value
+}
+
+fn run(args: &[String]) -> Result<i32, String> {
+    let mut spawn = action("spawn");
+    spawn.set("provider", Json::string("claude"));
+    spawn.set("args", Json::List(args.iter().cloned().map(Json::Text).collect()));
+    process::exchange(&spawn)?;
+    let mut until = None;
+    loop {
+        let reply = process::poll(50)?;
+        for event in reply.get("events").list() {
+            if event.get("id").text() != CHILD { continue; }
+            match event.get("op").text() {
+                "in" => println!("{}", event.get("line").stringify()),
+                "exit" => {
+                    let Some(code) = leader_result() else { return Ok(127) };
+                    return Ok(if (-64..0).contains(&code) { 128 - code }
+                              else if (0..=255).contains(&code) { code } else { 1 });
+                }
+                _ => {}
+            }
+        }
+        let requested = reply.get("reap_signal").text();
+        let escalate = until.is_some_and(|end| std::time::Instant::now() >= end);
+        if escalate || matches!(requested, "TERM" | "INT" | "KEEP") {
+            let signal = if escalate { "KILL" } else { requested };
+            let mut forward = action("signal");
+            forward.set("signal", Json::string(signal));
+            process::exchange(&forward)?;
+            until = if matches!(signal, "TERM" | "INT") {
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2))
+            } else { None };
+        }
+    }
+}
+
+pub fn command(args: &[String]) -> i32 {
+    if args.len() < 3 || args[0] != STATUS || args[1] != "--" || args[2] != "claude"
+        || std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" {
+        return 2;
+    }
+    match run(&args[3..]) {
+        Ok(code) => code,
+        Err(_) => 2,
+    }
+}

@@ -1,0 +1,105 @@
+//! Retain the original branch and register an exact-head retry for the
+//! next turn. Only fully clean, explicitly approved generated sessions.
+use super::{Json, storage};
+use crate::bot_files::regular;
+use crate::worktrees::git;
+use std::fs;
+use std::time::SystemTime;
+
+const POLICY: &str = "synthetic_session_review";
+
+fn authorized(config: &Json, bot: &str, task: &str, path: &str) -> Option<()> {
+    let fresh = Json::parse(&regular::text("runner.json", regular::CONTENT).ok()?)?;
+    let policy = fresh.get(POLICY);
+    if !fresh.get("synthetic_session_checkouts").flag() || fresh.get("projects_dir").text() != "projects" ||
+        !policy.get("apply").flag() || !policy.get("low_disk").flag() ||
+        (policy.get("disk_budget").flag() && !fresh.get("synthetic_disk").flag()) ||
+        policy.stringify() != config.get(POLICY).stringify() ||
+        fresh.get("runner_id").text() != config.get("runner_id").text() ||
+        fresh.get("repos").stringify() != config.get("repos").stringify() ||
+        !matches!(fresh.get("closed_tasks").get(task), Json::Flag(false)) ||
+        fresh.get("task_closed").flag() || fresh.get("task_busy").flag() ||
+        fresh.has("synthetic_task_fallbacks") || fresh.has("synthetic_repository_bots") ||
+        !matches!(policy.get("held"), Json::List(_)) || policy.get("held").list().len() > 256 ||
+        crate::services::pending_under(&fresh, path) { return None; }
+    for item in policy.get("held").list() {
+        let owner = item.get("bot").text();
+        let lane = item.get("lane").text();
+        let held_task = lane.strip_prefix("task:").unwrap_or("");
+        if !super::valid(owner) || (lane != "main" && !super::valid(held_task)) ||
+            (owner == bot && lane == "main") || held_task == task || item.get("task").text() == task {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn release(config: &Json, bot: &str, task: &str, pressure: Option<&crate::disk::SessionBudget>,
+    stage: &mut &'static str) -> Option<u64> {
+    *stage = "ownership";
+    let base = config.get("repos").get(bot).text();
+    let head = config.get(POLICY).get("open_heads").get(&format!("{bot}/{task}")).text();
+    let relative = format!("sessions/bot-{bot}/{task}");
+    let path = format!("projects/{relative}");
+    let branch = format!("rattle-session/{bot}/{task}");
+    if base != format!("projects/bot-{bot}") || !super::valid(bot) || !super::valid(task) ||
+        head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        !matches!(config.get("closed_tasks").get(task), Json::Flag(false)) ||
+        config.get("repos").fields().iter().any(|(key, value)| key != bot && value.text() == base) {
+        return None;
+    }
+    authorized(config, bot, task, &path)?;
+    // Refuse stale evidence before Git status can refresh an old index.
+    // This preserves the idle observation for a later, independent pass.
+    *stage = "snapshot";
+    if config.get(POLICY).get("disk_budget").flag() && !pressure?.current() { return None; }
+    *stage = "registration";
+    let _registry = storage::lock("projects").ok()?;
+    let _gate = crate::repositories::guard(base).ok()?;
+    let marker = storage::marker("projects", task, bot).ok()?;
+    storage::exclusive("projects", &marker, &relative).ok()?;
+    let mut row = storage::read(&marker).ok()??;
+    crate::worktrees::verify(&row, task, bot, base).ok()?;
+    if row.get("path").text() != relative || row.get("branch").text() != branch ||
+        row.get("link_id").text() != format!("session-{bot}-{task}") ||
+        row.get("checkout_state").text() != "ready" || row.get("setup_pending").flag() ||
+        row.has("release_slot") || row.has("retention_slot") || row.has("synthetic_recovery") ||
+        row.has("backup_head") || row.get("expected_head").text() != head ||
+        row.get("checkout_target").text() != head || git::named(base).ok()? != "main" ||
+        git::head(base, "HEAD").ok()? != head { return None; }
+    let admin = git::metadata(base, &path).ok()?;
+    if storage::exists(&format!("{admin}/locked")).ok()? { return None; }
+    *stage = "recency";
+    let now = SystemTime::now();
+    for name in [&path, &format!("{admin}/logs/HEAD"), &format!("{admin}/index")] {
+        if !storage::exists(name).ok()? ||
+            now.duration_since(fs::symlink_metadata(name).ok()?.modified().ok()?).ok()?.as_secs() < 86400 {
+            return None;
+        }
+    }
+    *stage = "history";
+    let info = git::inspect(base, &path, &branch).ok()?;
+    if info.get("dirty").flag() || info.get("operation_in_progress").flag() ||
+        info.get("head").text() != head || info.get("unpushed").number() != 0 { return None; }
+    *stage = "contents";
+    let bytes = git::verified_size(&path, &marker).ok()?;
+    git::no_ignored(&path).ok()?;
+    authorized(config, bot, task, &path)?;
+    if git::named(&path).ok()? != branch || git::head(&path, "HEAD").ok()? != head ||
+        git::head(base, "HEAD").ok()? != head || storage::exists(&format!("{admin}/locked")).ok()? {
+        return None;
+    }
+    *stage = "approval";
+    // A crash between the registration write and Git removal leaves the
+    // existing folder unavailable for automatic reuse and intact for review.
+    if config.get(POLICY).get("disk_budget").flag() && !pressure?.current() { return None; }
+    row.set("idle_target", Json::string(head));
+    crate::worktrees::state(&mut row, "initializing");
+    storage::store("projects", &marker, &row).ok()?;
+    *stage = "release";
+    git::remove(base, &path, &marker).ok()?;
+    if storage::exists(&path).ok()? || storage::exists(&admin).ok()? ||
+        git::head(base, &format!("refs/heads/{branch}")).ok()? != head { return None; }
+    *stage = "released";
+    Some(bytes)
+}

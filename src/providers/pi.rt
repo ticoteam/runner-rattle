@@ -1,0 +1,428 @@
+//! Pi gateway labels and model metadata adapted from runner-rs/src/hosts/pi.rs,
+//! ticoteam/tico c4cf6bd113. See LICENSE and NOTICE.
+use super::*;
+
+fn model(name: &str) -> &str {
+    let name = name.trim();
+    match name {
+        "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
+        "deepseek-v4-pro" => "deepseek/deepseek-v4-pro",
+        "kimi-k3" => "moonshotai/kimi-k3",
+        "kimi-k2.7-code" => "moonshotai/kimi-k2.7-code",
+        "llama-4-maverick" => "meta-llama/llama-4-maverick",
+        "mistral-medium-3.5" => "mistralai/mistral-medium-3-5",
+        "devstral-2512" => "mistralai/devstral-2512",
+        "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
+        _ => name,
+    }
+}
+
+pub(super) fn level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "max" | "xhigh" => "max",
+        _ => "low",
+    }
+}
+
+pub fn start(h: &mut Host, out: &mut Vec<Json>, changed: bool) {
+    if h.command && h.prompt.trim() == "/compact" { h.prompt = "/compact".to_string(); }
+    let level = level(&h.effort);
+    h.effort = level.to_string();
+    if (!h.running && pi_agent::prepare(h).is_none()) ||
+        h.pi_agent.as_mut().is_some_and(|agent| agent.grant().is_none()) {
+        // No child was allocated, so no exit event would release this home.
+        if !h.running { h.pi_agent = None; }
+        finish(h, out, failure("Private Pi fixture settings unavailable"));
+        return;
+    }
+    if !h.running {
+        let name = model(h.config.get("model").text());
+        let provider = if name.starts_with("tico-") { "tico" } else { "openrouter" };
+        let sessions = if h.config.has("_pi_sessions") { "_pi_sessions" } else { "home" };
+        let mut args = vec![s("--mode"), s("rpc"), s("--provider"), s(provider), s("--model"), s(name),
+            s("--thinking"), s(level), s("--tools"), s("read,bash,edit,write,grep,find,ls,tool_search"),
+            s("--session-id"), s(&h.thread), s("--session-dir"), s(h.config.get(sessions).text()), s("--approve")];
+        let skills = h.config.get("skills_dir").text();
+        if !skills.is_empty() {
+            args.push(s("--skill"));
+            args.push(s(&format!("{skills}/.claude/skills")));
+        }
+        h.start(out, args);
+    } else if changed {
+        send(out, obj(vec![("type", s("set_thinking_level")), ("level", s(level))]));
+    }
+    emit(out, status("active"));
+    let mut req = if h.prompt == "/compact" {
+        tag("type", "compact")
+    } else {
+        obj(vec![("type", s("prompt")), ("message", s(&h.prompt))])
+    };
+    req.set("id", s(&h.turn));
+    send(out, req);
+}
+
+pub(super) struct Pending {
+    request: String,
+    message: String,
+    text: String,
+    since: u64,
+    settled: bool,
+    clearing: bool,
+}
+
+pub fn control(h: &mut Host, out: &mut Vec<Json>, req: &Json) {
+    if !h.interrupted && !h.supports_steer() {
+        reject(out, "Pi cannot accept an input now");
+        return;
+    }
+    h.next_control += 1;
+    let id = format!("control-{}", h.next_control);
+    if h.interrupted {
+        if let Some(sent) = h.pi_input.take() {
+            h.refused.push(sent.message);
+            if sent.settled { end(h, out); return; }
+        }
+        h.pi_clear = Some(h.elapsed_ms);
+        send(out, obj(vec![("type", s("clear_queue")), ("id", s(&id))]));
+    } else {
+        h.pi_input = Some(Pending {
+            request: id.clone(), message: req.get("uuid").text().to_string(),
+            text: req.get("prompt").text().to_string(), since: h.elapsed_ms,
+            settled: false, clearing: false,
+        });
+        send(out, obj(vec![("type", s("steer")), ("id", s(&id)), ("message", req.get("prompt").clone())]));
+    }
+}
+
+// Lease loss ends permission to steer or inspect a queue. It does not
+// discard the final answer the child was already producing.
+pub fn withdraw_inputs(h: &mut Host, out: &mut Vec<Json>) {
+    h.pi_controls_closed = true;
+    h.pi_queue.clear();
+    if let Some(sent) = h.pi_input.take() {
+        h.refused.push(sent.message);
+        if sent.settled { end(h, out); }
+    }
+}
+
+fn uncertain(h: &mut Host, out: &mut Vec<Json>, reason: &str) {
+    if let Some(sent) = h.pi_input.take() { h.refused.push(sent.message); }
+    finish(h, out, failure(reason));
+    // The caller performs EOF and TERM after this returns. A child handling
+    // either one must already have lost its gateway label.
+    h.poll_gateway(None);
+    h.stop(out, true);
+}
+
+fn reply(h: &mut Host, out: &mut Vec<Json>, frame: &Json) {
+    let Some(sent) = &mut h.pi_input else { return };
+    let expected = if sent.clearing { "clear_queue" } else { "steer" };
+    if frame.get("command").text() != expected || !frame.get("success").flag() {
+        uncertain(h, out, "Pi did not accept the input request");
+        return;
+    }
+    if sent.settled && !sent.clearing {
+        // A late receipt alone does not say whether Pi used the message.
+        // Inspect the queue only before another turn can own this child.
+        sent.clearing = true;
+        sent.since = h.elapsed_ms;
+        h.next_control += 1;
+        sent.request = format!("control-{}", h.next_control);
+        send(out, obj(vec![("type", s("clear_queue")), ("id", s(&sent.request))]));
+        return;
+    }
+    if sent.clearing {
+        let Json::List(queue) = frame.get("data").get("steering") else {
+            uncertain(h, out, "Pi did not confirm its steering queue");
+            return;
+        };
+        if queue.iter().any(|v| !matches!(v, Json::Text(_))) {
+            uncertain(h, out, "Pi returned an invalid steering queue");
+            return;
+        }
+        if queue.iter().any(|v| v.text() == sent.text.as_str()) { h.refused.push(sent.message.clone()); }
+        else { h.recorded.push(sent.message.clone()); }
+        h.pi_input = None;
+        h.pi_queue.clear();
+        end(h, out);
+        return;
+    }
+    h.recorded.push(sent.message.clone());
+    h.pi_input = None;
+}
+
+fn queued(f: &Json) -> Vec<String> {
+    let mut lines = Vec::new();
+    for key in ["steering", "followUp"] {
+        for msg in f.get(key).list() { lines.push(msg.text().to_string()); }
+    }
+    lines
+}
+
+fn abort(h: &mut Host, out: &mut Vec<Json>, reply: &Json) {
+    h.pi_clear = None;
+    let rows = queued(reply.get("data"));
+    if !rows.is_empty() {
+        let noun = if rows.len() == 1 { "message" } else { "messages" };
+        let mut body = format!("Stop cleared {} queued {} the agent had not read:", rows.len(), noun);
+        for row in rows {
+            if !row.is_empty() { body.push_str("\n\n"); body.push_str(&row); }
+        }
+        emit(out, obj(vec![("kind", s("diagnostic")), ("text", s(&body))]));
+    }
+    send(out, tag("type", "abort"));
+}
+
+pub fn tick(h: &mut Host, out: &mut Vec<Json>) {
+    if h.pi_input.as_ref().is_some_and(|sent| h.elapsed_ms.saturating_sub(sent.since) >= 120000) {
+        uncertain(h, out, "Pi did not confirm the pending input in time");
+        return;
+    }
+    if let Some(started) = h.pi_clear {
+        if h.elapsed_ms.saturating_sub(started) >= 2000 { abort(h, out, &Json::Null); }
+    }
+}
+
+fn count(data: &Json, names: &[&str]) -> u64 {
+    for key in names {
+        let value = data.get(key);
+        let number = value.number().max(value.text().trim().parse::<u64>().unwrap_or(0));
+        if number > 0 && number <= 1000000000000000 { return number; }
+    }
+    0
+}
+
+fn meter(out: &mut Vec<Json>, u: &Json, settled: bool, refused: bool) {
+    if !matches!(u, Json::Object(_)) { return; }
+    let input = count(u, &["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"]);
+    let output = count(u, &["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"]);
+    let mut total = count(u, &["total", "total_tokens", "totalTokens"]);
+    if total == 0 { total = input + output; }
+    if total == 0 && (!settled || refused) { return; }
+    let mut event = usage::tokens(input, output, total);
+    if settled {
+        let cached = count(u, &["cacheRead", "cache_read", "cachedTokens"]);
+        let written = count(u, &["cacheWrite", "cache_write"]);
+        let mut detail = usage::increment(input + cached + written, cached, output);
+        detail.set("cache_write", n(written));
+        let row = Json::List(vec![n(input + written), n(cached), n(output)]);
+        detail.set("requests", Json::List(vec![row]));
+        event.set("usage", detail);
+    }
+    emit(out, event);
+}
+
+fn final_block(msg: &Json) -> &str {
+    if !msg.text().trim().is_empty() { return msg.text(); }
+    let content = msg.get("content");
+    for block in content.list().iter().rev() {
+        if block.get("type").text() == "toolCall" { break; }
+        if !block.text().trim().is_empty() { return block.text(); }
+        if matches!(block.get("type").text(), "" | "text") && !block.get("text").text().is_empty() {
+            return block.get("text").text();
+        }
+    }
+    content.text()
+}
+
+fn assistant(h: &mut Host, out: &mut Vec<Json>, msg: &Json, ended: bool) {
+    if !matches!(msg.get("role").text(), "" | "assistant") || (!ended && h.pi_cutoff) { return; }
+    h.accepted_turn = true;
+    let mut text = final_block(msg).to_string();
+    let error = msg.get("errorMessage").text();
+    let gateway = msg.get("provider").text() == "tico";
+    let failed = ended && msg.get("stopReason").text() == "error" && !error.is_empty();
+    if failed && gateway && !text.trim().is_empty() {
+        let reason = gateway_error(error).map(|event| event.get("error").text().to_string())
+            .unwrap_or_else(|| "The gateway stream ended before the reply was complete".to_string());
+        text = format!("{}\n\n(The Tico AI Gateway cut this reply off: {})", text.trim_end(), reason);
+        h.pi_cutoff = true;
+    } else if ended && msg.get("role").text() == "assistant" {
+        if failed { h.error = error.to_string(); }
+        meter(out, msg.get("usage"), true, gateway && failed);
+    }
+    if !text.is_empty() {
+        if ended { emit(out, message(&text, false)); }
+        h.answer = text;
+    }
+}
+
+// Classify only the documented synthetic gateway shapes. Unexpected
+// metadata in a response must not be quoted back as a diagnostic.
+fn gateway_error(raw: &str) -> Option<Json> {
+    if let Some(edge) = failure::edge(raw) {
+        return Some(failure(&format!("Tico AI Gateway is unavailable, try again: {edge} (upstream_unavailable)")));
+    }
+    let (status, body) = raw.split_once(':').unwrap_or(("", ""));
+    let doc = Json::parse(body.trim()).unwrap_or(Json::Null);
+    let nested = doc.get("error").get("code").text();
+    let typed = if nested.is_empty() { doc.get("code").text() } else { nested };
+    let lower = raw.to_ascii_lowercase();
+    let mut code = typed;
+    if code.is_empty() {
+        for (id, phrase) in [
+            ("cap_reached", "monthly cap is reached"), ("cap_reached", "gateway cap reached"),
+            ("revoked_key", "gateway key was revoked"), ("unknown_key", "unknown gateway key"),
+            ("rate_limited", "too many refused keys"), ("out_of_credit", "this company is out of credit"),
+            ("unknown_model", "unknown model. tico models"), ("unsupported_field", "take text and tools only"),
+            ("bad_request", "not a chat completion the gateway can send"),
+            ("upstream_refused", "refused this request as it was sent"),
+            ("no_route", "no route for this model"), ("upstream_unavailable", "the model is unavailable"),
+        ] {
+            if lower.contains(id) || lower.contains(phrase) { code = id; break; }
+        }
+    }
+    let label = match code {
+        "cap_reached" => "Gateway cap reached for the month",
+        "out_of_credit" => "Tico models are paused until company credit is added",
+        "rate_limited" => "The gateway asked the runner to wait",
+        "revoked_key" | "unknown_key" => "The gateway did not recognize the key",
+        "unknown_model" => "Select an available gateway model",
+        "unsupported_field" | "bad_request" | "upstream_refused" => "The gateway refused the request",
+        "no_route" => "The gateway has no route for this model",
+        "upstream_unavailable" => "Tico AI Gateway is unavailable, try again",
+        _ => return None,
+    };
+    let mut event = failure(&format!("{label} ({code})"));
+    if matches!(code, "cap_reached" | "rate_limited" | "out_of_credit") {
+        event.set("limit", Json::Flag(true));
+    }
+    match (status.trim(), typed) {
+        ("429", "cap_reached" | "out_of_credit" | "rate_limited") => {
+            event.set("class", s("usage_limit"));
+            event.set("limit", Json::Flag(true));
+            event.set("code", s("api_error_429"));
+        }
+        ("401", "revoked_key" | "unknown_key") => {
+            event.set("class", s("permission_error"));
+            event.set("auth_rejected", Json::Flag(true));
+            event.set("code", s("api_error_401"));
+        }
+        _ => {}
+    }
+    Some(event)
+}
+
+fn end(h: &mut Host, out: &mut Vec<Json>) {
+    if !h.error.is_empty() && !h.interrupted {
+        if h.config.get("model").text().trim().starts_with("tico-") {
+            if let Some(event) = gateway_error(&h.error) {
+                finish(h, out, event);
+                return;
+            }
+        }
+        let mut err = failure(&h.error);
+        if h.error.contains("cap_reached") || h.error.contains("out_of_credit") {
+            err.set("limit", Json::Flag(true));
+            err.set("class", s("usage_limit"));
+            err.set("code", s("api_error_429"));
+        }
+        finish(h, out, err);
+        return;
+    }
+    if !h.answer.is_empty() && !h.interrupted { emit(out, message(&h.answer, true)); }
+    complete(h, out);
+}
+
+pub fn receive(h: &mut Host, out: &mut Vec<Json>, f: &Json) {
+    let kind = f.get("type").text();
+    match kind {
+        "session" if !f.get("id").text().is_empty() && !h.confirmed => {
+            h.session = f.get("id").text().to_string();
+            h.confirmed = true;
+            h.accepted_turn = true;
+            emit(out, item("thread_confirmed"));
+        }
+        "message_update" => {
+            let change = f.get("assistantMessageEvent");
+            let text = change.get("delta").text();
+            if change.get("type").text() == "text_delta" && !text.is_empty() { delta(out, "text", text); }
+            meter(out, f.get("usage"), false, false);
+        }
+        "message_end" | "turn_end" => assistant(h, out, f.get("message"), kind == "message_end"),
+        "tool_execution_start" | "tool_execution_end" => {
+            if kind == "tool_execution_start" { h.answer.clear(); }
+            let name = f.get("toolName").text();
+            emit(out, obj(vec![("kind", s("tool")), ("name", s(name)), ("tool", s(name)), ("phase", s(kind))]));
+        }
+        "extension_ui_request" if matches!(f.get("method").text(), "select" | "confirm" | "input" | "editor") =>
+            send(out, obj(vec![("type", s("extension_ui_response")),
+            ("id", f.get("id").clone()), ("cancelled", Json::Flag(true))])),
+        "error" => {
+            let e = f.get("error");
+            h.error = if !e.get("message").text().is_empty() { e.get("message").text().to_string() }
+                else if !e.text().is_empty() { e.text().to_string() }
+                else { f.get("message").text().to_string() };
+        }
+        "queue_update" if !h.pi_controls_closed => {
+            h.pi_queue = queued(f);
+            h.pi_queue.retain(|line| !line.is_empty());
+        }
+        "compaction_end" => {
+            let detail = f.get("errorMessage").text();
+            if h.prompt == "/compact" && f.get("reason").text() == "manual" {
+                h.compacted = matches!(f.get("result"), Json::Object(_)) || detail.contains("Already compacted");
+                if h.compacted { meter(out, f.get("result").get("usage"), true, false); }
+                else if f.get("aborted").flag() { h.interrupted = true; }
+                else {
+                    h.error = if detail.is_empty() { "pi could not compact the session".to_string() }
+                        else { detail.to_string() };
+                }
+                end(h, out);
+            } else if crate::turn::yes(f.get("result")) {
+                // A later aborted or failed attempt cannot undo an earlier compaction.
+                h.compacted = true;
+            }
+        }
+        "agent_settled" => {
+            if h.prompt == "/compact" { return; }
+            h.accepted_turn = true;
+            if f.get("aborted").flag() { h.interrupted = true; }
+            if !h.interrupted && h.config.get("supervised").flag() {
+                if let Some(pending) = &mut h.pi_input {
+                    pending.settled = true;
+                    return;
+                }
+            }
+            if !h.interrupted && !h.pi_queue.is_empty() {
+                h.next_control += 1;
+                h.turn = format!("queued-{}", h.next_control);
+                send(out, tag("type", "clear_queue"));
+                send(out, obj(vec![("type", s("prompt")), ("id", s(&h.turn)),
+                    ("message", s(&h.pi_queue.join("\n\n")))]));
+                h.pi_queue.clear();
+                return;
+            }
+            end(h, out);
+        }
+        "response" if h.pi_clear.is_some() &&
+            f.get("id").text() == format!("control-{}", h.next_control).as_str() => abort(h, out, f),
+        "response" if h.pi_input.as_ref().is_some_and(|sent| f.get("id").text() == sent.request.as_str())
+            => reply(h, out, f),
+        "response" if f.get("id").text() == h.turn.as_str() => {
+            if !f.get("success").flag() {
+                h.error = f.get("error").text().to_string();
+                if h.error.is_empty() { h.error = "pi refused the request".to_string(); }
+                end(h, out);
+            } else if h.prompt != "/compact" {
+                h.accepted_turn = true;
+                if f.get("data").get("disposition").text() == "handled" {
+                    end(h, out);
+                } else if !h.confirmed && !h.thread.is_empty() {
+                    h.session = h.thread.clone();
+                    h.confirmed = true;
+                    emit(out, item("thread_confirmed"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn accounts_for_both_cache_directions() {
+    let mut out = Vec::new();
+    meter(&mut out, &obj(vec![("input", n(3)), ("cacheRead", n(7)), ("cacheWrite", n(9))]), true, false);
+    assert_eq!(out[0].get("frame").get("usage").get("input").number(), 19);
+}

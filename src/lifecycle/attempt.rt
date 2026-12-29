@@ -1,0 +1,275 @@
+use crate::json::Json;
+use super::{drain::Drain, keeper::Keeper, number_or, turn::{self, Turn}};
+
+// A live worker can outlast its lease. Recovery, output salvage and the
+// process handoff have different boundaries, so keep them separate.
+pub struct Attempt {
+    pub id: String,
+    pub thread: String,
+    inputs: String,
+    pub active: bool,
+    pub turn: Turn,
+    acknowledging: bool,
+    stop_reason: String,
+    pub returning: &'static str,
+    resumable: bool,
+    next_renew: u64,
+    deadline: u64,
+    salvage_until: u64,
+    handle: u64,
+    phase: &'static str,
+    // Asked to end, but the provider has not said that it did.
+    interrupted: bool,
+    wait: Option<u64>,
+    generation: u64,
+}
+
+fn deadline(event: &Json, at: u64, margin: u64) -> u64 {
+    let milliseconds = match event.get("lease_seconds") {
+        Json::Num(s) => (s.parse::<f64>().unwrap_or(0.0) * 1000.0) as u64,
+        _ => 60_000,
+    };
+    at.saturating_add(milliseconds.saturating_sub(margin * 1000))
+}
+
+impl Attempt {
+    pub fn new(event: &Json, now: u64) -> Self {
+        Self {
+            id: event.get("aid").text().to_string(),
+            thread: event.get("thread").text().to_string(),
+            inputs: event.get("inputs").text().to_string(),
+            active: true, turn: turn::fresh(), acknowledging: false, stop_reason: String::new(),
+            returning: "", resumable: !event.get("cannot_resume").flag(),
+            next_renew: now.saturating_add(10_000), deadline: deadline(event, now, 15),
+            salvage_until: 0, handle: 0, phase: "waiting", interrupted: false,
+            wait: None, generation: 0,
+        }
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        super::guards::renewal_due(self.registered(), self.turn.lost, now, self.next_renew)
+    }
+
+    pub fn registered(&self) -> bool {
+        super::guards::retain_lease(self.active, self.phase == "uploading")
+    }
+
+    pub fn return_once(&mut self, reason: &'static str, drain: &mut Drain) {
+        if self.returning.is_empty() {
+            self.returning = reason;
+            self.turn = turn::hand_back(self.turn);
+            drain.handed_back += 1;
+        }
+    }
+
+    pub fn tick(&mut self, now: u64, drain: &mut Drain, limit: Option<u64>) {
+        if !self.active {
+            return;
+        }
+        if self.turn.lost && (!self.turn.started || (self.turn.busy && now >= self.salvage_until)) {
+            self.stop_reason = "Computer lost or heartbeat stopped (execution lease expired)".to_string();
+            self.turn = turn::stop(self.turn);
+        }
+        if drain.active(now) {
+            if !self.turn.started && !self.acknowledging {
+                self.return_once("waiting", drain);
+            } else if self.turn.started && drain.capped(now, limit, self.resumable) {
+                self.return_once("capped", drain);
+            }
+        }
+    }
+
+    fn lose(&mut self, now: u64) -> bool {
+        if self.turn.lost { return false; }
+        self.turn = turn::lose(self.turn);
+        self.salvage_until = now.saturating_add(10_000);
+        true
+    }
+
+    fn renew(&mut self, event: &Json, now: u64) -> bool {
+        if self.turn.lost {
+            return false;
+        }
+        let status = number_or(event, "status", 200);
+        self.next_renew = now.saturating_add(10_000);
+        if status == 0 || status == 429 || (500..600).contains(&status) || event.get("retryable").flag() {
+            return true;
+        }
+        if !(200..300).contains(&status) {
+            return self.lose(now);
+        }
+        self.deadline = deadline(event, number_or(event, "sent_ms", now).min(now), 10);
+        if event.get("stop").flag() {
+            self.turn = turn::stop(self.turn);
+            let reason = event.get("stop_reason").text();
+            if !reason.is_empty() {
+                self.stop_reason = reason.to_string();
+            }
+        }
+        true
+    }
+
+    fn start(&mut self, keeper: &mut Keeper, ack: bool, lend: bool, now: u64) -> bool {
+        if self.turn.started {
+            return true;
+        }
+        self.turn = turn::start(self.turn, ack, now < self.deadline);
+        if !self.turn.started {
+            return false;
+        }
+        self.returning = "";
+        self.handle = keeper.acquire(&self.thread, &self.inputs, lend);
+        self.phase = "running";
+        self.interrupted = false;
+        true
+    }
+
+    fn release(&mut self, keeper: &mut Keeper, event: &Json, now: u64) -> bool {
+        if self.phase != "running" {
+            return false;
+        }
+        if self.thread.is_empty() || event.get("holds_token").flag() || event.get("compacted").flag()
+            || event.get("invalid_home").flag() || (self.turn.busy && !self.interrupted) {
+            self.phase = "stopping";
+            return true;
+        }
+        if self.turn.busy {
+            let deadline = self.wait.unwrap_or(now.saturating_add(15_000));
+            self.wait = Some(deadline);
+            if now >= deadline {
+                self.phase = "stopping";
+            }
+            return true;
+        }
+        if self.turn.lost {
+            self.phase = "stopping";
+        } else if event.get("blank_failed").flag() {
+            keeper.kill(self.handle);
+            self.phase = "done";
+        } else {
+            self.turn = turn::park(self.turn, true);
+            if self.turn.parked {
+                self.generation = keeper.park(
+                    &self.id, &self.thread, &self.inputs, self.handle, event.get("background").flag(), now,
+                );
+                self.phase = "releasing";
+            } else {
+                self.phase = "stopping";
+            }
+        }
+        true
+    }
+
+    fn settle(&mut self, keeper: &mut Keeper) -> bool {
+        if self.phase != "releasing" {
+            return false;
+        }
+        self.turn = turn::settle(self.turn);
+        if !self.turn.parked {
+            keeper.retract(&self.thread, self.generation);
+        }
+        self.phase = "done";
+        true
+    }
+
+    fn finish(&mut self, keeper: &mut Keeper, event: &Json, now: u64, exit: bool) {
+        self.turn = turn::finish(self.turn);
+        if self.phase == "running" && !exit {
+            self.release(keeper, event, now);
+        }
+        if self.phase == "releasing" {
+            self.settle(keeper);
+        }
+        if self.phase == "running" || self.phase == "stopping" {
+            keeper.kill(self.handle);
+        }
+        if exit {
+            keeper.by_owner(&self.id, true, false);
+        }
+        self.phase = if event.get("delivery_pending").flag() { "uploading" } else { "done" };
+        self.active = false;
+    }
+
+    pub fn event(&mut self, op: &str, event: &Json, now: u64, keeper: &mut Keeper, drain: &mut Drain) -> bool {
+        if self.phase == "uploading" {
+            match op {
+                "delivered" => { self.phase = "done"; return true; }
+                "renew" => return self.renew(event, now),
+                _ => return false,
+            }
+        }
+        if !self.active {
+            return false;
+        }
+        match op {
+            "prepared" if self.phase == "waiting" && !self.acknowledging => {
+                self.thread = event.get("thread").text().to_string();
+                self.inputs = event.get("inputs").text().to_string();
+            }
+            "start_sent" => self.acknowledging = true,
+            "start_rejected" => self.acknowledging = false,
+            "start" | "acknowledged" => {
+                self.acknowledging = false;
+                return self.start(keeper, op == "acknowledged", !event.get("lend_failed").flag(), now);
+            }
+            "renew" => return self.renew(event, now),
+            "stale_lease" => return self.lose(now),
+            "cannot_resume" => self.resumable = false,
+            "refused_burst_start" => {
+                drain.refuse();
+                self.return_once("waiting", drain);
+            }
+            "interrupt" if self.phase == "running" && self.turn.busy && !self.interrupted => self.interrupted = true,
+            "turn_end" if self.turn.started => self.turn = turn::finish(self.turn),
+            "release" => return self.release(keeper, event, now),
+            "settle" => return self.settle(keeper),
+            "stop_host" if self.phase == "stopping" => {
+                keeper.kill(self.handle);
+                self.phase = "done";
+            }
+            "finish" | "exit" => self.finish(keeper, event, now, op == "exit"),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn lane_busy(&self) -> bool {
+        self.active && self.turn.started && !self.turn.lost && self.phase != "done"
+    }
+
+    pub fn prepared(&self, keeper: &Keeper) -> Option<u64> {
+        if !self.turn.started && !self.thread.is_empty() { keeper.available(&self.thread, &self.inputs) }
+        else { None }
+    }
+
+    pub fn view(&self, keeper: &Keeper, draining: bool) -> super::AttemptView {
+        super::AttemptView {
+            lost: self.turn.lost,
+            stopped: self.turn.stopped,
+            stop_reason: self.stop_reason.clone(),
+            return_reason: self.returning,
+            deadline_ms: self.deadline,
+            prepared_handle: self.prepared(keeper).unwrap_or(0),
+            handle: self.handle,
+            draining,
+        }
+    }
+
+    pub fn observe(&self, out: &mut Json, now: u64) {
+        out.set("aid", Json::string(&self.id));
+        out.set("started", Json::Flag(self.turn.started));
+        out.set("lost", Json::Flag(self.turn.lost));
+        out.set("stopped", Json::Flag(self.turn.stopped));
+        out.set("stop_reason", Json::string(&self.stop_reason));
+        out.set("return_reason", Json::string(self.returning));
+        out.set("deadline_ms", Json::uint(self.deadline));
+        out.set("salvaging", Json::Flag(self.active && self.turn.lost && self.turn.busy && now < self.salvage_until));
+        out.set("handle", Json::uint(self.handle));
+        out.set("phase", Json::string(self.phase));
+        let turn = if !self.turn.busy { "ended" } else if self.interrupted { "interrupted" } else { "running" };
+        out.set("turn", Json::string(turn));
+        if let Some(deadline) = self.wait {
+            out.set("interrupt_deadline_ms", Json::uint(deadline));
+        }
+    }
+}

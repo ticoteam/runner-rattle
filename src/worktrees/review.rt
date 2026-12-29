@@ -1,0 +1,237 @@
+//! One low-space review of generated session folders. All pages must
+//! succeed before any action. An idle open task also requires a verified
+//! local assignment and explicit approval of its exact starting commit.
+pub(super) mod copies;
+mod idle;
+use super::{Json, command, storage};
+use crate::hub::{Call, Hub};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const MAX: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct Review {
+    done: bool,
+    keys: Vec<(String, String)>,
+    next: usize,
+    results: Vec<Json>,
+    pending: Option<Call>,
+    assigned: Vec<String>,
+    pressure: Option<crate::disk::SessionBudget>,
+    tally: Option<(usize, u64)>,
+}
+
+pub(super) fn valid(s: &str) -> bool {
+    storage::component(s) && s.len() <= 100 &&
+        s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn directories(path: &str) -> Option<Vec<String>> {
+    if !storage::exists(path).ok()? { return Some(Vec::new()); }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() { continue; }
+        if found.len() >= MAX { return None; }
+        if let Some(leaf) = entry.file_name().to_str() {
+            if valid(leaf) { found.push(leaf.to_string()); }
+        }
+    }
+    Some(found)
+}
+
+pub(super) fn discover() -> Option<Vec<(String, String)>> {
+    let mut keys = Vec::new();
+    for folder in directories("projects/sessions")? {
+        let Some(bot) = folder.strip_prefix("bot-") else { continue };
+        if !valid(bot) { continue; }
+        for task in directories(&format!("projects/sessions/{folder}"))? {
+            if keys.len() >= MAX { return None; }
+            keys.push((bot.to_string(), task));
+        }
+    }
+    keys.sort();
+    Some(keys)
+}
+
+fn rank(row: &Json, policy: &Json) -> Option<(u8, u64)> {
+    let bot = row.get("bot").text();
+    let task = row.get("task").text();
+    let lane = format!("task:{task}");
+    if policy.get("held").list().iter().any(|held| held.get("bot").text() == bot &&
+        held.get("lane").text() == lane) { return None; }
+    let last = crate::accounts::timestamp(row.get("last_turn_at").text())?;
+    let now = policy.get("now_s").number();
+    if last == 0 || last > now { return None; }
+    if matches!(row.get("status").text(), "done" | "closed" | "declined") {
+        return Some((0, last));
+    }
+    let owner = row.get("owner").text();
+    if owner.is_empty() || now - last < 86400 { return None; }
+    Some((if owner == format!("bot:{bot}") { 2 } else { 1 }, last))
+}
+
+pub(super) fn remove(config: &Json, bot: &str, task: &str, policy: &str) -> bool {
+    if !config.get("closed_tasks").get(task).flag() || !config.get("repos").has(bot) { return false; }
+    let Ok(settings) = crate::bot_files::regular::text("runner.json", crate::bot_files::regular::CONTENT)
+        else { return false };
+    let Some(mut local) = Json::parse(&settings) else { return false };
+    let live = local.get(policy);
+    if !local.get("synthetic_session_checkouts").flag() || !live.get("apply").flag() ||
+        (policy == "synthetic_session_review" && !live.get("low_disk").flag()) ||
+        !local.get("closed_tasks").get(task).flag() || live.stringify() != config.get(policy).stringify() ||
+        local.get("runner_id").text() != config.get("runner_id").text() ||
+        local.get("projects_dir").text() != "projects" ||
+        local.get("repos").stringify() != config.get("repos").stringify() {
+        return false;
+    }
+    let mut spec = Json::new();
+    spec.set("link_id", Json::Text(format!("session-{bot}-{task}")));
+    spec.set("path", Json::Text(format!("sessions/bot-{bot}/{task}")));
+    spec.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    let mut worktrees = Json::new();
+    worktrees.set(bot, spec);
+    local.set("task", Json::string(task));
+    local.set("bot", Json::string(bot));
+    local.set("worktrees", worktrees);
+    command(&local, &["remove".to_string(), bot.to_string()]).is_ok()
+}
+
+impl Review {
+    pub(super) fn disk_budget(&mut self, budget: Option<&crate::disk::SessionBudget>) {
+        if !self.done && self.pending.is_none() { self.pressure = budget.cloned(); }
+    }
+
+    pub(super) fn take_idle_tally(&mut self) -> Option<(usize, u64)> { self.tally.take() }
+
+    pub(super) fn assignments(&mut self, rows: &Json) {
+        self.assigned.clear();
+        if rows.list().len() > 256 { return; }
+        for row in rows.list() {
+            let bot = row.get("bot").text();
+            if !valid(bot) || row.get("burst_guest").flag() || self.assigned.iter().any(|b| b == bot) {
+                self.assigned.clear();
+                return;
+            }
+            self.assigned.push(bot.to_string());
+        }
+    }
+
+    pub(super) fn due(&self, config: &Json) -> bool {
+        !self.done && !self.pressure.as_ref().is_some_and(|b| b.limit() == 0) &&
+            config.get("synthetic_session_checkouts").flag() &&
+            config.get("projects_dir").text() == "projects" &&
+            config.get("synthetic_session_review").get("low_disk").flag()
+    }
+
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub(super) fn tick(&mut self, config: &Json, hub: &Hub, idle: bool) {
+        if !idle {
+            if self.pending.is_some() {
+                self.pending = None;
+                self.keys.clear();
+                self.results.clear();
+                self.next = 0;
+            }
+            return;
+        }
+        let policy = config.get("synthetic_session_review");
+        let runner = config.get("runner_id").text();
+        let mut report = Json::new();
+        if self.pending.is_none() && self.keys.is_empty() {
+            let Ok(root) = fs::canonicalize(".") else { self.done = true; return };
+            if !valid(runner) || std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+                root.parent() != Some(std::path::Path::new("/tmp")) ||
+                !root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("runner-rattle-")) ||
+                !fs::symlink_metadata(".").is_ok_and(|m| m.mode() & 0o077 == 0) {
+                self.done = true;
+                return;
+            }
+            let Some(keys) = discover() else { self.done = true; return };
+            self.keys = keys;
+        }
+        if let Some(call) = &mut self.pending {
+            let Some(reply) = call.poll() else { return };
+            self.pending = None;
+            let page = reply.body.get("sessions");
+            let end = (self.next + 500).min(self.keys.len());
+            let requested = &self.keys[self.next..end];
+            let mut seen = vec![false; requested.len()];
+            let mut valid_page = reply.ok() && matches!(page, Json::List(_)) &&
+                page.list().len() <= requested.len();
+            if valid_page {
+                for row in page.list() {
+                    let key = (row.get("bot").text().to_string(), row.get("task").text().to_string());
+                    let Ok(index) = requested.binary_search(&key) else { valid_page = false; break };
+                    if seen[index] { valid_page = false; break; }
+                    seen[index] = true;
+                    self.results.push(row.clone());
+                }
+            }
+            if !valid_page {
+                report.set("error", Json::string("incomplete session review"));
+            }
+            self.next = end;
+        }
+        if !report.has("error") && self.next < self.keys.len() {
+            let mut page = Vec::new();
+            for (bot, task) in self.keys.iter().skip(self.next).take(500) {
+                let mut row = Json::new();
+                row.set("bot", Json::string(bot));
+                row.set("task", Json::string(task));
+                page.push(row);
+            }
+            let mut request = Json::new();
+            request.set("sessions", Json::List(page));
+            self.pending = Some(hub.send("runners/me/session-tasks", "", &request.stringify()));
+            return;
+        }
+        if !report.has("error") {
+            let mut eligible = Vec::new();
+            for row in &self.results {
+                if let Some(order) = rank(row, policy) { eligible.push((order, row)); }
+            }
+            eligible.sort_by_key(|entry| entry.0);
+            let mut planned = Vec::new();
+            let mut removed = Vec::new();
+            let mut budget = 10;
+            let mut bytes = 0u64;
+            let mut decisions = Vec::new();
+            for ((class, _), row) in eligible {
+                if self.pressure.as_ref().is_some_and(|b| removed.len() >= b.limit()) { break; }
+                let bot = row.get("bot").text();
+                let task = row.get("task").text();
+                let name = format!("{bot}/{task}");
+                planned.push(Json::string(&name));
+                if class == 0 && self.pressure.is_none() && budget > 0 && policy.get("apply").flag() &&
+                    config.get("closed_tasks").get(task).flag() {
+                    budget -= 1;
+                    if remove(config, bot, task, "synthetic_session_review") { removed.push(Json::Text(name)); }
+                } else if class == 2 && budget > 0 && row.get("status").text() == "open" &&
+                    policy.get("apply").flag() && policy.get("open_heads").has(&name) &&
+                    self.assigned.iter().any(|b| b == bot) {
+                    budget -= 1;
+                    let mut stage = "review";
+                    if let Some(size) = idle::release(config, bot, task, self.pressure.as_ref(), &mut stage) {
+                        bytes = bytes.saturating_add(size);
+                        removed.push(Json::Text(name));
+                    }
+                    if self.pressure.is_some() { decisions.push(Json::string(stage)); }
+                }
+            }
+            if self.pressure.is_some() { report.set("decisions", Json::List(decisions)); }
+            if self.pressure.is_some() && !removed.is_empty() { self.tally = Some((removed.len(), bytes)); }
+            report.set("eligible", Json::List(planned));
+            report.set("removed", Json::List(removed));
+        }
+        report.set("folders", Json::uint(self.keys.len() as u64));
+        let path = format!("state-{runner}/session-review.json");
+        let _ = crate::bot_files::regular::write(&path, report.stringify().as_bytes(), 1048576, false);
+        self.done = true;
+        self.pressure = None;
+        self.results.clear();
+        self.keys.clear();
+    }
+}

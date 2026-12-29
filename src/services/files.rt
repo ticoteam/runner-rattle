@@ -1,0 +1,237 @@
+// All service files belong to the synthetic workspace. Refuse symlinks and
+// traversal before reading manifests or state left by a fake child.
+use crate::{json::Json, manifest};
+use crate::bot_files::{self, regular};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+pub fn relative(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.contains('\\') &&
+        path.split('/').all(|part| !part.is_empty() && part != ".." && !part.contains('\0'))
+}
+
+pub fn safe(path: &str, mkdir: bool) -> bool {
+    if !relative(path) { return false; }
+    let mut head = String::new();
+    for part in path.split('/') {
+        if !head.is_empty() { head.push('/'); }
+        head.push_str(part);
+        match fs::symlink_metadata(head.as_str()) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(_) if mkdir && fs::create_dir(head.as_str()).is_ok() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn file(path: &str) -> bool {
+    if !relative(path) { return false; }
+    if let Some(i) = path.rfind('/') {
+        if !safe(&path[..i], false) { return false; }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && meta.nlink() == 1,
+        Err(_) => false,
+    }
+}
+
+pub fn repo(config: &Json, bot: &str) -> String {
+    let path = config.get("repos").get(bot).text();
+    if !path.is_empty() {
+        return if relative(path) { path.to_string() } else { String::new() };
+    }
+    let projects = config.get("projects_dir").text();
+    let base = if projects.is_empty() { "." } else { projects };
+    if bot.contains('/') || !relative(base) || !relative(bot) { return String::new(); }
+    let preferred = format!("{}/bot-{}", base, bot);
+    let old = format!("{}/emp-{}", base, bot);
+    if !safe(&preferred, false) && safe(&old, false) { old } else { preferred }
+}
+
+pub fn instructions(folder: &str) -> Option<String> {
+    for name in ["AGENTS.md", "AGENT.md"] {
+        let path = format!("{}/{}", folder, name);
+        if let Some(data) = bot_files::read(&path).ok()? { return Some(data); }
+    }
+    None
+}
+
+pub fn document(folder: &str) -> Option<Json> {
+    for name in ["bot.yaml", "employee.yaml"] {
+        let path = format!("{}/{}", folder, name);
+        if file(&path) {
+            let text = regular::text(&path, regular::CONTENT).ok()?;
+            return Some(manifest::parse(&text).unwrap_or(Json::Null));
+        }
+    }
+    None
+}
+
+pub fn job_dir(id: &str) -> Option<String> {
+    let folder = format!("jobs/{}", id);
+    if safe(&folder, true) { Some(folder) } else { None }
+}
+
+pub fn forget_dir(id: &str) {
+    let folder = format!("jobs/{}", id);
+    if safe(&folder, false) && fs::remove_dir_all(&folder).is_err() && safe(&folder, false) {
+        // An exited fixture may have left its own checkout read-only.
+        // Change only directory descriptors inside that checkout and
+        // never change a regular file that might have another hard link.
+        let mut left = 8192;
+        writable(&folder, 0, &mut left);
+        let _ = fs::remove_dir_all(folder.as_str());
+    }
+}
+
+fn writable(folder: &str, depth: usize, left: &mut usize) {
+    if depth > 32 || *left == 0 { return; }
+    let Ok(dir) = OpenOptions::new().read(true).custom_flags(0x30000).open(folder) else { return };
+    if dir.set_permissions(fs::Permissions::from_mode(0o700)).is_err() { return; }
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for item in entries {
+        if *left == 0 { break; }
+        *left -= 1;
+        let Ok(entry) = item else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        if let Some(path) = entry.path().to_str() { writable(path, depth + 1, left); }
+    }
+}
+
+pub fn record(id: &str) -> Option<Json> {
+    let path = format!("job-records/{}.json", id);
+    // Missing and unreadable receipts need different treatment. A corrupt
+    // or linked receipt may describe a started process. Keep it fenced.
+    match fs::symlink_metadata("job-records") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Some(Json::Null),
+    }
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        _ => return Some(Json::Null),
+    }
+    let saved = regular::text(&path, regular::CONTENT).ok().and_then(|s| Json::parse(&s));
+    Some(saved.unwrap_or(Json::Null))
+}
+
+pub fn save(id: &str, value: &Json) -> bool {
+    if !safe("job-records", true) { return false; }
+    let path = format!("job-records/{}.json", id);
+    let tmp = format!("{}.{}.tmp", path, std::process::id());
+    let Ok(mut out) = OpenOptions::new().write(true).create_new(true)
+        .mode(0o600).open(tmp.as_str()) else { return false };
+    let saved = out.write_all(value.stringify().as_bytes()).is_ok() && out.sync_all().is_ok()
+        && fs::rename(tmp.as_str(), path.as_str()).is_ok()
+        && File::open("job-records").and_then(|dir| dir.sync_all()).is_ok();
+    if !saved { let _ = fs::remove_file(tmp.as_str()); }
+    saved
+}
+
+pub fn forget(id: &str) {
+    let path = format!("job-records/{}.json", id);
+    if file(&path) { let _ = fs::remove_file(path.as_str()); }
+}
+
+pub struct Snapshot {
+    root: String,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl Snapshot {
+    pub fn read(folder: &str, name: &str) -> Option<Self> {
+        let root = format!("{}/.state/{}", folder, name);
+        if !safe(&root, true) { return None; }
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for item in fs::read_dir(root.as_str()).ok()? {
+            let entry = item.ok()?;
+            let path = format!("{}/{}", root, entry.file_name().to_str()?);
+            if !file(&path) { return None; }
+            let data = regular::read(&path, regular::CONTENT.saturating_sub(bytes)).ok()?;
+            bytes = bytes.saturating_add(data.len() as u64);
+            files.push((path, data));
+        }
+        Some(Self { root, files })
+    }
+
+    pub fn restore(&self) {
+        if !safe(&self.root, false) { return; }
+        if let Ok(items) = fs::read_dir(self.root.as_str()) {
+            for item in items {
+                let Ok(entry) = item else { continue };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let path = format!("{}/{}", self.root, name);
+                if file(&path) { let _ = fs::remove_file(path.as_str()); }
+            }
+        }
+        for (path, data) in &self.files {
+            let _ = regular::write(path, data, regular::CONTENT, true);
+        }
+    }
+}
+
+// Only the trusted supervisor can nominate the direct child to measure.
+// Keep the byte count, never the text or a process identifier in the report.
+pub fn resident(pid: u64) -> u64 {
+    if pid == 0 { return 0; }
+    let path = format!("/proc/{}/status", pid);
+    if let Ok(status) = fs::read_to_string(path.as_str()) {
+        for row in status.lines() {
+            if let Some(value) = row.strip_prefix("VmRSS:") {
+                if let Some(kb) = value.split_whitespace().next() {
+                    return kb.parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn used(folder: &str, depth: u64, remaining: &mut u64) -> u64 {
+    if depth > 32 { return 0; }
+    let Ok(entries) = fs::read_dir(folder) else { return 0 };
+    let mut sum = 0u64;
+    for entry in entries {
+        if *remaining == 0 { break; }
+        *remaining -= 1;
+        let Ok(item) = entry else { continue };
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = format!("{}/{}", folder, name);
+        if let Ok(info) = fs::symlink_metadata(path.as_str()) {
+            if info.is_file() { sum = sum.saturating_add(info.len()); }
+            if info.is_dir() { sum = sum.saturating_add(used(&path, depth + 1, remaining)); }
+        }
+    }
+    sum
+}
+
+pub fn disk(id: &str) -> u64 {
+    let path = format!("jobs/{}", id);
+    let mut left = 8192;
+    if safe(&path, false) { used(&path, 0, &mut left) } else { 0 }
+}
+
+pub fn stale() -> Vec<String> {
+    let mut found = Vec::new();
+    for folder in ["jobs", "job-records"] {
+        if !safe(folder, false) { continue; }
+        let Ok(entries) = fs::read_dir(folder) else { continue };
+        for item in entries {
+            let Ok(entry) = item else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if folder == "jobs" {
+                found.push(name.to_string());
+            } else if let Some(id) = name.strip_suffix(".json") {
+                found.push(id.to_string());
+            }
+        }
+    }
+    found
+}

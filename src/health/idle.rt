@@ -1,0 +1,84 @@
+//! Hourly findings from synthetic ps and container samples.
+use super::{decimal, finite, label, Json};
+
+#[derive(Default)]
+pub struct Hourly {
+    previous: Vec<String>,
+}
+
+struct Use {
+    label: String,
+    cpu: f64,
+    mb: f64,
+}
+
+fn word(line: &str) -> Option<(&str, &str)> {
+    let s = line.trim_start();
+    let i = s.find(char::is_whitespace)?;
+    Some((&s[..i], s[i..].trim_start()))
+}
+
+fn process(line: &str, extra: &Json) -> Option<Use> {
+    let (percent, tail) = word(line)?;
+    let (rss, tail) = word(tail)?;
+    let (age, cmd) = word(tail)?;
+    if cmd.is_empty() || (age.len() == 5 && age.starts_with("00:")) { return None; }
+    let name = label(cmd, false);
+    if matches!(name.as_str(), "claude" | "codex" | "pi" | "agy" | "antigravity") ||
+        extra.list().iter().any(|v| v.text() == name) { return None; }
+    Some(Use { label: format!("process:{name}"), cpu: finite(percent)?,
+        mb: rss.parse::<u64>().ok()? as f64 / 1024.0 })
+}
+
+fn container(line: &str) -> Option<Use> {
+    let mut fields = line.split('\t');
+    let name = label(fields.next()?, false);
+    let cpu = finite(fields.next()?.trim().trim_end_matches('%'))?;
+    let bytes = fields.next()?.split('/').next()?.trim();
+    let n = bytes.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(bytes.len());
+    let suffix = bytes[n..].trim().to_ascii_lowercase();
+    let mb = if n == 0 || suffix.is_empty() { 0.0 } else {
+        let factor = match suffix.as_str() {
+            "b" => 1.0/1048576.0, "kib" => 1.0/1024.0, "kb" => 0.001,
+            "gib" => 1024.0, "gb" => 1000.0, _ => 1.0,
+        };
+        finite(&bytes[..n])? * factor
+    };
+    Some(Use { label: format!("container:{name}"), cpu, mb })
+}
+
+impl Hourly {
+    pub fn sample(&mut self, fixture: &Json, epoch: u64) -> Json {
+        let cpu = finite(&fixture.get("busy_cpu").stringify()).unwrap_or(50.0);
+        let mb = finite(&fixture.get("busy_mb").stringify()).unwrap_or(2048.0);
+        let mut values: Vec<Use> = Vec::new();
+        for line in fixture.get("ps").text().lines() {
+            let Some(row) = process(line, fixture.get("exclude")) else { continue };
+            if let Some(prev) = values.iter_mut().find(|item| row.label == item.label) {
+                prev.cpu = prev.cpu.max(row.cpu);
+                prev.mb = prev.mb.max(row.mb);
+            } else { values.push(row); }
+        }
+        for row in fixture.get("docker_stats").text().lines().filter_map(container) {
+            values.retain(|v| v.label != row.label);
+            values.push(row);
+        }
+        values.retain(|v| v.cpu >= cpu || v.mb >= mb);
+        let last = std::mem::take(&mut self.previous);
+        self.previous = values.iter().map(|r| r.label.clone()).collect();
+        values.retain(|v| last.contains(&v.label));
+        values.sort_by(|a,b| b.cpu.total_cmp(&a.cpu).then(b.mb.total_cmp(&a.mb)).then(a.label.cmp(&b.label)));
+        let mut rows = Vec::new();
+        for value in values.into_iter().take(50) {
+            let mut item = Json::new();
+            item.set("name", Json::Text(value.label));
+            item.set("cpu", decimal(value.cpu));
+            item.set("mb", decimal(value.mb));
+            rows.push(item);
+        }
+        let mut body = Json::new();
+        if let Some(at) = crate::accounts::stamp(epoch) { body.set("sampled_at", Json::Text(at)); }
+        body.set("busy", Json::List(rows));
+        body
+    }
+}

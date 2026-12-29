@@ -1,0 +1,203 @@
+// The same identity test fences stale updater observations and stale keeper
+// releases. A successful check must refer to this exact generation.
+#![dialect(Rattle)]
+
+#[total]
+pub fn free_lane(exited: bool, sealed: bool, private_copy: bool) -> bool
+    ensures settled { result ≡ true → exited ≡ true }
+    ensures durable { result ≡ true → sealed ≡ true }
+    ensures unowned { result ≡ true → private_copy ≡ false }
+    ensures reusable { exited ≡ true → sealed ≡ true → private_copy ≡ false → result ≡ true }
+{
+    if !exited { return false; }
+    if !sealed { return false; }
+    !private_copy
+}
+
+#[total]
+pub fn force_stop(interrupt: bool, terminate: bool, drains: bool) -> bool
+    ensures prompt { interrupt ≡ true → result ≡ true }
+    ensures ordinary { terminate ≡ true → drains ≡ false → result ≡ true }
+    ensures graceful { interrupt ≡ false → drains ≡ true → result ≡ false }
+    ensures quiet { interrupt ≡ false → terminate ≡ false → result ≡ false }
+{
+    if interrupt { return true; }
+    if !terminate { return false; }
+    !drains
+}
+
+#[total]
+pub fn negotiated(managed: bool, latest: bool, admitted: bool) -> bool
+    ensures current { managed ≡ true → result ≡ latest }
+    ensures standalone { managed ≡ false → result ≡ admitted }
+{
+    if managed { latest } else { admitted }
+}
+
+// A pending refresh invalidates local discovery even when the scheduler
+// must wait before it can start the assignment request.
+#[total]
+pub fn keep_sweep(due: bool, reading: bool, pending: bool, offline: bool) -> bool
+    ensures current_answer { result ≡ true → due ≡ false }
+    ensures settled { result ≡ true → reading ≡ false }
+    ensures quiet { result ≡ true → pending ≡ false }
+    ensures connected { result ≡ true → offline ≡ false }
+    ensures enough { due ≡ false → reading ≡ false → pending ≡ false → offline ≡ false → result ≡ true }
+{
+    if due { return false; }
+    if reading { return false; }
+    if pending { return false; }
+    !offline
+}
+
+#[total]
+pub fn stop_window(now: u64, lease: u64, cutoff: u64, confirmed: bool, lost: bool) -> bool
+    ensures leased { result ≡ true → now < lease }
+    ensures prompt { result ≡ true → now < cutoff }
+    ensures settled { result ≡ true → confirmed ≡ true }
+    ensures owner { result ≡ true → lost ≡ false }
+    ensures allowed { now < lease → now < cutoff → confirmed ≡ true → lost ≡ false → result ≡ true }
+{
+    if now >= lease { return false; }
+    if now >= cutoff { return false; }
+    if lost { return false; }
+    confirmed
+}
+
+#[total]
+pub fn current(recorded: u64, live: u64) -> bool
+    ensures { result ≡ true → recorded ≡ live }
+    ensures matching { recorded ≡ live → result ≡ true }
+{
+    recorded == live
+}
+
+// A burst lease never shortens an already confirmed run window.
+#[total]
+pub fn extend(old: u64, offered: u64) -> u64
+    ensures exact { result ≡ specs.later old offered }
+    ensures retained { old ≤ result }
+    ensures accepted { offered ≤ result }
+{
+    if old < offered { offered } else { old }
+}
+
+#[total]
+pub fn can_control(lost: bool, stopped: bool, closing: bool, draining: bool) -> bool
+    ensures owns { result ≡ true → lost ≡ false }
+    ensures active { result ≡ true → stopped ≡ false }
+    ensures open { result ≡ true → closing ≡ false }
+    ensures available { result ≡ true → draining ≡ false }
+    ensures live { lost ≡ false → stopped ≡ false → closing ≡ false → draining ≡ false → result ≡ true }
+{
+    if lost { return false; }
+    if stopped { return false; }
+    if closing { return false; }
+    !draining
+}
+
+// A receipt reports an observed read, even during local shutdown.
+#[total]
+pub fn can_receipt(lost: bool, stopped: bool) -> bool
+    ensures owns { result ≡ true → lost ≡ false }
+    ensures active { result ≡ true → stopped ≡ false }
+    ensures live { lost ≡ false → stopped ≡ false → result ≡ true }
+{
+    if lost { return false; }
+    !stopped
+}
+
+// A committed local terminal record still needs a lease while the hub
+// decides whether to accept it.
+#[total]
+pub fn retain_lease(active: bool, uploading: bool) -> bool
+    ensures executing { active ≡ true → result ≡ true }
+    ensures pending { uploading ≡ true → result ≡ true }
+    ensures retired { active ≡ false → uploading ≡ false → result ≡ false }
+{
+    if active { return true; }
+    uploading
+}
+
+// A drain may requeue work after it acted only when resumption is
+// meaningful. A voice call can be taken up again without chat history.
+#[total]
+pub fn drain_resume(fallback: bool, side: bool, displaced: bool, stateless: bool, voice: bool) -> bool
+    ensures primary { result ≡ true → fallback ≡ false }
+    ensures main { result ≡ true → side ≡ false }
+    ensures kept { result ≡ true → displaced ≡ false }
+    ensures chat { result ≡ true → voice ≡ false → stateless ≡ false }
+    ensures ordinary { fallback ≡ false → side ≡ false → displaced ≡ false → stateless ≡ false → result ≡ true }
+    ensures call { fallback ≡ false → side ≡ false → displaced ≡ false → voice ≡ true → result ≡ true }
+{
+    if fallback { return false; }
+    if side { return false; }
+    if displaced { return false; }
+    if voice { return true; }
+    !stateless
+}
+
+// Replay of an unanswered request is handled before this admission
+// decision. Draining may require resolving a claim that the hub took.
+#[total]
+pub fn new_claim(blocked: bool, stopping: bool, maintaining: bool) -> bool
+    ensures room { result ≡ true → blocked ≡ false }
+    ensures operating { result ≡ true → stopping ≡ false }
+    ensures available { result ≡ true → maintaining ≡ false }
+    ensures ready { blocked ≡ false → stopping ≡ false → maintaining ≡ false → result ≡ true }
+{
+    if blocked { return false; }
+    if stopping { return false; }
+    !maintaining
+}
+
+// This is the outer runner shutdown deadline, independent of the
+// earlier deadline at which a turn is asked to hand back.
+#[total]
+pub fn stop_deadline(stopping: bool, elapsed: u64) -> bool
+    ensures requested { result ≡ true → stopping ≡ true }
+    ensures enough { result ≡ true → 840000 ≤ elapsed }
+    ensures due { stopping ≡ true → 840000 ≤ elapsed → result ≡ true }
+{
+    if !stopping { return false; }
+    elapsed >= 840000
+}
+
+#[total]
+pub fn renewal_due(registered: bool, lost: bool, now: u64, next: u64) -> bool
+    ensures owns { result ≡ true → registered ≡ true }
+    ensures live { result ≡ true → lost ≡ false }
+    ensures reached { result ≡ true → next ≤ now }
+    ensures necessary { registered ≡ true → lost ≡ false → next ≤ now → result ≡ true }
+{
+    if lost { return false; }
+    if !registered { return false; }
+    now >= next
+}
+
+// The ordinary polling state is the preceding delay, in milliseconds.
+#[total]
+pub fn claim_wait(previous: u64, got_work: bool) -> u64
+    ensures busy { got_work ≡ true → result ≡ 250 }
+    ensures first { got_work ≡ false → previous ≤ 250 → result ≡ 500 }
+    ensures second { got_work ≡ false → 250 < previous → previous ≤ 500 → result ≡ 1000 }
+    ensures quiet { got_work ≡ false → 500 < previous → result ≡ 2000 }
+    ensures bounded { result ≤ 2000 }
+{
+    if got_work { return 250; }
+    if previous <= 250 { return 500; }
+    if previous <= 500 { return 1000; }
+    2000
+}
+
+#[total]
+pub fn expired_before_start(now: u64, deadline: u64, started: bool, resolving: bool) -> bool
+    ensures expired { result ≡ true → deadline ≤ now }
+    ensures waiting { result ≡ true → started ≡ false }
+    ensures safe_to_fail { result ≡ true → resolving ≡ false }
+    ensures cutoff { deadline ≤ now → started ≡ false → resolving ≡ false → result ≡ true }
+{
+    if started { return false; }
+    if resolving { return false; }
+    now >= deadline
+}

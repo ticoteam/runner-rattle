@@ -1,0 +1,275 @@
+// A single serial rewrite worker. A wake received during a drain starts
+// one fresh drain at its end. This harness accepts only fake subscriptions.
+use crate::json::Json;
+use super::{files, http, signal, spawn};
+use std::fs;
+mod rpc;
+
+const WORKER: &str = "svc-inbox";
+
+fn valid_model(runtime: &str, name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 ||
+        !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')) {
+        return false;
+    }
+    match runtime {
+        "claude" => name.starts_with("claude-"),
+        "codex" => ["gpt-", "codex-", "o1-", "o3-", "o4-"].iter().any(|s| name.starts_with(*s)),
+        "antigravity" => name.starts_with("gemini-") && !name.contains("orchestrator"),
+        _ => false,
+    }
+}
+
+fn request(job: &Json) -> Option<Json> {
+    let sub = job.get("subscription");
+    let runtime = sub.get("runtime").text();
+    let kind = sub.get("kind").text();
+    if !sub.get("synthetic").flag() ||
+        sub.fields().iter().any(|(key, _)| !matches!(key.as_str(),
+            "synthetic" | "kind" | "runtime" | "billing" | "id" | "encoding")) ||
+        (sub.has("id") && !crate::engine::safe(sub.get("id").text())) ||
+        (sub.has("encoding") && (runtime != "antigravity" ||
+            !matches!(sub.get("encoding").text(), "legacy" | "unified"))) ||
+        (sub.has("billing") && sub.get("billing").text() != "subscription") ||
+        !matches!((runtime, kind), ("claude", "claude_login" | "claude_token") |
+            ("codex", "codex_login") | ("antigravity", "antigravity_login")) {
+        return None;
+    }
+    let model = job.get("model").text();
+    if !valid_model(runtime, model) { return None; }
+    let mut frame = Json::new();
+    for (key, limit) in [("source", 262_144), ("system", 65_536)] {
+        let text = job.get(key).text();
+        if text.trim().is_empty() || text.len() > limit || text.contains('\0') { return None; }
+        if key == "source" { Json::parse(text)?; }
+        frame.set(key, Json::string(text));
+    }
+    frame.set("runtime", Json::string(runtime));
+    frame.set("model", Json::string(model));
+    frame.set("tools", Json::List(Vec::new()));
+    if runtime != "claude" || matches!(model, "claude-sonnet-5-6" | "claude-haiku-5-5") {
+        frame.set("effort", Json::string("low"));
+    }
+    Some(frame)
+}
+
+// The isolated Claude fixture emits one bounded result. The two interactive
+// formats use the state machine in rpc.rt and never accept tool requests.
+fn result(line: &str) -> Option<String> {
+    if line.len() > 262_144 { return None; }
+    let answer = Json::parse(line)?;
+    if answer.get("type").text() != "result" || answer.get("subtype").text() != "success" ||
+        (answer.has("is_error") && !matches!(answer.get("is_error"), Json::Flag(false))) ||
+        !matches!(answer.get("api_error_status"), Json::Null) ||
+        answer.has("tool") || answer.has("permission") || answer.has("method") {
+        return None;
+    }
+    match answer.get("errors") {
+        Json::Null => {}
+        Json::List(items) if items.is_empty() => {}
+        _ => return None,
+    }
+    match answer.get("terminal_reason") {
+        Json::Null => {}
+        Json::Text(reason) if reason == "completed" || reason == "end_turn" => {}
+        _ => return None,
+    }
+    let body = answer.get("result").text();
+    if body.trim().is_empty() || body.len() > 4096 { return None; }
+    Some(body.to_string())
+}
+
+#[derive(Default)]
+pub struct Inbox {
+    polling: bool,
+    next_poll: u64,
+    wake: bool,
+    stage: &'static str,
+    started: u64,
+    count: u64,
+    claim: String,
+    frame: Option<Json>,
+    serial: u64,
+    directory: String,
+    deadline: u64,
+    child: String,
+    interactive: Option<rpc::Session>,
+    end_by: u64,
+    answer: Option<String>,
+    invalid: bool,
+}
+
+impl Inbox {
+    pub fn busy(&self) -> bool { !self.stage.is_empty() }
+    pub fn trigger(&mut self) { self.wake = true; }
+
+    fn discard(&mut self) {
+        if !self.directory.is_empty() && files::safe(&self.directory, false) {
+            let _ = fs::remove_dir_all(self.directory.as_str());
+        }
+        self.directory.clear();
+    }
+
+    fn prepare(&mut self) -> bool {
+        if !files::safe(".rattle-rewrites", true) { return false; }
+        for _ in 0..64 {
+            self.serial += 1;
+            let dir = format!(".rattle-rewrites/temp-{}", self.serial);
+            if fs::create_dir(dir.as_str()).is_err() { continue; }
+            self.directory = dir;
+            for name in ["work", "home", "config", "tmp"] {
+                if fs::create_dir(format!("{}/{}", self.directory, name)).is_err() {
+                    self.discard();
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64) {
+        let id = event.get("id").text();
+        if id == WORKER && event.get("op").text() == "answer" {
+            let body = event.get("body");
+            let code = event.get("status").number();
+            let ok = (200..300).contains(&code);
+            match event.get("tag").text() {
+                "inbox-poll" if self.polling => {
+                    self.polling = false;
+                    if ok && body.get("inbox_rewrites").flag() { self.wake = true; }
+                    if matches!(code, 404 | 405 | 422) { self.next_poll = now + 600_000; }
+                }
+                "inbox-claim" if self.stage == "claim" => {
+                    self.stage = "";
+                    let job = body.get("job");
+                    let key = job.get("id").text();
+                    if !ok || key.is_empty() || key.len() > 256 { return; }
+                    self.count += 1;
+                    self.claim = key.to_string();
+                    self.frame = request(job);
+                    self.answer = None;
+                    self.invalid = false;
+                    self.stage = "prepare";
+                }
+                "inbox-complete" if self.stage == "complete" => {
+                    self.stage = if ok { "next" } else { "" };
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.child.is_empty() || id != self.child { return; }
+        self.invalid |= now >= self.deadline;
+        match event.get("op").text() {
+            "in" => {
+                if self.invalid || self.answer.is_some() {
+                    self.invalid = true;
+                    return;
+                }
+                let line = event.get("line").text();
+                if let Some(session) = &mut self.interactive {
+                    match session.receive(line) {
+                        Ok(answer) => self.answer = answer,
+                        Err(()) => self.invalid = true,
+                    }
+                } else {
+                    self.answer = result(line);
+                    self.invalid = self.answer.is_none();
+                }
+            }
+            "exit" => {
+                if self.invalid || event.get("code").stringify() != "0" { self.answer = None; }
+                self.interactive = None;
+                self.child.clear();
+                self.discard();
+                self.stage = "report";
+            }
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self, config: &Json, now: u64, closed: bool, actions: &mut Vec<Json>) {
+        if !config.get("synthetic_inbox").flag() { return; }
+        if !config.get("synthetic_accounts").flag() && !closed && !self.polling && now >= self.next_poll {
+            self.polling = true;
+            self.next_poll = now.saturating_add(60_000);
+            let mut query = Json::new();
+            query.set("live", Json::List(Vec::new()));
+            actions.push(http(WORKER, "inbox-poll", "runner-claude-logins", "", query));
+        }
+        if self.stage == "next" && (self.count >= 24 || closed || now.saturating_sub(self.started) >= 80_000) {
+            self.stage = "";
+        }
+        if closed { self.wake = false; }
+        if !self.busy() && self.wake {
+            self.wake = false;
+            self.count = 0;
+            self.started = now;
+            self.stage = "next";
+        }
+        if self.stage == "next" {
+            self.stage = "claim";
+            actions.push(http(WORKER, "inbox-claim", "runner-inbox-rewrites/claim", "", Json::new()));
+        }
+        if self.stage == "prepare" {
+            self.stage = "report";
+            if let Some(frame) = self.frame.take() {
+                if !closed && self.prepare() {
+                    self.child = format!("svc-inbox-{}", self.serial);
+                    self.deadline = now.saturating_add(25_000);
+                    self.stage = "running";
+                    let cwd = format!("{}/work", self.directory);
+                    actions.push(spawn(&self.child, "rewrite", &cwd, Vec::new()));
+                    if frame.get("runtime").text() == "claude" {
+                        actions.push(send(&self.child, Some(frame)));
+                        actions.push(send(&self.child, None));
+                    } else {
+                        self.interactive = Some(rpc::Session::new(frame, &cwd, config));
+                    }
+                }
+            }
+        }
+        if self.stage == "running" && now < self.deadline {
+            if let Some(session) = &mut self.interactive {
+                for frame in std::mem::take(&mut session.pending) {
+                    if self.invalid && frame.has("method") && frame.get("method").text() != "session/cancel" {
+                        continue;
+                    }
+                    actions.push(send(&self.child, Some(frame)));
+                }
+                if self.answer.is_some() || self.invalid {
+                    actions.push(send(&self.child, None));
+                    self.stage = "ending";
+                    self.end_by = now.saturating_add(150).min(self.deadline);
+                }
+            }
+        }
+        if (self.stage == "running" && (self.invalid || now >= self.deadline)) ||
+            (self.stage == "ending" && now >= self.end_by) {
+            self.invalid = true;
+            self.stage = "stopping";
+            actions.push(signal(&self.child, "KILL"));
+        }
+        if self.stage == "report" {
+            let mut body = Json::new();
+            body.set("id", Json::string(&self.claim));
+            let value = match self.answer.take() { Some(text) => Json::Text(text), None => Json::Null };
+            body.set("result", value);
+            actions.push(http(WORKER, "inbox-complete", "runner-inbox-rewrites/complete", "", body));
+            self.stage = "complete";
+        }
+    }
+
+    pub fn shutdown(&mut self, actions: &mut Vec<Json>) {
+        if !self.child.is_empty() { actions.push(signal(&self.child, "KILL")); }
+        self.discard();
+    }
+}
+
+fn send(child: &str, frame: Option<Json>) -> Json {
+    let mut action = Json::op(if frame.is_some() { "out" } else { "close" });
+    action.set("id", Json::string(child));
+    if let Some(row) = frame { action.set("frame", row); }
+    action
+}

@@ -1,0 +1,463 @@
+// Optional transport used only by the synthetic runner. The sidecar host is
+// constructed by the same loopback-only client as the hub. No native update
+// process is ever started.
+use crate::hub::{Call, Hub, Reply};
+use crate::json::Json;
+use super::{Follower, number_or, refusal};
+use super::launch::{Launcher, Step};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn wall() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(t) => t.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+
+fn load(path: &str) -> Result<Option<Json>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 8192 => {
+            let text = fs::read_to_string(path).map_err(|_| ())?;
+            Ok(Some(Json::parse(&text).ok_or(())?))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn write(dir: &str, path: &str, body: &Json) -> bool {
+    let tmp = format!("{}.tmp", path);
+    let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(0x20000).open(tmp.as_str()) else { return false };
+    f.write_all(body.stringify().as_bytes()).is_ok() && f.sync_all().is_ok()
+        && fs::rename(tmp.as_str(), path).is_ok()
+        && File::open(dir).and_then(|d| d.sync_all()).is_ok()
+}
+
+fn receive(slot: &mut Option<Call>) -> Option<Reply> {
+    let answer = slot.as_mut()?.poll()?;
+    *slot = None;
+    Some(answer)
+}
+
+fn commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// Which package starts this runner. A cloud machine is clear only when both
+// its boot record and the line systemd runs name the current module.
+fn starter(direct: bool, cloud: bool, boot: &str, unit: &str) -> Option<&'static str> {
+    if direct { return Some("runner"); }
+    if !cloud { return Some("runner_support"); }
+    if unit.contains("-m runner.cloud_machine") { return Some("runner"); }
+    let clear = unit.lines().any(|line| line.trim_start().starts_with("ExecStart=") &&
+        line.contains("-m runner_support.cloud_machine"));
+    match boot.trim() {
+        "runner" => Some("runner"),
+        "runner_support" if clear => Some("runner_support"),
+        _ => None,
+    }
+}
+
+// Accept a complete comparison only. An unknown position is not reported.
+fn standing(row: &Json) -> Option<Json> {
+    let head = row.get("head").text();
+    let running = if row.has("running") { row.get("running").text() } else { head };
+    // The heartbeat commit allows 64 hex digits, but Checkout requires 40.
+    if head.len() != 40 || running.len() != 40 || !commit(head) || !commit(running) { return None; }
+    let (Json::Num(a), Json::Num(b)) = (row.get("ahead"), row.get("behind")) else { return None };
+    let ahead = a.parse::<u64>().ok()?;
+    let behind = b.parse::<u64>().ok()?;
+    if ahead > 100000 || behind > 100000 { return None; }
+    let mut found = Json::new();
+    found.set("head", Json::string(head));
+    found.set("running", Json::string(running));
+    found.set("ahead", Json::uint(ahead));
+    found.set("behind", Json::uint(behind));
+    let checked = crate::providers::utc_date(&Json::uint(wall() / 1000));
+    found.set("checked_at", Json::Text(checked.text().replace("+00:00", "Z")));
+    let note = row.get("note").text();
+    if behind > 0 && !note.is_empty() {
+        found.set("blocked", Json::Text(note.chars().take(300).collect()));
+    }
+    Some(found)
+}
+
+pub struct Remote {
+    enabled: bool,
+    sidecar: Option<Hub>,
+    directory: String,
+    loaded: bool,
+    initial: bool,
+    publish: bool,
+    every: u64,
+    next: u64,
+    desired: Option<Call>,
+    status: Option<Call>,
+    launch: Option<Call>,
+    launcher: Option<Launcher>,
+    version: String,
+    status_epoch: u64,
+    saved_retry: u64,
+    answered: bool,
+    main: Option<Call>,
+    main_every: u64,
+    main_next: u64,
+    checkout: Option<Json>,
+    direct: bool,
+    commit: String,
+    report_entry: bool,
+    report_commit: bool,
+    features: Json,
+}
+
+impl Remote {
+    pub fn new(config: &Json) -> Self {
+        let runner = config.get("runner_id").text();
+        let enabled = config.get("synthetic_updates").flag() && !runner.is_empty() &&
+            runner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let directory = format!("state-{}", runner);
+        Self {
+            enabled, launcher: Launcher::new(config, &directory), sidecar: Hub::new(config.get("updater_url").text()).ok(),
+            directory, loaded: false, initial: true,
+            publish: false, every: number_or(config, "update_poll_ms", 10_000).max(100),
+            next: 0, desired: None, status: None, launch: None, version: String::new(),
+            status_epoch: 0, saved_retry: 0, answered: false, main: None,
+            main_every: number_or(config, "checkout_poll_ms", 600_000).max(100),
+            main_next: 0, checkout: None, direct: config.get("runner_entry").text() == "runner",
+            commit: config.get("commit").text().to_string(), report_entry: false, report_commit: false,
+            features: Json::Null,
+        }
+    }
+
+    pub fn waiting(&self) -> bool { self.enabled && self.initial }
+
+    pub fn features(&self) -> Option<&Json> {
+        if self.enabled { Some(&self.features) } else { None }
+    }
+
+    fn load_hold(&self, f: &mut Follower) {
+        if !f.docker { return; }
+        let path = format!("{}/docker-update-hold.json", self.directory);
+        let found = load(&path);
+        f.damaged = found.is_err();
+        f.saved = match found {
+            Ok(Some(v)) => Some(v.get("to").text().to_string()),
+            Err(_) => Some(String::new()),
+            Ok(None) => None,
+        };
+    }
+
+    fn initialize(&mut self, f: &mut Follower, now: u64) {
+        self.loaded = true;
+        f.external = true;
+        f.unavailable |= self.sidecar.is_none();
+        if f.docker {
+            self.load_hold(f);
+            if f.saved.is_some() { f.state = "updating"; }
+        } else {
+            let path = format!("{}/update-status.json", self.directory);
+            if let Ok(Some(record)) = load(&path) {
+                f.retry.target = record.get("target").text().to_string();
+                f.retry.count = record.get("deferrals").number().min(5);
+                f.retry.repeats = record.get("cause_count").number().min(3);
+                f.retry.cause = record.get("cause").text().to_string();
+                f.retry.blocked = record.get("blocked").flag();
+                f.retry.note = record.get("error").text().to_string();
+                let left = record.get("not_before_ms").number().saturating_sub(wall());
+                f.retry.until = now.saturating_add(left);
+                f.retry.since = now;
+                self.saved_retry = f.retry.until;
+            }
+        }
+    }
+
+    fn store_retry(&mut self, f: &Follower, now: u64) {
+        if f.docker || f.retry.until == self.saved_retry { return; }
+        let mut record = Json::new();
+        record.set("target", Json::string(&f.retry.target));
+        record.set("deferrals", Json::uint(f.retry.count));
+        record.set("cause_count", Json::uint(f.retry.repeats));
+        record.set("cause", Json::string(&f.retry.cause));
+        record.set("blocked", Json::Flag(f.retry.blocked));
+        record.set("error", Json::string(&f.retry.note));
+        let due = wall().saturating_add(f.retry.until.saturating_sub(now));
+        record.set("not_before_ms", Json::uint(due));
+        if write(&self.directory, &format!("{}/update-status.json", self.directory), &record) {
+            self.saved_retry = f.retry.until;
+        }
+    }
+
+    fn store_hold(&self, f: &mut Follower, before: &Option<String>) {
+        if !f.docker { return; }
+        let path = format!("{}/docker-update-hold.json", self.directory);
+        if let Some(held) = &f.hold {
+            if f.saved == *before && before.as_ref() == Some(held) { return; }
+            let mut body = Json::new();
+            body.set("to", Json::string(held));
+            if !write(&self.directory, &path, &body) {
+                f.saved = before.clone();
+                f.endpoint.unsaved = true;
+            }
+        } else if f.saved.is_none() && before.is_some() {
+            if let Err(e) = fs::remove_file(path.as_str()) {
+                if e.kind() != ErrorKind::NotFound {
+                    f.saved = before.clone();
+                    f.state = "updating";
+                    f.error = "holding work: the update settled, but its saved hold could not be removed".to_string();
+                    f.pending.clear();
+                }
+            }
+        }
+    }
+
+    fn status_answer(&mut self, f: &mut Follower, reply: Reply, now: u64) {
+        let stale = self.status_epoch != f.epoch || self.launch.is_some() || f.queued.is_some();
+        self.load_hold(f);
+        let before = f.saved.clone();
+        if reply.ok() {
+            f.endpoint.answer(&reply.body);
+        } else {
+            let mut unavailable = Json::new();
+            unavailable.set("state", Json::string("unreachable"));
+            unavailable.set("error", Json::Text(refusal(reply.status)));
+            f.endpoint.answer(&unavailable);
+        }
+        if !stale || f.endpoint.alive {
+            if f.begin(now) {
+                if let Some(poll) = &mut f.deciding { poll.epoch = self.status_epoch; }
+                f.commit(now);
+            }
+            self.store_hold(f, &before);
+        }
+        self.initial = false;
+    }
+
+    fn post(&mut self, command: Option<Json>) {
+        let Some(api) = &self.sidecar else { return };
+        let mut body = Json::new();
+        body.set("version", Json::string(&self.version));
+        if let Some(command) = command { body.set("launch", command); }
+        self.launch = Some(api.sidecar("/update", &body.stringify()));
+    }
+
+    // The epoch moves only when the whole start settles. Until then the next
+    // request is in flight, so no poll can adopt another release or status.
+    fn step(&mut self, f: &mut Follower, step: Step, now: u64) {
+        let why = match step {
+            Step::Send(command) => return self.post(Some(command)),
+            Step::Started => {
+                f.epoch += 1;
+                f.endpoint.launches += 1;
+                self.started(f);
+                self.next = now.saturating_add(self.every);
+                return;
+            }
+            Step::Refused(why) => why,
+        };
+        f.epoch += 1;
+        // The reason itself is the cause, so a different failure starts a
+        // new count of repeats.
+        let cause: String = why.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(250).collect();
+        self.refused(f, &cause, &why, now);
+        if let Some(launcher) = &self.launcher { launcher.log(&f.error); }
+        self.next = now.saturating_add(self.every);
+    }
+
+    fn started(&self, f: &mut Follower) {
+        f.state = "updating";
+        f.error.clear();
+        f.endpoint.alive = true;
+    }
+
+    fn refused(&self, f: &mut Follower, cause: &str, why: &str, now: u64) {
+        f.retry.defer(&self.version, now, cause, why);
+        f.error = f.retry.note.clone();
+        f.state = if f.retry.blocked { "blocked" } else { "deferred" };
+    }
+
+    fn result(&mut self, f: &mut Follower, reply: Reply, now: u64) {
+        f.epoch += 1;
+        if reply.ok() || (f.docker && reply.status == 409) {
+            if reply.status != 409 { f.endpoint.launches += 1; }
+            self.started(f);
+        } else if f.docker {
+            f.state = "failed";
+            f.error = format!("could not start the update: {}", refusal(reply.status));
+            f.endpoint.alive = false;
+        } else {
+            self.refused(f, "launcher", &refusal(reply.status), now);
+        }
+        self.next = now.saturating_add(self.every);
+    }
+
+    // True once a check of main has ended, so its caller can report it.
+    pub fn poll(&mut self, f: &mut Follower, hub: &Hub, now: u64) -> bool {
+        if !self.enabled { return false; }
+        let mut looked = false;
+        if !self.loaded { self.initialize(f, now); }
+        if let Some(reply) = receive(&mut self.launch) {
+            let step = self.launcher.as_mut().map(|launcher| launcher.advance(&reply));
+            match step {
+                Some(step) => self.step(f, step, now),
+                None => self.result(f, reply, now),
+            }
+        }
+        if let Some(reply) = receive(&mut self.status) { self.status_answer(f, reply, now); }
+        if let Some(reply) = receive(&mut self.main) {
+            self.checkout = if reply.ok() { standing(reply.body.get("checkout")) } else { None };
+            looked = true;
+        }
+        if let Some(reply) = receive(&mut self.desired) {
+            // A successful answer replaces the entire feature set, even if
+            // a pending launch prevents adoption of this particular release.
+            // Transport errors retain the last successful negotiation.
+            if reply.ok() { self.features = reply.body.get("features").clone(); }
+            if self.launch.is_some() || f.queued.is_some() {
+                // The next complete poll observes the accepted launch.
+            } else if reply.ok() || reply.status == 404 || reply.status == 405 {
+                self.publish = reply.ok();
+                self.answered = true;
+                let response = if reply.ok() { reply.body } else { Json::Null };
+                f.desired = response.get("version").text().to_string();
+                let features = response.get("features");
+                f.modern = features.get("runner_drain").flag();
+                f.planned = features.get("planned_drain").flag();
+                self.report_entry = features.get("runner_entry").flag();
+                self.report_commit = features.get("runner_commit").flag();
+                // Without a release a checkout follows main. That slower
+                // check below never holds the first claim or a heartbeat.
+                let following = f.docker || !f.desired.is_empty();
+                match &self.sidecar {
+                    Some(api) if following => {
+                        self.status_epoch = f.epoch;
+                        self.status = Some(api.sidecar("/status", ""));
+                    }
+                    _ => {
+                        self.load_hold(f);
+                        if f.begin(now) { f.commit(now); }
+                        self.initial = false;
+                    }
+                }
+            } else {
+                // A hub outage retains the previous decision, including a
+                // saved hold loaded on this process's first poll.
+                self.initial = false;
+            }
+        }
+        if let Some(target) = f.queued.take() {
+            if self.sidecar.is_some() {
+                let step = self.launcher.as_mut().map(|launcher| launcher.begin(&target));
+                self.version = target;
+                match step {
+                    Some(step) => self.step(f, step, now),
+                    None => self.post(None),
+                }
+            }
+        }
+        if self.launch.is_none() && self.status.is_none() && self.desired.is_none() && now >= self.next {
+            let path = if f.docker { "runners/desired?kind=docker" } else { "runners/desired?kind=linux" };
+            self.desired = Some(hub.send(path, "", ""));
+            self.next = now.saturating_add(self.every);
+        }
+        if self.answered && !f.docker && f.desired.is_empty() && self.main.is_none() &&
+            self.launch.is_none() && now >= self.main_next {
+            if let Some(api) = &self.sidecar {
+                self.main = Some(api.sidecar("/status", ""));
+                self.main_next = now.saturating_add(self.main_every);
+            }
+        }
+        f.checking = self.main.is_some();
+        self.store_retry(f, now);
+        looked
+    }
+
+    fn mark(&self, name: &str) -> String {
+        let path = format!("{}/entry-marks/{name}", self.directory);
+        crate::bot_files::regular::text(&path, 8192).unwrap_or_default()
+    }
+
+    // Generated marks stand in for the machine's own files, which are never
+    // read. Each report looks again. An unreadable marker counts as present.
+    fn entry(&self) -> Option<&'static str> {
+        let marks = format!("{}/entry-marks", self.directory);
+        if let Ok(meta) = fs::symlink_metadata(&marks) {
+            if !meta.is_dir() { return None; }
+        }
+        let marker = format!("{}/entry-marks/cloud-machine.json", self.directory);
+        let cloud = match fs::symlink_metadata(marker.as_str()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            _ => true,
+        };
+        starter(self.direct, cloud, &self.mark("boot-entry"), &self.mark("tico-cloud-machine.service"))
+    }
+
+    pub fn report(&self, f: &Follower, body: &mut Json) {
+        if !self.enabled { return; }
+        if f.desired.is_empty() {
+            if let Some(found) = &self.checkout { body.set("checkout", found.clone()); }
+        }
+        if !self.publish { return; }
+        let mut update = Json::new();
+        let state = if f.state == "deferred" { "idle" } else { f.state };
+        let target = if f.running() && !self.version.is_empty() { &self.version } else { &f.desired };
+        update.set("target", Json::Text(target.chars().take(100).collect()));
+        update.set("state", Json::string(state));
+        update.set("error", Json::Text(f.reason()));
+        body.set("kind", Json::string(if f.docker { "docker" } else { "linux" }));
+        let release = if f.release.is_empty() { "dev" } else { &f.release };
+        body.set("release", Json::Text(release.chars().take(100).collect()));
+        if self.report_commit && commit(&self.commit) { body.set("commit", Json::string(&self.commit)); }
+        if self.report_entry {
+            if let Some(entry) = self.entry() { body.set("entry", Json::string(entry)); }
+        }
+        body.set("update", update);
+    }
+}
+
+#[test]
+fn starting_package_needs_agreeing_evidence() {
+    let new = "[Service]\nExecStart=/fixture/python -m runner_support.cloud_machine boot\n";
+    let old = "[Service]\nExecStart=/fixture/python -m runner.cloud_machine boot\n";
+    let comment = "[Service]\n# was: python -m runner_support.cloud_machine boot\nExecStart=/bin/true\n";
+    let clear = Some("runner_support");
+    let legacy = Some("runner");
+    for (direct, cloud, boot, unit, expected) in [
+        (false, false, "", "", clear), (true, false, "", "", legacy), (true, true, "runner_support", new, legacy),
+        (false, true, "", "", None), (false, true, "runner\n", "", legacy),
+        (false, true, "runner_support\n", "", None), (false, true, "runner_support", comment, None),
+        (false, true, "runner_support\n", new, clear), (false, true, "", new, None),
+        (false, true, "runner_supp", new, None), (false, true, "runner_support", old, legacy),
+    ] {
+        assert_eq!(starter(direct, cloud, boot, unit), expected);
+    }
+}
+
+#[test]
+fn checkout_position_is_complete_or_absent() {
+    let head = "a".repeat(40);
+    let mut row = Json::new();
+    row.set("head", Json::string(&head));
+    row.set("ahead", Json::uint(0));
+    assert!(standing(&row).is_none() && standing(&Json::Null).is_none());
+    row.set("behind", Json::uint(0));
+    row.set("note", Json::string("changed files"));
+    let found = standing(&row).unwrap();
+    assert!(found.get("running").text() == head && !found.has("blocked"));
+    assert!(found.get("checked_at").text().ends_with('Z'));
+    row.set("behind", Json::uint(2));
+    assert_eq!(standing(&row).unwrap().get("blocked").text(), "changed files");
+    for n in ["-1", "1.25", "100001"] {
+        row.set("behind", Json::Num(n.to_string()));
+        assert!(standing(&row).is_none());
+    }
+    row.set("behind", Json::uint(100000));
+    assert!(standing(&row).is_some());
+    row.set("head", Json::Text("a".repeat(64)));
+    assert!(standing(&row).is_none());
+    row.set("head", Json::string("main"));
+    assert!(standing(&row).is_none());
+}

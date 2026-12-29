@@ -1,0 +1,192 @@
+//! Choose a checkout holder for one poll. The scheduler continues lease,
+//! shutdown and upload handling for every waiter on the ordinary path.
+use super::{Hub, Json, Pending, Worker, admission, schedule};
+use std::os::unix::fs::MetadataExt;
+mod waiting;
+
+#[derive(Default)]
+pub(super) struct Checkout {
+    private: Option<crate::worktrees::Receipt>,
+    stamp: String,
+    revision: String,
+    unversioned: bool,
+    waited: bool,
+    reservation: Option<waiting::Reservation>,
+}
+
+const CHANGED: &str = "The selected checkout changed before startup";
+
+pub(super) fn annotate(config: &Json, attempt: &mut Json, cwd: &str) {
+    crate::worktrees::attach_rules(config, attempt);
+    if crate::integrations::machine::detected(config) {
+        let mut machine = Json::new();
+        machine.set("systemd", Json::Flag(config.get("synthetic_machine").get("systemd").flag()));
+        attempt.set("_cloud_machine", machine);
+    }
+    if !config.get("synthetic_session_checkouts").flag() || attempt.get("personal").flag() { return; }
+    let lane = crate::worktrees::lane(attempt);
+    let Some(task) = lane.strip_prefix("task:") else { return };
+    let bot = attempt.get("bot").text().trim_start_matches("bot:");
+    let memory = attempt.get("config").get("memory_pass").flag();
+    if !memory && cwd != format!("projects/sessions/bot-{bot}/{task}") { return; }
+    let mut session = Json::new();
+    session.set("path", Json::string(cwd));
+    session.set("branch", Json::Text(format!("rattle-session/{bot}/{task}")));
+    session.set("local", Json::Flag(true));
+    session.set("notes", Json::Flag(crate::worktrees::notes::selected(config, attempt)));
+    attempt.set("_session", session);
+}
+
+fn observe(cwd: &str) -> Result<String, String> {
+    if !crate::services::files::safe(cwd, false) { return Err(CHANGED.to_string()); }
+    let folder = std::fs::symlink_metadata(cwd).map_err(|_| CHANGED.to_string())?;
+    let git = std::fs::symlink_metadata(format!("{cwd}/.git")).map_err(|_| CHANGED.to_string())?;
+    if !folder.is_dir() || !(git.is_dir() || (git.is_file() && git.nlink() == 1)) {
+        return Err(CHANGED.to_string());
+    }
+    let stamp = crate::repositories::turn_stamp(cwd).map_err(|_| CHANGED.to_string())?;
+    Ok(format!("{}:{}:{}:{}:{stamp}", folder.dev(), folder.ino(), git.dev(), git.ino()))
+}
+
+impl Checkout {
+    pub(super) fn pending(&self) -> bool { self.reservation.is_some() }
+
+    pub(super) fn reserve(&mut self, config: &Json, attempt: &Json) -> Option<String> {
+        let request = waiting::reserve(config, attempt)?;
+        let path = request.target.clone();
+        self.reservation = Some(request);
+        Some(path)
+    }
+
+    pub(super) fn capture(config: &Json, attempt: &Json, cwd: &str) -> Result<Checkout, String> {
+        let root = config.get("projects_dir").text();
+        let projects = if root.is_empty() { "projects" } else { root };
+        if cwd.starts_with(".rattle-personal/") {
+            let receipt = crate::worktrees::Receipt::capture(config, attempt, cwd)?;
+            return Ok(Checkout { private: Some(receipt), ..Checkout::default() });
+        }
+        if cwd == projects {
+            return Ok(Checkout::default());
+        }
+        if cwd.starts_with("projects/bot-") && config.has("synthetic_task_fallbacks") &&
+            std::fs::symlink_metadata(format!("{cwd}/.git")).is_err() {
+            let stamp = crate::worktrees::plain_stamp(cwd)?;
+            return Ok(Checkout { stamp, unversioned: true, ..Checkout::default() });
+        }
+        let _gate = crate::repositories::guard(cwd)?;
+        let stamp = observe(cwd)?;
+        let revision = crate::worktrees::checkout_head(cwd, "HEAD")?;
+        Ok(Checkout { stamp, revision, ..Checkout::default() })
+    }
+
+    pub(super) fn key(&self, cwd: &str) -> Json {
+        if self.stamp.is_empty() { return Json::string(cwd); }
+        Json::List(vec![Json::string(cwd), Json::string(&self.stamp)])
+    }
+
+    pub(super) fn verify(&mut self, cwd: &str) -> Result<(), String> {
+        if self.pending() { return Err(CHANGED.to_string()); }
+        if let Some(receipt) = &self.private { return receipt.verify(cwd); }
+        if self.stamp.is_empty() { return Ok(()); }
+        if self.unversioned {
+            if self.stamp != crate::worktrees::plain_stamp(cwd)? { return Err(CHANGED.to_string()); }
+            self.waited = false;
+            return Ok(());
+        }
+        if self.stamp != observe(cwd)? { return Err(CHANGED.to_string()); }
+        if self.waited {
+            let _gate = crate::repositories::guard(cwd)?;
+            // HEAD can stay symbolic while the same branch moves to a
+            // different commit during the preceding holder's turn.
+            if self.stamp != observe(cwd)? ||
+                self.revision != crate::worktrees::checkout_head(cwd, "HEAD")? {
+                return Err(CHANGED.to_string());
+            }
+            self.waited = false;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_copy(&self) -> bool { self.private.is_some() }
+
+    pub(super) fn owns_copy(&self, cwd: &str) -> bool {
+        self.private.as_ref().is_some_and(|receipt| receipt.verify(cwd).is_ok())
+    }
+}
+
+pub(super) fn progress(w: &mut Worker, config: &Json, hub: &Hub, queue: &mut Vec<Pending>,
+    now: u64, blocked: bool) -> Result<(), String> {
+    if blocked || queue.iter().any(|req| req.aid == w.aid &&
+        matches!(req.purpose, "waiting" | "waiting_legacy")) {
+        wait(w, hub, queue, now);
+        return Ok(());
+    }
+    let Some(reservation) = w.checkout.reservation.as_ref() else { return Ok(()) };
+    match reservation.poll(config, &w.attempt) {
+        Ok(None) => wait(w, hub, queue, now),
+        Ok(Some(mut checkout)) => {
+            checkout.waited = true;
+            w.checkout = checkout;
+            annotate(config, &mut w.attempt, &w.cwd);
+        }
+        Err(reason) if reason == "TimeoutExpired" => waiting::timeout(w, now)?,
+        Err(reason) => w.fail(&reason),
+    }
+    Ok(())
+}
+
+fn already_holds(w: &Worker) -> bool {
+    w.started || !w.exited || w.admission.local || w.admission.unconfirmed() ||
+        w.prepared_handle.is_some() || w.host.allocated()
+}
+
+fn overlaps(first: &str, next: &str) -> bool {
+    first == next || first.strip_prefix(next).is_some_and(|rest| rest.starts_with('/')) ||
+        next.strip_prefix(first).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn blocked(workers: &[Worker], config: &Json) -> Vec<bool> {
+    if workers.len() < 2 || workers.iter().all(already_holds) { return Vec::new(); }
+    let projects = config.get("projects_dir").text();
+    let projects = if projects.is_empty() { "projects" } else { projects };
+    let scoped = |w: &Worker| !w.cwd.is_empty() && w.cwd != projects && !(w.sealed && w.exited);
+    let mut held = Vec::new();
+    for (index, w) in workers.iter().enumerate() {
+        if (!scoped(w) && w.keeper_thread.is_empty()) || already_holds(w) { held.push(false); continue; }
+        let person = admission::person(w.attempt.get("message"));
+        let waiting = workers.iter().enumerate().any(|(position, other)| {
+            if position == index || (other.sealed && other.exited) { return false; }
+            let same_session = !w.keeper_thread.is_empty() && w.keeper_thread == other.keeper_thread;
+            let refreshing = config.get("synthetic_standing").flag() && w.checkout.pending() &&
+                w.bot == other.bot;
+            let common_root = scoped(w) && scoped(other) &&
+                (refreshing || (w.bot == other.bot && w.lane == other.lane) || overlaps(&w.cwd, &other.cwd));
+            if !same_session && !common_root { return false; }
+            if already_holds(other) { return true; }
+            if other.interrupted || other.completion.has("outcome") { return false; }
+            let their_priority = admission::person(other.attempt.get("message"));
+            if person == their_priority { position < index } else { their_priority }
+        });
+        held.push(waiting);
+    }
+    held
+}
+
+pub(super) fn wait(w: &mut Worker, hub: &Hub, queue: &mut Vec<Pending>, now: u64) {
+    w.checkout.waited = true;
+    if !w.attempt.has("start_reservation_seconds") || w.admission.grant.is_none() ||
+        now.saturating_sub(w.claimed) < 1500 ||
+        queue.iter().any(|r| r.aid == w.aid && matches!(r.purpose,
+            "started" | "place" | "waiting" | "waiting_legacy")) { return; }
+    w.admission.release();
+    let call = hub.send(&format!("attempts/{}/start-place", w.aid), "",
+        r#"{"waiting":"pre-start requirements"}"#);
+    schedule(queue, "waiting", &w.aid, call, now);
+}
+
+#[test]
+fn compare_checkout_components() {
+    assert!(overlaps("projects/repo", "projects/repo"));
+    assert!(overlaps("projects/repo", "projects/repo/nested"));
+    assert!(!overlaps("projects/repo", "projects/repo-2"));
+}

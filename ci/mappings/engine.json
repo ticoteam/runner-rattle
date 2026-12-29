@@ -1,0 +1,224 @@
+{
+  "src/main.rs:697": ["tests/build_id.py","checkout ID from Git paths and sha256sum, with disposable Rattle, proof and external helper changes"],
+  "src/model_exit/tests.rs:487": ["tests/services/exit_turn.py","synthetic HTTP 429 metadata allowlist and reconstructed response framing"],
+  "src/model_exit/tests.rs:519": ["tests/services/exit_turn.py","partial, ordered ping and pong before synthetic open acknowledgment, no WebSocket transport"],
+  "src/runner.rs:2363": ["tests/accounts/live_profiles.py","managed Claude profile added, removed and restored between heartbeats"],
+  "src/execute/tests.rs:6659": ["tests/worktrees/run.py","call_memory.exercise publishes one main-lane notes commit to a sealed local receiver"],
+  "src/lanes.rs:574": ["tests/lane_matrix.py","Current and kept request enums with public gates and one rejection per synthetic offer"],
+  "src/lanes.rs:596": ["tests/lane_matrix.py","Five managed task and parent lanes with legacy busy bot fallback"],
+  "src/device_id.rs:78": ["tests/accounts/device.py","Salted fixture UUID and re-registration"],
+  "src/device_id.rs:96": ["tests/accounts/device.py","Missing, placeholder and Docker samples"],
+  "src/device_id.rs:108": ["tests/accounts/device.py","Generated ioreg text with a separate serial property"],
+  "src/execute/tests.rs:6082": ["tests/worktrees/chat.py","Per-room Pi sessions inside private copy, lane retained through receipt"],
+  "src/execute/tests.rs:6154": ["tests/worktrees/chat.py","Detached head and unreachable object isolation via full clone without a mirror"],
+  "src/execute/tests.rs:6318": ["tests/worktrees/chat.py","First fetch, recent reuse, background staging and generation invalidation"],
+  "src/main.rs:770": ["tests/cutoff.py","First INT or ordinary TERM and both second signals after a draining TERM"],
+  "src/lock.rs:104": ["src/engine.rt","Explicit unlock with retained open file, no actual fork"],
+  "src/lock.rs:121": ["tests/accounts/size.py","Python and managed runner flock exclusion in both directions"],
+  "src/turn_limits.rs:897": ["tests/turn_limits.py", "generated manager requests bind limits to the runner unit, no systemd"],
+  "src/turn_limits.rs:945": ["src/isolation/scope.rt", "wrapper_arguments_precede_the_harness checks projection, no OS scope wrapper"],
+  "src/turn_limits.rs:986": ["src/isolation/scope.rt", "parent_slice_needs_every_limit checks containment, job launch enforcement pending"],
+  "src/execute/tests.rs:7299": ["tests/worktrees/checkout_locks.py", "initial publication permit held past a simulated reservation, local sealed bare receiver only"],
+  "src/execute/tests.rs:7309": ["tests/worktrees/checkout_locks.py", "real main Git gate blocks standing refresh, start reservation returned, renewal at synthetic server second 181 and verified instruction commit before launch"],
+  "src/execute/tests.rs:7877": ["tests/services/exit_turn.py", "offline in-turn synthetic Claude messages request after tool, successful auxiliary call and durable yield without stopping the goal. No external tunnel"],
+  "src/model_exit/tests.rs:373": ["src/services/model_exits.rt", "exact_claude_beta_query exercises fixed Claude targets through the synthetic HTTP decoder"],
+  "src/model_exit/tests.rs:416": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener rejects a mixed-case content encoding"],
+  "src/model_exit/tests.rs:534": ["src/hub/fixture.rt", "one_synthetic_request_on_the_bound_listener checks bound loopback host, path, method, label and request framing"],
+  "src/instructions.rs:334": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes replaces an old section and preserves surrounding content"],
+  "src/instructions.rs:362": ["src/bot_files/standing.rt", "template_spans_preserve_unrelated_lines tests wrapped steps, CRLF numbering, notes and archived addresses"],
+  "src/instructions.rs:430": ["src/bot_files/standing.rt", "standing_section_is_stable_across_repeated_refreshes checks both memory variants and selected standing lines"],
+  "src/instructions.rs:452": ["src/bot_files/standing.rt", "both generated variants retain comment questions and versioned approval syntax"],
+  "src/instructions.rs:463": ["src/bot_files/standing.rt", "both variants retain the actor marker for a comment on a task"],
+  "src/instructions.rs:485": ["src/bot_files/standing.rt", "both variants replace an old word limit and retain the original heading and tail"],
+  "src/warm.rs:186": ["src/turn/environment.rt", "dropped_fixture_labels_are_revoked_without_recreating_a_removed_home returns revoke error for directory collision. Worker::revoke_material kills without grace"],
+  "src/warm.rs:195": ["src/turn/environment.rt", "drop blanks the ordinary label"],
+  "src/warm.rs:208": ["src/turn/environment.rt", "drop unlinks an unblankable label, using pending file collision instead of privileged ownership"],
+  "src/warm.rs:232": ["src/turn/environment.rt", "drop leaves a removed synthetic folder absent"],
+  "src/execute/tests.rs:451": ["tests/atomic_place.py", "two live leases share one slot under the pin's five place answers, four denials including explicit stop. Shared login wait is exercised separately in tests/cold.py"],
+  "src/runner.rs:2666": ["tests/claim_fairness.py", "capacity heartbeat and one completion progress during a held claim, then the old empty response allows an immediate reask with the freed lane"],
+  "src/execute/tests.rs:1994": ["tests/cold.py", "occupied synthetic reaper status file fails before launch, emits a process error and lets a second cold turn proceed"],
+  "src/runner.rs:2703": ["src/events.rt", "independent_poll_channels covers single consumption, unrelated wake, offline interval and stream backstop"],
+  "src/runner.rs:2871": ["tests/services/inbox.py", "busy generated rewrite across idle timer, signal and supervised restart, result posted before exit and second job unclaimed"],
+  "src/execute/tests.rs:1382": ["tests/lifecycle/grace.py", "regrant waits until placement ended and an unreserved answer triggers shutdown. No start and one planned hand-back"],
+  "src/runner.rs:2657": ["src/events.rt", "accepted_preparation_wakes_one_claim distinguishes ready and string tickets. Managed report in tests/repositories/burst.py"],
+  "src/execute/tests.rs:1342": ["tests/worktrees/lanes.py", "cancel gets Stop during checkout wait, no provider start and other claimants can acquire the same checkout"],
+  "src/execute/tests.rs:1249": ["tests/reserved.py", "event-driven owner limit 1 to 3 against machine offer 2 with active claims and held children"],
+  "src/runner.rs:2406": ["tests/handback.py", "503 replay during shutdown with original key and bytes, 422 on planned_drain, one synced interrupted hand-back"],
+  "src/runner.rs:2456": ["tests/reserved.py", "managed routine saturation and human start under a fixed hard limit"],
+  "src/turn_limits.rs:800": ["src/isolation/scope.rt", "machine thresholds in a synthetic fixture, including a zero CPU count"],
+  "src/turn_limits.rs:812": ["src/isolation/scope.rt", "synthetic percentage and size overrides, quota opt-out and invalid values"],
+  "src/turn_limits.rs:862": ["tests/turn_limits.py", "derive the synthetic unit from a filtered claim and the launched PID"],
+  "src/turn_limits.rs:875": ["tests/turn_limits.py", "reuse original process unit with competing sibling receipt"],
+  "src/turn_limits.rs:1073": ["tests/turn_limits.py", "generated memory.events counters and conditional error attribution only"],
+  "src/turn_limits.rs:1093": ["src/isolation/scope.rt", "absent synthetic configuration is inactive, no cloud detection"],
+  "src/runner.rs:2316": ["src/engine/heartbeat.rt", "volatile fields, sorted nested keys, arrays, explicit and instruction changes and sixty-second limit"],
+  "src/execute/tests.rs:5654": ["tests/drain_cap.py", "five simultaneous held reads and deadline, two yielded with saved Claude sessions. Native goal checks in tests/state/stops.py"],
+  "src/runner.rs:2279": ["tests/lifecycle/cases.py", "old restart remains open at 1199999 ms and blocks at 1200000 ms, modern blocks immediately"],
+  "src/runner.rs:2297": ["tests/restart_request.py", "UTC since in a new heartbeat, exact field rollback and fresh supervised process state"],
+  "src/execute/tests.rs:7460": ["tests/drain_cap.py", "held primary switches to Claude and acts before a simulated updater caps its open inputs call"],
+  "src/execute/tests.rs:7475": ["tests/drain_cap.py", "stateless chat stops without a continuation and reports held for review"],
+  "src/execute/tests.rs:7482": ["tests/drain_cap.py", "fresh run alongside a saved session leaves the old thread intact, unlike a first release"],
+  "src/execute/tests.rs:7608": ["tests/silent_update.py", "silent QA across simulated replacement or update failure with a lost reply and 49 queued peers, accelerated limits"],
+  "src/execute/tests.rs:409": ["src/turn/sessions.rt", "task_scoped_stateless_turns_are_reusable covers both bot and task modes"],
+  "src/execute/tests.rs:1020": ["tests/turn_users.py", "empty synthetic pool records a nonretryable error before starting a provider"],
+  "src/execute/tests.rs:1045": ["tests/turn_users.py", "one busy label, two waits returning the grant, renew and retry without completion"],
+  "src/execute/tests.rs:1078": ["tests/turn_users.py", "idle Pi evicted while a matching session reuses its child, synthetic labels only"],
+  "src/execute/tests.rs:955": ["tests/grants.py", "held fallback waits after start_wait and an unreserved response before the second start"],
+  "src/execute/tests.rs:5899": ["tests/grants.py", "drain while waiting for an initial or renewed place, one planned handback and durable ack"],
+  "src/execute/tests.rs:1867": ["tests/lazy.py", "absent Claude before allocation, Pi on same acknowledged start and no replay on actual exit"],
+  "src/execute/tests.rs:3055": ["src/turn.rt", "tool_witnesses_are_independent and tests/turn/check.py for uncertain starts"],
+  "src/execute/tests.rs:3066": ["tests/harness_pair.py", "company Codex candidate before a tool runs and refusal after a tool"],
+  "src/execute/tests.rs:3103": ["tests/harness_pair.py", "legacy Gemini and mismatched Pi report interrupted with no CLI or start"],
+  "src/execute/tests.rs:7005": ["tests/reserved.py", "six simultaneous claims compete for three places, with two routine turns and a direct then carried human message"],
+  "src/execute/tests.rs:740": ["tests/pressure.py", "acknowledged Pi yields to Claude only after memory recovers with renewals and no duplicate start or additional grant"],
+  "src/execute/tests.rs:845": ["tests/pressure.py", "legacy claim under pressure stopped by renewal without asking for a grant or launching Pi"],
+  "src/execute/tests.rs:1857": ["tests/pressure.py", "allocated Codex receives acknowledgement and starts despite a subsequent high Linux sample"],
+  "src/execute/tests.rs:1862": ["tests/pressure.py", "held Claude selects one Pi process and keeps its grant. A separate held Codex fallback crosses high pressure while actually allocated before started"],
+  "src/execute/tests.rs:5987": ["tests/relationship.py", "simultaneous entity lanes, separate fake Pi sessions, workspace paths and permissions, ordered cleanup"],
+  "src/execute/tests.rs:6042": ["tests/page.py", "managed Make page attempts run in fresh scratch with an origin marker and discard local reports after success and failure"],
+  "src/runner.rs:2093": ["tests/negotiation.py", "real 413 halves instruction page, next heartbeat sends the other half once"],
+  "src/runner.rs:2121": ["src/engine/negotiation.rt", "oversized_heartbeat_sheds_mail_last checks 2 to 1 to 0 then mail then no retry and matching publication state"],
+  "src/runner.rs:2193": ["tests/capabilities.py", "plan-and-browser observes all three HTTP requests with a structured and dictionary validation refusal"],
+  "src/runner.rs:2145": ["tests/negotiation.py", "remove refused readiness.isolated on the next POST and do not claim until acceptance"],
+  "src/runner.rs:2245": ["tests/outage.py", "first request reports sanitized surviving faults before the assignments read, even when both endpoints fail"],
+  "src/runner.rs:2322": ["tests/negotiation.py", "capacity rejection recognized separately from nested readiness names, including a mixed refusal"],
+  "src/runner.rs:2333": ["src/engine/negotiation.rt", "older_hub_rejects_only_model_week checks readiness and profile usage after a scoped rollback"],
+  "src/runner.rs:2346": ["src/engine/negotiation.rt", "accounts_require_a_current_grant checks default suppression, grant, two ordered rollback steps and renewed opt-in"],
+  "src/runner.rs:2529": ["tests/negotiation.py", "mixed checks start_places rejection, retry on the legacy protocol then a lane-aware claim without the flag"],
+  "src/runner.rs:2563": ["src/cli/sizing.rt", "owner limit, absent or null limit and machine capacity. Mixed loopback checks the fresh capacity offer"],
+  "src/runner.rs:2605": ["tests/integration.py", "same key and body after lost claim response, subsequent concurrent turns"],
+  "src/runner.rs:2688": ["src/lifecycle.rt", "claim_backoff_and_admission checks the five idle polls and reset upon receiving work"],
+  "src/lanes.rs:490": ["tests/capabilities.py", "compare both name sequences and the conditional suffix to the pinned constants, counting burst separately"],
+  "src/lanes.rs:512": ["tests/capabilities.py", "managed loopback current and floor schemas, indexed and list-only. Only supported development offers enter the negotiation"],
+  "src/lanes.rs:559": ["src/engine/negotiation.rt", "expires_without_losing_other_fields distinguishes nested names and checks ten-minute hold expiry"],
+  "src/lanes.rs:673": ["tests/capabilities.py", "selective-make_page exercises exact managed retry with all other offers preserved"],
+  "src/lanes.rs:706": ["tests/capabilities.py", "selective-fork_session_v1 checks both HTTP requests and removal of the original index"],
+  "src/lanes.rs:755": ["tests/capabilities.py", "selective-fresh_session_v1 checks only that offer changes on retry"],
+  "src/lanes.rs:929": ["tests/negotiation.py", "mixed capability indices, backup stamp and capacity ordered by field priority. New heartbeat retains only negotiated holds"],
+  "src/util.rs:340": ["tests/pipes.py", "real EPIPE and ENOSPC on diagnostic and line output, exit status and successful newline. CLI diagnostics omit the wall clock prefix"],
+  "src/product_files.rs:216": ["tests/catalog.py", "named template and botops bootstrap, skip unknown non-template, refresh once per start. Unit built_in_or_template_only"],
+  "src/backlog.rs:91": ["tests/repositories/backlog.py", "fixture rejection and alias isolation, one local fast-forward per startup. Unit synthetic_denial_with_and_without_detail covers shape"],
+  "src/cloud_machine.rs:100": ["tests/integrations/check.py", "machine marker name, expected fixture owner UID, default user and mismatching identity. Synthetic screen and loopback gateway only"],
+  "src/cloud_machine.rs:117": ["tests/integrations/check.py", "reject missing, writable, linked and malformed simulated machine markers"],
+  "src/execute/tests.rs:98": ["tests/cold.py", "a matching synthetic plan can start while another lazy Claude is renewing the shared sign-in"],
+  "src/execute/tests.rs:617": ["tests/cold.py", "shared cold start returns the pre-start place. Synthetic memory samples hold allocation after the owner has exited"],
+  "src/execute/tests.rs:701": ["tests/handback.py", "shutdown while started awaits acceptance, start_wait, and disconnect followed by replay with stable bytes"],
+  "src/execute/tests.rs:1132": ["tests/lifecycle/grace.py", "blocked claim receipt releases and requires a new place. Short receipt retains the original grant"],
+  "src/execute/tests.rs:1195": ["tests/lifecycle/grace.py", "held supervisor reply triggers a real waiting request at or after the 1500 ms grace period and concurrent renewals"],
+  "src/execute/tests.rs:1308": ["tests/lifecycle/grace.py", "409 while claim receipt is still blocked. Accept a failed completion only after the supervisor resumes. No startup"],
+  "src/execute/tests.rs:1873": ["tests/lazy.py", "reserved claim keeps its place through lazy allocation failure. Also exercised in tests/handback.py"],
+  "src/execute/tests.rs:1878": ["tests/handback.py", "payer_wait becomes historical without a completion. Repair after interrupted SQL phase change"],
+  "src/execute/tests.rs:1905": ["tests/handback.py", "burst_draining fences claims, records planned_drain and yields without any action"],
+  "src/util.rs:317": ["src/turn/context.rt", "prompt_json_separators exercises Python separators and non-ASCII data, shared with Claude outbound frames"],
+  "src/panics.rs:97": ["tests/outage.py", "location-only records on next heartbeat, deduplication, dependency suppression, old hub refusal and restart. Unit bounds_and_repeat_interval covers time and count limits"],
+  "src/util.rs:306": ["src/accounts/credits.rt", "numeric epoch to UTC, positive and negative offsets, leap day on 1970 to 2099 account clock"],
+  "src/capture.rs:194": ["tests/flight/stream.py", "both sides of synthetic Pi IPC, JSON and text masking, refusal before completion"],
+  "src/capture.rs:241": ["tests/flight/stream.py", "one 5000001-byte provider line skipped, marker counted, later settlement retained"],
+  "src/lines.rs:89": ["tests/pipes.py", "adapter framing at CRLF, UTF-8 and upper bound with invalid stream termination"],
+  "src/reap.rs:294": ["tests/reap/run.py", "per-attempt Linux subreaper, adoption, recorded status, escalation and signal forwarding"],
+  "src/playbook.rs:177": ["tests/turn/check.py", "Unicode ratios, ties and autojunk boundaries against Python SequenceMatcher"],
+  "src/playbook.rs:195": ["tests/turn/check.py", "routine copies, automation migration, pointers and updated files"],
+  "src/drive.rs:1413": ["tests/providers/capacity.py", "busy after tool use"],
+  "src/execute/tests.rs:4898": ["tests/providers/capacity.py", "five empty-input retries followed by continuation"],
+  "src/execute/tests.rs:4953": ["tests/providers/capacity.py", "cleared continuation"],
+  "src/follow/tests/fv_trace.rs:194": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain normal"
+  ],
+  "src/follow/tests/fv_trace.rs:224": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain decide-race"
+  ],
+  "src/follow/tests/fv_trace.rs:286": [
+    "tests/lifecycle/formal.py",
+    "RunnerUpdateDrain drain"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:247": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost handoff"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:266": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-before-release"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:291": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-after-park"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:332": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost lost-kept"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:365": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost turn-running"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:391": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost interrupt-ends"
+  ],
+  "src/hosts/codex/tests/fv_trace.rs:438": [
+    "tests/lifecycle/formal.py",
+    "CodexReleaseHost interrupt-timeout"
+  ],
+  "src/upload_pace.rs:355": [
+    "src/delivery/checks.rt",
+    "timing window and clamp"
+  ],
+  "src/upload_pace.rs:370": [
+    "src/delivery/checks.rt",
+    "timing smoothing"
+  ],
+  "src/upload_pace.rs:390": [
+    "src/delivery/checks.rt",
+    "timing active window"
+  ],
+  "src/upload_pace.rs:423": [
+    "src/delivery/checks.rt",
+    "timing first delta at 30 turns"
+  ],
+  "src/upload_pace.rs:449": [
+    "src/delivery/checks.rt",
+    "timing diagnostic after delta"
+  ],
+  "src/upload_pace.rs:475": [
+    "src/delivery/checks.rt",
+    "timing age, bytes and 100 rows"
+  ],
+  "src/upload_pace.rs:524": [
+    "src/delivery/checks.rt",
+    "outage"
+  ],
+  "src/upload_pace.rs:544": [
+    "src/delivery/checks.rt",
+    "timing partial checkpoint"
+  ],
+  "src/upload_pace.rs:566": [
+    "src/delivery/checks.rt",
+    "timing voice, tokens and control"
+  ],
+  "src/upload_pace/streamed.rs:430": [
+    "src/delivery/checks.rt",
+    "outage and interrupted_prefix"
+  ],
+  "src/upload_pace/streamed.rs:502": [
+    "src/delivery/checks.rt",
+    "sizing"
+  ],
+  "src/upload_pace/streamed.rs:516": [
+    "src/delivery/checks.rt",
+    "sizing with refusal"
+  ],
+  "src/upload_pace/streamed.rs:525": [
+    "src/delivery/checks.rt",
+    "timing second delta during upload"
+  ],
+  "src/upload_pace/streamed.rs:555": [
+    "src/delivery/checks.rt",
+    "timing single-turn age boundary"
+  ],
+  "src/upload_pace/streamed.rs:784": [
+    "ci/paced.py",
+    "verify real HTTP"
+  ]
+}

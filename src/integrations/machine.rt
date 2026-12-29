@@ -1,0 +1,31 @@
+//! Detect a simulated single-user cloud workspace. No system path is read.
+//! A fixture supplies the expected owner UID and synthetic login name.
+use super::Json;
+use crate::bot_files::regular;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const DIR: &str = "cloud-fixture";
+const MARKER: &str = "cloud-fixture/cloud-machine.json";
+
+fn protected(path: &str, file: bool, owner: u32) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else { return false };
+    let kind = if file { info.is_file() } else { info.is_dir() };
+    kind && info.uid() == owner && info.mode() & 0o022 == 0
+}
+
+pub fn detected(config: &Json) -> bool {
+    let fixture = config.get("synthetic_machine");
+    let user = fixture.get("user").text();
+    if user.is_empty() || std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
+        return false;
+    }
+    let Json::Num(uid) = fixture.get("owner") else { return false };
+    let Ok(owner) = uid.parse::<u32>() else { return false };
+    if !protected(DIR, false, owner) || !protected(MARKER, true, owner) { return false; }
+    let Ok(raw) = regular::text(MARKER, regular::SMALL) else { return false };
+    let Some(doc) = Json::parse(&raw) else { return false };
+    if !matches!(doc, Json::Object(_)) { return false; }
+    let named = doc.get("user").text();
+    user == if named.is_empty() { "user" } else { named }
+}

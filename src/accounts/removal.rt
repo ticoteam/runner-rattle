@@ -1,0 +1,87 @@
+//! Confirmation authorizes one synthetic profile on one registration.
+//! A profile may have changed while the fake child or hub was answering.
+use super::{Json, label, runtime};
+use crate::bot_files::regular;
+
+pub(super) enum Removal {
+    Replay,
+    Stored { path: String, owner: String, labels: String },
+}
+
+fn read(path: &str) -> Option<Json> {
+    let data = regular::text(path, regular::CONTENT).ok()?;
+    Json::parse(&data)
+}
+
+fn owner(config: &Json, name: &str) -> Option<String> {
+    let spec = config.get("profiles").get(name);
+    if !label(name) || !config.get("synthetic_accounts").flag() ||
+        !crate::engine::safe(config.get("runner_id").text()) ||
+        (config.has("token") && config.get("token").text() != "synthetic") ||
+        config.get("default_profile").text() == name || spec.get("share_operator").flag() ||
+        (config.get("profiles").has(name) && spec.get("dir").text() != format!("profiles/{name}")) {
+        return None;
+    }
+    let mut signature = Json::new();
+    for key in ["runner_id", "operator", "url", "environment", "default_profile"] {
+        signature.set(key, config.get(key).clone());
+    }
+    signature.set("profile", spec.clone());
+    Some(signature.stringify())
+}
+
+fn labels(config: &Json, name: &str) -> Option<String> {
+    let mut summary = Json::new();
+    for (kind, probe) in config.get("runtimes").fields() {
+        if runtime(kind) && probe.get("profiles").has(name) {
+            summary.set(kind, probe.get("profiles").get(name).clone());
+        }
+    }
+    if summary.fields().is_empty() && !config.get("profiles").has(name) { return None; }
+    Some(summary.stringify())
+}
+
+pub(super) fn prepare(config: &Json, name: &str) -> Option<Removal> {
+    let Some(path) = crate::cli::running_path() else { return Some(Removal::Replay) };
+    let original = owner(config, name)?;
+    let fresh = read(&path)?;
+    if owner(&fresh, name)? != original { return None; }
+    Some(Removal::Stored { path, owner: original, labels: labels(&fresh, name)? })
+}
+
+impl Removal {
+    pub fn apply(&self, name: &str, kind: &str, keep: bool) -> Option<()> {
+        let Self::Stored { path, owner: original, labels: prior } = self else { return Some(()) };
+        let mut fresh = read(path)?;
+        if owner(&fresh, name)? != *original || labels(&fresh, name)? != *prior { return None; }
+        let mut probes = fresh.get("runtimes").clone();
+        for key in ["codex", "claude", "pi", "antigravity"] {
+            if keep && key != kind { continue; }
+            let mut probe = probes.get(key).clone();
+            if !matches!(probe, Json::Object(_)) { continue; }
+            let mut group = super::object(probe.get("profiles"));
+            if keep {
+                let mut out = Json::new();
+                out.set("authenticated", Json::string("missing"));
+                group.set(name, out);
+            } else if group.has(name) { group.remove(name); }
+            else { continue; }
+            probe.set("profiles", group);
+            probes.set(key, probe);
+        }
+        if fresh.has("runtimes") { fresh.set("runtimes", probes); }
+        if !keep {
+            let mut profiles = fresh.get("profiles").clone();
+            if profiles.has(name) {
+                profiles.remove(name);
+                fresh.set("profiles", profiles);
+            }
+            if let Json::Object(mut bots) = fresh.get("bot_profiles").clone() {
+                bots.retain(|(_, choice)| choice.text() != name);
+                fresh.set("bot_profiles", Json::Object(bots));
+            }
+        }
+        // No fixture action deletes or opens a profile directory.
+        regular::write(path, fresh.stringify().as_bytes(), regular::CONTENT, false).ok()
+    }
+}

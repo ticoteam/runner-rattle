@@ -1,0 +1,19 @@
+name: Frozen study replacement samples
+on:
+  push:
+    branches: [mchusma/runner-rattle]
+    paths: ['.github/workflows/recovery.yml']
+permissions:
+  contents: read
+jobs:
+  cold:
+    if: github.repository == 'ticoteam/runner-rattle' && github.ref == 'refs/heads/mchusma/runner-rattle' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+    uses: ./.github/workflows/study-worker.yml
+    with:
+      kind: cold
+      sample: ${{ matrix.sample }}
+      original: '52359842170'

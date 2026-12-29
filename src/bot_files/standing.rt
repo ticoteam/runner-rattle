@@ -1,0 +1,148 @@
+//! Rewrite only the delimited section and retired template phrases.
+mod text;
+mod checkout;
+pub(crate) use checkout::ensure;
+
+const OPEN: &str = "<!-- tico:standing (Tico keeps this section the same for every bot and rewrites it; put your own instructions above it) -->";
+const CLOSE: &str = "<!-- /tico:standing -->";
+
+fn owned(input: &str) -> Option<(&str, &str)> {
+    let (before, rest) = input.split_once(OPEN)?;
+    let (_, tail) = rest.split_once(CLOSE)?;
+    Some((before, tail))
+}
+
+pub(super) fn pointer(input: &str) -> bool {
+    let (left, right) = owned(input).unwrap_or((input, ""));
+    let body = format!("{left}{right}");
+    let line = body.trim();
+    line.len() <= 200 && line.contains("AGENT.md") && !line.contains('\n')
+}
+
+// Match consecutive words while retaining all other whitespace, including
+// line endings, outside the replaced span. A source ending in a space needs
+// whitespace after its last word, which also stays in place.
+fn phrase(input: &str, source: &str, replacement: &str) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    let first = source.split_whitespace().next().unwrap_or("");
+    for (at, _) in input.match_indices(first) {
+        if at < start || input[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let mut words = source.split_whitespace().skip(1);
+        let mut tail = &input[at + first.len()..];
+        if !words.all(|word| {
+            let next = tail.trim_start();
+            if next.len() == tail.len() { return false; }
+            let Some(after) = next.strip_prefix(word) else { return false };
+            tail = after;
+            true
+        }) { continue; }
+        if source.ends_with(' ') && tail.trim_start().len() == tail.len() { continue; }
+        out.push_str(&input[start..at]);
+        out.push_str(replacement);
+        start = input.len() - tail.len();
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
+fn retire(input: &str) -> String {
+    if !input.contains("state.md") { return input.to_string(); }
+    let mut body = String::new();
+    for line in input.split_inclusive('\n') {
+        let step = line.trim_start().split_once('.');
+        if line.ends_with('\n') && step.is_some_and(|(n, rest)| !n.is_empty() &&
+            n.bytes().all(|c| c.is_ascii_digit()) && rest.trim_start().len() < rest.len() &&
+            rest.split_whitespace().eq(["Read", "`state.md`."])) {
+            continue;
+        }
+        body.push_str(line);
+    }
+    for stage in ["setup", "onboarding"] {
+        body = phrase(&body, &format!("If `state.md` says {stage} has not finished"),
+            &format!("If {stage} has not finished (Tico marks you Needs setup)"));
+    }
+    for action in ["Record each answer", "record each answer", "Record every answer", "record every answer"] {
+        body = phrase(&body, &format!("{action} in `state.md`"), &format!("{action} in `knowledge/`"));
+    }
+    for action in ["Read", "read"] {
+        for end in [", then ", " and ", ", "] {
+            body = phrase(&body, &format!("{action} `state.md`{end}"), action);
+        }
+    }
+    for (old, new) in [
+        ("Record the bet's id and statement in `state.md` under Answers",
+         "Record the bet's id and statement in `knowledge/`"),
+        ("Rewrite `state.md`", "Note progress on the task"),
+        ("rewrite `state.md`", "note progress on the task"),
+        ("Update `state.md`: current focus, open threads, next step.", "Note progress and the next step on the task."),
+        ("If the owner pauses, `state.md` says", "If the owner pauses, the task says"),
+        ("Keep state.md, ", "Keep"),
+    ] { body = phrase(&body, old, new); }
+    for verb in ["mention", "name"] {
+        for leaf in ["state.md", "`state.md`"] {
+            body = phrase(&body, &format!("Never {verb} {leaf}, "), &format!("Never {verb}"));
+        }
+    }
+    for who in ["named human", "named person", "broker", "person", "owners", "approvers",
+                "readers named", "relations owner", "the id"] {
+        body = phrase(&body, &format!("{who} in `state.md`"), &format!("{who} in `memory/archive/`"));
+    }
+    body
+}
+
+pub(super) fn refresh(input: &str, app: &str, stateless: bool) -> String {
+    let body = retire(input);
+    let rule = if stateless { text::STATELESS } else { text::MEMORY };
+    let end = text::TAIL.replace("{app}", app);
+    let section = format!("{OPEN}\n## How you work in {app}\n\n{}\n{rule}\n{end}\n{CLOSE}\n", text::COMMON);
+    if let Some((left, right)) = owned(&body) {
+        return format!("{left}{section}{}", right.strip_prefix('\n').unwrap_or(right));
+    }
+    if body.trim().is_empty() { return section; }
+    let spacing = if body.ends_with("\n\n") { "" } else if body.ends_with('\n') { "\n" } else { "\n\n" };
+    format!("{body}{spacing}{section}")
+}
+
+#[test]
+fn template_spans_preserve_unrelated_lines() {
+    let custom = "- Compare the answers in `state.md` of an export.\r\n";
+    let original = format!("1. Read `state.md`, then the task.\r\n2. Read `state.md`.\r\n{custom}3. rewrite\n   `state.md`.");
+    let result = retire(&original);
+    assert_eq!(result, format!("1. Read the task.\r\n{custom}3. note progress on the task."));
+    assert_eq!(retire(&result), result);
+    assert_eq!(retire("Record every answer in `state.md`."), "Record every answer in `knowledge/`.");
+    assert_eq!(retire("The broker in `state.md`"), "The broker in `memory/archive/`");
+}
+
+#[test]
+fn partial_template_words_stay_as_written() {
+    for own in ["Read `state.md` android notes.\n", "Read `state.md`,\u{2014}or skip it.\n",
+                "Keep state.md,v in the archive.\n", "Never name state.md,v files.\n",
+                "2.Read `state.md`.\n", "- Look in `state.md` of the old export.\n"] {
+        assert_eq!(retire(own), own);
+    }
+    assert_eq!(retire("Read `state.md` and\n   the task.\n"), "Read\n   the task.\n");
+}
+
+#[test]
+fn standing_section_is_stable_across_repeated_refreshes() {
+    let original = format!("# User\n\n{OPEN}\n90 words\n{CLOSE}\n\nKeep this.\n");
+    for stateless in [false, true] {
+        let updated = refresh(&original, "Demo", stateless);
+        assert!(updated.starts_with("# User\n\n<!-- tico:standing"));
+        assert!(updated.ends_with("<!-- /tico:standing -->\n\nKeep this.\n"));
+        assert!(!updated.contains("90 words"));
+        for required in ["How you work in Demo", "Never wait inside a command", "concise by default",
+                         "tico task comment", "--on-behalf-of turn", "--kind ok", "tico tool find"] {
+            assert!(updated.contains(required));
+        }
+        assert_eq!(updated.contains("You keep no memory"), stateless);
+        assert_eq!(updated.contains("Tico-Run: <run>"), !stateless);
+        assert_eq!(refresh(&updated, "Demo", stateless), updated);
+        assert!(pointer(&refresh("Read AGENT.md", "Demo", stateless)));
+        assert!(!pointer(&refresh("Read AGENT.md\nKeep these notes", "Demo", stateless)));
+    }
+}

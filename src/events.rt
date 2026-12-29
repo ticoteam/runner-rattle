@@ -1,0 +1,561 @@
+mod stream;
+
+use crate::json::Json;
+use stream::{Frame, Stream};
+
+const ALL: [&str; 10] = [
+    "claim", "sync", "config", "heartbeat", "logins", "harness", "imports",
+    "refresh", "claude_logins", "importers",
+];
+
+pub fn voice_call(attempt: &Json) -> &str {
+    let message = attempt.get("message");
+    if message.get("sender_id").text() == "keeper" {
+        message.get("refs").get("live_meeting").get("voice_call").text()
+    } else { "" }
+}
+
+fn channels(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "work" => &["claim"],
+        "assignments" | "repositories" => &["sync"],
+        "credentials" => &["sync", "keys"],
+        "config" => &["sync", "config"],
+        "worktrees" | "restart" | "performance" | "browser_exit" | "capacity" | "kept_sessions" => &["heartbeat"],
+        "logins" => &["logins"],
+        "harness_actions" => &["harness"],
+        "credential_imports" => &["imports"],
+        "subscription_refresh" => &["refresh", "claude_logins"],
+        "importers" => &["importers"],
+        "screen_open" => &["screen"],
+        "voice_inputs" => &[],
+        "pushed" => &["pushed"],
+        _ => &ALL,
+    }
+}
+
+struct Listener {
+    aid: String,
+    bot: String,
+    call: String,
+    wake: bool,
+    seen: u64,
+}
+
+pub struct Events {
+    port: Option<u16>,
+    docker: bool,
+    stream: Option<Stream>,
+    began: u64,
+    now: u64,
+    next: u64,
+    delay: u64,
+    down: Option<u64>,
+    hint_until: u64,
+    hint_delay: u64,
+    grace_until: u64,
+    live: bool,
+    heard: u64,
+    release: Option<String>,
+    cursor: Option<u64>,
+    resume: Option<u64>,
+    pending: Vec<(&'static str, u64)>,
+    scheduled: Vec<(&'static str, u64)>,
+    consumed: Vec<(String, u64)>,
+    polled: Vec<(&'static str, u64)>,
+    notices: Option<u64>,
+    listeners: Vec<Listener>,
+    pushed: Vec<String>,
+    voice: bool,
+    relay: bool,
+    sequence: u64,
+}
+
+fn spread(text: &str) -> u64 {
+    text.bytes().fold(0u64, |sum, b| (sum * 31 + b as u64) % 1_000_003)
+}
+
+impl Events {
+    pub fn new(config: &Json) -> Self {
+        let port = if config.get("synthetic_events").flag() {
+            config.get("url").text().strip_prefix("http://127.0.0.1:")
+                .and_then(|s| s.trim_end_matches('/').parse::<u16>().ok()).filter(|p| *p >= 1024)
+        } else { None };
+        Self {
+            port, docker: config.get("kind").text() == "docker", stream: None, began: 0,
+            now: 0, next: 0, delay: 1000, down: None, live: false, heard: 0,
+            hint_until: 0, hint_delay: 2000, grace_until: 0,
+            release: None, cursor: None, resume: None, pending: Vec::new(), scheduled: Vec::new(),
+            consumed: Vec::new(), polled: Vec::new(),
+            notices: None, listeners: Vec::new(), pushed: Vec::new(), voice: false, relay: false,
+            sequence: spread(config.get("runner_id").text()) + 1,
+        }
+    }
+
+    // Reproducible per-registration jitter for synthetic scheduling. All
+    // callers pass a millisecond range no larger than one minute.
+    fn jitter(&mut self, width: u64) -> u64 {
+        self.sequence = self.sequence * 48271 % 2_147_483_647;
+        self.sequence % (width + 1)
+    }
+
+    pub fn live(&self) -> bool { self.live }
+
+    // Check before local housekeeping, without consuming a scheduler wake.
+    pub(crate) fn assignment_pending(&self) -> bool {
+        if self.port.is_some() && (!self.live || !self.stream.as_ref().is_some_and(|s| s.answered())) {
+            return true;
+        }
+        if self.pending.iter().chain(self.scheduled.iter()).any(|(key, _)| *key == "sync") {
+            return true;
+        }
+        let interval = if self.live { 300_000 } else { 15_000 };
+        !self.polled.iter().any(|(key, at)| *key == "sync" && self.now.saturating_sub(*at) < interval)
+    }
+    pub fn empty_claim(&mut self, now: u64, fallback_ms: u64) -> u64 {
+        if !self.live && now >= self.grace_until { return fallback_ms; }
+        if now >= self.hint_until { return 300_000; }
+        let wait = self.hint_delay;
+        self.hint_delay = (wait * 2).min(60_000);
+        wait
+    }
+    pub fn relays(&self) -> bool {
+        self.relay && self.screen_pushed()
+    }
+    pub fn screen_pushed(&self) -> bool {
+        self.live && self.now.saturating_sub(self.heard) < 55_000
+    }
+    fn pushing_voice(&self) -> bool {
+        self.live && self.voice && self.now.saturating_sub(self.heard) < 25_000
+    }
+
+    pub fn accepted(&mut self, heartbeat: &Json) {
+        let before = self.pushing_voice();
+        self.voice = heartbeat.get("voice_inputs_v1").flag();
+        self.relay = heartbeat.get("relay_hints_v1").flag();
+        if before && !self.pushing_voice() { self.wake_voice(); }
+    }
+
+    pub fn interval(&mut self, aid: &str, call_id: &str) -> u64 {
+        if !call_id.is_empty() { return if self.pushing_voice() { 3000 } else { 400 }; }
+        if !self.live { return 1000; }
+        12_000 + (spread(aid) + self.jitter(6000)) % 6001
+    }
+
+    pub fn inputs(&mut self, aid: &str, bot: &str, call_id: &str, now: u64) -> bool {
+        if self.port.is_none() { return false; }
+        for row in &mut self.listeners {
+            if row.aid == aid && row.call == call_id {
+                row.seen = now;
+                let wake = row.wake;
+                row.wake = false;
+                return wake;
+            }
+        }
+        self.listeners.push(Listener {
+            aid: aid.to_string(), bot: bot.to_string(), call: call_id.to_string(), wake: false, seen: now,
+        });
+        false
+    }
+
+    pub fn forget(&mut self, aid: &str) { self.listeners.retain(|row| row.aid != aid); }
+    pub fn pushed(&mut self) -> Vec<String> {
+        if self.take("pushed") { std::mem::take(&mut self.pushed) } else { Vec::new() }
+    }
+
+    // Consume each explicit wake once. An unrelated wake must not postpone
+    // the next scheduled read, including while the stream is disconnected.
+    pub fn wants(&mut self, channel: &'static str, every: Option<u64>) -> bool {
+        let asked = self.take(channel);
+        let last = self.polled.iter_mut().find(|(name, _)| *name == channel);
+        if !asked {
+            let Some(period) = every else { return false };
+            let interval = if self.live { 300_000 } else { period };
+            if let Some((_, at)) = last.as_ref() {
+                if self.now.saturating_sub(*at) < interval { return false; }
+            }
+        }
+        if let Some((_, at)) = last { *at = self.now; }
+        else { self.polled.push((channel, self.now)); }
+        true
+    }
+
+    pub fn take(&mut self, channel: &str) -> bool {
+        self.release_scheduled();
+        let Some(i) = self.pending.iter().position(|(k, t)| *k == channel && *t <= self.now)
+            else { return false };
+        self.pending.remove(i);
+        if channel == "claim" {
+            self.hint_until = self.now.saturating_add(150_000);
+            self.hint_delay = 2000;
+        }
+        self.consumed.retain(|(k, _)| k != channel);
+        self.consumed.push((channel.to_string(), self.now));
+        true
+    }
+
+    pub fn after_preparation(&mut self, bots: &Json) {
+        if bots.fields().iter().any(|(_, bot)| matches!(bot.get("burst_preparation"), Json::Text(_))) {
+            self.ask("claim", self.now);
+        }
+    }
+
+    fn ask(&mut self, key: &'static str, at: u64) {
+        if let Some((_, due)) = self.pending.iter_mut().find(|(k, _)| *k == key) {
+            *due = (*due).min(at);
+        } else { self.pending.push((key, at)); }
+    }
+
+    fn wake_voice(&mut self) {
+        for row in &mut self.listeners { row.wake |= !row.call.is_empty(); }
+    }
+
+    fn notice(&mut self, bots: &[Json]) {
+        for row in &mut self.listeners {
+            row.wake |= row.call.is_empty() && (bots.is_empty() || bots.iter().any(|b| b.text() == row.bot));
+        }
+    }
+
+    fn catchup(&mut self, gap: bool) {
+        if gap {
+            self.ask("claim", self.now);
+            self.ask("heartbeat", self.now);
+            self.notice(&[]);
+            self.notices = None;
+        }
+        let count = (if gap { ALL.len() - 2 } else { ALL.len() }) as u64;
+        let width = 25_000 / count;
+        let mut slot = 0;
+        let mut earliest = u64::MAX;
+        for key in ALL {
+            if gap && matches!(key, "claim" | "heartbeat") { continue; }
+            let when = if let Some((_, at)) = self.scheduled.iter().find(|(k, _)| *k == key) {
+                *at
+            } else {
+                let offset = 5000 + width * slot + self.jitter(width - 1);
+                let at = self.now.saturating_add(offset);
+                self.scheduled.push((key, at));
+                at
+            };
+            slot += 1;
+            earliest = earliest.min(when);
+        }
+        if !gap && self.notices.is_none() { self.notices = Some(earliest); }
+        self.wake_voice();
+        self.ask("screen", self.now);
+    }
+
+    fn release_scheduled(&mut self) {
+        let mut i = 0;
+        while i < self.scheduled.len() {
+            if self.scheduled[i].1 <= self.now {
+                let (key, at) = self.scheduled.remove(i);
+                self.ask(key, at);
+            } else { i += 1; }
+        }
+        if self.notices.is_some_and(|when| self.now >= when) {
+            self.notice(&[]);
+            self.notices = None;
+        }
+    }
+
+    fn ready(&mut self, data: &Json) {
+        let release = data.get("release").text().to_string();
+        let changed = self.release.as_ref().is_some_and(|r| *r != release);
+        let resumed = self.resume.is_some_and(|n| matches!(data.get("after"), Json::Num(_)) &&
+            matches!(data.get("seq"), Json::Num(_)) &&
+            data.get("after").number() == n && data.get("seq").number() >= n);
+        if self.cursor.is_none() && matches!(data.get("seq"), Json::Num(_)) {
+            self.cursor = Some(data.get("seq").number());
+        }
+        if !self.live && self.resume.is_none() {
+            for key in ALL { self.ask(key, self.now); }
+            self.notice(&[]);
+        } else if !self.live && !resumed {
+            self.catchup(true);
+        } else {
+            if let Some(dropped) = self.down {
+                for key in ALL {
+                    if self.consumed.iter().any(|(k, t)| k == key && t.saturating_add(60_000) >= dropped) {
+                        self.ask(key, self.now);
+                    }
+                }
+            }
+            if changed { self.catchup(false); }
+        }
+        if changed { self.voice = false; self.relay = false; }
+        self.release = Some(release);
+        self.live = true;
+        self.down = None;
+        self.grace_until = 0;
+        self.wake_voice();
+        self.ask("screen", self.now);
+    }
+
+    fn dispatch(&mut self, frame: Frame) -> bool {
+        self.heard = self.now;
+        let data = crate::hub::wire::stream(&frame.name, frame.value());
+        match frame.name.as_str() {
+            "ready" => self.ready(&data),
+            "reset" => self.catchup(true),
+            "screen_open" => self.ask("screen", self.now),
+            "expired" => return false,
+            "runner" => {
+                let kind = data.get("kind").text();
+                let wanted = channels(kind);
+                if kind == "pushed" {
+                    for bot in data.get("bots").list() {
+                        let name = bot.text().trim_start_matches("bot:");
+                        if self.pushed.len() < 256 && !name.is_empty() && name.len() <= 128 &&
+                            !self.pushed.iter().any(|s| s == name) {
+                            self.pushed.push(name.to_string());
+                        }
+                    }
+                }
+                if kind == "voice_inputs" {
+                    for row in &mut self.listeners {
+                        row.wake |= !row.call.is_empty() && row.aid == data.get("attempt_id").text()
+                            && row.call == data.get("call_id").text();
+                    }
+                } else if kind == "work" {
+                    self.notice(data.get("bots").list());
+                } else if wanted.len() == ALL.len() { self.notice(&[]); }
+                for key in wanted { self.ask(key, self.now); }
+            }
+            _ => {}
+        }
+        if frame.id.is_some() { self.cursor = frame.id; }
+        true
+    }
+
+    fn disconnect(&mut self) {
+        let unavailable = !self.stream.as_ref().is_some_and(|s| s.answered());
+        let ended = self.stream.as_ref().is_some_and(|s| s.ended());
+        self.reconnect(ended, unavailable);
+    }
+
+    fn reconnect(&mut self, ended: bool, unavailable: bool) {
+        let duration = self.now.saturating_sub(self.began);
+        self.stream = None;
+        if self.live && ended && duration >= 240_000 {
+            self.next = self.now;
+            self.delay = 1000;
+            return;
+        }
+        if self.live {
+            if duration >= 30_000 { self.delay = 1000; }
+            self.down = Some(self.now);
+            self.grace_until = self.now.saturating_add(5000 + self.jitter(10_000));
+            self.wake_voice();
+            self.ask("screen", self.now);
+        }
+        self.live = false;
+        let quick = unavailable && self.down.is_some_and(|at| self.now.saturating_sub(at) < 90_000);
+        let wait = if quick { self.delay.min(2000) } else { self.delay };
+        self.next = self.now.saturating_add(wait / 2 + self.jitter(wait / 2));
+        self.delay = (self.delay * 2).min(60_000);
+    }
+
+    pub fn poll(&mut self, now: u64) {
+        let voice = self.pushing_voice();
+        self.now = now;
+        let Some(port) = self.port else { return };
+        if voice && !self.pushing_voice() { self.wake_voice(); }
+        self.listeners.retain(|row| now.saturating_sub(row.seen) < 300_000);
+        if self.stream.is_none() && now >= self.next {
+            self.began = now;
+            self.resume = self.cursor;
+            self.stream = Stream::new(port, self.docker, self.resume, now);
+            if self.stream.is_none() { self.disconnect(); }
+        }
+        if let Some(stream) = &mut self.stream {
+            let mut frames = Vec::new();
+            let mut open = stream.read(now, &mut frames);
+            for frame in frames {
+                if !self.dispatch(frame) { open = false; break; }
+            }
+            if !open { self.disconnect(); }
+        }
+        self.release_scheduled();
+        if self.grace_until != 0 && now >= self.grace_until {
+            self.grace_until = 0;
+            self.ask("claim", now);
+            self.ask("heartbeat", now);
+            self.notice(&[]);
+        }
+    }
+}
+
+#[test]
+fn resumed_hints_and_staggered_channels() {
+    let mut e = Events::new(&Json::new());
+    e.port = Some(12000);
+    assert!(!e.inputs("t", "bot", "", 0));
+    let ready = Json::parse(r#"{"seq":5,"after":5,"release":"a"}"#).unwrap();
+    e.ready(&ready);
+    for key in ALL { assert!(e.take(key)); }
+    assert!(e.take("screen") && e.inputs("t", "bot", "", 0));
+    e.now = 100_000;
+    e.ask("refresh", e.now);
+    assert!(e.take("refresh"));
+    e.reconnect(true, false);
+    assert!(e.take("screen") && !e.live());
+    assert!(!e.inputs("t", "bot", "", e.now));
+    e.reconnect(false, true);
+    assert!(!e.take("screen"));
+    e.resume = Some(5);
+    e.ready(&ready);
+    assert!(e.take("screen") && e.take("refresh"));
+    for key in ALL { assert!(!e.take(key)); }
+    e.reconnect(true, false);
+    e.ready(&Json::parse(r#"{"seq":3,"after":5,"release":"a"}"#).unwrap());
+    assert!(e.take("claim") && e.take("heartbeat") && !e.take("logins"));
+    assert!(e.inputs("t", "bot", "", e.now) && !e.inputs("t", "bot", "", e.now));
+    let pending = e.scheduled.clone();
+    assert_eq!(pending.len(), 8);
+    let first = pending[0].1;
+    let last = pending[7].1;
+    assert!(first >= 105_000 && last <= 130_000 && last - first > 10_000);
+    for pair in pending.windows(2) { assert!(pair[0].1 < pair[1].1); }
+    e.now = first;
+    assert!(e.take(pending[0].0) && !e.take(pending[7].0));
+    e.now = last;
+    for (key, _) in &pending[1..] { assert!(e.take(key)); }
+    assert!(!e.inputs("t", "bot", "", e.now) && e.scheduled.is_empty());
+    let next = Json::parse(r#"{"seq":9,"after":5,"release":"b"}"#).unwrap();
+    e.ready(&next);
+    assert_eq!(e.scheduled.len(), ALL.len());
+    assert!(e.take("screen") && !e.take("screen"));
+    let saved = e.scheduled.clone();
+    assert!(e.dispatch(Frame { name: "reset".to_string(), ..Frame::default() }));
+    assert!(e.take("screen") && !e.take("screen"));
+    assert_eq!(saved, e.scheduled);
+    assert!(e.take("claim") && e.take("heartbeat") && !e.take("keys"));
+    assert!(e.inputs("t", "bot", "", e.now));
+    e.now += 30_000;
+    for key in ALL { assert!(e.take(key)); }
+    assert!(!e.inputs("t", "bot", "", e.now));
+}
+
+#[test]
+fn independent_poll_channels() {
+    let mut events = Events::new(&Json::new());
+    assert!(events.wants("sync", Some(15000)));
+    assert!(!events.wants("sync", Some(15000)));
+    assert!(!events.wants("config", None));
+    events.poll(14999);
+    events.ask("config", 14999);
+    assert!(events.wants("config", None));
+    assert!(!events.wants("config", None));
+    assert!(!events.wants("sync", Some(15000)));
+    events.poll(15000);
+    assert!(events.wants("sync", Some(15000)));
+    events.live = true;
+    events.poll(314999);
+    assert!(!events.wants("sync", Some(15000)));
+    events.poll(315000);
+    assert!(events.wants("sync", Some(15000)));
+    events.ask("sync", 315000);
+    assert!(events.wants("sync", Some(15000)) && !events.wants("sync", Some(15000)));
+}
+
+#[test]
+fn accepted_preparation_wakes_one_claim() {
+    let mut e = Events::new(&Json::new());
+    e.after_preparation(&Json::parse(r#"{"ops":{"ready":true},"extra":{"burst_preparation":false}}"#).unwrap());
+    assert!(!e.take("claim"));
+    for ticket in ["", "prepared"] {
+        let mut row = Json::new();
+        row.set("burst_preparation", Json::string(ticket));
+        let mut bots = Json::new();
+        bots.set("ops", row);
+        e.after_preparation(&bots);
+        e.after_preparation(&bots);
+        assert!(!e.take("sync") && e.take("claim") && !e.take("claim"));
+    }
+}
+
+#[test]
+fn retry_and_turn_intervals() {
+    let mut e = Events::new(&Json::new());
+    e.live = true;
+    let mut bins = [false; 6];
+    for _ in 0..500 {
+        let wait = e.interval("same", "");
+        assert!((12_000..=18_000).contains(&wait));
+        bins[((wait - 12_000) / 1000).min(5) as usize] = true;
+    }
+    assert!(bins.iter().all(|b| *b));
+    e.now = 29_999;
+    e.delay = 32_000;
+    e.reconnect(true, false);
+    assert!((16_000..=32_000).contains(&(e.next - e.now)));
+    assert!((5000..=15_000).contains(&(e.grace_until - e.now)));
+    assert_eq!(e.empty_claim(e.now, 500), 300_000);
+    assert_eq!(e.empty_claim(e.grace_until, 500), 500);
+    let mut low = 2000;
+    let mut high = 0;
+    for _ in 0..200 {
+        e.reconnect(false, true);
+        let wait = e.next - e.now;
+        assert!((1000..=2000).contains(&wait));
+        low = low.min(wait);
+        high = high.max(wait);
+    }
+    assert!(high - low > 500);
+    e.reconnect(false, false);
+    assert!(e.next - e.now >= 30_000);
+    e.now += 90_000;
+    e.reconnect(false, true);
+    assert!(e.next - e.now >= 30_000);
+    e.live = true;
+    e.now = 239_999;
+    e.reconnect(true, false);
+    assert!((500..=1000).contains(&(e.next - e.now)) && !e.live());
+    e.live = true;
+    e.now = 240_000;
+    e.reconnect(true, false);
+    assert!(e.live() && e.next == e.now && e.delay == 1000);
+    e.reconnect(false, false);
+    assert!(!e.live() && e.next > e.now);
+}
+
+#[test]
+fn event_targets_and_fallback() {
+    let mut e = Events::new(&Json::new());
+    e.port = Some(12000);
+    let frame = |data: &str| Frame { name: "runner".to_string(), data: data.to_string(), id: None };
+    e.ready(&Json::new());
+    for key in ALL { assert!(e.take(key) && !e.take(key)); }
+    assert!(!e.take("keys"));
+    for wait in [2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000] {
+        assert!(e.empty_claim(10_000, 500) == wait);
+    }
+    assert!(e.empty_claim(150_000, 500) == 300_000);
+    let mut beat = Json::new();
+    beat.set("voice_inputs_v1", Json::Flag(true));
+    beat.set("relay_hints_v1", Json::Flag(true));
+    e.accepted(&beat);
+    assert!(e.relays() && e.interval("v", "call") == 3000);
+    for (id, bot, voice) in [("a", "first", ""), ("b", "second", ""), ("v", "first", "call")] {
+        assert!(!e.inputs(id, bot, voice, 1));
+    }
+    e.dispatch(frame(r#"{"kind":"work","bots":["first"]}"#));
+    assert!(e.inputs("a", "first", "", 2) && e.take("claim"));
+    assert!(!e.inputs("b", "second", "", 2) && !e.inputs("v", "first", "call", 2));
+    e.dispatch(frame(r#"{"kind":"voice_inputs","attempt_id":"v","call_id":"other"}"#));
+    assert!(!e.inputs("v", "first", "call", 3));
+    e.dispatch(frame(r#"{"kind":"voice_inputs","attempt_id":"v","call_id":"call"}"#));
+    assert!(e.inputs("v", "first", "call", 4) && !e.inputs("v", "first", "call", 4));
+    e.dispatch(frame(r#"{"kind":"credentials"}"#));
+    assert!(e.take("sync") && e.take("keys") && !e.take("claim"));
+    e.dispatch(frame(r#"{"kind":"future-kind"}"#));
+    assert!(e.inputs("a", "first", "", 5) && e.inputs("b", "second", "", 5));
+    e.now = 25_000;
+    assert!(e.relays() && e.interval("v", "call") == 400);
+    e.now = 55_000;
+    assert!(!e.relays());
+    e.disconnect();
+    assert!(!e.live() && e.interval("a", "") == 1000 && e.inputs("v", "first", "call", 6));
+    assert!(e.empty_claim(80_000, 500) == 500);
+}

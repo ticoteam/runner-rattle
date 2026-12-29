@@ -1,0 +1,244 @@
+//! Retry times and ownership of a task's saved copy, refs/rattle/wip/<task>
+//! in its own base. The outcome is kept in the worktree's private Git folder,
+//! so a restarted runner keeps the wait and Git drops it with the worktree.
+//! Only the conditional update runs outside the scheduler.
+mod flight;
+use flight::Flight;
+use crate::bot_files::regular;
+use crate::json::Json;
+use crate::process;
+use crate::worktrees::{Answer, git, storage};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const EVERY: u64 = 300_000;
+const RETRY: u64 = 3_600_000;
+const LEAF: &str = "rattle-copy";
+// The supervisor's reply when it ends a Git process at its deadline.
+const DEADLINE: &str = "TimeoutExpired";
+const OTHER: &str = "Saved copy holds other work, kept as it is";
+const ELSEWHERE: &str = "Saved copy leads to another ref, nothing written";
+
+/// One checkout listed for this pass. The base is its configured repository.
+pub(crate) struct Place<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) root: &'a str,
+    pub(crate) base: &'a str,
+}
+
+struct Attempt {
+    // Runner clock when this record was made or loaded, and how long before
+    // that the attempt took place.
+    noted: u64,
+    age: u64,
+    timed_out: bool,
+    error: String,
+}
+
+impl Attempt {
+    fn elapsed(&self, now: u64) -> u64 { self.age.saturating_add(now.saturating_sub(self.noted)) }
+
+    fn ready(&self, now: u64) -> bool {
+        let wait = if self.error.is_empty() || self.timed_out { EVERY } else { RETRY };
+        self.elapsed(now) >= wait
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Copies {
+    seen: Vec<(String, Option<Attempt>)>,
+    running: Vec<Flight>,
+    receipts: Vec<(Flight, &'static str, u64)>,
+    serial: u64,
+    pub waiting: bool,
+}
+
+fn wall() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+// Heartbeat descriptions stay fixed strings. Raw Git output is not reported.
+fn describe(reason: &str) -> String {
+    let detail = match reason {
+        DEADLINE => "Git did not finish in time",
+        OTHER | ELSEWHERE => reason,
+        _ => "Cannot update the synthetic local backup",
+    };
+    format!("Unpushed commits not backed up: {detail}")
+}
+
+// Both directions of the checkout's link to its base are verified each time.
+fn record(place: &Place, path: &str) -> Answer<String> {
+    Ok(format!("{}/{LEAF}", git::metadata(place.base, path)?))
+}
+
+fn load(place: &Place, path: &str, now: u64) -> Answer<Option<Attempt>> {
+    let name = record(place, path)?;
+    if !storage::exists(&name)? { return Ok(None); }
+    let data = regular::text(&name, regular::SMALL)?;
+    let invalid = "Malformed backup retry record";
+    let saved = Json::parse(&data).ok_or_else(|| invalid.to_string())?;
+    let at = saved.get("at_ms").number();
+    if at == 0 || !matches!(saved.get("reason"), Json::Text(_)) ||
+        !matches!(saved.get("timed_out"), Json::Flag(_)) { return Err(invalid.to_string()); }
+    let timed_out = saved.get("timed_out").flag();
+    let reason = saved.get("reason").text();
+    let error = if reason.is_empty() { String::new() } else { describe(reason) };
+    // A clock moved backwards starts the wait again rather than skipping it.
+    Ok(Some(Attempt { noted: now, age: wall().saturating_sub(at), timed_out, error }))
+}
+
+fn save(place: &Place, path: &str, attempt: &Attempt, reason: &str, now: u64) -> Answer<()> {
+    let _held = storage::lock(place.root)?;
+    let _gate = crate::repositories::guard(place.base)?;
+    let mut row = Json::new();
+    row.set("at_ms", Json::uint(wall().saturating_sub(attempt.elapsed(now))));
+    row.set("timed_out", Json::Flag(attempt.timed_out));
+    row.set("reason", Json::string(reason));
+    regular::write(&record(place, path)?, row.stringify().as_bytes(), regular::SMALL, false)
+}
+
+impl Copies {
+    pub fn pending(&self) -> bool { !self.running.is_empty() }
+
+    pub fn listed(&mut self, links: &Json) {
+        self.receipts.retain(|(job, _, _)| links.list().iter().any(|link| link.get("id").text() == job.id));
+    }
+
+    pub fn event(&mut self, event: &Json, now: u64, report: &mut Json) -> bool {
+        if event.get("op").text() != "exit" { return false; }
+        let Some(index) = self.running.iter().position(|job| job.key == event.get("id").text())
+            else { return false };
+        let job = self.running.swap_remove(index);
+        let reason = if event.get("timed_out").flag() { DEADLINE }
+            else if matches!(event.get("code"), Json::Num(n) if n == "0") { "" }
+            else { "Git copy failed" };
+        self.confirm(job, reason, now, now, report)
+    }
+
+    fn confirm(&mut self, job: Flight, reason: &'static str, noted: u64, now: u64, report: &mut Json) -> bool {
+        match job.finish(reason.is_empty()) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.receipts.push((job, reason, noted));
+                self.waiting = true;
+                return false;
+            }
+            Err(_) => {
+                self.seen.retain(|entry| entry.0 != job.id);
+                return false;
+            }
+        }
+        let error = if reason.is_empty() { String::new() } else { describe(reason) };
+        let attempt = Attempt { noted, age: 0, timed_out: reason == DEADLINE, error };
+        let _ = save(&job.place(), &job.path, &attempt, reason, now);
+        let mut changed = false;
+        if let Json::List(rows) = report {
+            for row in rows {
+                if row.get("link_id").text() != job.id || row.get("state").text() != "present" { continue; }
+                if reason.is_empty() {
+                    row.remove("backup_error");
+                    row.set("backed_up", Json::string(&job.head));
+                } else if row.get("ahead").number() > 0 {
+                    row.set("backup_error", Json::string(&attempt.error));
+                }
+                changed = true;
+            }
+        }
+        self.seen.retain(|entry| entry.0 != job.id);
+        self.seen.push((job.id, Some(attempt)));
+        changed
+    }
+
+    /// Copy a freshly inspected checkout when it is due, then add the latest
+    /// outcome to its report. A failure stays reported until a copy succeeds
+    /// or the commits reach the base.
+    pub(crate) fn pass(&mut self, place: &Place, row: &Json, allowed: bool, now: u64,
+        result: &mut Json) {
+        if let Some(index) = self.receipts.iter().position(|(job, _, _)| job.id == place.id) {
+            let (job, reason, noted) = self.receipts.swap_remove(index);
+            if job.path != row.get("workspace_path").text() || job.place().base != place.base ||
+                job.place().root != place.root || row.get("state").text() != "present" {
+                self.seen.retain(|entry| entry.0 != place.id);
+                return;
+            }
+            let mut reports = Json::List(vec![result.clone()]);
+            if self.confirm(job, reason, noted, now, &mut reports) {
+                if let Some(report) = reports.list().first() { *result = report.clone(); }
+                return;
+            }
+            if self.receipts.iter().any(|(job, _, _)| job.id == place.id) { return; }
+        }
+        if row.get("state").text() != "present" {
+            // A restored checkout has a new Git folder and its own record.
+            self.seen.retain(|entry| entry.0 != place.id);
+            return;
+        }
+        let path = row.get("workspace_path").text();
+        let index = match self.seen.iter().position(|entry| entry.0 == place.id) {
+            Some(index) => index,
+            None => {
+                // An unreadable record cannot show that the wait has passed.
+                let Ok(saved) = load(place, path, now) else {
+                    result.set("backup_error", Json::Text(describe("")));
+                    return;
+                };
+                self.seen.push((place.id.to_string(), saved));
+                self.seen.len() - 1
+            }
+        };
+        let last = &mut self.seen[index].1;
+        if row.get("unpushed").number() == 0 || row.get("head").text() == row.get("backup_head").text() {
+            if let Some(old) = last {
+                if !old.error.is_empty() {
+                    old.error.clear();
+                    old.timed_out = false;
+                    let _ = save(place, path, old, "", now);
+                }
+            }
+            return;
+        }
+        let ready = match last { Some(old) => old.ready(now), None => true };
+        if allowed && ready && !self.running.iter().any(|job| job.id == place.id) {
+            if self.running.len() >= 8 {
+                self.waiting = true;
+            } else {
+                self.serial += 1;
+                match Flight::launch(place, row, self.serial) {
+                    Ok(job) => self.running.push(job),
+                    Err(reason) => {
+                        let attempt = Attempt { noted: now, age: 0, timed_out: reason == DEADLINE,
+                            error: describe(&reason) };
+                        let _ = save(place, path, &attempt, &reason, now);
+                        *last = Some(attempt);
+                    }
+                }
+            }
+        }
+        if let Some(old) = last {
+            if !old.error.is_empty() { result.set("backup_error", Json::string(&old.error)); }
+        }
+    }
+}
+
+/// The revision a copy of head may replace, empty to create the ref. Call it
+/// with the base gate held and pass the answer to the conditional update,
+/// which still refuses if another writer moves the ref in between.
+pub(crate) fn prior(base: &str, task: &str, head: &str, known: &str) -> Answer<String> {
+    let target = git::backup_ref(task)?;
+    // update-ref follows a symbolic ref, even one whose target is missing,
+    // and would write this task's commits to a different branch. With -q Git
+    // exits 1, and only 1, for a plain or absent ref in any ref storage.
+    match process::git(base, vec!["symbolic-ref".to_string(), "-q".to_string(), target.clone()]) {
+        Ok(_) => return Err(ELSEWHERE.to_string()),
+        Err(reason) if reason == "git symbolic-ref failed (1)" => {}
+        Err(reason) => return Err(reason),
+    }
+    let Some(there) = git::optional(base, &target)? else { return Ok(String::new()) };
+    // known may have been rewritten since by an amend or a rebase. Without a
+    // known copy only an older commit of this same history can move forward.
+    // A copy that differs from a known one belongs to another writer.
+    if there == head || there == known || (known.is_empty() && git::includes(base, head, &there)?) {
+        return Ok(there);
+    }
+    Err(OTHER.to_string())
+}

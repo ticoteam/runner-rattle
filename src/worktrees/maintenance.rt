@@ -1,0 +1,320 @@
+// Opt-in loopback worktree actions. The hub can request only locally approved
+// links. Every operation takes the same workspace and Git gates as the CLI.
+use super::{Json, command_mode, storage};
+use crate::hub::{Call, Hub};
+mod urgent;
+
+pub struct Maintenance {
+    review: super::review::Review,
+    departures: super::departures::Departures,
+    listing: Option<Call>,
+    changed_during_list: bool,
+    next: u64,
+    actions: Vec<Json>,
+    report: Json,
+    attempts: Json,
+    copies: super::review::copies::Copies,
+    deferred: bool,
+    pressure: Option<urgent::Retry>,
+}
+
+// A worker may be using a task's checkout through its session root, its
+// lane, or a nested working directory even when its own task is different.
+fn protects(active: &[(&Json, &str)], task: &str, path: &str) -> bool {
+    let lane = format!("task:{task}");
+    for (attempt, cwd) in active {
+        let live = attempt.get("task");
+        if live.get("id").text() == task || live.get("session_task_id").text() == task ||
+            attempt.get("lane").text() == lane || storage::relative(cwd).is_err() ||
+            *cwd == path || path.starts_with(&format!("{cwd}/")) || cwd.starts_with(&format!("{path}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Maintenance {
+    pub fn new() -> Maintenance {
+        Maintenance { review: super::review::Review::default(), departures: super::departures::Departures::default(),
+            listing: None, changed_during_list: false, next: 0, actions: Vec::new(), report: Json::Null,
+            attempts: Json::new(), copies: super::review::copies::Copies::default(), deferred: false, pressure: None }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.listing.is_some() && (!self.actions.is_empty() || matches!(self.report, Json::Null))
+    }
+
+    pub fn pending(&self) -> bool {
+        self.listing.is_some() || !self.actions.is_empty() || self.review.pending() || self.copies.pending()
+    }
+
+    pub fn copy_event(&mut self, row: &Json, now: u64) -> bool {
+        let changed = self.copies.event(row, now, &mut self.report);
+        if self.copies.waiting { self.next = 0; }
+        changed
+    }
+
+    pub fn disk_budget(&mut self, budget: Option<&crate::disk::SessionBudget>) {
+        self.review.disk_budget(budget);
+    }
+
+    pub fn take_idle_tally(&mut self) -> Option<(usize, u64)> { self.review.take_idle_tally() }
+
+    pub fn expedite(&mut self, snapshot: Option<String>) {
+        if let Some(request) = snapshot {
+            self.pressure = Some(urgent::Retry::new(request, self.listing.is_some()));
+            self.next = 0;
+        } else {
+            self.pressure = None;
+        }
+    }
+
+    pub fn assigned(&mut self, config: &Json, rows: &Json, now: u64) {
+        self.departures.assigned(config, rows, now);
+        self.review.assignments(rows);
+    }
+
+    pub fn guard_assignments(&mut self, blocked: bool) {
+        if blocked {
+            self.departures.invalidate();
+            self.review.assignments(&Json::Null);
+        }
+    }
+
+    pub fn accept(&mut self, config: &Json, body: &Json) {
+        let links = config.get("synthetic_worktree_links");
+        for action in body.get("worktree_actions").list() {
+            let link = action.get("link_id").text();
+            if link.len() > 100 || !links.has(link) || self.actions.len() >= 256 { continue; }
+            // A heartbeat can install a restore while a list for a previous
+            // removal is still in transit. Never consume the newer action
+            // against a list requested before that action was known.
+            if self.listing.is_some() && !self.actions.iter().any(|prior|
+                prior.get("link_id").text() == link && prior.stringify() == action.stringify()) {
+                self.changed_during_list = true;
+            }
+            self.actions.retain(|a| a.get("link_id").text() != link);
+            self.actions.push(action.clone());
+            self.next = 0;
+        }
+    }
+
+    pub fn report(&self, body: &mut Json) {
+        if matches!(self.report, Json::List(_)) {
+            body.set("worktrees", self.report.clone());
+        }
+    }
+
+    fn one(&mut self, config: &Json, listed: &Json, now: u64, idle: bool, snapshot: Option<&str>) -> Option<Json> {
+        let id = listed.get("id").text();
+        let spec = config.get("synthetic_worktree_links").get(id);
+        let task = listed.get("task_id").text();
+        let bot = listed.get("owner").text().strip_prefix("bot:")?;
+        let repo = spec.get("repo").text();
+        if id.len() > 100 || !storage::component(id) || !storage::component(task) || !storage::component(bot)
+            || bot != spec.get("bot").text() || task != spec.get("task_id").text()
+            || !config.get("repos").has(repo) || spec.get("path").text().is_empty()
+            || spec.get("branch").text().is_empty()
+            || listed.get("path").text() != spec.get("path").text()
+            || listed.get("branch").text() != spec.get("branch").text() { return None; }
+        let mut local = config.clone();
+        local.set("task", Json::string(task));
+        local.set("bot", Json::string(bot));
+        let mut policy = spec.clone();
+        policy.set("link_id", Json::string(id));
+        let mut worktrees = Json::new();
+        worktrees.set(repo, policy);
+        local.set("worktrees", worktrees);
+        let expedite = snapshot.is_some();
+        local.set("_idle_merge_copy", Json::Flag(idle && !expedite));
+        local.set("_pressure_retry", Json::string(snapshot.unwrap_or("")));
+        let details = super::cleanup_detail(listed)?;
+        let moved = super::moved_to(&details, config.get("runner_id").text());
+        local.remove("_move_target");
+        if let Some(target) = moved {
+            local.set("_move_target", Json::string(target));
+        }
+        let closed = matches!(listed.get("task_status").text(), "closed" | "done" | "declined")
+            || listed.get("bot_state").text() == "archived" || details.get("delete_requested").flag()
+            || moved.is_some();
+        let mut urgent_action = Json::new();
+        urgent_action.set("action", Json::string("remove"));
+        let pending = self.actions.iter().find(|a| a.get("link_id").text() == id)
+            .or(if expedite { Some(&urgent_action) } else { None });
+        let restore_requested = idle && !closed && pending.is_some_and(|action|
+            action.get("action").text() == "restore" &&
+            action.get("cleanup_retry_generation").text().is_empty());
+        let release_requested = !closed && details.get("release_requested").flag();
+        let release = release_requested && idle && listed.get("task_status").text() == "open" &&
+            spec.get("allow_release").flag() && pending.is_some_and(|action| action.get("release").flag());
+        local.set("_reviewed_release", Json::Flag(release && listed.get("prs_finished").flag() &&
+            listed.get("default_branch").text() == "main"));
+        let invoke = |op: &str| command_mode(&local, &[op.to_string(), repo.to_string()], release && op == "remove");
+        if let Some(action) = pending {
+            let op = match action.get("action").text() {
+                "prepare" if idle && !closed => "add",
+                "restore" if idle && !closed => "restore",
+                "remove" if closed || release => "remove",
+                _ => "",
+            };
+            let retry = self.attempts.get(id);
+            let generation = action.get("cleanup_retry_generation").text();
+            let explicit = !generation.is_empty() && generation != retry.get("generation").text();
+            let valid = generation.is_empty() || (op == "remove" && details.get("delete_requested").flag()
+                && generation == details.get("cleanup_retry_generation").text());
+            if !op.is_empty() && valid && (explicit || expedite || now >= retry.get("due").number()) {
+                if let Err(reason) = invoke(op) {
+                    let count = if explicit { 1 } else { retry.get("count").number().saturating_add(1) };
+                    let mut fail = Json::new();
+                    let delay = (300_000u64 << (count-1).min(7)).min(21_600_000);
+                    fail.set("due", Json::uint(now.saturating_add(delay)));
+                    fail.set("count", Json::uint(count));
+                    fail.set("generation", Json::string(generation));
+                    if op == "restore" && reason == "Expected a linked Git worktree" {
+                        fail.set("occupied", Json::Flag(true));
+                    }
+                    if op == "remove" && (reason == super::OPEN_OPERATION || reason == super::SAVED_DRAFT) {
+                        fail.set("operation", Json::Flag(true));
+                        fail.set("copied", Json::Flag(reason == super::SAVED_DRAFT));
+                    }
+                    self.attempts.set(id, fail);
+                } else {
+                    self.attempts.remove(id);
+                }
+            }
+        }
+        let mut result = Json::new();
+        result.set("link_id", Json::string(id));
+        result.set("state", Json::string("unknown"));
+        result.set("branch", Json::Null);
+        if let Json::Text(updated) = listed.get("updated") {
+            if updated.len() <= 40 { result.set("record_updated", Json::string(updated)); }
+        }
+        let inspection = invoke("inspect");
+        if let Ok(row) = &inspection {
+            if self.attempts.get(id).get("operation").flag() && row.get("operation_in_progress").flag() {
+                let warning = if self.attempts.get(id).get("copied").flag() {
+                    super::SAVED_DRAFT
+                } else { super::OPEN_OPERATION };
+                result.set("error", Json::string(warning));
+            }
+            for key in ["state", "branch", "dirty_files"] {
+                if row.has(key) { result.set(key, row.get(key).clone()); }
+            }
+            if matches!(row.get("checkout_state").text(), "queued" | "attached_pending" | "initializing" |
+                "checkout_ready" | "setup_running" | "setup_failed" | "ready" | "legacy_present" | "unverified") {
+                result.set("checkout_state", row.get("checkout_state").clone());
+            }
+            if row.has("head") {
+                result.set("last_commit", row.get("head").clone());
+                result.set("ahead", row.get("unpushed").clone());
+            }
+            let copy = row.get("backup_head").text();
+            if matches!(copy.len(), 40 | 64) &&
+                copy.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                result.set("backed_up", Json::string(copy));
+            }
+            let open_review = matches!(listed.get("prs_finished"), Json::Flag(false));
+            if config.get("synthetic_backup").flag() {
+                let root = config.get("projects_dir").text();
+                let place = super::review::copies::Place {
+                    id, root: if root.is_empty() { "projects" } else { root },
+                    base: config.get("repos").get(repo).text(),
+                };
+                let allowed = idle && !release_requested && (!closed || open_review || moved.is_some());
+                self.copies.pass(&place, row, allowed, now, &mut result);
+            }
+        }
+        // Report only fixed descriptions. A fresh inspection is more useful
+        // than an old failure unless the restore explains that exact refusal.
+        // Even during a previous action's backoff, the fresh inspection
+        // can establish that a requested restore has an occupied target.
+        // Never retry a mutation merely to obtain a more useful error.
+        let unlinked = matches!(&inspection, Err(reason) if reason == "Expected a linked Git worktree");
+        if unlinked && (restore_requested || self.attempts.get(id).get("occupied").flag()) {
+            result.set("error", Json::string("Restore refused because the path is occupied by another folder"));
+        } else if let Err(reason) = inspection {
+            if reason == "Expected a linked Git worktree" {
+                result.set("error", Json::string("Tracked path is not a Git worktree"));
+            } else if reason != "No registered task worktree" {
+                result.set("error", Json::string("Cannot verify the tracked worktree"));
+            }
+        }
+        if !result.has("error") && self.attempts.has(id) {
+            result.set("error", Json::string("Worktree action failed, history kept"));
+        }
+        Some(result)
+    }
+
+    pub fn due(&self, config: &Json, now: u64, idle: bool) -> bool {
+        if idle && self.departures.ready(now) { return true; }
+        if self.review.due(config) && (idle || self.review.pending()) { return true; }
+        (now >= self.next || (idle && self.deferred)) &&
+            !config.get("synthetic_worktree_links").fields().is_empty() &&
+            (idle || self.actions.iter().any(|a| a.get("action").text() == "remove"))
+    }
+
+    pub fn tick(&mut self, config: &Json, hub: &Hub, now: u64, active: &[(&Json, &str)]) -> bool {
+        if active.is_empty() && self.departures.ready(now) && self.listing.is_none() &&
+            self.actions.is_empty() && !self.review.pending() {
+            self.departures.step(config, now);
+            return false;
+        }
+        if self.review.due(config) {
+            self.review.tick(config, hub, active.is_empty());
+            if config.get("synthetic_worktree_links").fields().is_empty() || now < self.next ||
+                (!active.is_empty() && !self.actions.iter().any(|a| a.get("action").text() == "remove")) {
+                return false;
+            }
+        }
+        if self.listing.is_none() { self.listing = Some(hub.send("runners/me/worktrees", "", "")); }
+        let Some(call) = &mut self.listing else { return false };
+        let Some(reply) = call.poll() else { return false };
+        self.listing = None;
+        if std::mem::take(&mut self.changed_during_list) {
+            self.next = now;
+            return false;
+        }
+        self.deferred = false;
+        self.next = now.saturating_add(10_000);
+        let mut retry = self.pressure.take();
+        if let Some(pass) = &mut retry {
+            if !pass.ready(&self.actions, active.is_empty()) {
+                self.pressure = retry.take();
+                self.deferred = true;
+            }
+        }
+        if !reply.ok() || !matches!(reply.body.get("worktrees"), Json::List(_)) { return false; }
+        self.copies.waiting = false;
+        self.copies.listed(reply.body.get("worktrees"));
+        let mut reports = Vec::new();
+        let mut held = Vec::new();
+        for link in reply.body.get("worktrees").list() {
+            if !active.is_empty() {
+                let id = link.get("id").text();
+                let action = self.actions.iter().find(|a| a.get("link_id").text() == id);
+                let spec = config.get("synthetic_worktree_links").get(id);
+                let root = config.get("projects_dir").text();
+                let root = if root.is_empty() { "projects" } else { root };
+                let path = format!("{root}/{}", spec.get("path").text());
+                if !action.is_some_and(|a| a.get("action").text() == "remove" && !a.get("release").flag()) ||
+                    protects(active, spec.get("task_id").text(), &path) {
+                    if let Some(action) = action { held.push(action.clone()); }
+                    if let Some(previous) = self.report.list().iter().find(|row| row.get("link_id").text() == id) {
+                        reports.push(previous.clone());
+                    }
+                    continue;
+                }
+            }
+            let urgent = retry.as_ref().filter(|pass| pass.allows(config, link,
+                reply.body.get("worktrees").list(), &self.actions)).map(|pass| pass.snapshot());
+            if let Some(row) = self.one(config, link, now, active.is_empty(), urgent) { reports.push(row); }
+        }
+        self.deferred = self.deferred || !held.is_empty();
+        self.actions = held;
+        let rows = Json::List(reports);
+        let changed = rows.stringify() != self.report.stringify();
+        self.report = rows;
+        changed
+    }
+}

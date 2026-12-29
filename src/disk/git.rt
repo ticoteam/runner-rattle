@@ -1,0 +1,187 @@
+// Git evidence for the synthetic disk fixture. No fetch or remote probe.
+// A surviving local origin is available under the separate origins directory.
+use crate::{process, worktrees};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+fn ask(path: &str, arguments: &[&str]) -> Result<String, &'static str> {
+    let mut args = Vec::new();
+    for argument in arguments {
+        args.push((*argument).to_string());
+    }
+    process::git(path, args).map_err(|_| "git_unreadable")
+}
+
+fn canonical(path: &str) -> Result<String, &'static str> {
+    let full = fs::canonicalize(path).map_err(|_| "git_unreadable")?;
+    Ok(full.to_str().ok_or("git_unreadable")?.to_string())
+}
+
+// Check the metadata directory before invoking any read-only Git commands.
+// Linked, borrowing and interrupted repositories stay in place.
+pub(super) fn check_metadata(path: &str) -> Result<(), &'static str> {
+    let project = fs::symlink_metadata(path).map_err(|_| "git_unreadable")?;
+    let root = format!("{}/.git", path);
+    if !project.is_dir() || !fs::symlink_metadata(root.as_str()).map_err(|_| "git_unreadable")?.is_dir() {
+        return Err("linked_worktree");
+    }
+    let mut pending = vec![root];
+    let mut count = 0;
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(dir.as_str()).map_err(|_| "git_unreadable")?;
+        for item in entries {
+            count += 1;
+            if count > 100_000 {
+                return Err("too_many_entries");
+            }
+            let entry = item.map_err(|_| "git_unreadable")?;
+            let file = entry.file_name();
+            let name = file.to_str().ok_or("git_unreadable")?;
+            if matches!(name, "index.lock" | "MERGE_HEAD" | "REVERT_HEAD" | "CHERRY_PICK_HEAD"
+                | "rebase-merge" | "rebase-apply" | "sequencer" | "BISECT_START" | "shallow")
+                || name.ends_with(".lock") {
+                return Err("locked");
+            }
+            if matches!(name, "worktrees" | "alternates" | "commondir") {
+                return Err("linked_worktree");
+            }
+            let next = format!("{}/{}", dir, name);
+            let stat = fs::symlink_metadata(next.as_str()).map_err(|_| "git_unreadable")?;
+            if stat.uid() != project.uid() || stat.dev() != project.dev() {
+                return Err("foreign_owner");
+            }
+            if stat.is_dir() {
+                pending.push(next);
+            } else if !stat.is_file() || stat.nlink() != 1 {
+                return Err("live_file");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn private_repository(path: &str) -> Result<(), &'static str> {
+    check_metadata(path)?;
+    let top = ask(path, &["rev-parse", "--show-toplevel"])?;
+    if top.trim() != canonical(path)?.as_str() {
+        return Err("git_unreadable");
+    }
+    Ok(())
+}
+
+pub(super) fn check_base(path: &str, revision: &str) -> Result<(), &'static str> {
+    private_repository(path)?;
+    if ask(path, &["rev-parse", "--verify", "HEAD^{commit}"])?.trim() != revision {
+        return Err("changed");
+    }
+    Ok(())
+}
+
+fn origin_commit(path: &str) -> Result<String, &'static str> {
+    let address = ask(path, &["remote", "get-url", "origin"])?;
+    let folder = "disk-fixture/origins";
+    let roots = fs::symlink_metadata(folder).map_err(|_| "unpushed")?;
+    if !roots.is_dir() {
+        return Err("unpushed");
+    }
+    let prefix = format!("{}/", canonical(folder)?);
+    let name = address.trim().strip_prefix(prefix.as_str()).ok_or("unpushed")?;
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return Err("unpushed");
+    }
+    let origin = format!("{}/{}", folder, name);
+    private_repository(&origin)?;
+    let value = ask(&origin, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = value.trim();
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("unpushed");
+    }
+    Ok(commit.to_string())
+}
+
+pub fn settled(path: &str) -> Result<(), &'static str> {
+    private_repository(path)?;
+    let index = ask(path, &["ls-files", "-v", "-z"])?;
+    for record in index.split('\0') {
+        if !record.is_empty() && !record.starts_with("H ") {
+            return Err("unsaved_work");
+        }
+    }
+    if !ask(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
+        return Err("unsaved_work");
+    }
+    let ignored = ask(path, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?;
+    for name in ignored.split('\0') {
+        if !name.is_empty() && !worktrees::rebuildable(name) {
+            return Err("ignored_files");
+        }
+    }
+    if !ask(path, &["for-each-ref", "refs/stash"])?.is_empty() {
+        return Err("stash");
+    }
+    Ok(())
+}
+
+// The Git stat cache can consider a same-size rewrite clean when the
+// original mtime was restored. Compare current bytes independently from
+// the first survey, including the index record and executable mode.
+pub fn snapshot(repo: &str) -> Result<String, &'static str> {
+    if !repo.starts_with("disk-fixture/") { return Err("git_unreadable"); }
+    let index = ask(repo, &["ls-files", "--stage", "-z"])?;
+    let mut bytes = Vec::new();
+    let mut expected = Vec::new();
+    for (i, line) in index.split('\0').filter(|s| !s.is_empty()).enumerate() {
+        if i >= 2048 { return Err("too_many_entries"); }
+        let (stage, name) = line.split_once('\t').ok_or("git_unreadable")?;
+        if !stage.ends_with(" 0") || !(stage.starts_with("100644 ") || stage.starts_with("100755 ")) ||
+            name.split('/').any(|part| matches!(part, "" | "." | ".." | ".git")) {
+            return Err("git_unreadable");
+        }
+        let object = stage.split(' ').nth(1).ok_or("git_unreadable")?;
+        if !matches!(object.len(), 40 | 64) || !object.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("git_unreadable");
+        }
+        expected.push((name, object));
+        let path = format!("{repo}/{name}");
+        let mode = fs::symlink_metadata(&path).map_err(|_| "git_unreadable")?.mode();
+        if (mode & 0o100 != 0) != stage.starts_with("100755 ") { return Err("unsaved_work"); }
+        let data = crate::bot_files::regular::read(&path, crate::bot_files::regular::CONTENT)
+            .map_err(|_| "git_unreadable")?;
+        if bytes.len() + data.len() + line.len() + 9 > 8 * 1024 * 1024 { return Err("too_many_entries"); }
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&data);
+    }
+    // An edit can predate the first survey as well. Read raw local Git
+    // object IDs without clean filters, writes or a status-cache lookup.
+    for chunk in expected.chunks(64) {
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        for (name, _) in chunk { args.push(*name); }
+        let data = ask(repo, &args)?;
+        let mut found = data.lines();
+        for (_, object) in chunk {
+            if found.next() != Some(*object) { return Err("unsaved_work"); }
+        }
+        if found.next().is_some() { return Err("git_unreadable"); }
+    }
+    crate::services::digest(&bytes).ok_or("git_unreadable")
+}
+
+pub fn clear(path: &str, candidate: &str) -> Result<(), &'static str> {
+    settled(path)?;
+    if !candidate.is_empty() {
+        let rel = candidate.strip_prefix(format!("{}/", path).as_str()).ok_or("changed")?;
+        if !ask(path, &["ls-files", "-z", "--", rel])?.is_empty() {
+            return Err("tracked");
+        }
+    }
+    let origin = origin_commit(path)?;
+    // Compare even hidden local branches against the actual fixture source.
+    // A stale tracking ref alone must never authorize removing history.
+    let ahead = ask(path, &["rev-list", "--count", "--all", "HEAD", "--not", &origin])?;
+    if ahead.trim() != "0" {
+        return Err("unpushed");
+    }
+    Ok(())
+}

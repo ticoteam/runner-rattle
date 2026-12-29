@@ -1,0 +1,196 @@
+//! Loopback skill preparation and a synthetic per-process lease.
+use super::{Call, Hub, Json, Worker};
+use crate::turn::{environment, skills};
+mod gateway;
+
+pub struct Material {
+    gateway: gateway::Gate,
+    exit: crate::services::exits::Probe,
+    pub(super) model: crate::services::model_exits::Probe,
+    pub plans: crate::accounts::activation::Gate,
+    done: bool,
+    deadline: u64,
+    pending: Option<Call>,
+    listed: bool,
+    receipt: bool,
+    wanted: Vec<Json>,
+    index: usize,
+    bundles: Vec<skills::Bundle>,
+    path: String,
+    lease: environment::Lease,
+}
+
+impl Material {
+    // Resolve relative runner state from this disposable root. The
+    // app-server's working directory can be a different checkout.
+    fn codex_folder(&self) -> String {
+        if self.path.is_empty() { return String::new(); }
+        let Ok(base) = std::env::current_dir() else { return String::new() };
+        let path = base.join(&self.path);
+        let skills = path.join(".claude/skills");
+        if !path.starts_with(&base) || std::fs::canonicalize(&skills).ok().as_ref() != Some(&skills) {
+            return String::new();
+        }
+        path.to_str().unwrap_or("").to_string()
+    }
+
+    pub fn new(a: &Json) -> Material {
+        Material {
+            gateway: gateway::Gate::default(),
+            exit: crate::services::exits::Probe::new(a),
+            model: crate::services::model_exits::Probe::new(a),
+            plans: crate::accounts::activation::Gate::new(a),
+            done: !a.get("company_skills").flag(), deadline: 0, pending: None,
+            listed: false, receipt: false, wanted: Vec::new(), index: 0,
+            bundles: Vec::new(), path: String::new(), lease: environment::Lease::new(),
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.done && self.plans.ready() && self.exit.ready() && self.model.ready()
+    }
+
+    pub(super) fn has_pending(&self) -> bool { self.pending.is_some() }
+
+    fn advance(&mut self, hub: &Hub, now: u64, dir: &str, bot: &str, aid: &str) {
+        if self.done { return; }
+        if self.deadline == 0 { self.deadline = now.saturating_add(30000); }
+        if now >= self.deadline {
+            self.done = true;
+            self.pending = None;
+            self.path.clear();
+            return;
+        }
+        if let Some(call) = &mut self.pending {
+            let Some(reply) = call.poll() else { return };
+            self.pending = None;
+            if self.receipt { self.done = true; return; }
+            if !self.listed {
+                if !reply.ok() { self.done = true; return; }
+                self.wanted = skills::listing(&reply.body);
+                self.listed = true;
+            } else {
+                if reply.ok() {
+                    let spec = self.wanted[self.index].clone();
+                    let sha = spec.get("sha256").text();
+                    let files = reply.body.get("files").clone();
+                    if let Some(body) = skills::verified(&files, sha) {
+                        skills::cache(dir, sha, &body);
+                        self.bundles.push(skills::Bundle { spec, files });
+                    }
+                }
+                self.index += 1;
+            }
+        }
+        if !self.listed {
+            self.pending = Some(hub.send(&format!("attempts/{aid}/skills"), "", ""));
+            return;
+        }
+        while self.index < self.wanted.len() {
+            let spec = self.wanted[self.index].clone();
+            let sha = spec.get("sha256").text();
+            if let Some(files) = skills::cached(dir, sha) {
+                self.bundles.push(skills::Bundle { spec, files });
+                self.index += 1;
+            } else {
+                self.pending = Some(hub.send(&format!("skills/bundles/{sha}"), "", ""));
+                return;
+            }
+        }
+        let Some(path) = skills::stage(dir, bot, &self.bundles) else { self.done = true; return };
+        self.path = path;
+        let mut receipt = Json::new();
+        receipt.set("staged", Json::List(self.bundles.iter().map(|b| b.spec.clone()).collect()));
+        self.bundles.clear();
+        let wire = receipt.stringify();
+        let Some(hash) = skills::digest(&wire) else { self.done = true; return };
+        let key = format!("skills-receipt:{aid}:{}", &hash[..16]);
+        self.pending = Some(hub.send(&format!("attempts/{aid}/skills/receipt"), &key, &wire));
+        self.receipt = true;
+    }
+}
+
+impl Worker {
+    pub fn poll_material(&mut self, hub: &Hub, now: u64, exits: &crate::services::exits::Book) {
+        if let Err(reason) = self.check_gateway(now) { self.fail(&reason); return; }
+        if let Err(reason) = self.material.exit.poll(exits, hub, now) { self.fail(reason); return; }
+        self.material.model.poll(hub, now);
+        self.material.advance(hub, now, &self.directory, &self.bot, &self.aid);
+    }
+
+    pub fn settle_model_exit(&mut self, now: u64) -> Result<(), String> {
+        if !self.material.model.interrupted() || self.interrupted ||
+            self.completion.get("outcome").text() != "failed" { return Ok(()); }
+        let mut note = Json::new();
+        note.set("yielded", Json::string("The plan exit connection was interrupted"));
+        if !self.outbox.append("status", &note, now.saturating_mul(1000)) {
+            return Err("cannot record model exit interruption".to_string());
+        }
+        self.auth_refused = false;
+        self.admission.yielding = true;
+        self.completion.set("outcome", Json::string("interrupted"));
+        self.completion.set("limited", Json::Flag(false));
+        for field in ["error", "capacity", "retryable", "failure", "auth_rejected", "limit_resets_at"] {
+            self.completion.remove(field);
+        }
+        Ok(())
+    }
+
+    pub fn prepare_material(&mut self, open: &mut Json) -> Result<(), String> {
+        let mut env = environment::projected(&self.attempt);
+        self.scope.project(&self.aid, &mut env);
+        self.material.exit.project(&mut env);
+        self.material.model.project(&mut env, open)?;
+        self.material.plans.process(&self.directory, &mut env)?;
+        let page = matches!(self.attempt.get("make_page").get("task"), Json::Object(_));
+        if !page && self.lane.starts_with("entity:") {
+            crate::worktrees::relationship::verify(&self.directory, &self.aid)?;
+        }
+        if page || self.lane.starts_with("entity:") {
+            env.set("HUB_WORKSPACE", Json::string(&self.cwd));
+            env.set("TICO_PROJECTS_DIR", Json::string(&self.cwd));
+        }
+        open.remove("skills_dir");
+        if !self.material.path.is_empty() {
+            // A kept Codex worker receives roots via RPC. Its startup
+            // environment cannot change when the next turn has new roots.
+            if open.get("provider").text() == "codex" {
+                open.set("skills_dir", Json::Text(self.material.codex_folder()));
+            } else {
+                open.set("skills_dir", Json::string(&self.material.path));
+                env.set("TICO_SKILLS_DIR", Json::string(&self.material.path));
+            }
+        }
+        if self.attempt.get("synthetic_lease").flag() {
+            let (path, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            let mut masks = open.get("redact_values").list().to_vec();
+            masks.push(Json::Text(label));
+            open.set("redact_values", Json::List(masks));
+            env.set("TICO_LEASE_FILE", Json::Text(path));
+        }
+        env.remove("TICO_FIXTURE_TURN_USER");
+        if let Some(label) = self.admission.user {
+            env.set("TICO_FIXTURE_TURN_USER", Json::Text(label.to_string()));
+        }
+        open.set("fixture_env", env);
+        Ok(())
+    }
+
+    pub fn renew_material(&mut self) -> Result<(), String> {
+        self.host.next_skills(&self.material.codex_folder());
+        if self.attempt.get("synthetic_lease").flag() {
+            // An exit snapshot can include output buffered across both turns.
+            let (_, label) = self.material.lease.lend(&self.directory, &self.child, &self.aid)?;
+            self.host.masks.add(&label);
+        }
+        Ok(())
+    }
+
+    pub fn revoke_material(&mut self) -> Result<(), String> {
+        if let Err(err) = self.material.lease.revoke() {
+            if !self.exited { self.kill(); }
+            return Err(err);
+        }
+        Ok(())
+    }
+}

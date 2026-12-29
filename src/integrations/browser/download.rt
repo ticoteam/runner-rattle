@@ -1,0 +1,121 @@
+//! Downloads of a synthetic profile, kept in its generated folder under
+//! fixture-browsers. A page element supplies a file's name and text. Nothing is
+//! fetched. Callers open the folder only after launch preparation, which checks
+//! the synthetic gate and the folders above this one.
+use super::{Json, error, s, status, text};
+use crate::bot_files::regular;
+use std::fs::{self, File, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, UNIX_EPOCH};
+
+const LIMIT: u64 = 50_000_000;
+/// The ending of a file that is still being written.
+const PARTIAL: &str = ".crdownload";
+
+fn folder(profile: &str) -> String { format!("fixture-browsers/{profile}/downloads") }
+
+/// Start a session with an empty folder. A file from an earlier session must
+/// not become this one's newest download.
+pub(super) fn reset(profile: &str) -> Result<(), String> {
+    let failed = || "profile_unavailable".to_string();
+    let path = folder(profile);
+    match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_dir() => {
+            // Opening a profile should never recursively erase an existing
+            // folder. Leave its contents recoverable in the disposable root.
+            if fs::read_dir(&path).map_err(|_| failed())?.next().is_some() {
+                let tag = crate::engine::id().map_err(|_| failed())?;
+                fs::rename(&path, format!("{path}-previous-{tag}")).map_err(|_| failed())?;
+            } else {
+                fs::remove_dir(&path).map_err(|_| failed())?;
+            }
+        }
+        Err(problem) if problem.kind() == ErrorKind::NotFound => {}
+        _ => return Err(failed()),
+    }
+    fs::create_dir(&path).map_err(|_| failed())?;
+    File::open(&path).and_then(|dir| dir.set_permissions(Permissions::from_mode(0o700)))
+        .map_err(|_| failed())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 120 && !name.starts_with('.') && !name.ends_with(PARTIAL) &&
+        !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+/// Write the file a clicked element offers. With `running` it keeps its partial
+/// name until the fixture's owner renames it. An existing file is never replaced.
+pub(super) fn begin(profile: &str, offer: &Json) -> Result<(), String> {
+    let name = text(offer, "name");
+    if !valid_name(name) { return Err("invalid_download".to_string()); }
+    let ending = if offer.get("running").flag() { PARTIAL } else { "" };
+    let path = format!("{}/{name}{ending}", folder(profile));
+    regular::write(&path, text(offer, "text").as_bytes(), regular::CONTENT, true)
+        .map_err(|_| "download_failed".to_string())
+}
+
+pub(super) struct Finished {
+    name: String,
+    size: u64,
+    at: Duration,
+}
+
+/// The newest finished file, and whether another is still being written. Links,
+/// folders and hidden files are not downloads. Equal times go by name.
+pub(super) fn newest(profile: &str) -> Result<(Option<Finished>, bool), String> {
+    let failed = || "download_failed".to_string();
+    let path = folder(profile);
+    if !fs::symlink_metadata(&path).is_ok_and(|info| info.is_dir()) { return Err(failed()); }
+    let mut best: Option<Finished> = None;
+    let mut busy = false;
+    for entry in fs::read_dir(&path).map_err(|_| failed())? {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name.ends_with(PARTIAL) {
+            busy = true;
+            continue;
+        }
+        if !valid_name(&name) { continue; }
+        // A file can be renamed or removed between the listing and this look.
+        let Ok(info) = fs::symlink_metadata(&format!("{path}/{name}")) else { continue };
+        if !info.is_file() { continue; }
+        let at = info.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
+        let newer = match &best {
+            Some(other) => at > other.at || (at == other.at && name > other.name),
+            None => true,
+        };
+        if newer { best = Some(Finished { name, size: info.len(), at }); }
+    }
+    Ok((best, busy))
+}
+
+/// Read the file and report its name and the bytes read. The content stays in
+/// the fixture folder, since this development path has no upload for it.
+pub(super) fn report(profile: &str, found: &Finished) -> Json {
+    if found.size > LIMIT { return refusal("too_large", "That file is over 50 MB."); }
+    let Ok(data) = regular::read(&format!("{}/{}", folder(profile), found.name), LIMIT) else {
+        return refusal("no_download", "The file cannot be read.");
+    };
+    let mut file = Json::new();
+    file.set("name", s(&found.name));
+    file.set("size", Json::uint(data.len() as u64));
+    let mut row = status(true, "text", s(&found.name));
+    row.set("file", file);
+    row
+}
+
+pub(super) fn refusal(code: &str, reason: &str) -> Json {
+    let mut row = error(code);
+    row.set("text", s(reason));
+    row
+}
+
+#[test]
+fn an_offered_name_stays_in_its_folder() {
+    for name in ["report.csv", "Invoice 3.pdf", "é.txt"] { assert!(valid_name(name)); }
+    for name in ["", ".hidden", "..", "../up", "a/b", "a\\b", "a\nb", "x.crdownload"] {
+        assert!(!valid_name(name));
+    }
+    assert!(!valid_name(&"x".repeat(121)));
+}

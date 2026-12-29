@@ -1,0 +1,210 @@
+// A disposable copy has no linked-worktree pointer back to the shared base.
+// Its owner record is outside the checkout and binds removal to its inode.
+use super::{Answer, Json, git, storage};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+const CHANGED: &str = "Private checkout ownership changed before launch";
+
+pub struct Receipt {
+    marker: String,
+    owner: Json,
+}
+
+impl Receipt {
+    pub fn capture(config: &Json, attempt: &Json, cwd: &str) -> Answer<Receipt> {
+        let runner = config.get("runner_id").text();
+        let bot = attempt.get("bot").text().trim_start_matches("bot:");
+        let aid = attempt.get("id").text();
+        let room = super::room(attempt);
+        let memory = attempt.get("config").get("memory_pass").flag() &&
+            !matches!(attempt.get("make_page").get("task"), Json::Object(_));
+        let (expected, marker) = if memory {
+            super::memory::paths(config, bot, aid)?
+        } else {
+            paths(&storage::workspace(config)?, runner, bot, room)?
+        };
+        let owner = storage::read(&marker)?.ok_or_else(|| CHANGED.to_string())?;
+        if expected != cwd || aid.is_empty() || owner.get("runner").text() != runner ||
+            owner.get("bot").text() != bot || owner.get("attempt").text() != aid ||
+            (memory && owner.get("path").text() != cwd) || (!memory && owner.get("room").text() != room) {
+            return Err(CHANGED.to_string());
+        }
+        let receipt = Receipt { marker, owner };
+        receipt.verify(cwd)?;
+        Ok(receipt)
+    }
+
+    pub fn verify(&self, cwd: &str) -> Answer<()> {
+        let row = storage::read(&self.marker)?.ok_or_else(|| CHANGED.to_string())?;
+        if row.stringify() != self.owner.stringify() || inode(cwd)? != self.owner.get("inode").text() ||
+            !same_admin(cwd, &self.owner)? {
+            return Err(CHANGED.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn same_admin(cwd: &str, owner: &Json) -> Answer<bool> {
+    if owner.has("admin") { return Ok(storage::identity(cwd)? == owner.get("admin").text()); }
+    Ok(!storage::exists(&format!("{cwd}/.git"))?)
+}
+
+fn paths(root: &str, runner: &str, bot: &str, room: &str) -> Answer<(String, String)> {
+    if !storage::component(bot) || !storage::component(room) || !storage::component(runner)
+        || runner.len() + bot.len() + room.len() > 220 {
+        return Err("Invalid room or bot".to_string());
+    }
+    let path = format!(".rattle-personal/{}/{}/{}", runner, bot, room);
+    let prefix = format!("{}/{}-{}-{}-{}-", storage::directory(root), runner.len(), runner, bot.len(), bot);
+    if let Some(aid) = room.strip_prefix("memory-") {
+        // A disputed memory owner can outlive its directory. Never let a
+        // normal personal room adopt that location or erase the evidence.
+        if storage::exists(&format!("{prefix}{aid}.memory"))? {
+            return Err("Memory pass owns this private checkout".to_string());
+        }
+    }
+    let ledger = format!("{prefix}{room}.copy");
+    Ok((path, ledger))
+}
+
+fn inode(path: &str) -> Answer<String> {
+    if !storage::exists(path)? {
+        return Err("Missing personal checkout".to_string());
+    }
+    let stat = fs::metadata(path).map_err(|_| "Cannot inspect personal checkout".to_string())?;
+    if !stat.is_dir() {
+        return Err("Room copy was replaced".to_string());
+    }
+    Ok(format!("{}-{}", stat.dev(), stat.ino()))
+}
+
+fn clear(config: &Json, root: &str, runner: &str, bot: &str, room: &str, attempt: &str) -> Answer<()> {
+    let (path, ledger) = paths(root, runner, bot, room)?;
+    let Some(row) = storage::read(&ledger)? else {
+        if storage::exists(&path)? {
+            return Err("Kept unregistered personal directory".to_string());
+        }
+        return Ok(());
+    };
+    if row.get("attempt").text() != attempt || row.get("room").text() != room
+        || row.get("bot").text() != bot || row.get("runner").text() != runner || attempt.is_empty() {
+        return Err("Different attempt owns the personal checkout".to_string());
+    }
+    if storage::exists(&path)? {
+        if inode(&path)?.as_str() != row.get("inode").text() || !same_admin(&path, &row)? {
+            return Err("Kept replaced personal directory".to_string());
+        }
+        if crate::services::pending_under(config, &path) {
+            return Err("Kept room pending file publication".to_string());
+        }
+        fs::remove_dir_all(path.as_str()).map_err(|_| "Cannot discard personal checkout".to_string())?;
+    }
+    fs::remove_file(ledger.as_str()).map_err(|_| "Cannot clear room ownership".to_string())
+}
+
+pub fn personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<String> {
+    crate::repositories::Manager::require(config, bot)?;
+    create(config, bot, room, attempt, false)
+}
+
+pub fn page(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<String> {
+    create(config, bot, room, attempt, true)
+}
+
+fn create(config: &Json, bot: &str, room: &str, attempt: &str, page: bool) -> Answer<String> {
+    if attempt.is_empty() {
+        return Err("Personal checkout needs an attempt".to_string());
+    }
+    let root = storage::workspace(config)?;
+    let _held = storage::lock(&root)?;
+    let runner = config.get("runner_id").text();
+    let (path, ledger) = paths(&root, runner, bot, room)?;
+    if storage::exists(&ledger)? || storage::exists(&path)? {
+        return Err("Room already has a checkout".to_string());
+    }
+    // A Make page starts empty even on a personal Assistant claim.
+    let base = if page { "" } else { config.get("repos").get(bot).text() };
+    if !base.is_empty() {
+        storage::relative(base)?;
+        storage::identity(base)?;
+        if base.starts_with(".rattle-personal/") {
+            return Err("Room copy cannot be a source".to_string());
+        }
+    }
+    let parent = format!(".rattle-personal/{}/{}", runner, bot);
+    fs::create_dir_all(parent.as_str()).map_err(|_| "Cannot create personal area".to_string())?;
+    fs::create_dir(path.as_str()).map_err(|_| "Cannot create personal checkout".to_string())?;
+    let mut row = Json::new();
+    row.set("runner", Json::string(runner));
+    row.set("bot", Json::string(bot));
+    row.set("room", Json::string(room));
+    row.set("attempt", Json::string(attempt));
+    row.set("inode", Json::Text(inode(&path)?));
+    if let Err(problem) = storage::store(&root, &ledger, &row) {
+        let _ = fs::remove_dir(path.as_str());
+        return Err(problem);
+    }
+    if page && crate::bot_files::regular::write(&format!("{path}/.tico-make-page-attempt"),
+        attempt.as_bytes(), 200, true).is_err() {
+        let _ = clear(config, &root, runner, bot, room, attempt);
+        return Err("Cannot record Make page origin".to_string());
+    }
+    if !base.is_empty() {
+        if let Err(problem) = git::clone_room(base, &path) {
+            let _ = clear(config, &root, runner, bot, room, attempt);
+            return Err(problem);
+        }
+        if inode(&path)? != row.get("inode").text() ||
+            storage::read(&ledger)?.ok_or_else(|| CHANGED.to_string())?.stringify() != row.stringify() {
+            return Err(CHANGED.to_string());
+        }
+        row.set("admin", Json::Text(storage::identity(&path)?));
+        storage::store(&root, &ledger, &row)?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn pi_sessions(cwd: &str, bot: &str) -> Answer<String> {
+    let rel = format!("runtime/pi-sessions/{bot}");
+    storage::relative(&rel)?;
+    let folder = format!("{cwd}/{rel}");
+    if !storage::component(bot) || !cwd.starts_with(".rattle-personal/") || storage::exists(&folder)? {
+        return Err("Private session directory unavailable".to_string());
+    }
+    fs::create_dir_all(folder.as_str()).map_err(|_| "Cannot prepare private sessions".to_string())?;
+    Ok(rel)
+}
+
+pub fn clear_personal(config: &Json, bot: &str, room: &str, attempt: &str) -> Answer<()> {
+    let root = storage::workspace(config)?;
+    let _held = storage::lock(&root)?;
+    clear(config, &root, config.get("runner_id").text(), bot, room, attempt)
+}
+
+// Only at startup after taking the runner lease. Never sweep live sessions.
+pub fn sweep_personal(config: &Json) -> Answer<usize> {
+    let root = storage::workspace(config)?;
+    let _held = storage::lock(&root)?;
+    let place = storage::directory(&root);
+    let runner = config.get("runner_id").text();
+    let mut count = 0;
+    let entries = fs::read_dir(place.as_str()).map_err(|_| "Cannot enumerate personal checkouts".to_string())?;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        if !name.ends_with(".copy") {
+            continue;
+        }
+        let ledger = format!("{}/{}", place, name);
+        let Ok(Some(owner)) = storage::read(&ledger) else { continue };
+        let bot = owner.get("bot").text();
+        let room = owner.get("room").text();
+        let Ok((_, expected)) = paths(&root, runner, bot, room) else { continue };
+        if ledger == expected && clear(config, &root, runner, bot, room, owner.get("attempt").text()).is_ok() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}

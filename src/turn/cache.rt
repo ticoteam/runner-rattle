@@ -1,0 +1,210 @@
+//! Fingerprints for synthetic prompt inputs. Save digests alone after a
+//! successful turn. Never infer a section's role by matching its contents.
+// SPDX-License-Identifier: Apache-2.0
+// The restore notice and task reminder are adapted from runner-rs/src/prompt.rs
+// at ticoteam/tico c4cf6bd113. See LICENSE.
+use super::{context, sessions, skills, text, yes, Json};
+
+const RESTORE: &str = "Your context was compacted during this turn; here again is what this turn's prompt left out because you already had it.";
+
+pub fn room(tokens: u64, bytes: u64, limit: u64) -> bool {
+    let threshold = if limit > 0 { limit } else { 250000 };
+    tokens > 0 && tokens.saturating_add(bytes / 4).saturating_mul(10) < threshold.saturating_mul(6)
+}
+
+fn digest(body: &str) -> String {
+    if body.trim().is_empty() || body.len() > 65536 { return String::new(); }
+    skills::digest(body).unwrap_or_default()
+}
+
+fn fingerprint(parts: &context::Sections, group: &[usize], salt: &str) -> String {
+    if group.is_empty() || salt.is_empty() { return String::new(); }
+    let mut list = vec![Json::string(salt)];
+    for i in group { list.push(Json::string(&parts.parts[*i])); }
+    digest(&Json::List(list).stringify())
+}
+
+fn task_fingerprint(layout: &context::Sections, task: &Json) -> String {
+    let id = text(task, "id");
+    let Some((first, rest)) = layout.task.split_first() else { return String::new() };
+    if id.is_empty() || !layout.parts[*first].starts_with("Assigned task:") { return String::new(); }
+    // The full prompt still shows timestamps. A clock-only change does not
+    // invalidate a previously delivered task. Goals have a separate line.
+    let mut stable = task.clone();
+    for field in ["updated", "updated_at", "checkpoint_state", "stale_asked_at",
+        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"] {
+        stable.remove(field);
+    }
+    let mut list = vec![Json::string(id), Json::Text(format!("Assigned task:\n{}", context::pretty(&stable)))];
+    for index in rest { list.push(Json::string(&layout.parts[*index])); }
+    digest(&Json::List(list).stringify())
+}
+
+fn guidance(attempt: &Json, cwd: &str) -> String {
+    // The prompt-only harness has no checkout. A real fixture checkout
+    // must supply its own current evidence even if the claim includes a
+    // previous synthetic revision. A link never establishes equivalence.
+    if cwd == "projects" { return text(attempt, "fixture_guidance").to_string(); }
+    if std::env::var("TICO_SYNTHETIC").unwrap_or_default() != "1" ||
+        !cwd.starts_with("projects/") || attempt.get("personal").flag() {
+        return String::new();
+    }
+    let Ok(root) = std::fs::canonicalize(".") else { return String::new() };
+    if root.parent() != Some(std::path::Path::new("/tmp")) ||
+        !root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("runner-rattle-")) {
+        return String::new();
+    }
+    let Ok(content) = crate::bot_files::regular::text(&format!("{cwd}/AGENT.md"), 65536) else {
+        return String::new();
+    };
+    digest(&content)
+}
+
+#[derive(Default)]
+pub struct Cache {
+    pub instructions: String,
+    pub turn_text: String,
+    pub restore: String,
+    pub restored: bool,
+    pub compacted: bool,
+    pub tokens: u64,
+    pub delivered: bool,
+    report: Option<Json>,
+    pub metadata: Option<Json>,
+}
+
+impl Cache {
+    pub fn observe_tokens(&mut self, attempt: &Json, payload: &Json) {
+        if text(attempt.get("config"), "runtime") == "pi" {
+            // A Pi message_update reports progress, not the size of the
+            // completed context. Only message_end adds settled usage,
+            // including the cached input omitted from the visible counter.
+            let usage = payload.get("usage");
+            if usage.has("input") && usage.has("output") {
+                self.tokens = usage.get("input").number().saturating_add(usage.get("output").number());
+            }
+        } else {
+            self.tokens = payload.get("total").number();
+        }
+    }
+
+    pub fn prepare(&mut self, original: &Json, dir: &str, session: &str, cwd: &str) -> String {
+        *self = Cache::default();
+        let refs = original.get("message").get("refs");
+        if !original.has("message") || yes(refs.get("command")) || yes(refs.get("goal_action")) {
+            return super::prompt(original);
+        }
+        let cfg = original.get("config");
+        let supported = matches!(text(cfg, "runtime"), "pi" | "claude" | "claude-code" | "claude_code");
+        let remember = supported && sessions::reusable(original) && !yes(cfg.get("stateless"));
+        let mut a = original.clone();
+        a.remove("seen_notes");
+        a.set("_repo_rules_changed", Json::Flag(true));
+        let full = super::prompt(&a);
+        let mut old = Json::new();
+        if remember && !session.is_empty() && !yes(a.get("_side_ran")) && !sessions::compact_first(&a) {
+            let prior = sessions::record(&a, dir);
+            let count = prior.get("context").number();
+            if text(&prior, "session") == session && !prior.get("interrupted").flag() &&
+                room(count, full.len() as u64, cfg.get("compact_at").number()) {
+                old = prior;
+            }
+        }
+        let mut held = Vec::new();
+        let mut seen = Json::new();
+        let mut meta = Json::new();
+        for key in ["pipeline", "stage"] {
+            let body = text(a.get("pipeline_notes"), key);
+            let hash = if remember { digest(body) } else { String::new() };
+            let last = text(&old, key);
+            if body.trim().is_empty() {
+                if last.is_empty() { continue; }
+                seen.set(key, Json::string("retired"));
+            } else if !hash.is_empty() && hash == last {
+                held.push(body.to_string());
+                seen.set(key, Json::string(body));
+            }
+            meta.set(key, Json::Text(hash));
+        }
+        if !remember {
+            if matches!(text(cfg, "runtime"), "" | "codex") {
+                let plan = context::sections(&a);
+                let mut fixed = Vec::new();
+                let mut current = Vec::new();
+                let notice = text(&a, "session_notice");
+                for (i, line) in plan.parts.iter().enumerate() {
+                    if plan.instructions.contains(&i) { fixed.push(line.clone()); }
+                    else { current.push(line.clone()); }
+                }
+                self.instructions = fixed.join("\n\n");
+                self.turn_text = super::before_header(&a, current.join("\n\n"), notice);
+            }
+            return full;
+        }
+        a.set("seen_notes", seen);
+        let rules = text(&a, "_repo_rules").to_string();
+        let rules_digest = digest(&rules);
+        if !rules_digest.is_empty() && rules_digest == text(&old, "rules") {
+            a.set("_repo_rules_changed", Json::Flag(false));
+            held.push(rules);
+        }
+        meta.set("rules", Json::Text(rules_digest));
+        let layout = context::sections(&a);
+        let guidance = guidance(&a, cwd);
+        let key = if guidance.is_empty() { String::new() } else {
+            Json::List(vec![cfg.get("runtime").clone(), cfg.get("model").clone(), Json::Text(guidance)]).stringify()
+        };
+        let standing = fingerprint(&layout, &layout.standing, &key);
+        let task = a.get("task");
+        let tid = text(task, "id");
+        let task_hash = task_fingerprint(&layout, task);
+        let short = !sessions::side(&a) && !standing.is_empty() && standing == text(&old, "standing");
+        let same_task = !sessions::side(&a) && !task_hash.is_empty() && task_hash == text(&old, "task");
+        meta.set("standing", Json::Text(standing));
+        meta.set("task", Json::Text(task_hash));
+        self.metadata = Some(meta);
+        let mut parts = Vec::new();
+        for (index, body) in layout.parts.iter().enumerate() {
+            if short && layout.standing.contains(&index) {
+                if index == layout.standing[0] { parts.push(super::labels::STANDING_SEEN.to_string()); }
+                held.push(body.clone());
+            } else if same_task && layout.task.contains(&index) {
+                if index == layout.task[0] {
+                    parts.push(format!("Assigned task {tid}: {} (unchanged since your last turn; \u{60}tico task show {tid}\u{60} has it)", text(task, "title")));
+                }
+                held.push(body.clone());
+            } else { parts.push(body.clone()); }
+        }
+        if !held.is_empty() { self.restore = format!("{}\n\n{}", RESTORE, held.join("\n\n")); }
+        super::before_header(&a, parts.join("\n\n"), text(&a, "session_notice"))
+    }
+
+    // The report reflects the final text. Fingerprints above decide what
+    // to omit but the same list can occur elsewhere in the current message.
+    pub fn sending(&mut self, attempt: &Json, prompt: &str) {
+        let refs = attempt.get("message").get("refs");
+        if yes(refs.get("command")) || yes(refs.get("goal_action")) { return; }
+        let mut notes = Json::new();
+        for (key, retired) in [("pipeline", super::labels::NOTES_RETIRED_PIPELINE),
+                               ("stage", super::labels::NOTES_RETIRED_STAGE)] {
+            let body = text(attempt.get("pipeline_notes"), key);
+            let label = if body.trim().is_empty() {
+                if !prompt.contains(retired) { continue; }
+                "retracted"
+            } else if prompt.contains(body) { "given" } else { "held" };
+            notes.set(key, Json::string(label));
+        }
+        if !notes.fields().is_empty() { self.report = Some(notes); }
+    }
+
+    pub fn reported(&self) -> Option<Json> {
+        if !self.delivered { return None; }
+        let mut notes = self.report.clone()?;
+        if self.restored {
+            for key in ["pipeline", "stage"] {
+                if text(&notes, key) == "held" { notes.set(key, Json::string("given")); }
+            }
+        }
+        Some(notes)
+    }
+}
