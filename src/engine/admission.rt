@@ -1,7 +1,7 @@
 //! Start reservations are distinct from the attempt lease. A request that
 //! lost its response retains its original serialized body until resolved.
 mod rules;
-pub(super) use rules::{room, fresh_allocation};
+pub(super) use rules::{enter, leave, room, fresh_allocation};
 use super::{Hub, Json, Parked, Pending, Worker, schedule};
 
 pub(super) fn mismatch(config: &Json) -> bool {
@@ -263,6 +263,8 @@ fn pressure_and_capacity_boundaries() {
             assert_eq!(room(count, maximum, ordinary, false), count < ordinary);
             assert_eq!(room(count, maximum, ordinary, true), count < maximum);
             assert_eq!(room(count, maximum, u64::MAX, false), count < maximum);
+            assert_eq!(enter(count), count.saturating_add(1));
+            assert_eq!(leave(count), count.saturating_sub(1));
         }
     }
 }

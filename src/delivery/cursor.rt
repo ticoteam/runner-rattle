@@ -1,0 +1,43 @@
+// The numbers in a delivery journal. specs/Delivery.antt has the state
+// machine that these functions step, and proofs/Delivery.antt what holds of it
+// after any appends, retries, answers and crashes. No files or requests here.
+#![dialect(Rattle)]
+
+// The last row of the next upload. A range that might be with the server
+// already keeps its end, whatever was appended since.
+#[total]
+pub fn reserve(ack: u64, reserved: u64, last: u64, count: u64) -> u64
+    ensures exact { result ≡ specs.reserve_end ack reserved last count }
+    ensures replayed { ack < reserved → result ≡ reserved }
+    ensures stored { reserved ≤ ack → ack ≤ last → ack ≤ result × result ≤ last }
+{
+    if ack < reserved { return reserved; }
+    if last <= ack { return ack; }
+    if count < last - ack { return ack + count; }
+    last
+}
+
+// Whether a journal record's acknowledgement can follow what came before it.
+// reserved is 0 where no range is out.
+#[total]
+pub fn readable(ack: u64, reserved: u64, last: u64, upto: u64) -> bool
+    ensures exact { result ≡ specs.readable ack reserved last upto }
+    ensures forward { result ≡ true → ack ≤ upto }
+    ensures stored { result ≡ true → upto ≤ last }
+{
+    if upto < ack { return false; }
+    if upto > last { return false; }
+    if reserved == 0 { return true; }
+    upto <= reserved
+}
+
+// How many rows to send after the server refused this many as too large.
+#[total]
+pub fn shrink(count: u64) -> u64
+    ensures exact { result ≡ specs.shrink count }
+    ensures nonempty { 1 ≤ count → 1 ≤ result }
+    ensures fewer { 1 < count → result < count }
+{
+    if count <= 1 { return count; }
+    count / 2
+}

@@ -1,6 +1,6 @@
 //! A release of an open fixture task retains the complete linked checkout.
 //! No reset, prune, force, removal or ref publication is involved.
-use super::{Answer, Json, git, kept, storage};
+use super::{Answer, Json, git, kept, preserve, storage};
 use crate::bot_files::regular;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -46,10 +46,15 @@ fn identity(path: &str) -> Answer<String> {
 fn clean(base: &str, path: &str, marker: &str, row: &Json) -> Answer<String> {
     let branch = row.get("branch").text();
     let details = git::inspect(base, path, branch)?;
-    if details.get("operation_in_progress").flag() || details.get("dirty").flag() ||
-        details.get("kept_ignored").flag() ||
-        (details.get("unpushed").number() != 0 && !rebased::reviewed(base, path, row, &details)?) ||
-        git::named(base)? == branch {
+    let underway = details.get("operation_in_progress").flag();
+    let dirty = details.get("dirty").flag();
+    let ignored = details.get("kept_ignored").flag();
+    let unpushed = details.get("unpushed").number();
+    // Ask Git for more only about a checkout that has nothing else to keep.
+    let settled = !underway && !dirty && !ignored;
+    let reviewed = settled && unpushed != 0 && rebased::reviewed(base, path, row, &details)?;
+    let on_base = settled && git::named(base)? == branch;
+    if !preserve::may_move(underway, dirty, ignored, unpushed, reviewed, on_base) {
         return Err(KEEP.to_string());
     }
     git::verify_files(path, marker)?;
@@ -145,4 +150,15 @@ pub(super) fn resume(config: &Json, root: &str, base: &str, path: &str, marker: 
     unchanged(base, path, marker, row)?;
     clear(row);
     Ok(())
+}
+
+#[test]
+fn only_a_settled_published_checkout_moves() {
+    for mask in 0..32u32 {
+        let bit = |n: u32| mask & (1u32 << n) != 0;
+        for unpushed in [0, 1, u64::MAX] {
+            assert_eq!(preserve::may_move(bit(0), bit(1), bit(2), unpushed, bit(3), bit(4)),
+                !(bit(0) || bit(1) || bit(2) || bit(4)) && (unpushed == 0 || bit(3)));
+        }
+    }
 }

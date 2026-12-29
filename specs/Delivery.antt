@@ -1,0 +1,129 @@
+-- The delivery journal as a state machine. It says nothing about files or
+-- sockets. An event list is any interleaving at all, with any server answers
+-- and any number of crashes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- Rows are numbered from 1, so each field is the last number of a prefix.
+-- No range is reserved in memory where `sent` is `ack`, nor on disk where
+-- `kept` is `saved`.
+pub record Prefix : Type 0 where
+  -- What the last journal record says is acknowledged.
+  pub saved : ℕ
+  -- What this process knows is acknowledged. It may be ahead of `saved`.
+  pub ack : ℕ
+  -- The end of the range that the server might hold.
+  pub sent : ℕ
+  -- The end of the range that a restart would send again.
+  pub kept : ℕ
+  -- The last row that is in the journal.
+  pub last : ℕ
+
+pub data Event : Type 0 where
+  store : (rows : ℕ) → Event
+  reserve : (count : ℕ) → Event
+  answer : (upto : ℕ) → Event
+  release : Event
+  checkpoint : Event
+  crash : Event
+
+-- ---- The decisions, which src/delivery/cursor.rt and bounds.rt are proved to compute.
+
+-- A range that is out keeps its end. A new one stays within the journal.
+abbrev pub reserve_end : (ack sent last count : ℕ) → ℕ
+reserve_end ack sent last count =
+  cond (ltb ack sent) sent (cond (leb last ack) ack (cond (ltb count (last - ack)) (ack + count) last))
+
+abbrev pub admits_answer : (ack sent upto : ℕ) → Bool
+admits_answer ack sent upto = ltb ack upto && leb upto sent
+
+-- What a restart asks of the acknowledgement in each record that it reads.
+-- The end of the reserved range is 0 where there is none.
+abbrev pub readable : (ack reserved last upto : ℕ) → Bool
+readable ack reserved last upto = leb ack upto && leb upto last && cond (ltb 0 reserved) (leb upto reserved) true
+
+-- A body that the server calls too large is sent again as two or more.
+abbrev pub shrink : ℕ → ℕ
+shrink count = cond (ltb 1 count) (count / 2) count
+
+abbrev pub shrinks : (times count : ℕ) → ℕ
+shrinks zero count = count
+shrinks (suc times) count = shrinks times (shrink count)
+
+-- ---- The machine.
+
+-- Every record carries `ack`. Reading one that moves it forgets the range.
+abbrev pub recorded : Prefix → ℕ
+recorded p = cond (ltb p.saved p.ack) p.ack p.kept
+
+-- The reserved end that a restart finds, in the form that the code has it.
+abbrev pub found : Prefix → ℕ
+found p = cond (ltb p.saved p.kept) p.kept 0
+
+-- Each field is written out for each event, so that a proof reads it at once.
+abbrev pub step : Prefix → Event → Prefix
+step p (store rows) =
+  record { saved = p.ack; ack = p.ack; sent = p.sent; kept = recorded p; last = p.last + rows }
+step p (reserve count) = record {
+  saved = cond (ltb p.ack p.sent) p.saved p.ack;
+  ack = p.ack;
+  sent = reserve_end p.ack p.sent p.last count;
+  kept = cond (ltb p.ack p.sent) p.kept (reserve_end p.ack p.sent p.last count);
+  last = p.last;
+}
+step p (answer upto) = record {
+  saved = p.saved;
+  ack = cond (admits_answer p.ack p.sent upto) upto p.ack;
+  sent = cond (admits_answer p.ack p.sent upto) upto p.sent;
+  kept = p.kept;
+  last = p.last;
+}
+step p release = record { saved = p.saved; ack = p.ack; sent = p.ack; kept = p.kept; last = p.last }
+step p checkpoint =
+  record { saved = p.ack; ack = p.ack; sent = p.sent; kept = recorded p; last = p.last }
+step p crash = record { saved = p.saved; ack = p.saved; sent = p.kept; kept = p.kept; last = p.last }
+
+abbrev pub run : Prefix → List Event → Prefix
+run p [] = p
+run p (event ∷ rest) = run (step p event) rest
+
+-- ---- What is claimed of every state that the machine reaches.
+
+-- The last two say that a range in flight is on disk exactly as it was sent.
+abbrev pub Safe : Prefix → Type 0
+Safe p =
+  (p.saved ≤ p.ack) × (p.ack ≤ p.sent) × (p.sent ≤ p.kept) × (p.kept ≤ p.last)
+  × (cond (ltb p.ack p.sent) p.ack p.saved ≡ p.saved)
+  × (cond (ltb p.ack p.sent) p.sent p.kept ≡ p.kept)
+
+abbrev pub empty : Prefix
+empty = record { saved = 0; ack = 0; sent = 0; kept = 0; last = 0 }
+
+-- No answer is accepted and no split releases the range. A crash is quiet.
+abbrev pub quiet : Event → Bool
+quiet (store _) = true
+quiet (reserve _) = true
+quiet (answer _) = false
+quiet release = false
+quiet checkpoint = true
+quiet crash = true
+
+abbrev pub Quiet : List Event → Type 0
+Quiet [] = ⊤
+Quiet (event ∷ rest) = (quiet event ≡ true) × Quiet rest
+
+abbrev pub steady : Event → Bool
+steady (store _) = true
+steady (reserve _) = true
+steady (answer _) = true
+steady release = true
+steady checkpoint = true
+steady crash = false
+
+abbrev pub Steady : List Event → Type 0
+Steady [] = ⊤
+Steady (event ∷ rest) = (steady event ≡ true) × Steady rest

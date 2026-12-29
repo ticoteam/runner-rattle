@@ -1,0 +1,128 @@
+-- One turn from claim to hand-off, and the generations of a kept session.
+-- These are the properties that Tico's own models check over small bounds.
+-- Here the event list has any length and any order.
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- An implication between two tests, as a test.
+abbrev pub implies : Bool → Bool → Bool
+implies a b = cond a b true
+
+-- ---- A turn.
+
+pub record Turn : Type 0 where
+  pub started : Bool
+  -- The provider has begun work that has not ended.
+  pub busy : Bool
+  pub lost : Bool
+  pub stopped : Bool
+  -- Handed back to the server for another runner.
+  pub returned : Bool
+  -- The session went to the keeper, which may give it to a later turn.
+  pub parked : Bool
+
+pub data Event : Type 0 where
+  -- `known` is that the server has confirmed the start.
+  start : (known in_time : Bool) → Event
+  finish : Event
+  lose : Event
+  stop : Event
+  hand_back : Event
+  park : (reusable : Bool) → Event
+  settle : Event
+
+abbrev pub fresh : Turn
+fresh = record { started = false; busy = false; lost = false; stopped = false; returned = false; parked = false }
+
+abbrev pub starts : Turn → (known in_time : Bool) → Bool
+starts t known in_time =
+  not t.started && not t.lost && not t.stopped && (known || (not t.returned && in_time))
+
+abbrev pub parks : Turn → (reusable : Bool) → Bool
+parks t reusable = t.started && not t.busy && not t.lost && reusable
+
+abbrev pub step : Turn → Event → Turn
+step t (start known in_time) = record {
+  started = t.started || starts t known in_time;
+  busy = t.busy || starts t known in_time;
+  lost = t.lost;
+  stopped = t.stopped;
+  returned = t.returned && not (starts t known in_time);
+  parked = t.parked;
+}
+step t finish = record t { busy = false }
+step t lose = record t { lost = true }
+step t stop = record t { stopped = true }
+step t hand_back = record t { returned = true }
+step t (park reusable) = record t { parked = t.parked || parks t reusable }
+step t settle = record t { parked = t.parked && not t.lost }
+
+abbrev pub run : Turn → List Event → Turn
+run t [] = t
+run t (event ∷ rest) = run (step t event) rest
+
+-- The struct in src/lifecycle/turn.rt has the first two as its invariants.
+abbrev pub Sound : Turn → Type 0
+Sound t = (implies t.busy t.started ≡ true) × (implies t.parked (t.started && not t.busy) ≡ true)
+
+-- How the clauses say that the code takes a step of this machine.
+abbrev pub turn_of : (started busy lost stopped returned parked : Bool) → Turn
+turn_of started busy lost stopped returned parked = record {
+  started = started;
+  busy = busy;
+  lost = lost;
+  stopped = stopped;
+  returned = returned;
+  parked = parked;
+}
+
+abbrev pub Same : Turn → Turn → Type 0
+Same a b =
+  (a.started ≡ b.started) × (a.busy ≡ b.busy) × (a.lost ≡ b.lost) × (a.stopped ≡ b.stopped)
+  × (a.returned ≡ b.returned) × (a.parked ≡ b.parked)
+
+-- No event is a start that the server confirmed.
+abbrev pub unconfirmed : Event → Bool
+unconfirmed (start known _) = not known
+unconfirmed finish = true
+unconfirmed lose = true
+unconfirmed stop = true
+unconfirmed hand_back = true
+unconfirmed (park _) = true
+unconfirmed settle = true
+
+abbrev pub Unconfirmed : List Event → Type 0
+Unconfirmed [] = ⊤
+Unconfirmed (event ∷ rest) = (unconfirmed event ≡ true) × Unconfirmed rest
+
+-- ---- The keeper's place for one thread.
+
+pub record Place : Type 0 where
+  -- The last generation that was given out, for any thread.
+  pub issued : ℕ
+  -- The generation of the session here, or 0 for none.
+  pub live : ℕ
+
+pub data Change : Type 0 where
+  keep : Change
+  keep_elsewhere : Change
+  retract : (generation : ℕ) → Change
+  evict : Change
+
+abbrev pub change : Place → Change → Place
+change k keep = record { issued = suc k.issued; live = suc k.issued }
+change k keep_elsewhere = record { issued = suc k.issued; live = k.live }
+change k (retract generation) = record { issued = k.issued; live = cond (eqb generation k.live) 0 k.live }
+change k evict = record { issued = k.issued; live = 0 }
+
+abbrev pub changes : Place → List Change → Place
+changes k [] = k
+changes k (one ∷ rest) = changes (change k one) rest
+
+-- The session here, if any, was parked after `generation` was given out.
+abbrev pub Newer : (generation : ℕ) → Place → Type 0
+Newer generation k = (generation ≤ k.issued) × (generation < cond (eqb k.live 0) (suc generation) k.live)

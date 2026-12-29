@@ -8,6 +8,7 @@ mod kept;
 mod recovery;
 mod merge_copy;
 mod release;
+mod preserve;
 mod git;
 mod initialization;
 mod rooms;

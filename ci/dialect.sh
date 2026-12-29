@@ -7,7 +7,7 @@ trap 'rm -rf "$out"' EXIT
 for f in $(find src -name '*.rt' -type f); do
     target="$out/${f%.rt}.rs"
     mkdir -p "$(dirname "$target")"
-    sed -E '/^#!\[(dialect|targets)\(/d; /^#\[total\]/d; /^[[:space:]]+(requires|ensures) .*[{].*[}][[:space:]]*$/d' "$f" > "$target"
+    sed -E '/^#!\[(dialect|targets)\(/d; /^#\[total\]/d; /^[[:space:]]+(requires|ensures) .*[{].*[}][[:space:]]*$/d; /^[[:space:]]+(pub )?ghost .*[{].*[}],[[:space:]]*$/d' "$f" > "$target"
 done
 rustc --version
 TICO_BUILD_ID=$(python3 ci/stamp.py)

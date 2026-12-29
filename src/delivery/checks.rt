@@ -108,6 +108,30 @@ fn accept(stored: &mut Vec<String>, request: &Request) -> bool {
     true
 }
 
+#[test]
+fn journal_cursor_boundaries() {
+    let numbers = [0, 1, 2, 3, 100, u64::MAX - 1, u64::MAX];
+    for ack in numbers {
+        for reserved in numbers {
+            for last in numbers {
+                for value in numbers {
+                    let end = super::cursor::reserve(ack, reserved, last, value);
+                    if ack < reserved { assert_eq!(end, reserved); }
+                    else if ack <= last { assert_eq!(end, ack.saturating_add(value).min(last)); }
+                    assert_eq!(super::cursor::readable(ack, reserved, last, value),
+                        ack <= value && value <= last && (reserved == 0 || value <= reserved));
+                }
+            }
+        }
+    }
+    for rows in 1..=super::MAX_ROWS as u64 {
+        let mut left = rows;
+        for _ in 0..7 { left = super::cursor::shrink(left); }
+        assert_eq!(left, 1);
+    }
+    assert_eq!(super::cursor::shrink(0), 0);
+}
+
 fn outage(directory: &str) {
     let mut load = Load::new();
     let mut kept = Vec::new();

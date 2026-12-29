@@ -1,0 +1,103 @@
+-- A linked checkout and the decision to move it out of the way. An event list
+-- is any order of edits, commits, Git operations, pushes and release attempts.
+from Prim.Native.Nat use suc, ℕ
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The decision, which src/worktrees/preserve.rt is proved to compute.
+abbrev pub may_move : (underway dirty ignored : Bool) (unpushed : ℕ) (reviewed on_base : Bool) → Bool
+may_move underway dirty ignored unpushed reviewed on_base =
+  not underway && not dirty && not ignored && (eqb unpushed 0 || reviewed) && not on_base
+
+pub record Checkout : Type 0 where
+  -- A merge, rebase, cherry-pick, revert or bisect has not ended.
+  pub underway : Bool
+  -- Paths with more than one index stage.
+  pub conflicts : ℕ
+  pub edits : ℕ
+  -- An ignored file that cannot be made again.
+  pub ignored : Bool
+  -- Commits that no other ref has.
+  pub unpushed : ℕ
+  -- The same change is known to be published under other commits.
+  pub reviewed : Bool
+  -- The base repository itself has this branch checked out.
+  pub on_base : Bool
+  pub moved : Bool
+  -- Work that existed only here was here when it was moved.
+  pub harmed : Bool
+
+pub data Event : Type 0 where
+  edit : Event
+  ignore : Event
+  commit : Event
+  -- A merge that stops at this many conflicts.
+  merge : (paths : ℕ) → Event
+  resolve : Event
+  conclude : Event
+  push : Event
+  review : Event
+  occupy : (base : Bool) → Event
+  release : Event
+
+-- What `git status` shows: an unmerged path is a change too.
+abbrev pub dirty : Checkout → Bool
+dirty c = ltb 0 c.edits || ltb 0 c.conflicts
+
+abbrev pub allowed : Checkout → Bool
+allowed c = may_move c.underway (dirty c) c.ignored c.unpushed c.reviewed c.on_base
+
+-- Said without the decision above: moving the checkout now could lose work.
+abbrev pub at_risk : Checkout → Bool
+at_risk c =
+  c.underway || ltb 0 c.conflicts || ltb 0 c.edits || c.ignored || (ltb 0 c.unpushed && not c.reviewed)
+
+-- Git refuses to commit or to end a merge while a path is unmerged. A new
+-- commit is one that nobody has reviewed.
+abbrev pub step : Checkout → Event → Checkout
+step c edit = record c { edits = suc c.edits }
+step c ignore = record c { ignored = true }
+step c commit = record c {
+  edits = cond (ltb 0 c.conflicts) c.edits 0;
+  unpushed = cond (ltb 0 c.conflicts) c.unpushed (suc c.unpushed);
+  reviewed = cond (ltb 0 c.conflicts) c.reviewed false;
+}
+step c (merge paths) = record c { underway = true; conflicts = paths }
+step c resolve = record c { conflicts = 0; edits = suc c.edits }
+step c conclude = record c {
+  underway = cond (ltb 0 c.conflicts) c.underway false;
+  edits = cond (ltb 0 c.conflicts) c.edits 0;
+  unpushed = cond (ltb 0 c.conflicts) c.unpushed (suc c.unpushed);
+  reviewed = cond (ltb 0 c.conflicts) c.reviewed false;
+}
+step c push = record c { unpushed = 0 }
+step c review = record c { reviewed = true }
+step c (occupy base) = record c { on_base = base }
+step c release = record c {
+  moved = c.moved || allowed c;
+  harmed = c.harmed || (allowed c && at_risk c);
+}
+
+abbrev pub run : Checkout → List Event → Checkout
+run c [] = c
+run c (event ∷ rest) = run (step c event) rest
+
+-- Nothing in the list settles the conflicts or starts another merge.
+abbrev pub unsettled : Event → Bool
+unsettled edit = true
+unsettled ignore = true
+unsettled commit = true
+unsettled (merge _) = false
+unsettled resolve = false
+unsettled conclude = true
+unsettled push = true
+unsettled review = true
+unsettled (occupy _) = true
+unsettled release = true
+
+abbrev pub Unsettled : List Event → Type 0
+Unsettled [] = ⊤
+Unsettled (event ∷ rest) = (unsettled event ≡ true) × Unsettled rest

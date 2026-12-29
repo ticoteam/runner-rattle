@@ -1,0 +1,207 @@
+-- What holds of the delivery journal after any events in any order, with any
+-- server answers and with a crash between any two of them.
+--
+-- `step` facts are arithmetic. `run` facts are induction on the event list.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.runner.specs.Delivery use
+    Event, Prefix, Quiet, Safe, Steady, answer, checkpoint, crash, empty, found, quiet,
+    readable, release, reserve, run, shrink, shrinks, steady, step, store
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+trans_le : (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+trans_le a b c first second = omega
+
+trans_eq : (a b c : ℕ) → b ≡ a → c ≡ b → c ≡ a
+trans_eq a b c first second = omega
+
+-- ---- Every reachable state is safe.
+
+pub step_safe : (p : Prefix) (event : Event) → Safe p → Safe (step p event)
+step_safe p (store rows) safe = grind_qf
+step_safe p (reserve count) safe = grind_qf
+step_safe p (answer upto) safe = grind_qf
+step_safe p release safe = grind_qf
+step_safe p checkpoint safe = grind_qf
+step_safe p crash safe = grind_qf
+
+pub run_safe : (p : Prefix) (events : List Event) → Safe p → Safe (run p events)
+run_safe p [] safe = safe
+run_safe p (event ∷ rest) safe = run_safe (step p event) rest (step_safe p event safe)
+
+pub empty_safe : Safe empty
+empty_safe = grind_qf
+
+pub reachable_safe : (events : List Event) → Safe (run empty events)
+reachable_safe events = run_safe empty events empty_safe
+
+in_order : (p : Prefix) → Safe p → (p.saved ≤ p.ack) × (p.ack ≤ p.sent) × (p.sent ≤ p.last)
+in_order p safe = grind_qf
+
+saved_first : (p : Prefix) → Safe p → p.saved ≤ p.ack
+saved_first p safe = grind_qf
+
+-- Nothing is acknowledged past what was sent, or sent past what is stored.
+pub never_past_stored : (events : List Event) →
+    ((run empty events).saved ≤ (run empty events).ack)
+    × ((run empty events).ack ≤ (run empty events).sent)
+    × ((run empty events).sent ≤ (run empty events).last)
+never_past_stored events = in_order (run empty events) (reachable_safe events)
+
+-- ---- Progress is never taken back.
+
+saved_step : (p : Prefix) (event : Event) → Safe p → p.saved ≤ (step p event).saved
+saved_step p (store rows) safe = grind_qf
+saved_step p (reserve count) safe = grind_qf
+saved_step p (answer upto) safe = grind_qf
+saved_step p release safe = grind_qf
+saved_step p checkpoint safe = grind_qf
+saved_step p crash safe = grind_qf
+
+-- A crash does not take back an acknowledgement that is on disk.
+pub saved_monotone : (p : Prefix) (events : List Event) → Safe p → p.saved ≤ (run p events).saved
+saved_monotone p [] safe = omega
+saved_monotone p (event ∷ rest) safe =
+  trans_le p.saved (step p event).saved (run (step p event) rest).saved
+    (saved_step p event safe) (saved_monotone (step p event) rest (step_safe p event safe))
+
+last_step : (p : Prefix) (event : Event) → p.last ≤ (step p event).last
+last_step p (store rows) = omega
+last_step p (reserve count) = omega
+last_step p (answer upto) = omega
+last_step p release = omega
+last_step p checkpoint = omega
+last_step p crash = omega
+
+-- Sequence numbers are never given out twice.
+pub last_monotone : (p : Prefix) (events : List Event) → p.last ≤ (run p events).last
+last_monotone p [] = omega
+last_monotone p (event ∷ rest) =
+  trans_le p.last (step p event).last (run (step p event) rest).last
+    (last_step p event) (last_monotone (step p event) rest)
+
+ack_step : (p : Prefix) (event : Event) → steady event ≡ true → p.ack ≤ (step p event).ack
+ack_step p (store rows) is = omega
+ack_step p (reserve count) is = omega
+ack_step p (answer upto) is = grind_qf
+ack_step p release is = omega
+ack_step p checkpoint is = omega
+ack_step p crash is = grind_qf
+
+-- Within one process, what is known to be acknowledged only grows.
+pub ack_monotone : (p : Prefix) (events : List Event) → Steady events → p.ack ≤ (run p events).ack
+ack_monotone p [] none_crash = omega
+ack_monotone p (event ∷ rest) (now, later) =
+  trans_le p.ack (step p event).ack (run (step p event) rest).ack
+    (ack_step p event now) (ack_monotone (step p event) rest later)
+
+-- ---- Replay.
+
+-- An answer is taken only if it is new and within the range that is out.
+pub answer_exact : (p : Prefix) (upto : ℕ) → p.ack < upto → upto ≤ p.sent → (step p (answer upto)).ack ≡ upto
+answer_exact p upto newer sent = grind_qf
+
+pub unsent_answer_ignored : (p : Prefix) (upto : ℕ) → p.sent < upto → (step p (answer upto)).ack ≡ p.ack
+unsent_answer_ignored p upto beyond = grind_qf
+
+ignored : (p : Prefix) (upto : ℕ) → upto ≤ p.ack →
+    ((step p (answer upto)).ack ≡ p.ack) × ((step p (answer upto)).sent ≡ p.sent)
+ignored p upto old = grind_qf
+
+below : (upto a b c : ℕ) → upto ≤ a → a ≤ b → b ≤ c → upto ≤ c
+below upto a b c first second third = omega
+
+-- A duplicate of an answer that is on disk changes nothing, however late it
+-- comes and whatever crashed in between.
+pub duplicate_ignored : (p : Prefix) (events : List Event) (upto : ℕ) → Safe p → upto ≤ p.saved →
+    ((step (run p events) (answer upto)).ack ≡ (run p events).ack)
+    × ((step (run p events) (answer upto)).sent ≡ (run p events).sent)
+duplicate_ignored p events upto safe old =
+  ignored (run p events) upto
+    (below upto p.saved (run p events).saved (run p events).ack
+      old (saved_monotone p events safe) (saved_first (run p events) (run_safe p events safe)))
+
+ack_kept : (p : Prefix) (event : Event) → Safe p → p.ack < p.sent → quiet event ≡ true → (step p event).ack ≡ p.ack
+ack_kept p (store rows) safe out is = grind_qf
+ack_kept p (reserve count) safe out is = grind_qf
+ack_kept p (answer upto) safe out is = grind_qf
+ack_kept p release safe out is = grind_qf
+ack_kept p checkpoint safe out is = grind_qf
+ack_kept p crash safe out is = grind_qf
+
+sent_kept : (p : Prefix) (event : Event) → Safe p → p.ack < p.sent → quiet event ≡ true → (step p event).sent ≡ p.sent
+sent_kept p (store rows) safe out is = grind_qf
+sent_kept p (reserve count) safe out is = grind_qf
+sent_kept p (answer upto) safe out is = grind_qf
+sent_kept p release safe out is = grind_qf
+sent_kept p checkpoint safe out is = grind_qf
+sent_kept p crash safe out is = grind_qf
+
+still_out : (a s b t : ℕ) → a < s → b ≡ a → t ≡ s → b < t
+still_out a s b t out first second = omega
+
+-- The two numbers in an upload's idempotency key are `ack + 1` and `sent`.
+-- Until an answer is taken or the server asks for less, each retry has the
+-- same key: after more rows, after more retries and after any crashes.
+pub same_first_row : (p : Prefix) (events : List Event) → Safe p → p.ack < p.sent → Quiet events →
+    (run p events).ack ≡ p.ack
+same_first_row p [] safe out all_quiet = refl
+same_first_row p (event ∷ rest) safe out (now, later) =
+  trans_eq p.ack (step p event).ack (run (step p event) rest).ack
+    (ack_kept p event safe out now)
+    (same_first_row (step p event) rest (step_safe p event safe)
+      (still_out p.ack p.sent (step p event).ack (step p event).sent
+        out (ack_kept p event safe out now) (sent_kept p event safe out now))
+      later)
+
+pub same_last_row : (p : Prefix) (events : List Event) → Safe p → p.ack < p.sent → Quiet events →
+    (run p events).sent ≡ p.sent
+same_last_row p [] safe out all_quiet = refl
+same_last_row p (event ∷ rest) safe out (now, later) =
+  trans_eq p.sent (step p event).sent (run (step p event) rest).sent
+    (sent_kept p event safe out now)
+    (same_last_row (step p event) rest (step_safe p event safe)
+      (still_out p.ack p.sent (step p event).ack (step p event).sent
+        out (ack_kept p event safe out now) (sent_kept p event safe out now))
+      later)
+
+-- The record that a safe state writes next is one that a restart accepts.
+-- So a journal that this process wrote is never refused as inconsistent.
+pub next_record_readable : (p : Prefix) → Safe p → readable p.saved (found p) p.last p.ack ≡ true
+next_record_readable p safe = grind_qf
+
+pub journal_readable : (events : List Event) →
+    readable (run empty events).saved (found (run empty events)) (run empty events).last (run empty events).ack ≡ true
+journal_readable events = next_record_readable (run empty events) (reachable_safe events)
+
+-- ---- Splitting a body that is too large ends.
+
+shrink_low : (count : ℕ) → 1 ≤ count → 1 ≤ shrink count
+shrink_low count some = grind_qf
+
+shrink_high : (half count : ℕ) → 1 ≤ half → count ≤ 2 * half → shrink count ≤ half
+shrink_high half count some fits = grind_qf
+
+power_low : (n : ℕ) → 1 ≤ 2 ^ n
+power_low n = omega
+
+power_next : (n count : ℕ) → count ≤ 2 ^ suc n → count ≤ 2 * 2 ^ n
+power_next n count fits = omega
+
+between : (count : ℕ) → 1 ≤ count → count ≤ 2 ^ 0 → count ≡ 1
+between count some fits = omega
+
+pub splits_end : (times count : ℕ) → 1 ≤ count → count ≤ 2 ^ times → shrinks times count ≡ 1
+splits_end zero count some fits = between count some fits
+splits_end (suc times) count some fits =
+  splits_end times (shrink count) (shrink_low count some)
+    (shrink_high (2 ^ times) count (power_low times) (power_next times count fits))
+
+hundred : (rows : ℕ) → rows ≤ 100 → rows ≤ 2 ^ 7
+hundred rows within = omega
+
+-- An upload has at most 100 rows. Seven refusals leave one row, which then
+-- gets a definite answer of its own.
+pub seven_splits : (count : ℕ) → 1 ≤ count → count ≤ 100 → shrinks 7 count ≡ 1
+seven_splits count some fits = splits_end 7 count some (hundred count fits)

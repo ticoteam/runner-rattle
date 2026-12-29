@@ -4,6 +4,13 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 use Rattle.runner.crate.needs as needs
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
+-- The state machines in specs, over event lists of any length. The functions
+-- that step them ensure the same specs, and default_tactic proves that.
+pub mod Admission
+pub mod Delivery
+pub mod Lifecycle
+pub mod Preserve
+
 -- Each named proof must construct the complete record of generated goals
 -- for its function. No foreign process, socket or database axioms are added.
 pub delivery-bounds-window {𝓁} : needs.delivery-bounds-window-needs {𝓁}
