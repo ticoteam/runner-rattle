@@ -6,12 +6,109 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 fn oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn merge_tree(code: u64, output: &str) -> Option<&str> {
-    let first = output.lines().next()?.trim();
-    (code <= 1 && oid(first)).then_some(first)
+fn valid_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755" | "120000" | "160000")
+}
+
+pub(crate) struct ConflictEntry<'a> {
+    pub mode: &'a str,
+    pub oid: &'a str,
+    pub stage: u8,
+    pub path: &'a str,
+}
+
+pub(crate) struct MergeTree<'a> {
+    pub tree: &'a str,
+    pub conflicted: bool,
+    pub conflicts: Vec<ConflictEntry<'a>>,
+    pub messages: Vec<&'a str>,
+}
+
+fn parse_conflict_entry<'a>(line: &'a str) -> Option<ConflictEntry<'a>> {
+    let (meta, path) = line.split_once('\t')?;
+    if path.is_empty() { return None; }
+    let mut parts = meta.split(' ');
+    let mode = parts.next()?;
+    let id = parts.next()?;
+    let stage = match parts.next()? {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        _ => return None,
+    };
+    if parts.next().is_some() || !valid_mode(mode) || !oid(id) { return None; }
+    Some(ConflictEntry { mode, oid: id, stage, path })
+}
+
+// Parse standard newline-delimited `git merge-tree --write-tree` output.
+// Only exit codes 0 (clean) and 1 (conflicted) are valid; status >= 2 (e.g.
+// 128/129) is always rejected even if stdout starts with an OID.
+pub(crate) fn parse_merge_tree<'a>(code: u64, output: &'a str) -> Option<MergeTree<'a>> {
+    if code > 1 { return None; }
+    let (first_line, rest) = match output.split_once('\n') {
+        Some((head, tail)) => (head, tail),
+        None => (output, ""),
+    };
+    let tree = first_line.trim();
+    if !oid(tree) { return None; }
+    if code == 0 {
+        if !rest.trim().is_empty() { return None; }
+        return Some(MergeTree { tree, conflicted: false, conflicts: Vec::new(), messages: Vec::new() });
+    }
+    let (conflict_block, msg_block) = if let Some(pair) = rest.split_once("\r\n\r\n") {
+        pair
+    } else if let Some(pair) = rest.split_once("\n\n") {
+        pair
+    } else {
+        (rest, "")
+    };
+    let mut conflicts = Vec::new();
+    for raw in conflict_block.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() { continue; }
+        conflicts.push(parse_conflict_entry(line)?);
+    }
+    let mut messages = Vec::new();
+    for raw in msg_block.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if !line.is_empty() { messages.push(line); }
+    }
+    if conflicts.is_empty() && messages.is_empty() { return None; }
+    Some(MergeTree { tree, conflicted: true, conflicts, messages })
+}
+
+// Parse NUL-delimited `git merge-tree --write-tree -z` output, supporting
+// paths with embedded spaces, brackets, or newlines without quoting ambiguity.
+pub(crate) fn parse_merge_tree_z<'a>(code: u64, output: &'a str) -> Option<MergeTree<'a>> {
+    if code > 1 { return None; }
+    let (tree, rest) = output.split_once('\0')?;
+    if !oid(tree) { return None; }
+    if code == 0 {
+        if !rest.is_empty() { return None; }
+        return Some(MergeTree { tree, conflicted: false, conflicts: Vec::new(), messages: Vec::new() });
+    }
+    let mut conflicts = Vec::new();
+    let mut messages = Vec::new();
+    let mut in_messages = false;
+    let mut cursor = rest;
+    while !cursor.is_empty() {
+        let (record, next) = cursor.split_once('\0')?;
+        cursor = next;
+        if !in_messages {
+            if record.is_empty() {
+                in_messages = true;
+            } else {
+                conflicts.push(parse_conflict_entry(record)?);
+            }
+        } else if !record.is_empty() {
+            messages.push(record);
+        }
+    }
+    if conflicts.is_empty() && messages.is_empty() { return None; }
+    Some(MergeTree { tree, conflicted: true, conflicts, messages })
 }
 
 fn flat(name: &str) -> bool {
@@ -80,31 +177,28 @@ impl Task<'_> {
         let text = answer.get("text").text();
         let Json::Num(raw) = answer.get("code") else { return None };
         let code = raw.parse::<u64>().ok()?;
-        let tree = merge_tree(code, text)?;
-        if code != 1 { return None; }
-        let (_, rest) = text.split_once('\n')?;
-        let (conflicts, _) = rest.split_once("\n\n")?;
-        let merged = self.tree(tree)?;
+        let parsed = parse_merge_tree(code, text)?;
+        if !parsed.conflicted || parsed.conflicts.is_empty() { return None; }
+        let merged = self.tree(parsed.tree)?;
         let mut index = String::new();
-        let mut stages = conflicts.lines().peekable();
+        let mut stages = parsed.conflicts.iter().peekable();
         let mut hashes = args(&["hash-object", "--no-filters", "--"]);
         for (name, blob) in &merged {
-            let suffix = format!("\t{name}");
-            if stages.peek().is_some_and(|line| line.ends_with(&suffix)) {
+            if stages.peek().is_some_and(|entry| entry.path == name.as_str()) {
                 if name == self.file { return None; }
-                for stage in 1..=3 {
-                    let line = stages.next()?;
-                    let value = line.strip_prefix("100644 ")?.strip_suffix(&format!(" {stage}{suffix}"))?;
-                    if !oid(value) { return None; }
-                    index.push_str(line);
-                    index.push('\0');
+                for stage in 1..=3u8 {
+                    let entry = stages.next()?;
+                    if entry.mode != "100644" || entry.stage != stage || entry.path != name.as_str() {
+                        return None;
+                    }
+                    index.push_str(&format!("{} {} {}\t{}\0", entry.mode, entry.oid, entry.stage, entry.path));
                 }
             } else {
-                index.push_str(&format!("100644 {blob} 0{suffix}\0"));
+                index.push_str(&format!("100644 {blob} 0\t{name}\0"));
             }
             hashes.push(Json::string(name));
         }
-        if conflicts.is_empty() || stages.next().is_some() ||
+        if stages.next().is_some() ||
             git::registered_command(self.path, self.marker, args(&["ls-files", "--stage", "-z"])).ok()? != index {
             return None;
         }
@@ -187,18 +281,104 @@ pub(super) fn save(config: &Json, base: &str, path: &str, marker: &str, row: &Js
 
 #[cfg(test)]
 mod tests {
-    use super::merge_tree;
+    use super::{ConflictEntry, parse_merge_tree, parse_merge_tree_z};
+
+    fn check_entry(entry: &ConflictEntry<'_>, mode: &str, oid: &str, stage: u8, path: &str) {
+        assert_eq!(entry.mode, mode);
+        assert_eq!(entry.oid, oid);
+        assert_eq!(entry.stage, stage);
+        assert_eq!(entry.path, path);
+    }
 
     #[test]
-    fn only_tree_results_from_supported_merge_statuses() {
+    fn clean_and_unsupported_merge_tree_statuses() {
         for width in [40, 64] {
             let id = "a".repeat(width);
-            assert_eq!(merge_tree(0, &format!(" {id}\n")), Some(id.as_str()));
-            assert_eq!(merge_tree(1, &format!("{id}\nconflict\n")), Some(id.as_str()));
-            assert_eq!(merge_tree(129, &id), None);
+            let clean = parse_merge_tree(0, &format!(" {id}\n")).unwrap();
+            assert_eq!(clean.tree, id.as_str());
+            assert!(!clean.conflicted && clean.conflicts.is_empty() && clean.messages.is_empty());
+            let clean_z = parse_merge_tree_z(0, &format!("{id}\0")).unwrap();
+            assert_eq!(clean_z.tree, id.as_str());
+            assert!(!clean_z.conflicted && clean_z.conflicts.is_empty());
+            for bad_code in [2, 128, 129] {
+                assert!(parse_merge_tree(bad_code, &format!("{id}\n")).is_none());
+                assert!(parse_merge_tree_z(bad_code, &format!("{id}\0")).is_none());
+            }
         }
-        for bad in ["", "usage: git merge-tree", "not a tree\n", &"g".repeat(40), &"a".repeat(41)] {
-            assert_eq!(merge_tree(0, bad), None);
+        for bad in ["", "usage: git merge-tree", "not a tree\n", &"g".repeat(40), &"A".repeat(40), &"a".repeat(41)] {
+            assert!(parse_merge_tree(0, bad).is_none());
+            assert!(parse_merge_tree_z(0, &format!("{bad}\0")).is_none());
         }
+        let id = "b".repeat(40);
+        // Clean merge with unexpected trailing entries or conflicted merge with nothing.
+        assert!(parse_merge_tree(0, &format!("{id}\nextra\n")).is_none());
+        assert!(parse_merge_tree_z(0, &format!("{id}\0extra\0")).is_none());
+        assert!(parse_merge_tree(1, &format!("{id}\n")).is_none());
+        assert!(parse_merge_tree_z(1, &format!("{id}\0")).is_none());
+    }
+
+    #[test]
+    fn parses_conflicts_modes_stages_and_messages() {
+        let tree = "0".repeat(40);
+        let b1 = "1".repeat(40);
+        let b2 = "2".repeat(40);
+        let b3 = "3".repeat(40);
+        let raw = format!(
+            "{tree}\n\
+             100644 {b1} 1\tfile.txt\n\
+             100644 {b2} 2\tfile.txt\n\
+             100644 {b3} 3\tfile.txt\n\
+             100755 {b2} 2\tbin/run.sh\n\
+             120000 {b3} 3\tlink\n\
+             \n\
+             Auto-merging file.txt\n\
+             CONFLICT (content): Merge conflict in file.txt\n"
+        );
+        let parsed = parse_merge_tree(1, &raw).unwrap();
+        assert_eq!(parsed.tree, tree.as_str());
+        assert!(parsed.conflicted);
+        assert_eq!(parsed.conflicts.len(), 5);
+        check_entry(&parsed.conflicts[0], "100644", &b1, 1, "file.txt");
+        check_entry(&parsed.conflicts[1], "100644", &b2, 2, "file.txt");
+        check_entry(&parsed.conflicts[2], "100644", &b3, 3, "file.txt");
+        check_entry(&parsed.conflicts[3], "100755", &b2, 2, "bin/run.sh");
+        check_entry(&parsed.conflicts[4], "120000", &b3, 3, "link");
+        assert_eq!(parsed.messages, vec![
+            "Auto-merging file.txt",
+            "CONFLICT (content): Merge conflict in file.txt",
+        ]);
+        // Reject invalid stage (0 or 4), invalid mode, or missing path.
+        for bad_line in [
+            format!("{tree}\n100644 {b1} 0\ta\n\nmsg\n"),
+            format!("{tree}\n100644 {b1} 4\ta\n\nmsg\n"),
+            format!("{tree}\n100600 {b1} 1\ta\n\nmsg\n"),
+            format!("{tree}\n100644 {b1} 1\t\n\nmsg\n"),
+        ] {
+            assert!(parse_merge_tree(1, &bad_line).is_none());
+        }
+    }
+
+    #[test]
+    fn parses_nul_delimited_merge_tree_with_special_paths() {
+        let tree = "c".repeat(64);
+        let b2 = "d".repeat(64);
+        let b3 = "e".repeat(64);
+        let raw = format!(
+            "{tree}\0\
+             100644 {b2} 2\tdir/x[1] name.txt\0\
+             100644 {b3} 3\tdir/x[1] name.txt\0\
+             \0\
+             1\0dir/x[1] name.txt\0CONFLICT (add/add)\0Merge conflict in dir/x[1] name.txt\0"
+        );
+        let parsed = parse_merge_tree_z(1, &raw).unwrap();
+        assert_eq!(parsed.tree, tree.as_str());
+        assert!(parsed.conflicted);
+        assert_eq!(parsed.conflicts.len(), 2);
+        check_entry(&parsed.conflicts[0], "100644", &b2, 2, "dir/x[1] name.txt");
+        check_entry(&parsed.conflicts[1], "100644", &b3, 3, "dir/x[1] name.txt");
+        assert_eq!(parsed.messages.len(), 4);
+        assert_eq!(parsed.messages[2], "CONFLICT (add/add)");
+        // Unterminated -z output must be rejected.
+        assert!(parse_merge_tree_z(1, &raw[..raw.len() - 1]).is_none());
     }
 }

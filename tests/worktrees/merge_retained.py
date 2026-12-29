@@ -143,8 +143,10 @@ def case(binary, supervisor, mode):
             (tree / "draft.local").write_bytes(b"ignored draft\n")
         if mode == "occupied":
             git(f.base, "update-ref", WIP + TASK, main)
-        if mode == "unsupported":
+        if mode in ("unsupported", "fatal"):
             supervisor = str(Path(__file__).resolve())
+            if mode == "fatal":
+                (f.root / "force-code").write_text("128")
         before = snapshot()
         hub.links = {name: f.link(name) for name in (TASK, "clean")}
         if mode != "retained":
@@ -171,7 +173,7 @@ def case(binary, supervisor, mode):
         assert snapshot() == before and f.ref(BRANCH) == tip
         assert (tree / "other").read_bytes() == edit
         assert git(peer, "show", BRANCH + ":other") == "other"
-        if mode == "unsupported":
+        if mode in ("unsupported", "fatal"):
             assert (f.root / "rejected-option").exists()
         if copied:
             recover(f, peer, tip, conflicts, edit)
@@ -181,12 +183,12 @@ def case(binary, supervisor, mode):
 
 
 def exercise(binary, supervisor):
-    for mode in ("retained", "manual", "staged", "ignored", "occupied", "unsupported", "text", "bytes"):
+    for mode in ("retained", "manual", "staged", "ignored", "occupied", "unsupported", "fatal", "text", "bytes"):
         case(binary, supervisor, mode)
 
 
 if __name__ == "__main__":
-    # Simulate an old Git's unsupported option after collecting a real result.
+    # Simulate an old Git's unsupported option or fatal exit after collecting a real result.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import supervisor
     original = supervisor.git_capture
@@ -194,8 +196,11 @@ if __name__ == "__main__":
     def older(proc, *args, **kwargs):
         code, out, err = original(proc, *args, **kwargs)
         if proc.args[1:3] == ["merge-tree", "--write-tree"]:
-            Path(sys.argv[sys.argv.index("--root") + 1], "rejected-option").touch()
-            return 129, out, b"unsupported option"
+            root = Path(sys.argv[sys.argv.index("--root") + 1])
+            (root / "rejected-option").touch()
+            forced = root / "force-code"
+            status = int(forced.read_text()) if forced.exists() else 129
+            return status, out, b"unsupported option"
         return code, out, err
 
     supervisor.git_capture = older
