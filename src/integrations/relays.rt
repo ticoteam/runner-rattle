@@ -4,11 +4,59 @@ use super::*;
 use crate::hub::Hub;
 use std::time::Duration;
 
+const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn ipv4(host: &str) -> Option<(u8, u8, u8, u8)> {
+    let mut parts = host.split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() { return None; }
+    Some((a, b, c, d))
+}
+
+fn private_host(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return true;
+    }
+    let host = trimmed.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") ||
+        host.ends_with(".internal") || host == "::1" || host == "::" {
+        return true;
+    }
+    if host.contains(':') && (host.starts_with("fe80:") || host.starts_with("fc") || host.starts_with("fd")) {
+        return true;
+    }
+    if let Some((a, b, _, _)) = ipv4(&host) {
+        return a == 0 || a == 10 || a == 127 ||
+            (a == 169 && b == 254) ||
+            (a == 172 && (16..=31).contains(&b)) ||
+            (a == 192 && b == 168) ||
+            (a == 100 && (64..=127).contains(&b));
+    }
+    false
+}
+
+fn forbidden_header(action: &Json) -> bool {
+    for (key, _) in action.get("headers").fields() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" |
+            "host" | "x-tico-bot" | "transfer-encoding" | "connection") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn run(req: &Json) -> Json {
     let kind = text(req, "kind");
     if !matches!(kind, "gateway" | "tool" | "browser_exit") { return error("unknown_relay"); }
     if !local_url(text(req, "endpoint")) { return error("nonlocal_endpoint"); }
     if kind == "gateway" && !req.get("isolated").flag() { return error("not_isolated"); }
+    let max_bytes = req.get("max_bytes").number();
+    let cap = if max_bytes == 0 { DEFAULT_MAX_BYTES } else { max_bytes };
     let mut hub = None;
     if req.get("fixture_handoff").flag() {
         if std::env::var("TICO_SYNTHETIC").ok().as_deref() != Some("1") {
@@ -20,6 +68,7 @@ pub fn run(req: &Json) -> Json {
     let mut active = false;
     let mut paused = false;
     let mut generation = 0;
+    let mut expires_at = 0u64;
     let mut reports = Vec::new();
     for action in req.get("actions").list() {
         let id = action.get("generation").number();
@@ -28,13 +77,18 @@ pub fn run(req: &Json) -> Json {
             active = true;
             paused = false;
             generation = id;
+            expires_at = action.get("expires_at_ms").number();
         } else if active && id == generation {
             match op {
                 "pause" => paused = true,
                 "resume" => paused = false,
                 "release" => active = false,
                 "call" if !paused => {
-                    reports.push(call(kind, action, hub.as_ref()));
+                    if expires_at > 0 && action.get("at_ms").number() >= expires_at {
+                        reports.push(error("lease_expired"));
+                    } else {
+                        reports.push(call(kind, action, hub.as_ref(), cap));
+                    }
                     continue;
                 }
                 _ => { reports.push(error("unavailable")); continue; }
@@ -48,13 +102,19 @@ pub fn run(req: &Json) -> Json {
     status(true, "results", Json::List(reports))
 }
 
-fn call(kind: &str, action: &Json, hub: Option<&Hub>) -> Json {
+fn call(kind: &str, action: &Json, hub: Option<&Hub>, cap: u64) -> Json {
+    if forbidden_header(action) { return error("header_refused"); }
     let path = text(action, "path");
     let method = text(action, "method");
+    if kind == "browser_exit" && action.has("host") && private_host(text(action, "host")) {
+        return error("host_refused");
+    }
     let allowed = match kind {
-        "gateway" => method == "POST" && path == "/chat/completions",
+        "gateway" => method == "POST" && matches!(path,
+            "/chat/completions" | "/v1/chat/completions" | "/v1/messages" | "/v1/responses"),
         "tool" => path.starts_with("/api/v2/tool-proxy/") &&
             path.len() > "/api/v2/tool-proxy/".len() &&
+            !path.contains("//") && !path.ends_with('/') &&
             path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-')) &&
             matches!(method, "GET" | "POST" | "PATCH" | "PUT" | "DELETE"),
         "browser_exit" => action.get("shared").flag() && action.get("allowed").flag() &&
@@ -77,20 +137,57 @@ fn call(kind: &str, action: &Json, hub: Option<&Hub>) -> Json {
         let mut pending = client.send("fixture-relay", "", &request.stringify());
         loop {
             if let Some(reply) = pending.poll() {
-                return response(reply.status, reply.body.get("chunks"));
+                return response(reply.status, reply.body.get("chunks"), cap);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    response(action.get("status").number(), action.get("chunks"))
+    response(action.get("status").number(), action.get("chunks"), cap)
 }
 
-fn response(code: u64, chunks: &Json) -> Json {
+fn response(code: u64, chunks: &Json, cap: u64) -> Json {
     if code >= 300 && code < 400 { return error("redirect_refused"); }
     if code < 200 || code >= 300 { return error("upstream_failed"); }
     let mut result = status(true, "status", Json::uint(code));
     let mut bytes = 0u64;
-    for chunk in chunks.list() { bytes = bytes.saturating_add(chunk.text().len() as u64); }
+    for chunk in chunks.list() {
+        bytes = bytes.saturating_add(chunk.text().len() as u64);
+        if bytes > cap { return error("response_too_large"); }
+    }
     result.set("bytes", Json::uint(bytes));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{private_host, run};
+    use crate::json::Json;
+
+    #[test]
+    fn relay_enforces_expiry_headers_routes_hosts_and_response_cap() {
+        for bad in ["", "localhost", "sub.localhost", "printer.local", "meta.internal",
+                    "127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.0.1", "172.31.255.255",
+                    "192.168.1.1", "100.64.0.1", "0.0.0.0", "[::1]", "fe80::1", "fc00::1"] {
+            assert!(private_host(bad));
+        }
+        for ok in ["example.invalid", "8.8.8.8", "172.15.0.1", "172.32.0.1", "fc.example.invalid"] {
+            assert!(!private_host(ok));
+        }
+        let req = Json::parse(r#"{
+            "kind":"gateway","isolated":true,"endpoint":"http://127.0.0.1:8300","max_bytes":5,
+            "actions":[
+                {"op":"lend","generation":1,"expires_at_ms":1000},
+                {"op":"call","generation":1,"at_ms":500,"method":"POST","path":"/v1/messages","status":200,"chunks":["ab","cd"]},
+                {"op":"call","generation":1,"at_ms":500,"method":"POST","path":"/v1/responses","status":200,"chunks":["abcdef"]},
+                {"op":"call","generation":1,"at_ms":500,"method":"POST","path":"/chat/completions","status":200,"headers":{"Authorization":"Bearer spoof"},"chunks":["a"]},
+                {"op":"call","generation":1,"at_ms":1000,"method":"POST","path":"/chat/completions","status":200,"chunks":["a"]}
+            ]
+        }"#).unwrap();
+        let out = run(&req);
+        let rows = out.get("results").list();
+        assert_eq!(rows[1].get("bytes").number(), 4);
+        assert_eq!(rows[2].get("code").text(), "response_too_large");
+        assert_eq!(rows[3].get("code").text(), "header_refused");
+        assert_eq!(rows[4].get("code").text(), "lease_expired");
+    }
 }

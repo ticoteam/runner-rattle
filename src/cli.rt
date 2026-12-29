@@ -521,3 +521,45 @@ pub fn command(raw: Vec<String>) -> ResultDoc {
         _ => Err("unknown command".to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{accepts, arguments, help, helper_action, profile_name};
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_help_argument_parsing_and_profile_name_boundaries() {
+        assert!(help(&words(&["--help"])).unwrap().text().contains("Usage: tico-runner"));
+        assert!(help(&words(&["help", "worktree", "add"])).unwrap().text().contains("worktree add REPO"));
+        assert!(help(&words(&["help", "flight", "summary"])).unwrap().text().contains("Default interval 1h"));
+        assert!(help(&words(&["help", "profile", "unknown"])).is_err());
+        assert!(help(&words(&["help", "nonexistent"])).is_err());
+
+        let long_name = "a".repeat(81);
+        for ok in ["a", "team-1", "a0-b1"] { assert!(profile_name(ok)); }
+        for bad in ["", "-a", "a-", "a--b", "Team", "a_b", long_name.as_str()] {
+            assert!(!profile_name(bad));
+        }
+
+        let (cfg, args) = arguments(words(&["--config=alt.json", "worktree", "add", "--task=t1", "repo"])).unwrap();
+        assert_eq!(cfg, "alt.json");
+        assert_eq!(args, words(&["worktree", "add", "repo", "--task", "t1"]));
+        assert!(accepts(&args));
+        assert!(arguments(words(&["--config", "../bad.json", "status"])).is_err());
+
+        assert_eq!(helper_action(&words(&["--bot", "demo", "get"])), Some("get"));
+        assert_eq!(helper_action(&words(&["--bot", "demo", "--bot", "two", "get"])), None);
+        assert_eq!(helper_action(&words(&["--bot", "-bad", "get"])), None);
+        assert!(accepts(&words(&["enroll", "--url", "http://127.0.0.1:8080", "--code-file", "c.json",
+            "--label", "dev", "--projects", "projects"])));
+        assert!(!accepts(&words(&["enroll", "--url", "http://127.0.0.1:8080"])));
+        assert!(accepts(&words(&["adopt", "--bot", "a", "--bot", "b"])));
+        assert!(!accepts(&words(&["adopt"])));
+        assert!(accepts(&words(&["profile", "add", "--share-operator", "ops"])));
+        assert!(accepts(&words(&["profile", "add", "ops", "--share-operator"])));
+        assert!(!accepts(&words(&["screen", "toggle"])));
+    }
+}

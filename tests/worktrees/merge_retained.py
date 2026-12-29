@@ -150,7 +150,8 @@ def case(binary, supervisor, mode):
         before = snapshot()
         hub.links = {name: f.link(name) for name in (TASK, "clean")}
         if mode != "retained":
-            hub.links[TASK]["merge_draft"] = dict(file="other", head=tip, incoming=main)
+            draft_head = main if mode == "stale-head" else tip
+            hub.links[TASK]["merge_draft"] = dict(file="other", head=draft_head, incoming=main)
         hub.done, hub.last = threading.Event(), {}
         f.config(url=f"http://127.0.0.1:{hub.server_port}", synthetic_worktree_links=hub.links,
                  closed_tasks={key: True for key in hub.links})
@@ -183,7 +184,8 @@ def case(binary, supervisor, mode):
 
 
 def exercise(binary, supervisor):
-    for mode in ("retained", "manual", "staged", "ignored", "occupied", "unsupported", "fatal", "text", "bytes"):
+    for mode in ("retained", "manual", "staged", "ignored", "occupied", "stale-head",
+                 "unsupported", "fatal", "text", "bytes"):
         case(binary, supervisor, mode)
 
 

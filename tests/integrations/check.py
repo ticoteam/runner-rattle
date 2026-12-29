@@ -168,11 +168,28 @@ def relays():
     check(rows[8]["code"] == rows[10]["code"] == "stale_lease", "lease rotation")
     for name, target, denied in [
         ("tool", dict(request, path="/api/v2/tool-proxy/demo"), dict(request, path="/api/v2/other")),
-        ("browser_exit", dict(request, shared=True, allowed=True, port=443),
+        ("tool", dict(request, path="/api/v2/tool-proxy/sub/item"), dict(request, path="/api/v2/tool-proxy//bad")),
+        ("browser_exit", dict(request, shared=True, allowed=True, port=443, host="example.invalid"),
          dict(request, shared=True, allowed=True, port=22)),
     ]:
         output = integration("relay", kind=name, endpoint=base, actions=[op("lend"), target, denied])
         check(output["results"][1]["ok"] and not output["results"][2]["ok"], "restricted relay")
+    ssrf = integration("relay", kind="browser_exit", endpoint=base, actions=[
+        op("lend"),
+        dict(request, shared=True, allowed=True, port=443, host="169.254.169.254"),
+        dict(request, shared=True, allowed=True, port=443, host="localhost"),
+    ])
+    check([r["code"] for r in ssrf["results"][1:]] == ["host_refused", "host_refused"], "browser exit host guard")
+    guarded = integration("relay", kind="gateway", isolated=True, endpoint=base, max_bytes=4, actions=[
+        op("lend", expires_at_ms=500),
+        dict(request, at_ms=100, path="/v1/messages", chunks=["ab", "cd"]),
+        dict(request, at_ms=100, path="/v1/responses", chunks=["abcde"]),
+        dict(request, at_ms=100, headers={"Authorization": "Bearer forged"}),
+        dict(request, at_ms=500),
+    ])
+    check(guarded["results"][1]["bytes"] == 4, "gateway v1 route")
+    check([r["code"] for r in guarded["results"][2:]] == [
+        "response_too_large", "header_refused", "lease_expired"], "gateway bounds and expiry")
     print("PASS synthetic relay decisions")
 
 

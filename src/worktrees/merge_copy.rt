@@ -27,6 +27,23 @@ pub(crate) struct MergeTree<'a> {
     pub messages: Vec<&'a str>,
 }
 
+impl<'a> MergeTree<'a> {
+    pub(crate) fn conflict_paths(&self) -> Vec<&'a str> {
+        let mut paths = Vec::new();
+        for entry in &self.conflicts {
+            if !paths.contains(&entry.path) {
+                paths.push(entry.path);
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    pub(crate) fn has_stage(&self, path: &str, stage: u8) -> bool {
+        self.conflicts.iter().any(|entry| entry.path == path && entry.stage == stage)
+    }
+}
+
 fn parse_conflict_entry<'a>(line: &'a str) -> Option<ConflictEntry<'a>> {
     let (meta, path) = line.split_once('\t')?;
     if path.is_empty() { return None; }
@@ -305,7 +322,10 @@ mod tests {
                 assert!(parse_merge_tree_z(bad_code, &format!("{id}\0")).is_none());
             }
         }
-        for bad in ["", "usage: git merge-tree", "not a tree\n", &"g".repeat(40), &"A".repeat(40), &"a".repeat(41)] {
+        let bad_g = "g".repeat(40);
+        let bad_u = "A".repeat(40);
+        let bad_l = "a".repeat(41);
+        for bad in ["", "usage: git merge-tree", "not a tree\n", bad_g.as_str(), bad_u.as_str(), bad_l.as_str()] {
             assert!(parse_merge_tree(0, bad).is_none());
             assert!(parse_merge_tree_z(0, &format!("{bad}\0")).is_none());
         }
@@ -376,9 +396,36 @@ mod tests {
         assert_eq!(parsed.conflicts.len(), 2);
         check_entry(&parsed.conflicts[0], "100644", &b2, 2, "dir/x[1] name.txt");
         check_entry(&parsed.conflicts[1], "100644", &b3, 3, "dir/x[1] name.txt");
+        assert_eq!(parsed.conflict_paths(), vec!["dir/x[1] name.txt"]);
+        assert!(!parsed.has_stage("dir/x[1] name.txt", 1));
+        assert!(parsed.has_stage("dir/x[1] name.txt", 2));
+        assert!(parsed.has_stage("dir/x[1] name.txt", 3));
         assert_eq!(parsed.messages.len(), 4);
         assert_eq!(parsed.messages[2], "CONFLICT (add/add)");
         // Unterminated -z output must be rejected.
         assert!(parse_merge_tree_z(1, &raw[..raw.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn merge_tree_deduplicates_and_sorts_conflict_paths() {
+        let tree = "a".repeat(40);
+        let b1 = "1".repeat(40);
+        let b2 = "2".repeat(40);
+        let b3 = "3".repeat(40);
+        let raw = format!(
+            "{tree}\n\
+             100644 {b1} 1\tzebra.txt\n\
+             100644 {b2} 2\tzebra.txt\n\
+             100644 {b2} 2\talpha.txt\n\
+             100644 {b3} 3\talpha.txt\n\
+             \n\
+             CONFLICT (modify/delete): zebra.txt deleted in HEAD\n\
+             CONFLICT (add/add): Merge conflict in alpha.txt\n"
+        );
+        let parsed = parse_merge_tree(1, &raw).unwrap();
+        assert_eq!(parsed.conflict_paths(), vec!["alpha.txt", "zebra.txt"]);
+        assert!(parsed.has_stage("zebra.txt", 1) && parsed.has_stage("zebra.txt", 2));
+        assert!(!parsed.has_stage("zebra.txt", 3));
+        assert!(parsed.has_stage("alpha.txt", 2) && parsed.has_stage("alpha.txt", 3));
     }
 }

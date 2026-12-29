@@ -168,3 +168,36 @@ fn explicit_unknown_version_disables_claude_steering() {
     h.config.set("synthetic_claude_version", s("wrapper 4.0.0\n2.1.296 (Claude Code)"));
     assert!(h.supports_steer());
 }
+
+#[test]
+fn advice_permissions_and_claude_launch_options() {
+    let outdated = advice(
+        "API Error: 400 Claude Code 2.1.100 does not support this model; version 2.1.280 or newer is required.",
+        "2.1.100 (Claude Code)",
+    ).unwrap();
+    assert!(outdated.contains("Update Claude Code on this computer."));
+    let proxy = advice(
+        "API Error: 400 Claude Code 2.1.100 does not support this model; version 2.1.280 or newer is required.",
+        "2.1.354 (Claude Code)",
+    ).unwrap();
+    assert!(proxy.contains("API endpoint or proxy rewrote the version"));
+    assert!(advice("ordinary error", "2.1.354 (Claude Code)").is_none());
+
+    assert_eq!(permission(&Json::new()), "bypassPermissions");
+    let auto_cfg = Json::parse(r#"{"synthetic_claude_settings":[{"permissions":{"disableBypassPermissionsMode":"disable"}}]}"#).unwrap();
+    assert_eq!(permission(&auto_cfg), "auto");
+    let def_cfg = Json::parse(r#"{"synthetic_claude_settings":[{"disableAutoMode":"disable","permissions":{"disableBypassPermissionsMode":"disable"}}]}"#).unwrap();
+    assert_eq!(permission(&def_cfg), "default");
+
+    let mut h = Host::new();
+    h.effort = "HIGH".to_string();
+    h.config = Json::parse(r#"{"model":"claude-sonnet-5-5","output_style":"concise","synthetic_auto_memory":true,"fixture_env":{"HUB_BOT":"demo"}}"#).unwrap();
+    let mut argv = Vec::new();
+    options(&h, &mut argv);
+    let rendered: Vec<&str> = argv.iter().map(|v| v.text()).collect();
+    assert!(rendered.contains(&"--model") && rendered.contains(&"claude-sonnet-5-5"));
+    assert!(rendered.contains(&"--effort") && rendered.contains(&"high"));
+    assert!(rendered.contains(&"--thinking-display") && rendered.contains(&"summarized"));
+    assert!(rendered.contains(&"--name") && rendered.contains(&"Tico demo"));
+    assert!(rendered.iter().any(|v| v.contains("autoMemoryDirectory") && v.contains("concise")));
+}
