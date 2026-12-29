@@ -862,8 +862,21 @@ def storage_guards(root):
         assert write([event]) == {"rows": []}
         assert select(state, "SELECT count(*) FROM events") == [(1,)]
         assert write([["append", ["attempt", 2, "delta", "{}"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert write([["insert", ["attempt", "{}", "claimed"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert write([["ack", [1, "attempt"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert write([["finish", ['{"outcome":"completed","last_seq":2}', "uploading", "attempt"]],
+                      ["ack", [2, "attempt"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert write([["ack", [2, "attempt"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert write([["phase", ["synced", "attempt"]]]) == {"rows": []}
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         first = write([["first-rows", ["attempt", 1]]])["rows"]
         second = write([["rows", ["attempt", 1, 1]]])["rows"]
+        assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert [r["seq"] for r in first + second] == [1, 2]
         plan = select(state, "EXPLAIN QUERY PLAN " + sqlite_bridge.SQL["rows"], ("attempt", 1, 1))
         assert any("seq>?" in query[-1].replace(" ", "") for query in plan)
@@ -872,7 +885,7 @@ def storage_guards(root):
         assert run(schema, "state-new") == {"rows": []}
         assert "error" in write([event], "state-new")
         assert select(other, "SELECT count(*) FROM events") == [(0,)]
-    print("SQLite storage scope and transactional rollback passed", flush=True)
+    print("SQLite storage scope, durability parity and transactional rollback passed", flush=True)
 
 
 def exercise(root, hub, case):

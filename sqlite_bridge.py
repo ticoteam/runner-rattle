@@ -114,6 +114,11 @@ _TMP_REAL = Path("/tmp").resolve()
 _UID = os.getuid()
 _DIR_RE = re.compile(r"state-[a-zA-Z0-9._-]{1,220}")
 _SELECT_OPS = frozenset(k for k, v in SQL.items() if v.startswith("SELECT "))
+# Pure cumulative ack checkpoints are already fsynced in the per-attempt
+# .outbox journal and re-synced at completion/synced, so NORMAL is safe here.
+# Every durable state write (claims, events, completions, phases, continuity,
+# imports, artifacts, pruning, schema) runs with synchronous=FULL for parity.
+_FAST_WRITE_OPS = frozenset({"ack"})
 
 
 def database(root, directory):
@@ -149,10 +154,7 @@ def connect(path):
         path.chmod(0o600)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
-        # WAL + NORMAL stays crash-safe across process kills (SIGKILL) and
-        # immediately visible to external readers while avoiding an extra
-        # fsync on every mirrored write (the .outbox journal already syncs).
-        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA temp_store=MEMORY")
         return db
     except Exception:
@@ -168,6 +170,12 @@ class Writer:
         self.root = None
         self.directory = None
         self.path_str = None
+        self.sync_mode = "FULL"
+
+    def set_sync(self, mode):
+        if self.sync_mode != mode:
+            self.db.execute(f"PRAGMA synchronous={mode}")
+            self.sync_mode = mode
 
     def open_or_verify(self, root, directory):
         if self.db is not None:
@@ -184,6 +192,7 @@ class Writer:
         self.root = root
         self.directory = directory
         self.path_str = str(path)
+        self.sync_mode = "FULL"
         return nullcontext(self.db)
 
     def use(self, path):
@@ -191,6 +200,7 @@ class Writer:
             self.db = connect(path)
             self.identity = path.stat()
             self.path_str = str(path)
+            self.sync_mode = "FULL"
         elif not os.path.samestat(path.lstat(), self.identity):
             raise ValueError("registration changed")
         return nullcontext(self.db)
@@ -203,6 +213,7 @@ class Writer:
             self.root = None
             self.directory = None
             self.path_str = None
+            self.sync_mode = "FULL"
 
 
 def action(root, req, writer=None):
@@ -214,9 +225,13 @@ def action(root, req, writer=None):
             if not statements:
                 raise ValueError
             if statements == [["compact", []]]:
+                if writer:
+                    writer.set_sync("FULL")
                 db.execute("VACUUM")
                 return {"rows": []}
             if statements in ([["schema", []]], [["file-schema", []]]):
+                if writer:
+                    writer.set_sync("FULL")
                 files = statements[0][0] == "file-schema"
                 if not files:
                     db.execute("PRAGMA journal_mode=WAL")
@@ -228,6 +243,21 @@ def action(root, req, writer=None):
                         db.execute("CREATE INDEX IF NOT EXISTS attempts_unfinished ON attempts(1) "
                                    "WHERE phase NOT IN ('synced','historical')")
                 return {"rows": []}
+            # Keep reads free of PRAGMA toggles, allow NORMAL only for pure
+            # ack-only checkpoints (already synced in .outbox), and enforce
+            # FULL for all durable writes (claims, events, completions, phases).
+            names = []
+            for entry in statements:
+                name, params = entry
+                if not isinstance(params, list):
+                    raise ValueError
+                names.append(name)
+            if not all(name in _SELECT_OPS for name in names):
+                mode = "NORMAL" if all(name in _FAST_WRITE_OPS for name in names) else "FULL"
+                if writer:
+                    writer.set_sync(mode)
+                elif mode != "FULL":
+                    db.execute(f"PRAGMA synchronous={mode}")
             with db:
                 n = len(statements)
                 i = 0
