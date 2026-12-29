@@ -144,7 +144,13 @@ impl Row {
                 wire,
             };
         }
-        let projected = legacy_event(event);
+        // Imported public rows may use a different key order. Their wire bytes
+        // remain stable across a restart, even when they miss the fast path.
+        let legacy = if fields.len() == 3 && event.has("seq") &&
+            public_kind(event.get("kind").text()) && matches!(event.get("payload"), Json::Object(_)) {
+            None
+        } else { Some(legacy_event(event)) };
+        let projected = legacy.as_ref().unwrap_or(event);
         let kind = projected.get("kind").text();
         Row {
             at,

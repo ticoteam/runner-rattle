@@ -119,8 +119,35 @@ if sys.argv[1] == "crash":
             assert time.monotonic() < end
             for event in host.action(dict(op="poll", ms=50))["events"]:
                 assert event["id"] == "early" and event["op"] == "exit" and event["code"] == -9
+        # Keep real pipe and process ownership through two interrupted waits.
+        host.action(dict(op="spawn", id="retry", provider="pi", args=["ready"]))
+        host.action(dict(op="close", id="retry"))
+        child = host.pipes["retry"]
+        poll = child.proc.poll
+        calls = []
+        def interrupted():
+            calls.append(time.monotonic())
+            if len(calls) <= 2:
+                raise OSError("synthetic wait failure")
+            return poll()
+        child.proc.poll = interrupted
+        events = []
+        end = time.monotonic() + 5
+        try:
+            while host.live:
+                assert time.monotonic() < end
+                batch = host.action(dict(op="poll", ms=50))["events"]
+                for event in batch:
+                    if event["op"] == "reap_failed":
+                        assert host.live["retry"] is child.proc and child.pidfd < 0
+                events.extend(batch)
+        finally:
+            child.proc.poll = poll
+        assert [e["op"] for e in events] == ["reap_failed", "exit"], events
+        assert events[-1]["code"] == 0 and "retry" not in host.pipes
+        assert calls[1] - calls[0] >= .25 and calls[2] - calls[1] >= .25
     finally:
         for child in host.live.values():
             supervisor.stop(child)
-        host.writer.close()
+        host.close()
 print("Backpressured stdin, ordered EOF, bounded stderr and group kill passed")

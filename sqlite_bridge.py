@@ -116,13 +116,14 @@ _DIR_RE = re.compile(r"state-[a-zA-Z0-9._-]{1,220}")
 _SELECT_OPS = frozenset(k for k, v in SQL.items() if v.startswith("SELECT "))
 
 
-def database(root, directory):
-    if (root.parent != _TMP_REAL or root.resolve() != root
+def database(root, directory, expected=None):
+    if (root.parent != _TMP_REAL
             or not root.name.startswith("runner-rattle-")
             or not _DIR_RE.fullmatch(directory)):
         raise ValueError
-    root_info = root.stat()
-    if root_info.st_uid != _UID or root_info.st_mode & 0o077:
+    # The root is one direct child of canonical /tmp. Check the leaf itself.
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != _UID or root_info.st_mode & 0o077:
         raise ValueError
     folder = root / directory
     info = folder.lstat()
@@ -135,7 +136,11 @@ def database(root, directory):
         try:
             info = path.lstat()
         except FileNotFoundError:
+            if not suffix and expected is not None:
+                raise ValueError("registration missing")
             continue
+        if not suffix and expected is not None and not os.path.samestat(info, expected):
+            raise ValueError("registration changed")
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != _UID:
             raise ValueError
         if info.st_mode & 0o777 != 0o600:
@@ -149,10 +154,8 @@ def connect(path):
         path.chmod(0o600)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
-        # WAL + NORMAL stays crash-safe across process kills (SIGKILL) and
-        # immediately visible to external readers while avoiding an extra
-        # fsync on every mirrored write (the .outbox journal already syncs).
-        db.execute("PRAGMA synchronous=NORMAL")
+        # Match the pinned writer for every transaction, including acknowledgments.
+        db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA temp_store=MEMORY")
         return db
     except Exception:
@@ -167,32 +170,18 @@ class Writer:
         self.identity = None
         self.root = None
         self.directory = None
-        self.path_str = None
 
     def open_or_verify(self, root, directory):
         if self.db is not None:
             if root != self.root or directory != self.directory:
                 raise ValueError("registration changed")
-            info = os.lstat(self.path_str)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or info.st_dev != self.identity.st_dev or info.st_ino != self.identity.st_ino):
-                raise ValueError("registration changed")
+            database(root, directory, self.identity)
             return nullcontext(self.db)
         path = database(root, directory)
         self.db = connect(path)
         self.identity = path.stat()
         self.root = root
         self.directory = directory
-        self.path_str = str(path)
-        return nullcontext(self.db)
-
-    def use(self, path):
-        if self.db is None:
-            self.db = connect(path)
-            self.identity = path.stat()
-            self.path_str = str(path)
-        elif not os.path.samestat(path.lstat(), self.identity):
-            raise ValueError("registration changed")
         return nullcontext(self.db)
 
     def close(self):
@@ -202,7 +191,6 @@ class Writer:
             self.identity = None
             self.root = None
             self.directory = None
-            self.path_str = None
 
 
 def action(root, req, writer=None):
@@ -211,7 +199,10 @@ def action(root, req, writer=None):
         ctx = writer.open_or_verify(root, directory) if writer else closing(connect(database(root, directory)))
         with ctx as db:
             statements = req["statements"]
-            if not statements:
+            if not isinstance(statements, list) or not statements:
+                raise ValueError
+            if any(not isinstance(item, list) or len(item) != 2 or not isinstance(item[1], list)
+                   for item in statements):
                 raise ValueError
             if statements == [["compact", []]]:
                 db.execute("VACUUM")
@@ -234,17 +225,12 @@ def action(root, req, writer=None):
                 cursor = None
                 while i < n:
                     name, params = statements[i]
-                    if not isinstance(params, list):
-                        raise ValueError
                     sql = SQL[name]
                     if name not in _SELECT_OPS and i + 1 < n and statements[i + 1][0] == name:
                         batch = [params]
                         j = i + 1
                         while j < n and statements[j][0] == name:
-                            nxt = statements[j][1]
-                            if not isinstance(nxt, list):
-                                raise ValueError
-                            batch.append(nxt)
+                            batch.append(statements[j][1])
                             j += 1
                         cursor = db.executemany(sql, batch)
                         i = j

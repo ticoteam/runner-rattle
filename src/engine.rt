@@ -1278,7 +1278,10 @@ impl Engine {
         } else {
             10
         };
-        let mut poll = process::poll(ms)?;
+        // A reused process can have many prior lines before a new turn's first text.
+        let coalesce = ms == 10 && self.workers.len() >= 2 &&
+            self.workers.iter().all(|w| w.outbox.shown() && !w.outbox.voice);
+        let mut poll = process::poll_streams(ms, coalesce)?;
         let now = origin.elapsed().as_millis() as u64;
         self.live = poll.get("live").number();
         self.usage_reader = poll.get("usage_reader").flag();

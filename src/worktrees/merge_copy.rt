@@ -58,7 +58,11 @@ pub(crate) fn parse_merge_tree<'a>(code: u64, output: &'a str) -> Option<MergeTr
         if !rest.trim().is_empty() { return None; }
         return Some(MergeTree { tree, conflicted: false, conflicts: Vec::new(), messages: Vec::new() });
     }
-    let (conflict_block, msg_block) = if let Some(pair) = rest.split_once("\r\n\r\n") {
+    // The pinned status-1 example has a diagnostic but no stage rows.
+    // It identifies a tree. Task::inspect still requires actual stages.
+    let (conflict_block, msg_block) = if rest.starts_with("CONFLICT ") {
+        ("", rest)
+    } else if let Some(pair) = rest.split_once("\r\n\r\n") {
         pair
     } else if let Some(pair) = rest.split_once("\n\n") {
         pair
@@ -69,7 +73,9 @@ pub(crate) fn parse_merge_tree<'a>(code: u64, output: &'a str) -> Option<MergeTr
     for raw in conflict_block.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.is_empty() { continue; }
-        conflicts.push(parse_conflict_entry(line)?);
+        let entry = parse_conflict_entry(line)?;
+        if entry.oid.len() != tree.len() { return None; }
+        conflicts.push(entry);
     }
     let mut messages = Vec::new();
     for raw in msg_block.lines() {
@@ -101,7 +107,9 @@ pub(crate) fn parse_merge_tree_z<'a>(code: u64, output: &'a str) -> Option<Merge
             if record.is_empty() {
                 in_messages = true;
             } else {
-                conflicts.push(parse_conflict_entry(record)?);
+                let entry = parse_conflict_entry(record)?;
+                if entry.oid.len() != tree.len() { return None; }
+                conflicts.push(entry);
             }
         } else if !record.is_empty() {
             messages.push(record);
@@ -294,10 +302,17 @@ mod tests {
     fn clean_and_unsupported_merge_tree_statuses() {
         for width in [40, 64] {
             let id = "a".repeat(width);
-            let clean = parse_merge_tree(0, &format!(" {id}\n")).unwrap();
+            let plain = format!(" {id}\n");
+            let clean = parse_merge_tree(0, &plain).unwrap();
             assert_eq!(clean.tree, id.as_str());
             assert!(!clean.conflicted && clean.conflicts.is_empty() && clean.messages.is_empty());
-            let clean_z = parse_merge_tree_z(0, &format!("{id}\0")).unwrap();
+            let diagnostic = format!("{id}\nCONFLICT (content): file\n");
+            let conflict = parse_merge_tree(1, &diagnostic).unwrap();
+            assert_eq!(conflict.tree, id.as_str());
+            assert!(conflict.conflicted && conflict.conflicts.is_empty());
+            assert_eq!(conflict.messages, vec!["CONFLICT (content): file"]);
+            let nul = format!("{id}\0");
+            let clean_z = parse_merge_tree_z(0, &nul).unwrap();
             assert_eq!(clean_z.tree, id.as_str());
             assert!(!clean_z.conflicted && clean_z.conflicts.is_empty());
             for bad_code in [2, 128, 129] {
@@ -349,6 +364,7 @@ mod tests {
         ]);
         // Reject invalid stage (0 or 4), invalid mode, or missing path.
         for bad_line in [
+            format!("{tree}\n100644 {} 1\ta\n\nmsg\n", "a".repeat(64)),
             format!("{tree}\n100644 {b1} 0\ta\n\nmsg\n"),
             format!("{tree}\n100644 {b1} 4\ta\n\nmsg\n"),
             format!("{tree}\n100600 {b1} 1\ta\n\nmsg\n"),

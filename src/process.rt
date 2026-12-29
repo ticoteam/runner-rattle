@@ -37,7 +37,12 @@ pub fn git(cwd: &str, args: Vec<String>) -> Result<String, String> {
 }
 
 pub fn poll(ms: u64) -> Result<Json, String> {
+    poll_streams(ms, false)
+}
+
+pub(crate) fn poll_streams(ms: u64, coalesce: bool) -> Result<Json, String> {
     let mut cmd = Json::op("poll");
     cmd.set("ms", Json::uint(ms));
+    if coalesce { cmd.set("coalesce", Json::Flag(true)); }
     exchange(&cmd)
 }

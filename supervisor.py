@@ -575,7 +575,7 @@ def launch(root, cwd, script, args, env, record, scope_pid=False):
         proc.subreaper = True
         proc.can_keep = bool(record)
         try:
-            proc.pidfd = os.pidfd_open(proc.pid, os.PIDFD_NONBLOCK)
+            proc.pidfd = os.pidfd_open(proc.pid, getattr(os, "PIDFD_NONBLOCK", 0))
         except (AttributeError, OSError):
             proc.pidfd = -1
         for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -643,7 +643,7 @@ class ChildStream:
         "key", "proc", "observe_eof", "stdin_stream", "stdout_stream", "stderr_stream",
         "stdin_fd", "stdout_fd", "stderr_fd", "pidfd", "stdin_queue", "stdin_buf",
         "stdin_off", "stdin_registered", "closed", "exited", "reap_reported",
-        "reap_retry_at", "out_buf", "out_failed", "err_tail", "err_truncated", "seen_lines",
+        "reap_retry_at", "out_buf", "out_failed", "err_tail", "err_truncated",
     )
 
     def __init__(self, key, proc, observe_eof, selector):
@@ -669,7 +669,6 @@ class ChildStream:
         self.out_failed = False
         self.err_tail = bytearray()
         self.err_truncated = False
-        self.seen_lines = 0
         selector.register(self.stdout_fd, selectors.EVENT_READ, ("stdout", self))
         selector.register(self.stderr_fd, selectors.EVENT_READ, ("stderr", self))
         if self.pidfd >= 0:
@@ -782,7 +781,6 @@ class ChildStream:
 
     def _emit_line(self, raw_bytes, events_out):
         line = raw_bytes.removesuffix(b"\r").decode("utf8")
-        self.seen_lines += 1
         events_out.append(dict(op="in", id=self.key, line=line))
 
     def read_stdout(self, selector, events_out, max_bytes=262144):
@@ -871,9 +869,15 @@ class ChildStream:
     def try_reap(self, selector, events_out):
         if self.exited:
             return True
+        if self.reap_retry_at > time.monotonic():
+            return False
+        self.reap_retry_at = 0.0
         try:
             code = self.proc.poll()
         except OSError:
+            # A readable pidfd stays readable. Fall back to timed polling
+            # while retaining ownership of the process and its pipes.
+            self.close_pidfd(selector)
             if not self.reap_reported:
                 events_out.append(dict(op="reap_failed", id=self.key))
                 self.reap_reported = True
@@ -923,7 +927,7 @@ def _urgent_event(item, pipes):
     if item["op"] != "in":
         return True
     child = pipes.get(item["id"])
-    if child is None or child.seen_lines <= 5:
+    if child is None:
         return True
     line = item["line"]
     # Only steady-state mid-turn text deltas are eligible for brief batching.
@@ -999,7 +1003,7 @@ class Processes:
         now = time.monotonic()
         fallback = False
         for child in self.pipes.values():
-            if not child.exited and (child.pidfd < 0 or child.reap_retry_at > 0):
+            if not child.exited and child.pidfd < 0:
                 fallback = True
                 if child.reap_retry_at > now:
                     timeout = min(timeout, child.reap_retry_at - now)
@@ -1027,8 +1031,7 @@ class Processes:
         if fallback:
             now = time.monotonic()
             for child in list(self.pipes.values()):
-                if not child.exited and (child.pidfd < 0 or (child.reap_retry_at > 0 and now >= child.reap_retry_at)):
-                    child.reap_retry_at = 0.0
+                if not child.exited and child.pidfd < 0 and now >= child.reap_retry_at:
                     child.try_reap(self.selector, self.events)
         self._drain_bg()
 
@@ -1078,7 +1081,8 @@ class Processes:
                 self._poll_once(timeout)
                 # Briefly coalesce steady-state mid-turn streaming deltas across
                 # concurrent children without delaying first text, controls or HTTP.
-                if (req["ms"] >= 5 and not self.stopping and 0 < len(self.events) < 64
+                if (req.get("coalesce") is True and req["ms"] >= 5 and not self.stopping
+                        and 0 < len(self.events) < 64
                         and len(self.live) >= 2
                         and not any(_urgent_event(ev, self.pipes) for ev in self.events)):
                     deadline = time.monotonic() + 0.002
@@ -1092,8 +1096,8 @@ class Processes:
                             break
                         if any(_urgent_event(self.events[i], self.pipes) for i in range(before, len(self.events))):
                             break
-            else:
-                # Nonblocking sweep to advance writable stdin / ready stdout without stalling.
+            elif len(self.events) < 512:
+                # Drain a full batch before reading more provider output.
                 self._poll_once(0)
             batch = []
             for _ in range(512):

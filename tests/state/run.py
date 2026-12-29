@@ -856,12 +856,30 @@ def storage_guards(root):
     with contextlib.closing(sqlite_bridge.Writer()) as connection:
         def write(ops, directory="state-test"):
             return sqlite_bridge.action(root, dict(directory=directory, statements=ops), connection)
+        def full():
+            # synchronous belongs to the writer connection, not the database file.
+            assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert write(schema) == {"rows": []}
+        full()
+        alias = state / "runner.sqlite-journal"
+        alias.symlink_to(root / "missing")
+        try:
+            assert "error" in write([["space", []]])
+        finally:
+            alias.unlink()
+        assert write([["insert", ["attempt", "{}", "running"]]]) == {"rows": []}
+        assert "error" in write([event, ["append", ["attempt", 2, "delta", "{}"], "extra"]])
         assert "error" in write([event, event])
         assert select(state, "SELECT count(*) FROM events") == [(0,)]
         assert write([event]) == {"rows": []}
         assert select(state, "SELECT count(*) FROM events") == [(1,)]
         assert write([["append", ["attempt", 2, "delta", "{}"]]]) == {"rows": []}
+        full()
+        assert write([["ack", [1, "attempt"]]]) == {"rows": []}
+        full()
+        assert write([["finish", ["{}", "uploading", "attempt"]]]) == {"rows": []}
+        full()
+        assert select(state, "SELECT ack,completion FROM attempts") == [(1, "{}")]
         first = write([["first-rows", ["attempt", 1]]])["rows"]
         second = write([["rows", ["attempt", 1, 1]]])["rows"]
         assert [r["seq"] for r in first + second] == [1, 2]
