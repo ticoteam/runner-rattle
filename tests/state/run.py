@@ -890,8 +890,18 @@ def storage_guards(root):
         assert write([["finish", ["{}", "uploading", "attempt"]]]) == {"rows": []}
         full()
         assert select(state, "SELECT ack,completion FROM attempts") == [(1, "{}")]
+        completion = '{"outcome":"completed","last_seq":2}'
+        assert write([["finish", [completion, "uploading", "attempt"]],
+                      ["ack", [2, "attempt"]]]) == {"rows": []}
+        full()
+        assert write([["ack", [2, "attempt"]]]) == {"rows": []}
+        full()
+        assert write([["phase", ["synced", "attempt"]]]) == {"rows": []}
+        full()
+        assert select(state, "SELECT ack,completion,phase FROM attempts") == [(2, completion, "synced")]
         first = write([["first-rows", ["attempt", 1]]])["rows"]
         second = write([["rows", ["attempt", 1, 1]]])["rows"]
+        full()
         assert [r["seq"] for r in first + second] == [1, 2]
         plan = select(state, "EXPLAIN QUERY PLAN " + sqlite_bridge.SQL["rows"], ("attempt", 1, 1))
         assert any("seq>?" in query[-1].replace(" ", "") for query in plan)
@@ -900,7 +910,7 @@ def storage_guards(root):
         assert run(schema, "state-new") == {"rows": []}
         assert "error" in write([event], "state-new")
         assert select(other, "SELECT count(*) FROM events") == [(0,)]
-    print("SQLite storage scope and transactional rollback passed", flush=True)
+    print("SQLite storage scope, durability parity and transactional rollback passed", flush=True)
 
 
 def exercise(root, hub, case):

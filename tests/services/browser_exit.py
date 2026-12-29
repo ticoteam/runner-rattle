@@ -76,7 +76,10 @@ class Handler(BaseHTTPRequestHandler):
                 hub.release.wait(10)
             if hub.case == "wrong":
                 slot = 999
-            return self.reply(dict(synthetic=True, generation=slot, allowed=hub.case != "blocked"))
+            reply = dict(synthetic=True, generation=slot, allowed=hub.case != "blocked")
+            if hub.case == "wrong-port":
+                reply["port"] = 80
+            return self.reply(reply)
         if self.path.endswith("/complete"):
             hub.done[self.path.split("/")[-2]] = data
         self.reply({})
@@ -156,8 +159,9 @@ def exercise(root, hub, enabled):
         turn("port", "", dict(named, port=81))
         turn("extra", "", dict(named, extra="unused"))
         turn("unmarked", "", dict(named, synthetic=False))
-        for case in ("offline", "blocked", "wrong"):
+        for case in ("offline", "blocked", "wrong", "wrong-port"):
             turn(case, "", probe=1)
+        turn("prefixed", "slot-1", bot="bot:demo", probe=1)
         turn("clear", "none", None)
         turn("new", "slot-3", probe=3)
         turn("revoked", "", probe=3)

@@ -433,11 +433,11 @@ pub fn setup(path: &str, mode: &str) -> Answer<()> {
 }
 
 pub(crate) fn rebuildable(name: &str) -> bool {
+    if name.split('/').any(|segment| segment.eq_ignore_ascii_case(".git")) {
+        return false;
+    }
     let mut parent = "";
     for segment in name.split('/') {
-        if segment == ".git" {
-            return false;
-        }
         if matches!(segment, "node_modules" | ".venv" | "venv" | "dist" | "build" | "target"
             | ".next" | "__pycache__" | ".cache" | "coverage" | ".pytest_cache" | ".mypy_cache"
             | ".ruff_cache" | ".tox" | ".gradle" | ".turbo" | ".parcel-cache" | ".DS_Store"
@@ -451,4 +451,37 @@ pub(crate) fn rebuildable(name: &str) -> bool {
         parent = segment;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{backup_ref, from_base, rebuildable};
+
+    #[test]
+    fn rebuildable_never_marks_nested_git_directories() {
+        assert!(!rebuildable("node_modules/pkg/.git/HEAD"));
+        assert!(!rebuildable("target/.git"));
+        assert!(!rebuildable("target/.GIT/config"));
+        assert!(!rebuildable(".git/index"));
+        assert!(rebuildable("node_modules/pkg/index.js"));
+        assert!(rebuildable("target/debug/app"));
+        assert!(rebuildable(".terraform/providers/demo"));
+        assert!(rebuildable(".terraform/plugin-cache/demo"));
+        assert!(rebuildable("gen/schemas/wire.json"));
+        assert!(rebuildable("pkg/mod.pyc"));
+        assert!(rebuildable("pkg/demo.egg-info/PKG-INFO"));
+        assert!(!rebuildable(".terraform/terraform.tfstate"));
+        assert!(!rebuildable("src/main.rt"));
+    }
+
+    #[test]
+    fn backup_ref_and_relative_base_validation() {
+        assert_eq!(backup_ref("task_1-a").unwrap(), "refs/rattle/wip/task_1-a");
+        let long_task = "a".repeat(101);
+        for bad in ["", "../escape", "a/b", "task with space", long_task.as_str()] {
+            assert!(backup_ref(bad).is_err());
+        }
+        assert_eq!(from_base("projects/repos/app", "projects/sessions/bot-a/t1"),
+            "../../../projects/sessions/bot-a/t1");
+    }
 }

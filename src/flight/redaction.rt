@@ -207,14 +207,46 @@ fn login(text: &str, at: usize, _edge: bool) -> Hit {
     }
 }
 
-// GitHub tokens, including dotted installation tokens, and Google OAuth.
+// GitHub, Google OAuth, Anthropic/OpenAI, Slack, Stripe, GitLab, npm, PyPI,
+// AWS access keys and JWTs.
 fn issued(text: &str, at: usize, edge: bool) -> Hit {
     if !edge { return None; }
     let rest = &text[at..];
+    if rest.starts_with("AKIA") || rest.starts_with("ASIA") {
+        let end = at + 20;
+        if end <= text.len() && text.is_char_boundary(end) &&
+            text[at + 4..end].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) &&
+            !text[end..].chars().next().is_some_and(word) {
+            return Some((at, end, MASK));
+        }
+        return None;
+    }
+    if rest.starts_with("eyJ") {
+        let end = span(text, at, |c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        let token = &text[at..end];
+        if token.len() >= 30 {
+            let mut parts = token.split('.');
+            if let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+                if h.len() >= 4 && p.starts_with("eyJ") && p.len() >= 4 && !s.is_empty() {
+                    return Some((at, end, MASK));
+                }
+            }
+        }
+    }
     let (head, dotted, least) = if rest.starts_with("github_pat_") { (11, false, 16) }
         else if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"].iter().any(|p| rest.starts_with(*p)) { (4, true, 16) }
         else if rest.starts_with("ya29.") { (5, true, 20) }
         else if rest.starts_with("1//0") { (4, true, 20) }
+        else if rest.starts_with("sk-svcacct-") { (11, true, 16) }
+        else if rest.starts_with("sk-proj-") || rest.starts_with("sk-live-") { (8, true, 16) }
+        else if rest.starts_with("sk-ant-") { (7, true, 16) }
+        else if rest.starts_with("sk-") { (3, true, 20) }
+        else if ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"].iter().any(|p| rest.starts_with(*p)) { (5, true, 16) }
+        else if rest.starts_with("rk_live_") || rest.starts_with("sk_live_") { (8, false, 16) }
+        else if rest.starts_with("whsec_") { (6, false, 16) }
+        else if rest.starts_with("glpat-") { (6, true, 16) }
+        else if rest.starts_with("pypi-") { (5, true, 16) }
+        else if rest.starts_with("npm_") { (4, false, 16) }
         else { return None; };
     let start = at + head;
     let end = span(text, start, |c| c.is_ascii_alphanumeric() || c == '_' ||
@@ -223,9 +255,24 @@ fn issued(text: &str, at: usize, edge: bool) -> Hit {
     Some((at, end, MASK))
 }
 
+fn pem(text: &str, at: usize, _edge: bool) -> Hit {
+    let rest = &text[at..];
+    if !rest.starts_with("-----BEGIN ") { return None; }
+    let header_end = rest[11..].find("-----")? + 16;
+    if header_end > 96 || !rest[11..header_end].contains("PRIVATE KEY") { return None; }
+    let body = &rest[header_end..];
+    if let Some(pos) = body.find("-----END ") {
+        let tail = &body[pos + 9..];
+        if let Some(close) = tail.find("-----") {
+            return Some((at, at + header_end + pos + 9 + close + 5, MASK));
+        }
+    }
+    Some((at, text.len(), MASK))
+}
+
 fn header(text: &str, at: usize, edge: bool) -> Hit {
     if !edge { return None; }
-    let colon = blank(text, named(text, at, &["authorization"])?);
+    let colon = blank(text, named(text, at, &["authorization", "x-api-key", "x-auth-token"])?);
     if !text[colon..].starts_with(':') { return None; }
     let start = blank(text, colon + 1);
     let mut from = start;
@@ -251,17 +298,24 @@ fn bearer(text: &str, at: usize, edge: bool) -> Hit {
 
 fn assigned(text: &str, at: usize, edge: bool) -> Hit {
     if !edge { return None; }
-    let keep = named(text, at, &["password", "oauth_refresh_token", "access_token", "token"])?;
+    let keep = named(text, at, &["password", "oauth_refresh_token", "access_token", "refresh_token",
+        "id_token", "auth_token", "session_token", "api_key", "apikey", "client_secret", "secret", "token"])?;
     let equals = blank(text, keep);
     if !text[equals..].starts_with('=') { return None; }
     let start = blank(text, equals + 1);
-    let end = solid(text, start);
+    // A plain assignment can contain punctuation anywhere in its value.
+    // Split only URL parameters, where an ampersand starts the next field.
+    let query = text[..at].ends_with('?') || text[..at].ends_with('&');
+    let end = if query {
+        span(text, start, |c| !c.is_whitespace() && !matches!(c, '&' | '#'))
+    } else { solid(text, start) };
     if end == start { return None; }
     Some((keep, end, "=••••"))
 }
 
 pub(super) fn shapes(text: &str) -> String {
-    let mut out = swap(text, login);
+    let mut out = swap(text, pem);
+    out = swap(&out, login);
     out = swap(&out, issued);
     out = swap(&out, header);
     out = swap(&out, bearer);
@@ -683,4 +737,39 @@ fn git_failures_are_scrubbed_before_selection_and_clipping() {
     assert_eq!(git_failure(&long, &masks, 31), format!("fatal: {} ••…", "x".repeat(20)));
     assert_eq!(git_failure("fatal: abcdef", &masks, 8), "fatal:…");
     assert_eq!(git_failure("", &masks, 8), "");
+}
+
+#[test]
+fn provider_cloud_jwt_pem_and_query_shapes_are_masked() {
+    let masks = Masks::default();
+    assert_eq!(masks.credentials("password=one#two;three&four next"), "password=•••• next");
+    let body = "Synth3tic".repeat(3);
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.signature_part_1234";
+    for token in [
+        format!("sk-ant-api03-{body}"), format!("sk-proj-{body}"), format!("sk-{body}"),
+        format!("xoxb-{body}"), format!("xapp-{body}"), format!("glpat-{body}"),
+        format!("npm_{body}"), format!("whsec_{body}"), "AKIAIOSFODNN7EXAMPLE".to_string(),
+        jwt.to_string(),
+    ] {
+        assert_eq!(masks.credentials(&format!("failed ({token}) now")), "failed (••••) now");
+    }
+    assert_eq!(
+        masks.credentials("https://api.invalid/v1?api_key=demo123&page=2#frag"),
+        "https://api.invalid/v1?api_key=••••&page=2#frag"
+    );
+    assert_eq!(
+        masks.credentials("X-Api-Key: demo-secret next"),
+        "X-Api-Key: •••• next"
+    );
+    assert_eq!(
+        masks.credentials("before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY----- after"),
+        "before •••• after"
+    );
+    assert_eq!(
+        masks.credentials("truncated -----BEGIN PRIVATE KEY-----\nMIIEowIBAAK"),
+        "truncated ••••"
+    );
+    for plain in ["sk-short", "AKIA123", "AKIAIOSFODNN7EXAMPLX1", "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----"] {
+        assert_eq!(masks.credentials(plain), plain);
+    }
 }
