@@ -1,6 +1,6 @@
 // Private per-attempt files. A newline commits one transaction, including its
 // cumulative ack. File locks exclude a second writer and the startup scanner.
-use super::{Json, Outbox, Row};
+use super::{Json, Outbox, Row, cursor};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -151,8 +151,8 @@ impl Outbox {
     }
 
     pub fn restore_checkpoint(&mut self, upto: u64) -> bool {
-        if self.sqlite || self.closed() || upto < self.ack || upto > self.last_seq()
-            || (self.reserved_end > 0 && upto > self.reserved_end) {
+        if self.sqlite || self.closed()
+            || !cursor::readable(self.ack, self.reserved_end, self.last_seq(), upto) {
             return false;
         }
         self.acknowledge(upto);
@@ -216,9 +216,7 @@ impl Outbox {
     fn replay(&mut self, record: &Json) -> bool {
         let Json::Num(value) = record.get("ack") else { return false };
         let Ok(upto) = value.parse::<u64>() else { return false };
-        if self.closed()
-            || (self.reserved_end > 0 && upto > self.reserved_end)
-            || upto < self.ack || upto > self.last_seq() {
+        if self.closed() || !cursor::readable(self.ack, self.reserved_end, self.last_seq(), upto) {
             return false;
         }
         self.acknowledge(upto);

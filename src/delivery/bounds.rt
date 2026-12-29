@@ -61,6 +61,7 @@ pub fn retry_floor(now: u64, retry: u64, paced: u64) -> u64
 // appends can never make a larger acknowledgement admissible.
 #[total]
 pub fn accepts(previous: u64, last: u64, answer: u64) -> bool
+    ensures exact { result ≡ specs.admits_answer previous last answer }
     ensures progress { result ≡ true → previous < answer }
     ensures bounded { result ≡ true → answer ≤ last }
     ensures complete { previous < answer → answer ≤ last → result ≡ true }

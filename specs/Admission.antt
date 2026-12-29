@@ -1,0 +1,74 @@
+-- The seats of one machine. An event list is any interleaving of messages
+-- that ask for a seat, reservations that the server already made, and exits.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub record Limits : Type 0 where
+  -- All seats.
+  pub maximum : ℕ
+  -- The seats that work without a person waiting for it may fill.
+  pub routine : ℕ
+
+-- The three counters are a ledger that only the proofs read.
+pub record Seats : Type 0 where
+  pub occupied : ℕ
+  pub taken : ℕ
+  pub adopted : ℕ
+  pub freed : ℕ
+
+pub data Event : Type 0 where
+  ask : (person : Bool) → Event
+  -- The server holds a seat for this worker, so it does not ask for room.
+  adopt : Event
+  leave : Event
+
+abbrev pub admits : (occupied maximum routine : ℕ) (person : Bool) → Bool
+admits occupied maximum routine person = ltb occupied maximum && (person || ltb occupied routine)
+
+-- 1 for true.
+abbrev pub count : Bool → ℕ
+count b = cond b 1 0
+
+abbrev pub step : Limits → Seats → Event → Seats
+step m s (ask person) = record {
+  occupied = s.occupied + count (admits s.occupied m.maximum m.routine person);
+  taken = s.taken + count (admits s.occupied m.maximum m.routine person);
+  adopted = s.adopted;
+  freed = s.freed;
+}
+step m s adopt =
+  record { occupied = suc s.occupied; taken = s.taken; adopted = suc s.adopted; freed = s.freed }
+step m s leave = record {
+  occupied = s.occupied - 1;
+  taken = s.taken;
+  adopted = s.adopted;
+  freed = s.freed + count (ltb 0 s.occupied);
+}
+
+abbrev pub run : Limits → Seats → List Event → Seats
+run m s [] = s
+run m s (event ∷ rest) = run m (step m s event) rest
+
+abbrev pub vacant : Seats
+vacant = record { occupied = 0; taken = 0; adopted = 0; freed = 0 }
+
+-- Every seat that was ever taken is occupied or was given back, once.
+abbrev pub Balanced : Seats → Type 0
+Balanced s = s.occupied + s.freed ≡ s.taken + s.adopted
+
+abbrev pub Bounded : Limits → Seats → Type 0
+Bounded m s = s.occupied ≤ m.maximum + s.adopted
+
+-- Only messages without a person waiting, and exits.
+abbrev pub unattended : Event → Bool
+unattended (ask person) = not person
+unattended adopt = false
+unattended leave = true
+
+abbrev pub Unattended : List Event → Type 0
+Unattended [] = ⊤
+Unattended (event ∷ rest) = (unattended event ≡ true) × Unattended rest

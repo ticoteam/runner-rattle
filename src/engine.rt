@@ -1217,8 +1217,8 @@ impl Engine {
                         if !starting && self.requests.last().is_some_and(|r| r.purpose == "started" && r.aid == w.aid) {
                             self.lifecycle.apply(&event("start_sent", &w.aid, now));
                         }
-                        if !occupied && w.admission.local { places += 1; }
-                        if occupied && !w.started && !w.admission.local { places = places.saturating_sub(1); }
+                        if !occupied && w.admission.local { places = admission::enter(places); }
+                        if occupied && !w.started && !w.admission.local { places = admission::leave(places); }
                     }
                 }
             }

@@ -2,6 +2,7 @@
 // more rows. All deadlines are monotonic microseconds in the current process.
 mod bounds;
 mod checks;
+mod cursor;
 mod drain;
 mod journal;
 mod workload;
@@ -462,7 +463,9 @@ impl Outbox {
             count += 1;
         }
         body.push_str("]}");
-        let last = self.ack + count as u64;
+        // The loop above stopped at this same row. A replay is never shortened
+        // by the body or row limits, which its first attempt already met.
+        let last = cursor::reserve(self.ack, self.reserved_end, self.last_seq(), count as u64);
         if !replay {
             let mut prefix = Json::new();
             prefix.set("last", Json::uint(last));
@@ -503,7 +506,7 @@ impl Outbox {
         }
         if status == 413 && sent.count > 1 {
             self.reserved_end = 0;
-            self.cap = sent.count / 2;
+            self.cap = cursor::shrink(sent.count as u64) as usize;
             return true;
         }
         if status == 422 && !self.legacy && (answer.get("detail").text().contains("planned_drain")

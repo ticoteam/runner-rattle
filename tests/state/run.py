@@ -861,6 +861,16 @@ def storage_guards(root):
             assert connection.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert write(schema) == {"rows": []}
         full()
+        # Let schema creation settle before changing metadata on a warm writer.
+        assert "rows" in write([["space", []]])
+        assert "rows" in write([["space", []]])
+        other_link = root / "wal-alias"
+        other_link.hardlink_to(state / "runner.sqlite-wal")
+        try:
+            assert "error" in write([["space", []]])
+        finally:
+            other_link.unlink()
+        assert "rows" in write([["space", []]])
         alias = state / "runner.sqlite-journal"
         alias.symlink_to(root / "missing")
         try:

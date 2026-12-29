@@ -1,5 +1,6 @@
 """Bound SQLite statements for the disposable Linux harness. No arbitrary SQL."""
 from contextlib import closing, nullcontext
+import errno
 import os
 from pathlib import Path
 import re
@@ -114,6 +115,7 @@ _TMP_REAL = Path("/tmp").resolve()
 _UID = os.getuid()
 _DIR_RE = re.compile(r"state-[a-zA-Z0-9._-]{1,220}")
 _SELECT_OPS = frozenset(k for k, v in SQL.items() if v.startswith("SELECT "))
+_SIDECARS = ("-shm", "-wal", "-journal")
 
 
 def database(root, directory, expected=None):
@@ -131,7 +133,7 @@ def database(root, directory, expected=None):
         raise ValueError
     if info.st_mode & 0o777 != 0o700:
         folder.chmod(0o700)
-    for suffix in ("", "-shm", "-wal", "-journal"):
+    for suffix in ("", *_SIDECARS):
         path = folder / ("runner.sqlite" + suffix)
         try:
             info = path.lstat()
@@ -163,6 +165,35 @@ def connect(path):
         raise
 
 
+def watch_registration(root, path):
+    """Invalidate cached checks on Linux metadata changes. Fall back to full checks."""
+    fd = -1
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        add = libc.inotify_add_watch
+        add.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            return -1
+        # inotify.h: ATTRIB, DELETE_SELF, MOVE_SELF, DONT_FOLLOW. Directory
+        # watches also observe MOVED_FROM/TO, CREATE and DELETE of entries.
+        metadata = 0x04 | 0x400 | 0x800 | 0x02000000
+        for folder in (root, os.path.dirname(path)):
+            if add(fd, os.fsencode(folder), metadata | 0x3c0) < 0:
+                raise OSError
+        # Watch the files themselves for hard links made in other directories.
+        for suffix in _SIDECARS:
+            if add(fd, os.fsencode(path + suffix), metadata) < 0:
+                if ctypes.get_errno() != errno.ENOENT:
+                    raise OSError
+        return fd
+    except (AttributeError, ImportError, OSError):
+        if fd >= 0:
+            os.close(fd)
+        return -1
+
+
 class Writer:
     """One registration, one connection. Each request still commits separately."""
     def __init__(self):
@@ -170,27 +201,60 @@ class Writer:
         self.identity = None
         self.root = None
         self.directory = None
+        self.watch = -1
+        self.path = None
+
+    def verify(self):
+        if self.watch >= 0:
+            try:
+                # Any event, including queue overflow, invalidates the checks.
+                os.read(self.watch, 4096)
+            except BlockingIOError:
+                info = os.lstat(self.path)
+                if (not os.path.samestat(info, self.identity) or info.st_nlink != 1
+                        or info.st_uid != _UID or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise ValueError("registration changed")
+                return
+            except OSError:
+                pass
+            os.close(self.watch)
+            self.watch = -1
+        # Arm before inspecting and cache only a successful inspection.
+        watch = watch_registration(self.root, self.path)
+        try:
+            database(self.root, self.directory, self.identity)
+        except Exception:
+            if watch >= 0:
+                os.close(watch)
+            raise
+        self.watch = watch
 
     def open_or_verify(self, root, directory):
         if self.db is not None:
             if root != self.root or directory != self.directory:
                 raise ValueError("registration changed")
-            database(root, directory, self.identity)
+            self.verify()
             return nullcontext(self.db)
         path = database(root, directory)
         self.db = connect(path)
         self.identity = path.stat()
         self.root = root
         self.directory = directory
+        self.path = str(path)
+        self.verify()
         return nullcontext(self.db)
 
     def close(self):
+        if self.watch >= 0:
+            os.close(self.watch)
+            self.watch = -1
         if self.db is not None:
             self.db.close()
             self.db = None
             self.identity = None
             self.root = None
             self.directory = None
+            self.path = None
 
 
 def action(root, req, writer=None):

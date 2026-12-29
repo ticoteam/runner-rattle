@@ -4,6 +4,7 @@ mod attempt;
 mod drain;
 mod follow;
 mod guards;
+mod turn;
 pub use guards::{can_control, can_receipt, drain_resume, expired_before_start, new_claim, claim_wait};
 pub use guards::{keep_sweep, stop_window};
 pub use guards::{free_lane, force_stop, negotiated};
@@ -23,6 +24,36 @@ fn quota_reader_blocks_restart_without_consuming_a_turn() {
     check.remove("usage_reader");
     assert!(!lifecycle.apply(&check).get("blocked").flag());
     assert!(!lifecycle.busy());
+}
+
+// Every order of up to five events. The proofs have no such limit. This also
+// covers the diagnostic build, which does not check them.
+#[test]
+fn turn_event_orders() {
+    fn walk(old: turn::Turn, depth: u32) {
+        assert!(!old.busy || old.started);
+        assert!(!old.parked || (old.started && !old.busy));
+        if depth == 0 { return; }
+        for event in 0..11u32 {
+            let new = match event {
+                0..=3 => turn::start(old, event & 1 != 0, event & 2 != 0),
+                4 => turn::finish(old),
+                5 => turn::lose(old),
+                6 => turn::stop(old),
+                7 => turn::hand_back(old),
+                8 => turn::settle(old),
+                _ => turn::park(old, event == 10),
+            };
+            assert!(!old.started || new.started);
+            if !old.started && new.started {
+                let known = event & 1 != 0;
+                assert!(!old.lost && !old.stopped && (known || (!old.returned && event & 2 != 0)));
+            }
+            if !old.parked && new.parked { assert!(!old.busy && !old.lost && event == 10); }
+            walk(new, depth - 1);
+        }
+    }
+    walk(turn::fresh(), 5);
 }
 
 #[test]
@@ -196,7 +227,7 @@ impl Lifecycle {
         self.remote.report(&self.follower, body);
         if self.drain.active(self.now) && body.has("update") {
             let mut status = body.get("update").clone();
-            let running = self.attempts.iter().filter(|a| a.active && a.started && a.returning.is_empty()).count();
+            let running = self.attempts.iter().filter(|a| a.active && a.turn.started && a.returning.is_empty()).count();
             status.set("running", Json::uint((running as u64).min(256)));
             status.set("handed_back", Json::uint(self.drain.handed_back.min(100_000)));
             body.set("update", status);
@@ -303,7 +334,7 @@ impl Lifecycle {
             }
             if a.active && !a.returning.is_empty() {
                 returns.push(Json::string(&a.id));
-            } else if a.active && a.started {
+            } else if a.active && a.turn.started {
                 running += 1;
             }
         }

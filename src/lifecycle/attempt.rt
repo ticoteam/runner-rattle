@@ -1,5 +1,5 @@
 use crate::json::Json;
-use super::{drain::Drain, keeper::Keeper, number_or};
+use super::{drain::Drain, keeper::Keeper, number_or, turn::{self, Turn}};
 
 // A live worker can outlast its lease. Recovery, output salvage and the
 // process handoff have different boundaries, so keep them separate.
@@ -8,10 +8,8 @@ pub struct Attempt {
     pub thread: String,
     inputs: String,
     pub active: bool,
-    pub started: bool,
+    pub turn: Turn,
     acknowledging: bool,
-    pub lost: bool,
-    pub stopped: bool,
     stop_reason: String,
     pub returning: &'static str,
     resumable: bool,
@@ -20,7 +18,8 @@ pub struct Attempt {
     salvage_until: u64,
     handle: u64,
     phase: &'static str,
-    turn: &'static str,
+    // Asked to end, but the provider has not said that it did.
+    interrupted: bool,
     wait: Option<u64>,
     generation: u64,
 }
@@ -39,16 +38,16 @@ impl Attempt {
             id: event.get("aid").text().to_string(),
             thread: event.get("thread").text().to_string(),
             inputs: event.get("inputs").text().to_string(),
-            active: true, started: false, acknowledging: false, lost: false, stopped: false, stop_reason: String::new(),
+            active: true, turn: turn::fresh(), acknowledging: false, stop_reason: String::new(),
             returning: "", resumable: !event.get("cannot_resume").flag(),
             next_renew: now.saturating_add(10_000), deadline: deadline(event, now, 15),
-            salvage_until: 0, handle: 0, phase: "waiting", turn: "ended",
+            salvage_until: 0, handle: 0, phase: "waiting", interrupted: false,
             wait: None, generation: 0,
         }
     }
 
     pub fn due(&self, now: u64) -> bool {
-        super::guards::renewal_due(self.registered(), self.lost, now, self.next_renew)
+        super::guards::renewal_due(self.registered(), self.turn.lost, now, self.next_renew)
     }
 
     pub fn registered(&self) -> bool {
@@ -58,6 +57,7 @@ impl Attempt {
     pub fn return_once(&mut self, reason: &'static str, drain: &mut Drain) {
         if self.returning.is_empty() {
             self.returning = reason;
+            self.turn = turn::hand_back(self.turn);
             drain.handed_back += 1;
         }
     }
@@ -66,28 +66,28 @@ impl Attempt {
         if !self.active {
             return;
         }
-        if self.lost && (!self.started || (self.turn != "ended" && now >= self.salvage_until)) {
+        if self.turn.lost && (!self.turn.started || (self.turn.busy && now >= self.salvage_until)) {
             self.stop_reason = "Computer lost or heartbeat stopped (execution lease expired)".to_string();
-            self.stopped = true;
+            self.turn = turn::stop(self.turn);
         }
         if drain.active(now) {
-            if !self.started && !self.acknowledging {
+            if !self.turn.started && !self.acknowledging {
                 self.return_once("waiting", drain);
-            } else if self.started && drain.capped(now, limit, self.resumable) {
+            } else if self.turn.started && drain.capped(now, limit, self.resumable) {
                 self.return_once("capped", drain);
             }
         }
     }
 
     fn lose(&mut self, now: u64) -> bool {
-        if self.lost { return false; }
-        self.lost = true;
+        if self.turn.lost { return false; }
+        self.turn = turn::lose(self.turn);
         self.salvage_until = now.saturating_add(10_000);
         true
     }
 
     fn renew(&mut self, event: &Json, now: u64) -> bool {
-        if self.lost {
+        if self.turn.lost {
             return false;
         }
         let status = number_or(event, "status", 200);
@@ -100,7 +100,7 @@ impl Attempt {
         }
         self.deadline = deadline(event, number_or(event, "sent_ms", now).min(now), 10);
         if event.get("stop").flag() {
-            self.stopped = true;
+            self.turn = turn::stop(self.turn);
             let reason = event.get("stop_reason").text();
             if !reason.is_empty() {
                 self.stop_reason = reason.to_string();
@@ -110,17 +110,17 @@ impl Attempt {
     }
 
     fn start(&mut self, keeper: &mut Keeper, ack: bool, lend: bool, now: u64) -> bool {
-        if self.started {
+        if self.turn.started {
             return true;
         }
-        if self.lost || self.stopped || (!ack && (!self.returning.is_empty() || now >= self.deadline)) {
+        self.turn = turn::start(self.turn, ack, now < self.deadline);
+        if !self.turn.started {
             return false;
         }
         self.returning = "";
         self.handle = keeper.acquire(&self.thread, &self.inputs, lend);
         self.phase = "running";
-        self.turn = "running";
-        self.started = true;
+        self.interrupted = false;
         true
     }
 
@@ -129,11 +129,11 @@ impl Attempt {
             return false;
         }
         if self.thread.is_empty() || event.get("holds_token").flag() || event.get("compacted").flag()
-            || event.get("invalid_home").flag() || self.turn == "running" {
+            || event.get("invalid_home").flag() || (self.turn.busy && !self.interrupted) {
             self.phase = "stopping";
             return true;
         }
-        if self.turn == "interrupted" {
+        if self.turn.busy {
             let deadline = self.wait.unwrap_or(now.saturating_add(15_000));
             self.wait = Some(deadline);
             if now >= deadline {
@@ -141,16 +141,21 @@ impl Attempt {
             }
             return true;
         }
-        if self.lost {
+        if self.turn.lost {
             self.phase = "stopping";
         } else if event.get("blank_failed").flag() {
             keeper.kill(self.handle);
             self.phase = "done";
         } else {
-            self.generation = keeper.park(
-                &self.id, &self.thread, &self.inputs, self.handle, event.get("background").flag(), now,
-            );
-            self.phase = "releasing";
+            self.turn = turn::park(self.turn, true);
+            if self.turn.parked {
+                self.generation = keeper.park(
+                    &self.id, &self.thread, &self.inputs, self.handle, event.get("background").flag(), now,
+                );
+                self.phase = "releasing";
+            } else {
+                self.phase = "stopping";
+            }
         }
         true
     }
@@ -159,7 +164,8 @@ impl Attempt {
         if self.phase != "releasing" {
             return false;
         }
-        if self.lost {
+        self.turn = turn::settle(self.turn);
+        if !self.turn.parked {
             keeper.retract(&self.thread, self.generation);
         }
         self.phase = "done";
@@ -167,7 +173,7 @@ impl Attempt {
     }
 
     fn finish(&mut self, keeper: &mut Keeper, event: &Json, now: u64, exit: bool) {
-        self.turn = "ended";
+        self.turn = turn::finish(self.turn);
         if self.phase == "running" && !exit {
             self.release(keeper, event, now);
         }
@@ -213,8 +219,8 @@ impl Attempt {
                 drain.refuse();
                 self.return_once("waiting", drain);
             }
-            "interrupt" if self.phase == "running" && self.turn == "running" => self.turn = "interrupted",
-            "turn_end" if self.started => self.turn = "ended",
+            "interrupt" if self.phase == "running" && self.turn.busy && !self.interrupted => self.interrupted = true,
+            "turn_end" if self.turn.started => self.turn = turn::finish(self.turn),
             "release" => return self.release(keeper, event, now),
             "settle" => return self.settle(keeper),
             "stop_host" if self.phase == "stopping" => {
@@ -228,18 +234,18 @@ impl Attempt {
     }
 
     pub fn lane_busy(&self) -> bool {
-        self.active && self.started && !self.lost && self.phase != "done"
+        self.active && self.turn.started && !self.turn.lost && self.phase != "done"
     }
 
     pub fn prepared(&self, keeper: &Keeper) -> Option<u64> {
-        if !self.started && !self.thread.is_empty() { keeper.available(&self.thread, &self.inputs) }
+        if !self.turn.started && !self.thread.is_empty() { keeper.available(&self.thread, &self.inputs) }
         else { None }
     }
 
     pub fn view(&self, keeper: &Keeper, draining: bool) -> super::AttemptView {
         super::AttemptView {
-            lost: self.lost,
-            stopped: self.stopped,
+            lost: self.turn.lost,
+            stopped: self.turn.stopped,
             stop_reason: self.stop_reason.clone(),
             return_reason: self.returning,
             deadline_ms: self.deadline,
@@ -251,16 +257,17 @@ impl Attempt {
 
     pub fn observe(&self, out: &mut Json, now: u64) {
         out.set("aid", Json::string(&self.id));
-        out.set("started", Json::Flag(self.started));
-        out.set("lost", Json::Flag(self.lost));
-        out.set("stopped", Json::Flag(self.stopped));
+        out.set("started", Json::Flag(self.turn.started));
+        out.set("lost", Json::Flag(self.turn.lost));
+        out.set("stopped", Json::Flag(self.turn.stopped));
         out.set("stop_reason", Json::string(&self.stop_reason));
         out.set("return_reason", Json::string(self.returning));
         out.set("deadline_ms", Json::uint(self.deadline));
-        out.set("salvaging", Json::Flag(self.active && self.lost && self.turn != "ended" && now < self.salvage_until));
+        out.set("salvaging", Json::Flag(self.active && self.turn.lost && self.turn.busy && now < self.salvage_until));
         out.set("handle", Json::uint(self.handle));
         out.set("phase", Json::string(self.phase));
-        out.set("turn", Json::string(self.turn));
+        let turn = if !self.turn.busy { "ended" } else if self.interrupted { "interrupted" } else { "running" };
+        out.set("turn", Json::string(turn));
         if let Some(deadline) = self.wait {
             out.set("interrupt_deadline_ms", Json::uint(deadline));
         }
